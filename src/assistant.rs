@@ -404,10 +404,15 @@ struct Routes {
 pub struct Assistant {
     pub history: Vec<ChatLine>,
     pub busy: bool,
-    /// config.json holds an OpenRouter key.
+    /// The assistant is set up: config.json holds an OpenRouter key, or
+    /// names the user's own endpoint and its model. Until then it has no
+    /// worker and sends nothing.
     pub key_set: bool,
+    /// Where requests go.
+    endpoint: llm::Endpoint,
     /// config.json still holds a key of the retired direct DeepSeek endpoint.
     pub retired_key: bool,
+    openrouter_key: bool,
     pub phase: Option<RunPhase>,
     routes: Routes,
     decide_enabled: bool,
@@ -422,26 +427,30 @@ pub struct Assistant {
 
 impl Assistant {
     pub fn new() -> Self {
-        Self::on_model(Role::Act.model(), true)
+        let endpoint = llm::endpoint();
+        let act = if endpoint.is_own() { llm::own_model().unwrap_or_default() } else { Role::Act.model() };
+        Self::on_model(endpoint, act, true)
     }
 
     /// An assistant on `model` for this process only: nothing is written to
     /// the user's config (agent-eval compares models without changing the
     /// one the app uses). `decide` false = no decisions model in front.
     pub fn with_model(model: &str, decide: bool) -> Self {
-        Self::on_model(model.to_string(), decide)
+        Self::on_model(llm::endpoint(), model.to_string(), decide)
     }
 
-    fn on_model(act: String, decide: bool) -> Self {
+    fn on_model(endpoint: llm::Endpoint, act: String, decide: bool) -> Self {
         let decide_cfg = load_config_str(Role::Decide.model_field());
         let decide_enabled = decide && !matches!(decide_cfg.as_deref(), Some("off"));
         let mut a = Self {
             history: Vec::new(),
             busy: false,
-            key_set: llm::key().is_some(),
+            key_set: if endpoint.is_own() { !act.is_empty() } else { llm::key_for(&endpoint).is_some() },
+            openrouter_key: llm::key_for(&llm::Endpoint::OpenRouter).is_some(),
+            models: if endpoint.is_own() { vec![act.clone()] } else { picker_models(&act) },
+            endpoint,
             retired_key: load_config_str(llm::RETIRED_KEY_FIELD).is_some(),
             phase: None,
-            models: picker_models(&act),
             routes: Routes {
                 act: std::sync::Arc::new(std::sync::Mutex::new(act)),
                 decide: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -464,7 +473,75 @@ impl Assistant {
     /// the worker so it takes effect immediately.
     pub fn save_api_key(&mut self, key: &str) -> std::io::Result<()> {
         save_config_field(llm::KEY_FIELD, key)?;
-        self.key_set = true;
+        self.openrouter_key = true;
+        self.key_set = self.set_up();
+        self.restart_worker();
+        Ok(())
+    }
+
+    /// Where requests go.
+    pub fn endpoint(&self) -> &llm::Endpoint {
+        &self.endpoint
+    }
+
+    /// config.json holds an OpenRouter key (whichever endpoint is in use).
+    pub fn has_openrouter_key(&self) -> bool {
+        self.openrouter_key
+    }
+
+    /// Whether the endpoint in use has what it needs: OpenRouter its key,
+    /// the user's own endpoint a model name.
+    fn set_up(&self) -> bool {
+        match self.endpoint {
+            llm::Endpoint::OpenRouter => self.openrouter_key,
+            llm::Endpoint::Own { .. } => !self.model().is_empty(),
+        }
+    }
+
+    /// Run the assistant on the user's own OpenAI-compatible endpoint
+    /// (persisted; a no-op on disk under cfg(test)) and restart the worker.
+    /// `key` None keeps the saved key, Some("") removes it. From here on
+    /// the decisions and listening models, which exist on OpenRouter only,
+    /// are not called. Returns the line for the user.
+    pub fn use_own_endpoint(&mut self, url: &str, model: &str, key: Option<&str>) -> Result<String, String> {
+        let endpoint = llm::Endpoint::parse(url)?;
+        let llm::Endpoint::Own { base } = &endpoint else {
+            return Err("that is OpenRouter: switch to it and save its key instead".into());
+        };
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("name the model the server should run (e.g. qwen2.5:7b)".into());
+        }
+        let saved = (|| {
+            save_config_field(llm::ENDPOINT_FIELD, base)?;
+            save_config_field(llm::ENDPOINT_MODEL_FIELD, model)?;
+            match key.map(str::trim) {
+                Some("") => remove_config_field(llm::ENDPOINT_KEY_FIELD),
+                Some(key) => save_config_field(llm::ENDPOINT_KEY_FIELD, key),
+                None => Ok(()),
+            }
+        })();
+        saved.map_err(|e| format!("saving the endpoint failed: {e}"))?;
+        let line = format!("Assistant runs on {} · {model}", endpoint.name());
+        self.endpoint = endpoint;
+        if let Ok(mut act) = self.routes.act.lock() { *act = model.to_string(); }
+        self.models = vec![model.to_string()];
+        self.sync_decide_model();
+        self.key_set = self.set_up();
+        self.restart_worker();
+        Ok(line)
+    }
+
+    /// Go back to OpenRouter (persisted): the own endpoint's URL leaves
+    /// config.json, its model name and key stay for the next time.
+    pub fn use_openrouter(&mut self) -> std::io::Result<()> {
+        remove_config_field(llm::ENDPOINT_FIELD)?;
+        self.endpoint = llm::Endpoint::OpenRouter;
+        let act = Role::Act.model();
+        self.models = picker_models(&act);
+        if let Ok(mut cur) = self.routes.act.lock() { *cur = act; }
+        self.sync_decide_model();
+        self.key_set = self.set_up();
         self.restart_worker();
         Ok(())
     }
@@ -473,7 +550,8 @@ impl Assistant {
     /// the worker.
     pub fn remove_api_key(&mut self) -> std::io::Result<()> {
         remove_config_field(llm::KEY_FIELD)?;
-        self.key_set = false;
+        self.openrouter_key = false;
+        self.key_set = self.set_up();
         self.restart_worker();
         Ok(())
     }
@@ -491,7 +569,9 @@ impl Assistant {
     }
 
     fn sync_decide_model(&mut self) {
-        let next = self.decide_enabled.then(|| self.decide_model.clone());
+        // The decisions model lives on OpenRouter: with the user's own
+        // endpoint it is out of the loop, whatever the switch says.
+        let next = (self.decide_enabled && !self.endpoint.is_own()).then(|| self.decide_model.clone());
         if let Ok(mut d) = self.routes.decide.lock() {
             *d = next;
         }
@@ -506,8 +586,9 @@ impl Assistant {
         self.tx = Some(tx_in);
         self.rx = Some(rx_out);
         let routes = self.routes.clone();
-        std::thread::spawn(move || match llm::HttpTransport::new() {
-            Ok(transport) => worker(llm::Client::new(transport), routes, llm::key, rx_in, tx_out),
+        let endpoint = self.endpoint.clone();
+        std::thread::spawn(move || match llm::HttpTransport::new(&endpoint) {
+            Ok(transport) => worker(llm::Client::on(transport, endpoint), routes, llm::key_for, rx_in, tx_out),
             Err(e) => { let _ = tx_out.send(FromWorker::Error(e)); }
         });
     }
@@ -517,6 +598,8 @@ impl Assistant {
         self.model_for(Role::Act)
     }
 
+    /// The decisions switch (it takes effect on OpenRouter only, see
+    /// `decides_first`).
     pub fn decide_enabled(&self) -> bool {
         self.decide_enabled
     }
@@ -553,6 +636,15 @@ impl Assistant {
         if role == Role::Decide && m.eq_ignore_ascii_case("off") {
             self.set_decide_enabled(false);
             return "decisions model turned off".to_string();
+        }
+        if self.endpoint.is_own() {
+            if role != Role::Act {
+                return format!("the {} runs on {} only and is off while the assistant uses {}", role.label().to_lowercase(), llm::PROVIDER, self.endpoint.name());
+            }
+            let _ = save_config_field(llm::ENDPOINT_MODEL_FIELD, m);
+            if let Ok(mut cur) = self.routes.act.lock() { *cur = m.to_string(); }
+            if !self.models.iter().any(|x| x == m) { self.models.push(m.to_string()); }
+            return format!("model switched to {m} on {} (the conversation continues)", self.endpoint.name());
         }
         if !llm::routable(m) {
             return format!("{m} is not an {} model id (they read vendor/model, e.g. {})", llm::PROVIDER, role.default_model());
@@ -2165,8 +2257,9 @@ fn settled_as(d: &llm::Decisions, user: &str) -> String {
 /// requests and print what it decides, how sure it is and how long it took.
 pub fn run_jev_test() -> anyhow::Result<()> {
     let model = Role::Decide.model();
-    let key = llm::key().ok_or_else(|| anyhow::anyhow!("no {} key in config.json", llm::PROVIDER))?;
-    let mut client = llm::Client::new(llm::HttpTransport::new().map_err(anyhow::Error::msg)?);
+    anyhow::ensure!(!llm::endpoint().is_own(), "the decisions model runs on {} only, and the assistant is set to {}: nothing was sent", llm::PROVIDER, llm::endpoint().name());
+    let key = llm::key_for(&llm::Endpoint::OpenRouter).ok_or_else(|| anyhow::anyhow!("no {} key in config.json", llm::PROVIDER))?;
+    let mut client = llm::Client::new(llm::HttpTransport::new(&llm::Endpoint::OpenRouter).map_err(anyhow::Error::msg)?);
     let context = "[context: rig in view = 1 · Rig A (index 0), units: Keys (node 0), Surge (node 1), Delay (node 3), Master (node 2) · all rigs: 1 · Rig A, 2 · Rig B, 3 · YANES, 4 · Organ]";
     let mut ask = |request: &str| -> anyhow::Result<String> {
         let user = format!("{context}\n{request}");
@@ -2275,7 +2368,7 @@ enum TurnEnd {
 fn worker<T: Transport>(
     mut client: llm::Client<T>,
     routes: Routes,
-    key_for: fn() -> Option<String>,
+    key_for: fn(&llm::Endpoint) -> Option<String>,
     rx: Receiver<ToWorker>,
     tx: Sender<FromWorker>,
 ) {
@@ -2340,13 +2433,16 @@ fn record_batch(convo: &mut Conversation, ids: &[Value], results: Vec<Option<Str
 fn decide_turn<T: Transport>(
     client: &mut llm::Client<T>,
     jev: &str,
-    key_for: fn() -> Option<String>,
+    key_for: fn(&llm::Endpoint) -> Option<String>,
     user: &str,
     convo: &mut Conversation,
     rx: &Receiver<ToWorker>,
     tx: &Sender<FromWorker>,
 ) -> Option<TurnEnd> {
-    let key = key_for()?;
+    if client.endpoint().is_own() {
+        return None;
+    }
+    let key = key_for(client.endpoint())?;
     let _ = tx.send(FromWorker::Phase(RunPhase::Deciding));
     let decision = client.decide(jev, &key, user, decision_questions()).ok()?;
     let _ = tx.send(FromWorker::Step(StepStat { ms: decision.ms, model: decision.model.clone(), attempts: decision.attempts, rejected: 0 }));
@@ -2387,7 +2483,7 @@ fn decide_turn<T: Transport>(
 fn run_turn<T: Transport>(
     client: &mut llm::Client<T>,
     routes: &Routes,
-    key_for: fn() -> Option<String>,
+    key_for: fn(&llm::Endpoint) -> Option<String>,
     system: &str,
     tools: &Value,
     convo: &mut Conversation,
@@ -2397,7 +2493,7 @@ fn run_turn<T: Transport>(
     for step_idx in 0..MAX_STEPS {
         convo.fit(CONTEXT_BUDGET);
         let model = routes.act.lock().map(|m| m.clone()).unwrap_or_else(|_| Role::Act.default_model().to_string());
-        let Some(key) = key_for() else {
+        let Some(key) = key_for(client.endpoint()) else {
             return TurnEnd::Failed(format!("no {} API key: add {} to {}", llm::PROVIDER, llm::KEY_FIELD, config_path().display()));
         };
         let _ = tx.send(FromWorker::Phase(RunPhase::Thinking {
@@ -2524,15 +2620,15 @@ mod tests {
     /// Run the worker to the end of `inbox` on scripted model replies.
     /// Returns what it sent to the app and every request it made.
     fn drive(replies: Vec<Result<Reply, String>>, inbox: Vec<ToWorker>) -> (Vec<FromWorker>, Vec<Value>) {
-        drive_with(replies, inbox, None, || Some("test-key".to_string()))
+        drive_with(replies, inbox, None, |_| Some("test-key".to_string()))
     }
 
     /// The same with Jev in front: the first reply of each turn is its decision.
     fn drive_with_jev(replies: Vec<Result<Reply, String>>, inbox: Vec<ToWorker>) -> (Vec<FromWorker>, Vec<Value>) {
-        drive_with(replies, inbox, Some(llm::JEV.to_string()), || Some("test-key".to_string()))
+        drive_with(replies, inbox, Some(llm::JEV.to_string()), |_| Some("test-key".to_string()))
     }
 
-    fn drive_with(replies: Vec<Result<Reply, String>>, inbox: Vec<ToWorker>, decide: Option<String>, key_for: fn() -> Option<String>) -> (Vec<FromWorker>, Vec<Value>) {
+    fn drive_with(replies: Vec<Result<Reply, String>>, inbox: Vec<ToWorker>, decide: Option<String>, key_for: fn(&llm::Endpoint) -> Option<String>) -> (Vec<FromWorker>, Vec<Value>) {
         let probe = FakeTransport::new(replies);
         let (tx_in, rx_in) = channel();
         let (tx_out, rx_out) = channel();
@@ -2817,9 +2913,65 @@ mod tests {
         assert_eq!(short_model("plain"), "plain");
     }
 
+    /// The whole turn of a request Jev would settle, on the user's own
+    /// endpoint: every request goes to that server and none to OpenRouter,
+    /// with the endpoint's own (here: no) key.
+    #[test]
+    fn on_the_users_own_endpoint_every_request_goes_there_and_jev_is_not_asked() {
+        let own = llm::Endpoint::parse("localhost:11434").unwrap();
+        let call = json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "set_bpm", "arguments": "{\"bpm\": 96}"}}]});
+        let probe = FakeTransport::new(vec![answer("qwen2.5:7b", call), text("qwen2.5:7b", "Tempo is 96.")]);
+        let (tx_in, rx_in) = channel();
+        let (tx_out, rx_out) = channel();
+        for msg in [user("set the tempo to 96"), results(&["bpm 96"])] { tx_in.send(msg).unwrap(); }
+        drop(tx_in);
+        let routes = Routes {
+            act: std::sync::Arc::new(std::sync::Mutex::new("qwen2.5:7b".to_string())),
+            // The switch is still on: the endpoint alone keeps Jev out.
+            decide: std::sync::Arc::new(std::sync::Mutex::new(Some(llm::JEV.to_string()))),
+        };
+        worker(llm::Client::on(probe.clone(), own.clone()), routes, llm::key_for, rx_in, tx_out);
+        let events: Vec<FromWorker> = rx_out.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, FromWorker::ToolCalls(c) if c.len() == 1 && c[0].name == "set_bpm")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, FromWorker::Text(t) if t == "Tempo is 96.")), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, FromWorker::Phase(RunPhase::Deciding) | FromWorker::Error(_))), "{events:?}");
+        let requests = probe.requests();
+        assert_eq!(requests.len(), 2);
+        for (url, key, body) in &requests {
+            assert_eq!(url, "http://localhost:11434/v1/chat/completions");
+            assert_eq!(key, "", "no key was set for this endpoint, so none is sent");
+            assert_eq!(body["model"], "qwen2.5:7b");
+        }
+    }
+
+    #[test]
+    fn an_assistant_on_the_users_own_endpoint_needs_no_key_and_drops_the_hosted_models() {
+        let mut a = Assistant::new();
+        assert!(!a.key_set && !a.has_openrouter_key(), "off until it is set up");
+        assert!(a.use_own_endpoint("localhost:11434", "  ", None).is_err(), "a model name is needed");
+        assert!(a.use_own_endpoint("ftp://x", "m", None).is_err());
+        assert!(!a.key_set && !a.endpoint().is_own(), "a refused endpoint changes nothing");
+        let line = a.use_own_endpoint("http://127.0.0.1:8080/v1/", "qwen2.5:7b", None).unwrap();
+        assert_eq!(line, "Assistant runs on 127.0.0.1:8080 · qwen2.5:7b");
+        assert!(a.key_set, "set up without any key");
+        assert_eq!(a.endpoint(), &llm::Endpoint::Own { base: "http://127.0.0.1:8080/v1".into() });
+        assert_eq!((a.model(), a.models.clone()), ("qwen2.5:7b".to_string(), vec!["qwen2.5:7b".to_string()]));
+        assert!(a.decide_enabled() && !a.decides_first(), "Jev is out of the loop while its switch stays as it was");
+        // A local model id has no vendor; the hosted roles cannot be pointed anywhere.
+        assert_eq!(a.set_role_model(Role::Act, "llama3.2"), "model switched to llama3.2 on 127.0.0.1:8080 (the conversation continues)");
+        assert!(a.set_role_model(Role::Listen, "google/gemini-3.8-flash").contains("runs on OpenRouter only"));
+        assert!(a.set_role_model(Role::Decide, llm::JEV).contains("runs on OpenRouter only"));
+        assert!(!a.decides_first());
+        a.use_openrouter().unwrap();
+        assert!(!a.key_set, "OpenRouter still has no key");
+        assert_eq!(a.model(), Role::Act.default_model());
+        assert!(a.decides_first(), "back on OpenRouter the decisions model is in front again");
+    }
+
     #[test]
     fn a_missing_key_is_named_and_nothing_is_sent() {
-        let (events, requests) = drive_with(vec![], vec![user("hi")], None, || None);
+        let (events, requests) = drive_with(vec![], vec![user("hi")], None, |_| None);
         assert!(requests.is_empty());
         assert!(matches!(&events[..], [FromWorker::Error(e), FromWorker::Done] if e.contains("OpenRouter") && e.contains("openrouter_api_key")), "{events:?}");
     }

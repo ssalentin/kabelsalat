@@ -1591,6 +1591,8 @@ const SOUNDING_LUFS: f32 = -60.0;
 /// Under every OpenRouter key field: where a key comes from and where it goes.
 const OPENROUTER_KEY_HELP: &str = "One key for every model: create it at openrouter.ai/keys. Stored locally (~/.config/kabelsalat/config.json, 0600), sent only to openrouter.ai.";
 /// For someone whose config still holds the key the assistant used before.
+const OWN_ENDPOINT_HELP: &str = "Any server that speaks the OpenAI chat API with tool calls: Ollama (http://localhost:11434/v1), llama.cpp's llama-server (http://localhost:8080/v1), LM Studio, vLLM. No account. The decisions shortcut (Jev) and the listening model exist on OpenRouter only and stay off; the chat model does their work, and measure_mix replaces listening.";
+const OWN_SERVER_POINTER: &str = "Or run it on a model on your own machine (Ollama, llama.cpp), with no account: Settings → Connection → Your own server.";
 const RETIRED_KEY_NOTE: &str = "The assistant now runs on OpenRouter only. Your DeepSeek key is no longer used; DeepSeek's models are on OpenRouter too.";
 
 /// Maximum tool chips shown in a finished or long run before `"+N more"`.
@@ -3018,7 +3020,7 @@ impl SettingsPage {
             SettingsPage::Session => "Session",
             SettingsPage::Display => "Display",
             SettingsPage::Models => "Models",
-            SettingsPage::Keys => "API key",
+            SettingsPage::Keys => "Connection",
         }
     }
 
@@ -3032,7 +3034,7 @@ impl SettingsPage {
             SettingsPage::Session => "How your work is kept and how playback starts.",
             SettingsPage::Display => "How the app moves and how large it is drawn.",
             SettingsPage::Models => "The models the assistant works with. Nothing here changes the sound.",
-            SettingsPage::Keys => "One OpenRouter key reaches every model the assistant uses. Stored locally in ~/.config/kabelsalat/config.json (0600) and sent only to openrouter.ai. Saving restarts the assistant.",
+            SettingsPage::Keys => "Where the assistant's requests go: OpenRouter with one key for every model, or your own server (Ollama, llama.cpp and the like) with no account. Stored locally in ~/.config/kabelsalat/config.json (0600); a key is sent only to its own endpoint. Saving restarts the assistant.",
         }
     }
 }
@@ -3044,6 +3046,10 @@ enum SettingsAction {
     ToggleAssistant,
     SaveKey(String),
     RemoveKey,
+    /// Run the assistant on the user's own endpoint: URL, model, key
+    /// (None keeps the saved one).
+    UseOwnEndpoint { url: String, model: String, key: Option<String> },
+    UseOpenRouter,
     ToggleReduceMotion,
     SetCableOpacity(f32),
     SetCableTension(f32),
@@ -3845,6 +3851,12 @@ struct DemoApp {
     assistant_chip_rect: Rect,
     settings_listen_input: String,
     settings_key_input: String,
+    /// The Connection page's own-endpoint form. `settings_endpoint_tab`:
+    /// which of the two endpoints the page shows (None = the one in use).
+    settings_endpoint_tab: Option<bool>,
+    settings_endpoint_url: String,
+    settings_endpoint_model: String,
+    settings_endpoint_key: String,
     /// Off = the built-in assistant is out of the app: no top-bar button, no
     /// dock, no shortcut. MCP and CLI agents are not affected.
     assistant_enabled: bool,
@@ -4589,6 +4601,10 @@ impl DemoApp {
             assistant_chip_rect: Rect::NOTHING,
             settings_listen_input: String::new(),
             settings_key_input: String::new(),
+            settings_endpoint_tab: None,
+            settings_endpoint_url: String::new(),
+            settings_endpoint_model: String::new(),
+            settings_endpoint_key: String::new(),
             assistant_enabled: crate::assistant::load_assistant_enabled(),
             settings_msg: String::new(),
             settings_page: SettingsPage::Audio,
@@ -22193,18 +22209,22 @@ impl DemoApp {
         let on_off = |on: bool| if on { "on" } else { "off" };
         let act = crate::assistant::short_model(&self.assistant.model_for(Role::Act)).to_string();
         let has_key = self.assistant.key_set;
+        let own = self.assistant.endpoint().is_own();
         // A switched-off assistant needs nothing fixed: no warning colour.
         let models = if !self.assistant_enabled {
             ("assistant off".to_string(), ok)
+        } else if own {
+            (format!("{act} · your own server"), ok)
         } else if has_key {
             (format!("{act} · Jev {}", on_off(self.assistant.decide_enabled())), ok)
         } else {
             (format!("{act} · no key"), warn)
         };
-        let keys_line = match (has_key, self.assistant_enabled) {
-            (true, _) => ("OpenRouter key set".to_string(), ok),
-            (false, true) => ("no key set".to_string(), warn),
-            (false, false) => ("no key set".to_string(), ok),
+        let keys_line = match (own, has_key, self.assistant_enabled) {
+            (true, _, _) => (self.assistant.endpoint().name(), ok),
+            (false, true, _) => ("OpenRouter key set".to_string(), ok),
+            (false, false, true) => ("no key set".to_string(), warn),
+            (false, false, false) => ("no key set".to_string(), ok),
         };
         let shown_buf = if self.engine_stats.audio_live { self.engine_stats.buffer_frames } else { self.buffer_frames };
         [
@@ -22687,8 +22707,25 @@ impl DemoApp {
                 actions.push(SettingsAction::ToggleAssistant);
             }
         });
+        let endpoint = self.assistant.endpoint().clone();
+        let own = endpoint.is_own();
         for role in Role::ALL {
             Self::settings_gap(ui);
+            if own && role != Role::Act {
+                // The hosted roles: named, and plainly off.
+                ui.horizontal(|ui| {
+                    ui.set_min_height(26.0); // rule 117
+                    ui.label(egui::RichText::new(role.label()).font(theme::medium_font(14.0)).color(theme::INK));
+                });
+                let why = format!(
+                    "Off: this model exists on {} only, and the assistant runs on {}. Nothing is sent to {}.",
+                    crate::llm::PROVIDER,
+                    endpoint.name(),
+                    crate::llm::PROVIDER
+                );
+                ui.add(egui::Label::new(egui::RichText::new(why).size(11.5).color(theme::INK_2)).wrap());
+                continue;
+            }
             let model = self.assistant.model_for(role);
             let choices = crate::assistant::role_model_choices(role, &model);
             let desc = match role {
@@ -22700,7 +22737,8 @@ impl DemoApp {
                 ui.set_min_height(26.0); // rule 117
                 ui.label(egui::RichText::new(role.label()).font(theme::medium_font(14.0)).color(theme::INK));
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(role.model_field()).size(11.0).color(theme::INK_2));
+                let field = if own { crate::llm::ENDPOINT_MODEL_FIELD } else { role.model_field() };
+                ui.label(egui::RichText::new(field).size(11.0).color(theme::INK_2));
                 if role == Role::Decide {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::chip_button(ui, if decide_on { "On" } else { "Off" }, decide_on)
@@ -22739,7 +22777,7 @@ impl DemoApp {
             };
             let mut other_id = |ui: &mut egui::Ui, app: &mut Self| {
                 let field_w = ui.available_width() - theme::chip_button_width(ui, "Apply") - gap - RECESSED_INPUT_CHROME;
-                let edit = Self::recessed_input(ui, app.settings_role_input_mut(role), field_w.max(60.0), "any OpenRouter model id…");
+                let edit = Self::recessed_input(ui, app.settings_role_input_mut(role), field_w.max(60.0), if own { "a model on your server…" } else { "any OpenRouter model id…" });
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     apply_other = true;
                 }
@@ -22780,8 +22818,10 @@ impl DemoApp {
             if !in_use {
                 part("Effective route: Off · chat model handles requests", theme::INK_2);
             } else {
-                part(&format!("Route: {} · {model}", crate::llm::PROVIDER), theme::CREAM_META);
-                if has_key {
+                part(&format!("Route: {} · {model}", endpoint.name()), theme::CREAM_META);
+                if own {
+                    part(if endpoint.on_this_machine() { "  ·  on this machine" } else { "  ·  your own server" }, theme::LIVE_TEAL);
+                } else if has_key {
                     part("  ·  key set", theme::LIVE_TEAL);
                 } else {
                     part("  ·  key not set", theme::ACCENT_BRIGHT);
@@ -22798,7 +22838,39 @@ impl DemoApp {
     }
 
     fn settings_keys_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        let is_set = self.assistant.key_set;
+        let endpoint = self.assistant.endpoint().clone();
+        let in_use_own = endpoint.is_own();
+        let show_own = self.settings_endpoint_tab.unwrap_or(in_use_own);
+        // Which endpoint is in use and where requests go: one wrapped line
+        // (rule 100), teal when nothing leaves the machine.
+        let mut line = egui::text::LayoutJob::default();
+        let mut part = |text: &str, color: Color32| {
+            line.append(text, 0.0, egui::TextFormat { font_id: FontId::proportional(11.5), color, ..Default::default() });
+        };
+        if !self.assistant.key_set {
+            part("The assistant is off: it has no endpoint to talk to and sends nothing. ", theme::CREAM_META);
+            part("Nothing else in the app needs it.", theme::INK_2);
+        } else {
+            part(&format!("In use: {} · {}.  ", endpoint.name(), self.assistant.model()), theme::CREAM_META);
+            part(&endpoint.where_line(), if endpoint.on_this_machine() { theme::LIVE_TEAL } else { theme::INK_2 });
+        }
+        ui.add(egui::Label::new(line).wrap());
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0); // rule 117
+            if theme::chip_button(ui, crate::llm::PROVIDER, !show_own).on_hover_text("hosted models, one key").clicked() {
+                self.settings_endpoint_tab = Some(false);
+            }
+            if theme::chip_button(ui, "Your own server", show_own).on_hover_text("Ollama, llama.cpp or any OpenAI-compatible server; no account").clicked() {
+                self.settings_endpoint_tab = Some(true);
+            }
+        });
+        ui.add_space(10.0);
+        if show_own {
+            self.settings_own_endpoint(ui, actions, &endpoint);
+            return;
+        }
+        let is_set = self.assistant.has_openrouter_key();
         ui.horizontal(|ui| {
             ui.set_min_height(22.0); // rule 117
             ui.label(egui::RichText::new(crate::llm::PROVIDER).font(theme::medium_font(14.0)).color(theme::INK));
@@ -22853,6 +22925,15 @@ impl DemoApp {
             ui.add_space(6.0);
             ui.add(egui::Label::new(egui::RichText::new(RETIRED_KEY_NOTE).size(11.5).color(theme::ACCENT_BRIGHT)).wrap());
         }
+        if in_use_own {
+            ui.add_space(8.0);
+            if theme::chip_button(ui, &format!("Use {}", crate::llm::PROVIDER), false)
+                .on_hover_text("send the assistant's requests to openrouter.ai again")
+                .clicked()
+            {
+                actions.push(SettingsAction::UseOpenRouter);
+            }
+        }
         if do_save {
             let val = self.settings_key_input.trim().to_string();
             if !val.is_empty() {
@@ -22866,8 +22947,101 @@ impl DemoApp {
         }
     }
 
+    /// The Connection page's form for the user's own OpenAI-compatible
+    /// server: URL, model, optional key. Every field takes its width from
+    /// the column (rule 100).
+    fn settings_own_endpoint(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>, in_use: &crate::llm::Endpoint) {
+        let using = in_use.is_own();
+        if using && self.settings_endpoint_url.is_empty() && self.settings_endpoint_model.is_empty() {
+            self.settings_endpoint_url = in_use.base().to_string();
+            self.settings_endpoint_model = self.assistant.model();
+        }
+        let label_w = 54.0;
+        let field_w = (ui.available_width() - label_w - ui.spacing().item_spacing.x - RECESSED_INPUT_CHROME).clamp(60.0, 360.0);
+        let mut submit = false;
+        let mut row = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, secret: bool| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0); // rule 117
+                ui.allocate_ui_with_layout(egui::vec2(label_w, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(label).size(12.0).color(theme::CREAM_META));
+                });
+                let edit = egui::Frame::new()
+                    .fill(theme::PAPER_SINK)
+                    .stroke(Stroke::new(1.0, theme::HAIRLINE))
+                    .corner_radius(2.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(text)
+                                .id_salt(("settings_own_endpoint", label))
+                                .password(secret)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(field_w)
+                                .hint_text(hint),
+                        )
+                    })
+                    .inner;
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+            });
+            ui.add_space(4.0);
+        };
+        row(ui, "URL", &mut self.settings_endpoint_url, "http://localhost:11434/v1", false);
+        row(ui, "Model", &mut self.settings_endpoint_model, "qwen2.5:7b", false);
+        row(ui, "Key", &mut self.settings_endpoint_key, if using { "optional · empty keeps what is saved" } else { "optional · most local servers need none" }, true);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0); // rule 117
+            if theme::primary_button(ui, if using { "Save" } else { "Use this server" }).clicked() {
+                submit = true;
+            }
+            if using
+                && theme::chip_button(ui, "Forget key", false).on_hover_text("remove this server's key from config.json").clicked()
+            {
+                self.settings_endpoint_key.clear();
+                actions.push(SettingsAction::UseOwnEndpoint {
+                    url: self.settings_endpoint_url.clone(),
+                    model: self.settings_endpoint_model.clone(),
+                    key: Some(String::new()),
+                });
+            }
+        });
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(egui::RichText::new(OWN_ENDPOINT_HELP).size(11.5).color(theme::INK_2)).wrap());
+        if submit {
+            let key = std::mem::take(&mut self.settings_endpoint_key);
+            let key = key.trim();
+            actions.push(SettingsAction::UseOwnEndpoint {
+                url: self.settings_endpoint_url.clone(),
+                model: self.settings_endpoint_model.clone(),
+                key: (!key.is_empty()).then(|| key.to_string()),
+            });
+        }
+    }
+
     fn apply_settings_action(&mut self, act: SettingsAction) {
         match act {
+            SettingsAction::UseOwnEndpoint { url, model, key } => {
+                self.settings_msg = match self.assistant.use_own_endpoint(&url, &model, key.as_deref()) {
+                    Ok(line) => {
+                        self.settings_endpoint_tab = None;
+                        self.settings_endpoint_url = self.assistant.endpoint().base().to_string();
+                        self.settings_endpoint_model = self.assistant.model();
+                        format!("{line} · assistant restarted")
+                    }
+                    Err(why) => format!("Not changed: {why}"),
+                };
+            }
+            SettingsAction::UseOpenRouter => {
+                self.settings_msg = match self.assistant.use_openrouter() {
+                    Ok(()) => {
+                        self.settings_endpoint_tab = None;
+                        format!("Assistant runs on {} · {}", crate::llm::PROVIDER, self.assistant.model())
+                    }
+                    Err(e) => format!("Switching to {} failed: {e}", crate::llm::PROVIDER),
+                };
+            }
             SettingsAction::ToggleDecide => {
                 let next = !self.assistant.decide_enabled();
                 self.assistant.set_decide_enabled(next);
@@ -23233,6 +23407,7 @@ impl DemoApp {
                         let mut hide_dock = false;
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new("Connect OpenRouter (bring your own key)").font(theme::medium_font(13.5)).color(theme::INK));
+                            ui.add(egui::Label::new(egui::RichText::new(OWN_SERVER_POINTER).size(11.5).color(theme::INK_2)).wrap());
                             ui.add_space(4.0);
                             let row = ui.horizontal(|ui| {
                                 let field_w = (ui.available_width() - 210.0).clamp(110.0, 340.0);
@@ -36180,13 +36355,26 @@ struct EvalRun {
 /// Longest a turn may take before the run counts as failed.
 const EVAL_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
+/// A model on the user's own machine may run on its CPU: it gets five
+/// times as long (`--turn-timeout <seconds>` overrides both).
+fn eval_turn_timeout(endpoint: &crate::llm::Endpoint) -> std::time::Duration {
+    let args: Vec<String> = std::env::args().collect();
+    let asked = args.iter().position(|a| a == "--turn-timeout").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
+    match asked {
+        Some(secs) => std::time::Duration::from_secs(secs),
+        None if endpoint.is_own() => EVAL_TURN_TIMEOUT * 5,
+        None => EVAL_TURN_TIMEOUT,
+    }
+}
+
 fn run_eval_task(task: &EvalTask, model: &str, jev: bool, plugins: &EvalPlugins) -> anyhow::Result<EvalRun> {
     let mut rig = EvalRig::new(Assistant::with_model(model, jev), plugins)?;
-    anyhow::ensure!(rig.app.assistant.key_set, "{model} needs an {} key ({}) in {}", crate::llm::PROVIDER, crate::llm::KEY_FIELD, crate::assistant::config_path().display());
+    anyhow::ensure!(rig.app.assistant.key_set, "{model} needs an {} key ({}) in {}, or your own endpoint (--endpoint <url>, or Settings → Connection)", crate::llm::PROVIDER, crate::llm::KEY_FIELD, crate::assistant::config_path().display());
+    let turn_timeout = eval_turn_timeout(rig.app.assistant.endpoint());
     rig.load(task.start)?;
     rig.app.submit_chat(task.prompt.to_string());
     let sent = std::time::Instant::now();
-    while rig.app.assistant.busy && sent.elapsed() < EVAL_TURN_TIMEOUT {
+    while rig.app.assistant.busy && sent.elapsed() < turn_timeout {
         rig.frame();
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
@@ -36195,7 +36383,7 @@ fn run_eval_task(task: &EvalTask, model: &str, jev: bool, plugins: &EvalPlugins)
     let turn = rig.app.assistant.turn.clone();
     let reply = rig.app.assistant.history.iter().rev().find(|l| l.role == "assistant").map(|l| l.text.clone()).unwrap_or_default();
     let verdict = if timed_out {
-        Err(format!("no answer within {} s", EVAL_TURN_TIMEOUT.as_secs()))
+        Err(format!("no answer within {} s", turn_timeout.as_secs()))
     } else if let Some(e) = turn.errors.first() {
         Err(format!("agent error: {e}"))
     } else {
@@ -36229,7 +36417,7 @@ fn eval_median(mut xs: Vec<f64>) -> f64 {
     if n == 0 { 0.0 } else if n % 2 == 1 { xs[n / 2] } else { (xs[n / 2 - 1] + xs[n / 2]) / 2.0 }
 }
 
-/// `kabelsalat agent-eval [--model <id>] [--runs N] [--task <name>] [--no-jev]`:
+/// `kabelsalat agent-eval [--model <id>] [--endpoint <url>] [--runs N] [--task <name>] [--no-jev] [--turn-timeout <s>]`:
 /// run the real agent loop over the scripted tasks and report pass rate,
 /// model steps, tool calls, wall time and the models that answered.
 /// `--model` picks the acting chat model; `--no-jev` takes the decisions
@@ -36237,17 +36425,28 @@ fn eval_median(mut xs: Vec<f64>) -> f64 {
 pub fn run_agent_eval() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let model = opt("--model").unwrap_or_else(|| crate::llm::Role::Act.model());
+    // `--endpoint <url>`: this run only, nothing is written to config.json.
+    if let Some(url) = opt("--endpoint") {
+        crate::llm::use_endpoint_for_process(crate::llm::Endpoint::parse(&url).map_err(anyhow::Error::msg)?);
+    }
+    let endpoint = crate::llm::endpoint();
+    let model = match opt("--model") {
+        Some(model) => model,
+        None if endpoint.is_own() => crate::llm::own_model()
+            .ok_or_else(|| anyhow::anyhow!("name the model to run on {}: --model <name>", endpoint.name()))?,
+        None => crate::llm::Role::Act.model(),
+    };
+    // Decisions models exist on OpenRouter only.
+    let jev = !endpoint.is_own() && !args.iter().any(|a| a == "--no-jev");
     let runs: usize = opt("--runs").map(|r| r.parse()).transpose()?.unwrap_or(1).max(1);
     let only = opt("--task");
-    let jev = !args.iter().any(|a| a == "--no-jev");
     let tasks: Vec<&EvalTask> = EVAL_TASKS.iter().filter(|t| only.as_deref().is_none_or(|o| o == t.name)).collect();
     anyhow::ensure!(!tasks.is_empty(), "no task named {:?} (tasks: {})", only.unwrap_or_default(),
         EVAL_TASKS.iter().map(|t| t.name).collect::<Vec<_>>().join(", "));
     let plugins: EvalPlugins = (list_clap_plugins(), lv2_discover());
 
     let front = if jev { crate::llm::Role::Decide.model() } else { "none".into() };
-    println!("agent-eval: decisions {front} · acting model {model} · {} task(s) x {runs} run(s)", tasks.len());
+    println!("agent-eval: endpoint {} · decisions {front} · acting model {model} · {} task(s) x {runs} run(s)", endpoint.base(), tasks.len());
     let mut results: Vec<(&EvalTask, Vec<EvalRun>)> = Vec::new();
     for task in tasks {
         let mut task_runs = Vec::with_capacity(runs);
@@ -46659,7 +46858,7 @@ mod settings_and_dropdown_tests {
 
         let ctx = egui::Context::default();
         for size in [Vec2::new(781.0, 950.0), Vec2::new(760.0, 520.0)] {
-            let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "API key");
+            let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Connection");
             for (t, _) in &texts {
                 assert!(!t.contains("7731") && !t.contains("openrouter-secret"), "painted text leaked key: {t}");
             }
@@ -46700,7 +46899,7 @@ mod settings_and_dropdown_tests {
             assert_eq!(texts.iter().any(|(t, _)| t.contains("DeepSeek key is no longer used")), retired, "dock, retired {retired}: {texts:?}");
             app.dock = DockView::None;
             app.stage_view = StageView::Settings;
-            let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "API key");
+            let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Connection");
             assert_eq!(texts.iter().any(|(t, _)| t.contains("DeepSeek key is no longer used")), retired, "settings, retired {retired}: {texts:?}");
         }
     }

@@ -411,7 +411,11 @@ pub fn request_of(args: &Value) -> (f32, Request) {
 pub fn listen(args: &Value) -> String {
     let (secs, request) = request_of(args);
     let model = Role::Listen.model();
-    let Some(key) = llm::key() else {
+    let endpoint = llm::endpoint();
+    if endpoint.is_own() {
+        return not_on_own_endpoint(&endpoint);
+    }
+    let Some(key) = llm::key_for(&endpoint) else {
         return format!(
             "listen: no listening model: {model} needs an {} key in config.json ({}). Use measure_mix for loudness, peak and bands.",
             llm::PROVIDER, llm::KEY_FIELD
@@ -429,7 +433,7 @@ pub fn listen(args: &Value) -> String {
     if features.silent() {
         return format!("listen: the master was silent for {secs:.1} s ({}). Play something first (play_note) or check the routing.", features.describe());
     }
-    let mut client = match llm::HttpTransport::new() {
+    let mut client = match llm::HttpTransport::new(&endpoint) {
         Ok(t) => llm::Client::new(t),
         Err(e) => return format!("listen: {e}"),
     };
@@ -438,6 +442,16 @@ pub fn listen(args: &Value) -> String {
         Ok(v) => report(&v, &features),
         Err(e) => format!("listen: {model} failed: {e}. measure_mix still works."),
     }
+}
+
+/// What `listen` answers while the assistant runs on the user's own
+/// endpoint: the listening model is a hosted one, so nothing is recorded
+/// and nothing is sent.
+pub fn not_on_own_endpoint(endpoint: &llm::Endpoint) -> String {
+    format!(
+        "listen: no listening model: the assistant runs on {} and the listening model exists on {} only, so nothing was recorded or sent. Use measure_mix for loudness, peak and bands.",
+        endpoint.name(), llm::PROVIDER
+    )
 }
 
 /// The text the agent reads.
@@ -676,7 +690,8 @@ pub fn run_test() -> anyhow::Result<()> {
         audio_only: args.iter().any(|a| a == "--audio-only"),
         wire,
     };
-    let key = llm::key().ok_or_else(|| anyhow::anyhow!("no {} key in config.json", llm::PROVIDER))?;
+    anyhow::ensure!(!llm::endpoint().is_own(), "the listening model runs on {} only, and the assistant is set to {}: nothing was sent", llm::PROVIDER, llm::endpoint().name());
+    let key = llm::key_for(&llm::Endpoint::OpenRouter).ok_or_else(|| anyhow::anyhow!("no {} key in config.json", llm::PROVIDER))?;
     let clips = reference_clips()?;
     if let Some(dir) = value("--save") {
         std::fs::create_dir_all(&dir)?;
@@ -701,7 +716,7 @@ pub fn run_test() -> anyhow::Result<()> {
                 .map(|(name, clip)| {
                     let (model, key, request) = (&model, &key, &request);
                     s.spawn(move || {
-                        let mut client = llm::Client::new(llm::HttpTransport::new()?);
+                        let mut client = llm::Client::new(llm::HttpTransport::new(&llm::Endpoint::OpenRouter)?);
                         judge(&mut client, model, key, clip, request).map_err(|e| format!("{name}: {e}"))
                     })
                 })

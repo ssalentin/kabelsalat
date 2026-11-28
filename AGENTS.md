@@ -12,9 +12,8 @@
   `pwd` before editing.
 - **Move the session into its worktree (user, 2026-11-18):** creating the
   worktree is not enough. Switch the session itself into it before any
-  edit, build or git command (Claude Code: `EnterWorktree` with
-  `path: ../kabelsalat-<topic>`; other harnesses: their equivalent, or
-  start the session there). Every later command must run with the
+  edit, build or git command (switch the agent's working directory or start
+  the session directly inside `../kabelsalat-<topic>`). Every later command must run with the
   worktree as its working directory, on the feature branch. Never rely on
   a `cd` per command from the `main` checkout: the shell falls back to
   `main` after each call, and one command without the `cd` edits `main`.
@@ -30,8 +29,7 @@
   the work and its evidence are ready: commit, rebase and push the branch
   with `scripts/sync-branch.sh --push` (gated per rule 50; next rule), open a
   pull request against `main` (`gh pr create`) that references its issue,
-  shows the evidence and includes `## Bench test`, link it in T3 Code
-  (`link_pull_request`) when available, and queue it with
+  shows the evidence and includes `## Bench test`, and queue it with
   `gh pr merge --auto --squash` (see "Merging"). Never leave finished work
   only on the local machine or only on a branch. Remove the worktree once
   its PR is merged.
@@ -207,7 +205,7 @@ and never passed off as tested.**
   offline engine, a rendered file. A bench test is for automated checks that
   truly need the connected hardware or desktop display.
 - **On a machine with the devices,** work the queue with the `bench-session`
-  skill (`.claude/skills/bench-session/SKILL.md`): one build of `main`, every
+  skill (`.agents/skills/bench-session/SKILL.md`): one build of `main`, every
   open issue the connected devices allow run unattended, the output as a
   comment, close on a pass, a bug labelled `bench-failed` on a fail.
 

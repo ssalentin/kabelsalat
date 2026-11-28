@@ -48,7 +48,7 @@
 //! released under the pedal keeps sounding until the pedal comes up at its
 //! instrument. When the last key and the pedal are up, nothing sounds.
 //!
-//! Run + interpret: `.claude/skills/verify-held-notes/SKILL.md`.
+//! Run + interpret: `.agents/skills/verify-held-notes/SKILL.md`.
 
 use super::GraphEngine;
 use crate::arp::{Scale, ScaleChoice};

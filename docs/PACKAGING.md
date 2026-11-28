@@ -74,7 +74,7 @@ real PR body, `--selftest`):
   one PR.
 
 A bench session on a machine with the devices works the queue
-(`.claude/skills/bench-session/SKILL.md`): it closes an issue on a pass and
+(`.agents/skills/bench-session/SKILL.md`): it closes an issue on a pass and
 opens a bug labelled `bench-failed` on a fail. Merges do not wait for any of
 this; releases do (below).
 

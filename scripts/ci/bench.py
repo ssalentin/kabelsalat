@@ -118,7 +118,7 @@ def issue_for(pr):
 {verdict["steps"]}
 
 ---
-For a bench session (`.claude/skills/bench-session/SKILL.md`): test `main` at
+For a bench session (`.agents/skills/bench-session/SKILL.md`): test `main` at
 or after `{sha[:9]}`, post what you ran and saw as a comment, and close this
 issue on a pass. On a fail, open a bug labelled `{FAILED}`, link it here and
 close this issue.

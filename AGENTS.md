@@ -2145,3 +2145,15 @@ Learned so far (2026-11-15, UI polish pass):
     CI runners while `strip = true` discards the symbols anyway (leaving an
     empty `0.00 MiB` `-debug` package). Keep `options=('!lto' '!debug')` in
     `packaging/PKGBUILD`.
+235. **Every thread the render thread waits on is realtime too:** the
+    sandboxed plugin workers (#406) rendered at normal priority while the RT
+    engine thread blocked on their futex, so desktop load pushed them past
+    the 4 ms block deadline and the strip played silence: Dexed crackled
+    with two notes at 15 % DSP and Unsampled Piano was unplayable. Worker
+    audio threads call `promote_worker_audio_thread` (rule 38's period); a
+    miss counts as "hung" only while the worker's seq makes no progress (a
+    slow plugin is not restarted), the wait sleeps on the seq it reads, and
+    late blocks are counted (`get_status` `plugin_late_blocks`). Check with
+    `kabelsalat sandbox-test` on a machine with rtkit
+    (`a_slow_plugin_is_not_restarted_as_hung`,
+    `a_late_worker_seq_is_waited_for_asleep_not_spun`).

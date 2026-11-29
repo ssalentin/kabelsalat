@@ -4308,7 +4308,13 @@ impl McpServer {
         };
         let mut knobs: Vec<Value> = crate::engine::knob_specs(&n.kind)
             .iter()
-            .filter_map(|k| k.param.map(|p| json!({"label": k.label, "param": p, "target": "knob"})))
+            .filter_map(|k| k.param.map(|p| {
+                let mut j = json!({"label": k.label, "param": p, "target": "knob"});
+                if k.steps == 2 && !k.hidden {
+                    j["switch"] = json!(true);
+                }
+                j
+            }))
             .collect();
         // No plugin runs headless: an LV2 control shows the default it starts at.
         let found = match &n.kind {
@@ -4325,7 +4331,7 @@ impl McpServer {
                 let knob = (i < crate::main_controls::FACE_MAIN_CONTROLS).then(|| crate::main_controls::knob_label(&c.name));
                 json!({
                     "page": c.page, "name": c.name, "id": c.id, "value": c.default, "text": format!("{:.3}", c.default),
-                    "min": c.min, "max": c.max, "target": "knob", "knob": knob,
+                    "min": c.min, "max": c.max, "target": "knob", "knob": knob, "switch": c.is_switch(),
                 })
             })
             .collect();
@@ -7191,7 +7197,7 @@ mod tests {
     fn headless_list_params_leads_with_an_lv2_plugins_main_controls() {
         use crate::main_controls::{MainControl, MainControls, MainSource};
         let uri = "urn:kabelsalat:test-headless-synth";
-        let control = |id: u32, name: &str| MainControl { id, name: name.into(), page: String::new(), min: 0.0, max: 1.0, default: 0.5 };
+        let control = |id: u32, name: &str| MainControl { id, name: name.into(), page: String::new(), min: 0.0, max: 1.0, default: 0.5, stepped: false };
         crate::lv2::set_main_controls_for_test(uri, MainControls {
             source: MainSource::Designation,
             controls: vec![control(7, "Filter Cutoff"), control(2, "Resonance")],

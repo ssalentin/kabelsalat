@@ -584,6 +584,20 @@ quick MIDI learn.
 Right-click any knob, turn a knob on your MIDI controller — bound. The knob
 shows its CC number and follows your hardware from then on.
 
+**Buttons.** A control that is only on or off (a plugin's unison or
+ping-pong switch, an LV2 toggle, any parameter with exactly two values) sits on
+the face as a button instead of a knob: its light is lit while it is on, and a
+click turns it on or off. It comes up wherever the plugin's knobs do, among its
+main controls, pinned from the parameter editor with **+ knob**, or shown
+because a controller drives it. Right-click it to learn a button
+on your controller: the first press binds it (no range to capture), and from
+then on the face button follows the hardware one, on from CC value 64 and off
+below, so a latching button or a foot switch both work. Type **on** or
+**off** in its right-click menu to set it exactly. Agents see it as
+`"switch": true` in `list_params` and set it with 0 or 1.
+
+<p align="center"><img src="shots/switch-buttons.png" width="85%" alt="Two delay units, each with TIME and MIX knobs and a PING button; on Delay A the button is lit and learned to CC 80, on Delay B it is off"/></p>
+
 The mixer learns the same way. Right-click a fader, a pan field, or a mute or
 solo button on a source strip, a rig bus or the master, then move a fader or
 press a button on your controller. A learned fader shows its CC beside the dB

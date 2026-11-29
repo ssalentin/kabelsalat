@@ -744,6 +744,7 @@ impl TestSynthState {
                     min: 0.0,
                     max: 1.0,
                     default: 0.4,
+                    stepped: false,
                 },
                 MainControl {
                     id: 1,
@@ -752,6 +753,7 @@ impl TestSynthState {
                     min: 20.0,
                     max: 4000.0,
                     default: 440.0,
+                    stepped: false,
                 },
             ],
         }

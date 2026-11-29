@@ -174,6 +174,9 @@ pub static SAMPLE_RATE: AtomicU32 = AtomicU32::new(0);
 pub static RENDER_MAX_US: AtomicU32 = AtomicU32::new(0);
 pub static RENDER_LAST_FRAMES: AtomicU32 = AtomicU32::new(0);
 pub static RENDER_LATE: AtomicU32 = AtomicU32::new(0);
+/// Blocks a sandboxed plugin answered too late, so its strip rendered
+/// silence there (an audible dropout the DSP load does not show).
+pub static PLUGIN_LATE: AtomicU32 = AtomicU32::new(0);
 /// Smoothed (EMA, 1/64) render time. Nanoseconds: in whole microseconds the
 /// step's division dropped up to 63 µs, and a 50 µs render read 0.
 pub static RENDER_AVG_NS: AtomicU32 = AtomicU32::new(0);
@@ -525,6 +528,7 @@ fn handle_line_with_pub(
                     "render_max_us": c.render_max_us,
                     "render_frames": c.callback_frames,
                     "render_late": c.render_late,
+                    "plugin_late_blocks": PLUGIN_LATE.load(Ordering::Relaxed),
                     "render_avg_us": c.render_avg_ns / 1000,
                     "midi_latency_ms": c.midi_latency_us as f64 / 1000.0,
                     "rigs": rig_count,

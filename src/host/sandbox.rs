@@ -394,11 +394,31 @@ impl Lv2ShmRegion {
     }
 }
 
+/// Give a worker's audio thread the realtime priority the host's render
+/// thread has. The host's RT thread blocks on this thread every block, so at
+/// normal priority any desktop load (the UI, a browser, a compile) preempted
+/// it past the block deadline: the strip rendered silence for that block and
+/// played as crackle while the DSP load read 15 % (rule 29, 237). Passes the
+/// sample rate as the period, like every other RT thread here (rule 38).
+fn promote_worker_audio_thread(sample_rate: f64) -> Option<audio_thread_priority::RtPriorityHandle> {
+    if std::env::var_os("KABELSALAT_NO_RT").is_some() {
+        return None;
+    }
+    let rate = (sample_rate.round() as u32).max(1);
+    match audio_thread_priority::promote_current_thread_to_real_time(rate, rate) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            eprintln!("plugin-worker: audio thread stays at normal priority ({e}); expect dropouts under load");
+            None
+        }
+    }
+}
+
 #[inline]
 fn wait_for_worker_seq(
     worker_seq: &AtomicU32,
     worker_alive: &AtomicU32,
-    prev_seq: u32,
+    _prev_seq: u32,
     expected_seq: u32,
     first_block: &mut bool,
     deadline_ns: u64,
@@ -421,15 +441,20 @@ fn wait_for_worker_seq(
     };
     if !ready {
         let start = Instant::now();
-        while worker_seq.load(Ordering::Acquire) != expected_seq {
-            if worker_alive.load(Ordering::Acquire) == 0 {
+        loop {
+            // Sleep on the value the word holds NOW: after a late block the
+            // worker publishes the previous seq, which differs from
+            // `prev_seq`, and a futex wait on `prev_seq` returned at once and
+            // spun the RT thread until the deadline.
+            let cur = worker_seq.load(Ordering::Acquire);
+            if cur == expected_seq || worker_alive.load(Ordering::Acquire) == 0 {
                 break;
             }
             let elapsed_ns = start.elapsed().as_nanos() as u64;
             if elapsed_ns >= wait_ns {
                 break;
             }
-            futex_wait_timeout(worker_seq, prev_seq, wait_ns - elapsed_ns);
+            futex_wait_timeout(worker_seq, cur, wait_ns - elapsed_ns);
         }
         ready = worker_seq.load(Ordering::Acquire) == expected_seq;
     }
@@ -563,6 +588,8 @@ struct TestSynthState {
     freq_hz: f64,
     gain: f32,
     held_note: Option<u16>,
+    /// Busy time per block (µs), to stand in for a heavy plugin in tests.
+    work_us: u64,
     /// Incremented on every rendered block.
     blocks: u64,
     pending_edits: Vec<(u32, f64)>,
@@ -576,6 +603,7 @@ impl TestSynthState {
             freq_hz: 440.0,
             gain: 0.4,
             held_note: None,
+            work_us: 0,
             blocks: 0,
             pending_edits: Vec::new(),
         }
@@ -600,6 +628,8 @@ impl TestSynthState {
                     self.gain = (v as f32).clamp(0.0, 1.0);
                 } else if id.get() == 1 {
                     self.freq_hz = v.clamp(20.0, 4000.0);
+                } else if id.get() == 2 {
+                    self.work_us = v.clamp(0.0, 20_000.0) as u64;
                 }
             }
             VoiceCmd::Midi([status, d1, d2]) => {
@@ -615,6 +645,12 @@ impl TestSynthState {
 
     fn render(&mut self, out: &mut [f32]) {
         self.blocks += 1;
+        if self.work_us > 0 {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_micros(self.work_us) {
+                std::hint::spin_loop();
+            }
+        }
         let frames = out.len() / 2;
         if self.held_note.is_none() && self.gain <= 0.0 {
             out.fill(0.0);
@@ -832,6 +868,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
     let audio_handle = std::thread::Builder::new()
         .name("kabelsalat-worker-audio".into())
         .spawn(move || {
+            let _rt = promote_worker_audio_thread(sample_rate);
             let blk = unsafe { &mut *(shm_ptr as *mut ShmBlock) };
             ready_bg.store(true, Ordering::Release);
             worker_audio_loop(worker_audio, blk, &stop_bg);
@@ -1224,6 +1261,7 @@ fn run_lv2_worker(
     let audio_handle = std::thread::Builder::new()
         .name("kabelsalat-worker-audio".into())
         .spawn(move || {
+            let _rt = promote_worker_audio_thread(sample_rate);
             let blk = unsafe { &mut *(shm_ptr as *mut Lv2ShmBlock) };
             ready_bg.store(true, Ordering::Release);
             lv2_worker_audio_loop(
@@ -1650,6 +1688,9 @@ pub(crate) struct SandboxVoice {
     deadline_ns: u64,
     first_block: bool,
     consecutive_misses: u32,
+    /// Worker seq seen at the last miss: a worker that still finishes blocks,
+    /// only late, is slow, not hung, and a restart would not make it faster.
+    progress_seq: u32,
     crashed: Arc<AtomicBool>,
     latency: Arc<AtomicU32>,
     param_edits_pending: Arc<AtomicBool>,
@@ -1684,6 +1725,7 @@ impl SandboxVoice {
                 std::mem::forget(old);
             }
             self.consecutive_misses = 0;
+            self.progress_seq = 0;
             self.first_block = true;
             self.crashed.store(false, Ordering::Release);
             self.param_edits_pending.store(false, Ordering::Release);
@@ -1753,6 +1795,12 @@ impl SandboxVoice {
             self.consecutive_misses = 0;
         } else {
             out[..n2].fill(0.0);
+            crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
+            let ws = blk.worker_seq.load(Ordering::Acquire);
+            if ws != self.progress_seq {
+                self.progress_seq = ws;
+                self.consecutive_misses = 0;
+            }
             self.consecutive_misses += 1;
             if blk.worker_alive.load(Ordering::Acquire) == 0
                 || self.consecutive_misses >= DEAD_MISS_THRESHOLD
@@ -1924,6 +1972,7 @@ pub fn spawn_sandboxed_clap(
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
         consecutive_misses: 0,
+        progress_seq: 0,
         crashed: crashed.clone(),
         latency: latency_atom.clone(),
         param_edits_pending: param_edits_pending.clone(),
@@ -2401,6 +2450,9 @@ pub struct SandboxLv2Audio {
     deadline_ns: u64,
     first_block: bool,
     consecutive_misses: u32,
+    /// Worker seq seen at the last miss: a worker that still finishes blocks,
+    /// only late, is slow, not hung, and a restart would not make it faster.
+    progress_seq: u32,
     crashed_gen: Arc<AtomicU64>,
 }
 
@@ -2421,6 +2473,7 @@ impl SandboxLv2Audio {
             }
             self.current_gen = new_gen;
             self.consecutive_misses = 0;
+            self.progress_seq = 0;
             self.first_block = true;
             self.pending_worker_resp = false;
             self.controls_dirty = true;
@@ -2697,6 +2750,12 @@ impl SandboxLv2Audio {
                     }
                 }
                 self.pending_worker_resp = false;
+                crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
+                let ws = self.shm.block().worker_seq.load(Ordering::Acquire);
+                if ws != self.progress_seq {
+                    self.progress_seq = ws;
+                    self.consecutive_misses = 0;
+                }
                 self.consecutive_misses += 1;
                 if self.shm.block().worker_alive.load(Ordering::Acquire) == 0
                     || self.consecutive_misses >= DEAD_MISS_THRESHOLD
@@ -3003,6 +3062,7 @@ pub fn spawn_sandboxed_lv2(
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
         consecutive_misses: 0,
+        progress_seq: 0,
         crashed_gen: crashed_gen.clone(),
     };
 
@@ -3330,7 +3390,103 @@ pub fn measure_ipc_roundtrip(block_frames: usize, iters: usize) -> Result<(f64, 
 ///    Rig 1 outputs clean silence, and Rig 1 automatically restarts with its
 ///    saved state and resumes sounding.
 /// 2. Measures the IPC hop round-trip cost at 64 frames and 256 frames.
+/// 3. Plays two sandboxed voices in real time while every CPU is busy and
+///    counts the blocks that came back too late (silence on the strip). On a
+///    machine that grants realtime priority the worker's audio thread must be
+///    realtime and no block may be late.
 pub fn run_sandbox_test() -> Result<()> {
+    run_sandbox_test_core()?;
+    run_load_phase(4.0)?;
+    println!("sandbox-test: PASS");
+    Ok(())
+}
+
+/// Scheduling policy of a worker's audio thread (`SCHED_*`), from /proc.
+fn worker_audio_policy(pid: u32) -> Option<i32> {
+    let dir = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    for t in dir.flatten() {
+        let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+        // "kabelsalat-worker-audio", cut to 15 bytes by the kernel.
+        if comm.trim_end() != "kabelsalat-work" {
+            continue;
+        }
+        let stat = std::fs::read_to_string(t.path().join("stat")).ok()?;
+        let rest = &stat[stat.rfind(')')? + 2..];
+        // Field 41 (policy); `rest` starts at field 3.
+        return rest.split_whitespace().nth(38)?.parse().ok();
+    }
+    None
+}
+
+fn run_load_phase(secs: f64) -> Result<()> {
+    let sr = 48000.0;
+    const N: usize = 256;
+    let (mut v1, mut m1) = spawn_sandboxed_clap(sr, SANDBOX_TEST_PLUGIN_ID, None)?;
+    let (mut v2, mut m2) = spawn_sandboxed_clap(sr, SANDBOX_TEST_PLUGIN_ID, None)?;
+    // This thread stands in for the engine's render thread.
+    let _rt = promote_worker_audio_thread(sr);
+    let host_rt = unsafe { libc::sched_getscheduler(0) } != libc::SCHED_OTHER;
+    v1.note_on(69, 0.8);
+    v2.note_on(60, 0.8);
+    let t = Transport::default();
+    let mut b = [0.0f32; N * 2];
+    for _ in 0..8 {
+        v1.render(&mut b, t);
+        v2.render(&mut b, t);
+    }
+    let policy = worker_audio_policy(m1.worker_pid());
+    let worker_rt = matches!(policy, Some(p) if p == libc::SCHED_FIFO || p == libc::SCHED_RR);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut x = 1u64;
+                while !stop.load(Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    std::hint::black_box(x);
+                }
+            })
+        })
+        .collect();
+
+    let blocks = (secs * sr / N as f64) as u32;
+    let period = Duration::from_secs_f64(N as f64 / sr);
+    let late0 = crate::bridge::PLUGIN_LATE.load(Ordering::Relaxed);
+    let start = Instant::now();
+    for i in 0..blocks {
+        v1.render(&mut b, t);
+        v2.render(&mut b, t);
+        let _ = m1.poll_recovery();
+        let _ = m2.poll_recovery();
+        let due = start + period * (i + 1);
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+    }
+    let late = crate::bridge::PLUGIN_LATE.load(Ordering::Relaxed) - late0;
+    stop.store(true, Ordering::Relaxed);
+    for h in busy {
+        let _ = h.join();
+    }
+    m1.shutdown();
+    m2.shutdown();
+    println!(
+        "sandbox-test: under full CPU load: {late} of {} plugin blocks late ({secs:.0} s, {N} frames); host thread realtime: {host_rt}, worker audio thread policy: {policy:?} (realtime: {worker_rt})",
+        blocks * 2
+    );
+    if host_rt {
+        anyhow::ensure!(worker_rt, "the host thread got realtime priority but the plugin worker's audio thread did not");
+        anyhow::ensure!(late == 0, "{late} plugin blocks were late with realtime priority");
+    } else {
+        println!("sandbox-test: this machine grants no realtime priority (no rtkit / RLIMIT_RTPRIO); late blocks are not judged");
+    }
+    Ok(())
+}
+
+fn run_sandbox_test_core() -> Result<()> {
     let sr = 48000.0;
     let (mut v1, mut m1) = spawn_sandboxed_clap(sr, SANDBOX_TEST_PLUGIN_ID, None)?;
     let (mut v2, mut m2) = spawn_sandboxed_clap(sr, SANDBOX_TEST_PLUGIN_ID, None)?;
@@ -3393,7 +3549,6 @@ pub fn run_sandbox_test() -> Result<()> {
     println!(
         "sandbox-test: IPC round-trip (500 blocks): 64f med={med64:.1}µs p95={p95_64:.1}µs max={max64:.1}µs | 256f med={med256:.1}µs p95={p95_256:.1}µs max={max256:.1}µs"
     );
-    println!("sandbox-test: PASS");
     Ok(())
 }
 
@@ -3422,7 +3577,58 @@ mod tests {
 
     #[test]
     fn segv_silences_one_strip_leaves_other_rig_playing_and_restarts_with_state() {
-        run_sandbox_test().expect("sandbox-test must pass");
+        run_sandbox_test_core().expect("sandbox-test must pass");
+    }
+
+    /// After a late block the worker publishes the PREVIOUS seq, which is
+    /// neither `prev_seq` nor the one awaited. The wait must sleep, not spin
+    /// the render thread's CPU away until the deadline.
+    #[test]
+    fn a_late_worker_seq_is_waited_for_asleep_not_spun() {
+        fn thread_cpu_ns() -> u64 {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+        }
+        let worker_seq = AtomicU32::new(7); // the late block k = 7 just landed
+        let alive = AtomicU32::new(1);
+        let mut first = false;
+        let cpu0 = thread_cpu_ns();
+        let wall = Instant::now();
+        let ready = wait_for_worker_seq(&worker_seq, &alive, 6, 8, &mut first, 40_000_000);
+        let cpu = thread_cpu_ns() - cpu0;
+        assert!(!ready);
+        assert!(wall.elapsed() >= Duration::from_millis(39), "waited the whole deadline");
+        assert!(cpu < 10_000_000, "the wait burned {} ms of CPU in 40 ms", cpu / 1_000_000);
+    }
+
+    /// A plugin slower than the deadline still finishes every block, late:
+    /// it is not hung, and killing it (3 misses) made a heavy instrument such
+    /// as Unsampled Piano restart over and over instead of playing.
+    #[test]
+    fn a_slow_plugin_is_not_restarted_as_hung() {
+        let (mut voice, mut main) = spawn_sandboxed_clap(48000.0, SANDBOX_TEST_PLUGIN_ID, None).unwrap();
+        voice.note_on(69, 0.8);
+        let mut buf = [0.0f32; 256 * 2];
+        let t = Transport::default();
+        voice.render(&mut buf, t);
+        // 6 ms of work per block against the 4 ms deadline.
+        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 6_000.0));
+        for _ in 0..24 {
+            voice.render(&mut buf, t);
+            assert!(main.poll_recovery().is_none(), "a slow worker was restarted as hung");
+        }
+        // Once it is fast again it plays on, in the same process.
+        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
+        let mut sounding = false;
+        for _ in 0..24 {
+            voice.render(&mut buf, t);
+            assert!(main.poll_recovery().is_none());
+            sounding |= buf.iter().any(|x| x.abs() > 0.1);
+        }
+        assert_eq!(main.crash_count(), 0);
+        assert!(sounding, "the worker never caught up");
+        main.shutdown();
     }
 
     #[test]

@@ -21,9 +21,18 @@ pub struct MainControl {
     pub min: f64,
     pub max: f64,
     pub default: f64,
+    /// Whole-number values only (a switch or a list). With a range of one
+    /// step it is an on/off switch, drawn as a button ([`Self::is_switch`]).
+    #[serde(default)]
+    pub stepped: bool,
 }
 
 impl MainControl {
+    /// An on/off control: stepped, with exactly two values.
+    pub fn is_switch(&self) -> bool {
+        is_switch_range(self.stepped, self.min, self.max)
+    }
+
     pub fn normalized(&self, value: f64) -> f32 {
         (((value - self.min) / (self.max - self.min).max(1e-9)) as f32).clamp(0.0, 1.0)
     }
@@ -31,6 +40,12 @@ impl MainControl {
     pub fn plain(&self, norm: f32) -> f64 {
         self.min + norm.clamp(0.0, 1.0) as f64 * (self.max - self.min)
     }
+}
+
+/// A parameter with whole-number values and exactly two of them (`min`,
+/// `min + 1`) is an on/off switch: the rack draws it as a button.
+pub fn is_switch_range(stepped: bool, min: f64, max: f64) -> bool {
+    stepped && ((max - min) - 1.0).abs() < 1e-6
 }
 
 /// Which rule found the controls (see [`resolve`]).
@@ -122,6 +137,7 @@ pub fn resolve(pages: &[RemotePage], params: &[Candidate]) -> MainControls {
                 min: c.min,
                 max: c.max,
                 default: c.default,
+                stepped: c.stepped,
             });
         }
     };
@@ -225,6 +241,21 @@ mod tests {
 
     fn names(m: &MainControls) -> Vec<&str> {
         m.controls.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_two_value_stepped_control_on_a_page_is_a_switch_and_a_list_is_not() {
+        let mut on_off = param(1, "Unison");
+        on_off.stepped = true;
+        let mut list = param(2, "Mode");
+        list.stepped = true;
+        list.max = 3.0;
+        let m = resolve(&[page("Main", &[Some(1), Some(2), Some(3)])], &[on_off, list, param(3, "Cutoff")]);
+        assert_eq!(names(&m), ["Unison", "Mode", "Cutoff"]);
+        assert!(m.controls[0].is_switch(), "0..1 stepped = on/off");
+        assert!(!m.controls[1].is_switch(), "0..3 stepped = a list");
+        assert!(!m.controls[2].is_switch(), "continuous");
+        assert!(is_switch_range(true, 1.0, 2.0), "any two neighbouring whole numbers");
     }
 
     #[test]

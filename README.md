@@ -193,6 +193,9 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **MIDI learn** for every knob, fader and button, and ready-made profiles
   for instruments such as the Nord Electro 2 and the Akai EWI.
   → [Controllers](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller)
+- **Buttons beside the knobs:** a plugin's on/off parameters are buttons on the
+  face, turned on or off with a click or a button on your controller.
+  → [Buttons](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller)
 - **Metronome in any time signature**, and MIDI clock out to drum machines.
   → [Metre](docs/GUIDE.md#count-in-any-metre), [Clock](docs/GUIDE.md#be-the-clock)
 - **Follow a hardware clock** (tempo, Start/Stop, position) and **send MIDI/OSC

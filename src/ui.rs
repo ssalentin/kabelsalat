@@ -84,6 +84,8 @@ const TEXT: Color32 = theme::CREAM;
 const SUBTEXT: Color32 = theme::CREAM_MID;
 /// Knob radius on unit faces (labels and display captions share its baseline).
 const KNOB_R: f32 = 17.0;
+/// A face button's cap: inside the knob's 2·KNOB_R footprint.
+const SWITCH_BUTTON_SIZE: Vec2 = Vec2::new(30.0, 22.0);
 const METER_SEGS: usize = 14;
 /// Top of Master's meter in a face too short for its caption (under the subtitle).
 const METER_TOP_SHORT: f32 = 60.0;
@@ -741,6 +743,13 @@ impl Knob {
         (v.clamp(0.0, 1.0) * n).round() / n
     }
 
+    /// An on/off control: two steps, drawn as a toggle button and toggled
+    /// by a click instead of turned by a drag. A MIDI learn binds it on the
+    /// first CC, as a latching switch (`learn_is_switch`).
+    fn is_switch(&self) -> bool {
+        self.steps == 2 && !self.hidden
+    }
+
     /// The knob's current value as a step index (0-based, for readouts).
     fn step_index(&self) -> usize {
         if self.steps < 2 {
@@ -980,9 +989,9 @@ fn main_knob(c: &crate::main_controls::MainControl, value: f64, target: MainTarg
         glide_t: 1.0,
         default: c.normalized(c.default),
         param: matches!(target, MainTarget::Lv2).then_some(c.id),
-        // Plugin parameters keep their own stepping (the plugin rounds);
-        // the rack's stepped knobs are the built-in ones (knob_specs).
-        steps: 0,
+        // Plugin parameters keep their own stepping (the plugin rounds); an
+        // on/off one becomes a button (two steps).
+        steps: if c.is_switch() { 2 } else { 0 },
         hidden: false,
         sent: Some(norm),
         clap: matches!(target, MainTarget::Clap)
@@ -1545,6 +1554,10 @@ fn cc_dest_is_switch(target: crate::matrix::CcTarget, param: u32) -> bool {
     (target == CcTarget::Mix && MixControl::from_param(param).is_some_and(|c| c.is_switch()))
         || (target == CcTarget::MidiCc && crate::matrix::midi_cc_is_switch(param))
 }
+
+/// How a controller drives a face button (an on/off knob): two sections of
+/// the CC range, off below 64 and on from 64.
+const SWITCH_CC_SCALE: crate::matrix::CcScale = crate::matrix::CcScale::stepped(2, 0, 127);
 
 #[derive(Clone, Debug, PartialEq)]
 struct CcLearn {
@@ -13913,6 +13926,7 @@ impl DemoApp {
                 "max": c.max,
                 "target": if is_clap { "plugin" } else { "knob" },
                 "knob": knob.map(|k| k.label.clone()),
+                "switch": c.is_switch(),
             })
         }).collect::<Vec<_>>();
         let source = (!rows.is_empty()).then_some(found.source.as_str());
@@ -14089,7 +14103,11 @@ impl DemoApp {
             .knobs
             .iter()
             .filter_map(|k| k.cc_target().map(|(id, tgt)| {
-                serde_json::json!({"label": k.label, "param": id, "target": tgt.as_str(), "value": k.value})
+                let mut j = serde_json::json!({"label": k.label, "param": id, "target": tgt.as_str(), "value": k.value});
+                if k.is_switch() {
+                    j["switch"] = serde_json::json!(true);
+                }
+                j
             }))
             .collect();
         let (main_controls, source) = self.main_controls_json(node);
@@ -15994,6 +16012,14 @@ impl DemoApp {
         crate::instruments::device_report(d, midi_port_key(&raw), self.device_profile(d), &self.instrument_bound, &self.base_graph).to_string()
     }
 
+    /// Whether a CC destination is an on/off switch: a mixer mute/solo, a
+    /// pedal CC (`cc_dest_is_switch`), or a face button of that node (rule 190).
+    fn cc_dest_is_switch_of(&self, dest: u32, param: u32, target: crate::matrix::CcTarget) -> bool {
+        cc_dest_is_switch(target, param)
+            || self.units.iter().filter(|u| u.node_id == dest).flat_map(|u| u.knobs.iter())
+                .any(|k| k.is_switch() && k.cc_target() == Some((param, target)))
+    }
+
     fn set_cc_binding(&mut self, source: SourceId, dest: u32, cc: u8, param: Option<u32>, target: crate::matrix::CcTarget) {
         self.set_cc_scaled(source, dest, cc, param, target, crate::matrix::CcScale::IDENTITY);
     }
@@ -16055,11 +16081,15 @@ impl DemoApp {
         if learn.capture.is_none() && self.cc_chatter.is_chattering(bind_src, cc, self.ui_time) {
             return false;
         }
-        if learn.is_switch() {
+        if self.cc_dest_is_switch_of(learn.dest, learn.param, learn.target) {
             if learn.replace_existing {
                 self.clear_knob_bindings(learn.dest, learn.param, learn.target);
             }
-            self.set_cc_binding(bind_src, learn.dest, cc, Some(learn.param), learn.target);
+            // A face button latches with the controller: the upper half of
+            // its travel is on, so a button that sends 127/0 and a pedal both
+            // drive it, and the button always shows the controller's state.
+            let scale = if learn.is_switch() { crate::matrix::CcScale::IDENTITY } else { SWITCH_CC_SCALE };
+            self.set_cc_scaled(bind_src, learn.dest, cc, Some(learn.param), learn.target, scale);
             if learn.source == SourceId::Keys {
                 if let SourceId::Hardware(d) = bind_src {
                     if let Some((unit, _)) = self.rule_editor {
@@ -27864,31 +27894,31 @@ impl DemoApp {
             let existing = self.units[ui].knobs.iter().position(|k| {
                 if is_clap { k.clap.map(|c| c.id) == Some(param) } else { k.param == Some(param) }
             });
-            let resolved_meta: Option<(String, f64, f64, f64, f64)> = if is_clap {
+            let resolved_meta: Option<(String, f64, f64, f64, f64, bool)> = if is_clap {
                 if let Some(c) = main_controls.as_ref().and_then(|m| m.controls.iter().find(|c| c.id == param)) {
                     let val = clap_idx
                         .and_then(|idx| self._surge_main.get_mut(idx))
                         .and_then(|m| m.param_value(param))
                         .unwrap_or(c.default);
-                    Some((c.name.clone(), c.min, c.max, c.default, val))
+                    Some((c.name.clone(), c.min, c.max, c.default, val, c.stepped))
                 } else if let Some(d) = clap_idx
                     .and_then(|idx| self._surge_main.get_mut(idx))
                     .and_then(|m| m.param_desc(param))
                 {
-                    Some((d.name, d.min, d.max, d.default, d.value))
+                    Some((d.name, d.min, d.max, d.default, d.value, d.stepped))
                 } else {
                     None
                 }
             } else if let Some(c) = main_controls.as_ref().and_then(|m| m.controls.iter().find(|c| c.id == param)) {
-                Some((c.name.clone(), c.min, c.max, c.default, c.default))
+                Some((c.name.clone(), c.min, c.max, c.default, c.default, c.stepped))
             } else if let Some(d) = lv2_descs.as_ref().and_then(|v| v.iter().find(|d| d.index as u32 == param)) {
-                Some((d.name.clone(), d.min as f64, d.max as f64, d.default as f64, d.default as f64))
+                Some((d.name.clone(), d.min as f64, d.max as f64, d.default as f64, d.default as f64, false))
             } else {
                 None
             };
 
             if let Some(idx) = existing {
-                if let (KnobSource::Midi { resolved: false, .. }, Some((name, min, max, default, val))) =
+                if let (KnobSource::Midi { resolved: false, .. }, Some((name, min, max, default, val, stepped))) =
                     (&self.units[ui].knobs[idx].source, resolved_meta)
                 {
                     let span = (max - min).max(1e-9);
@@ -27899,6 +27929,7 @@ impl DemoApp {
                     k.default = def_norm;
                     k.source = KnobSource::Midi { name, resolved: true };
                     k.label_g = None;
+                    k.steps = if crate::main_controls::is_switch_range(stepped, min, max) { 2 } else { 0 };
                     if let Some(mut pin) = k.clap {
                         pin.min = min;
                         pin.max = max;
@@ -27915,10 +27946,11 @@ impl DemoApp {
                 continue;
             }
 
-            let (name, min, max, default, val, resolved) = match resolved_meta {
-                Some((name, min, max, default, val)) => (name, min, max, default, val, true),
-                None => (format!("Param {param}"), 0.0, 1.0, 0.5, 0.5, false),
+            let (name, min, max, default, val, stepped, resolved) = match resolved_meta {
+                Some((name, min, max, default, val, stepped)) => (name, min, max, default, val, stepped, true),
+                None => (format!("Param {param}"), 0.0, 1.0, 0.5, 0.5, false, false),
             };
+            let switch = crate::main_controls::is_switch_range(stepped, min, max);
             let span = (max - min).max(1e-9);
             let mut norm = (((val - min) / span) as f32).clamp(0.0, 1.0);
             let def_norm = (((default - min) / span) as f32).clamp(0.0, 1.0);
@@ -27937,7 +27969,7 @@ impl DemoApp {
                 glide_t: 1.0,
                 default: def_norm,
                 param: (!is_clap).then_some(param),
-                steps: 0,
+                steps: if switch { 2 } else { 0 },
                 hidden: false,
                 sent,
                 clap: is_clap.then_some(ClapPin { id: param, min, max, sent: norm, hold_until: 0.0 }),
@@ -28016,13 +28048,15 @@ impl DemoApp {
         }
         let plugin_knobs = u.knobs.iter().filter(|k| k.clap.is_some()).count();
         let span = (p.max - p.min).max(1e-9);
+        let switch = crate::main_controls::is_switch_range(p.stepped, p.min, p.max);
         let norm = (((p.value - p.min) / span) as f32).clamp(0.0, 1.0);
+        let norm = if switch { norm.round() } else { norm };
         // After the other plugin knobs, left of the unit's own.
         u.knobs.insert(plugin_knobs, Knob {
             label: crate::main_controls::knob_label(&p.name),
             value: norm, display_value: norm, glide_from: norm, glide_t: 1.0,
             default: (((p.default - p.min) / span) as f32).clamp(0.0, 1.0),
-            param: None, hidden: false, sent: Some(norm), steps: 0,
+            param: None, hidden: false, sent: Some(norm), steps: if switch { 2 } else { 0 },
             clap: Some(ClapPin { id: p.id, min: p.min, max: p.max, sent: norm, hold_until: 0.0 }),
             source: KnobSource::Pinned(p.name.clone()), cached_text: None, label_g: None, macro_id: None,
         });
@@ -29989,6 +30023,8 @@ impl DemoApp {
                 }
                 if !matches!(self.drag, Drag::Unit { .. }) {
                     match hit {
+                        // A switch is clicked, never dragged: it toggles on release.
+                        Hit::Knob { unit, idx } if self.units[unit].knobs[idx].is_switch() => {}
                         Hit::Knob { unit, idx } => {
                             self.drag = Drag::Knob {
                                 unit,
@@ -30234,6 +30270,10 @@ impl DemoApp {
                     }
                 } else {
                     match press_hit {
+                    Some(Hit::Knob { unit, idx }) if !ctrl && self.side == Side::Front
+                        && self.units.get(unit).and_then(|u| u.knobs.get(idx)).is_some_and(|k| k.is_switch()) => {
+                        self.toggle_unit_switch(unit, idx);
+                    }
                     Some(Hit::Knob { unit, idx }) if double_clicked && !ctrl && self.side == Side::Front => {
                         let def = self.units[unit].knobs[idx].default;
                         self.set_unit_knob(unit, idx, def);
@@ -30451,6 +30491,8 @@ impl DemoApp {
             } else {
                 match self.hover {
                     Some(Hit::Play) | Some(Hit::Jack { .. }) => CursorIcon::PointingHand,
+                    Some(Hit::Knob { unit, idx })
+                        if self.units.get(unit).and_then(|u| u.knobs.get(idx)).is_some_and(|k| k.is_switch()) => CursorIcon::PointingHand,
                     Some(Hit::Knob { .. }) => CursorIcon::ResizeVertical,
                     Some(Hit::Cable(..)) => match self.drag {
                         Drag::Cable { .. } => CursorIcon::Grabbing,
@@ -30733,6 +30775,16 @@ impl DemoApp {
     /// Set a unit knob from the mixer and publish it (same path as the rack:
     /// `SetParam` for engine/LV2 knobs, `ClapController::set_param` for CLAP
     /// main/pinned knobs).
+    /// Flip an on/off knob (a face button): the same path a drag takes, so
+    /// the engine, the plugin and an open editor all follow (like a knob
+    /// move, not an undo step).
+    fn toggle_unit_switch(&mut self, unit: usize, knob: usize) {
+        let Some(k) = self.units.get(unit).and_then(|u| u.knobs.get(knob)) else { return };
+        if !k.is_switch() { return; }
+        let next = if k.value >= 0.5 { 0.0 } else { 1.0 };
+        self.set_unit_knob(unit, knob, next);
+    }
+
     fn set_unit_knob(&mut self, unit: usize, knob: usize, v: f32) {
         let (node_id, param, val, clap_pin) = {
             let Some(u) = self.units.get_mut(unit) else { return };
@@ -34320,6 +34372,15 @@ impl DemoApp {
         let border_col = if is_learning { learn_col } else if hovered || dragging { TEXT } else { BORDER };
         let rx = r * xf.sx;
         let ry = r * xf.sy;
+        if k.is_switch() {
+            let held = matches!(self.press, Some((Hit::Knob { unit, idx }, _)) if unit == ui && idx == ki)
+                && hovered;
+            paint_switch_button(painter, xf.rect(switch_button_rect(c)), k.display_value >= 0.5, hovered, held, border_col);
+            if is_learning {
+                let sr = xf.rect(switch_button_rect(c).expand(4.0));
+                painter.rect_stroke(sr, 5.0, Stroke::new(2.2, alpha(learn_col, 0.70 + 0.30 * pulse)), egui::StrokeKind::Outside);
+            }
+        } else {
         paint_knob_dial(
             painter,
             |l| xf.p(l),
@@ -34357,6 +34418,7 @@ impl DemoApp {
         if is_learning {
             self.ell(painter, c, r + 4.5, Color32::TRANSPARENT,
                 Stroke::new(2.2, alpha(learn_col, 0.70 + 0.30 * pulse)));
+        }
         }
 
         let lw = k.label_g.as_ref().map_or(0.0, |g| g.size.x);
@@ -34533,6 +34595,9 @@ impl DemoApp {
             let native = crate::lv2::lv2_norm_to_native(&info, k.value);
             return crate::lv2::format_lv2_control_value(&info, native);
         }
+        if k.is_switch() {
+            return if k.value >= 0.5 { "On" } else { "Off" }.to_string();
+        }
         self.knob_format(unit, ki).format(k.value)
     }
 
@@ -34618,6 +34683,11 @@ impl DemoApp {
             let ascii = trimmed.replace('\u{2212}', "-");
             if let Some(native) = crate::lv2::parse_lv2_control_text(&info, &ascii) {
                 return Some(crate::lv2::lv2_native_to_norm(&info, native));
+            }
+        }
+        if self.units.get(unit).and_then(|u| u.knobs.get(ki)).is_some_and(|k| k.is_switch()) {
+            if let Some(on) = parse_on_off(trimmed) {
+                return Some(if on { 1.0 } else { 0.0 });
             }
         }
         self.knob_format(unit, ki).parse(trimmed)
@@ -34778,7 +34848,7 @@ impl DemoApp {
         let mut cancel_learn = false;
         let mut clear = false;
         let mut reset_val = false;
-        let switch = cc_dest_is_switch(target, param);
+        let switch = self.cc_dest_is_switch_of(node_id, param, target);
         let ranged = mapping.filter(|(_, m)| m.scale.is_continuous() && !learning && !switch);
         let (mut lo_pct, mut hi_pct) = ranged.map_or((0.0, 100.0), |(_, m)| {
             let (lo, hi) = m.scale.bounds();
@@ -36800,6 +36870,40 @@ const QUICK_KNOB_COL_W: f32 = 19.0;
 /// Shared knob dial painter (rack face + mixer quick knobs): disc ring, flat
 /// value arc, active inset keyline, and pointer needle.
 #[allow(clippy::too_many_arguments)]
+/// "on"/"off" (and their usual spellings) as a switch state.
+fn parse_on_off(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "enabled" | "enable" => Some(true),
+        "off" | "false" | "no" | "0" | "disabled" | "disable" => Some(false),
+        _ => None,
+    }
+}
+
+/// A face button's cap in a knob slot (rack-local), centred where the knob
+/// would sit, so labels, CC plates and the hit circle stay on the knob grid.
+fn switch_button_rect(center: Vec2) -> Rect {
+    Rect::from_center_size(center.to_pos2(), SWITCH_BUTTON_SIZE)
+}
+
+/// A latching on/off button: a dark cap with an LED that lights tomato (the
+/// same accent as a knob's value arc) while the control is on. A held press
+/// sinks the cap.
+fn paint_switch_button(painter: &egui::Painter, rect: Rect, on: bool, hovered: bool, held: bool, border_col: Color32) {
+    let rounding = 4.0;
+    let fill = if held { theme::PAPER_SINK } else if hovered { theme::mix(theme::DARK_PANEL_HI, theme::HAIRLINE, 0.35) } else { theme::DARK_PANEL_HI };
+    painter.rect_filled(rect, rounding, fill);
+    painter.rect_stroke(rect, rounding, Stroke::new(1.25, border_col), egui::StrokeKind::Inside);
+    let led_r = (rect.height() * 0.16).clamp(2.0, 4.0);
+    let led = rect.center();
+    if on {
+        painter.circle_filled(led, led_r * 2.2, alpha(theme::ACCENT, 0.22));
+        painter.circle_filled(led, led_r, theme::ACCENT);
+    } else {
+        painter.circle_filled(led, led_r, theme::METER_TRACK);
+        painter.circle_stroke(led, led_r, Stroke::new(1.0, theme::HAIRLINE));
+    }
+}
+
 fn paint_knob_dial(
     painter: &egui::Painter,
     map: impl Fn(Vec2) -> Pos2,
@@ -47949,7 +48053,7 @@ mod main_control_tests {
     use crate::main_controls::{MainControl, MainControls, MainSource};
 
     fn control(id: u32, name: &str, page: &str) -> MainControl {
-        MainControl { id, name: name.into(), page: page.into(), min: 0.0, max: 2.0, default: 1.0 }
+        MainControl { id, name: name.into(), page: page.into(), min: 0.0, max: 2.0, default: 1.0, stepped: false }
     }
 
     /// Six controls, like a plugin whose list is longer than a face.
@@ -57692,5 +57796,192 @@ mod precision_knob_tests {
         assert_eq!(app.unit_compat_key(n_vst3_a), app.unit_compat_key(n_vst3_b));
         let u_idx = app.units.iter().position(|u| u.node_id == n_vst3_a).unwrap();
         assert_eq!(app.node_plugin_info(u_idx).map(|(_, k)| k), Some("VST3"));
+    }
+}
+
+/// Face buttons: on/off controls drawn and played as toggle buttons beside
+/// the knobs (a plugin's switch parameters, any two-step knob). The stock
+/// faces have none, so these tests give the Delay a PING button on its
+/// ping-pong switch (engine param 3).
+#[cfg(test)]
+mod switch_button_tests {
+    use super::*;
+
+    /// The Delay's ping-pong switch (`dsp_native_param`: engine 3 → native 3).
+    const PINGPONG: u32 = 3;
+
+    /// Put a PING button on every Delay (left of nothing: the last slot).
+    fn add_ping_buttons(app: &mut DemoApp) {
+        for u in app.units.iter_mut().filter(|u| matches!(u.node_kind, UnitKind::Dsp(DspKind::Delay))) {
+            u.knobs.push(stepped_knob("PING", 0.0, Some(PINGPONG), 2));
+        }
+    }
+
+    fn run_at(app: &mut DemoApp, ctx: &egui::Context, t: &mut f64, events: Vec<egui::Event>) {
+        *t += 0.1;
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        raw.time = Some(*t);
+        raw.focused = true;
+        raw.events = events;
+        eframe::App::raw_input_hook(app, ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
+        out.textures_delta.clear(); // rule 11
+    }
+
+    fn app_with_bus() -> (DemoApp, egui::Context, crate::control::CommandDrain, f64) {
+        let mut app = DemoApp::new_with_sink(None);
+        add_ping_buttons(&mut app);
+        let (bus_tx, drain) = crate::control::command_bus();
+        app.bus = Some(Arc::new(Mutex::new(bus_tx)));
+        let ctx = egui::Context::default();
+        let mut t = 1.0;
+        for _ in 0..3 {
+            run_at(&mut app, &ctx, &mut t, vec![]); // rule 212
+        }
+        (app, ctx, drain, t)
+    }
+
+    fn ping(app: &DemoApp) -> (usize, usize, u32) {
+        let du = app.units.iter().position(|u| matches!(u.node_kind, UnitKind::Dsp(DspKind::Delay))).expect("demo rack has a delay");
+        let ki = app.units[du].knob_index("PING").expect("delay has a PING button");
+        (du, ki, app.units[du].node_id)
+    }
+
+    fn pingpong_sets(drain: &mut crate::control::CommandDrain, node: u32) -> Vec<f64> {
+        let mut out = Vec::new();
+        drain.drain(|c| {
+            if let Command::SetParam { node: n, param, value } = c {
+                if n == node && param == PINGPONG {
+                    out.push(value);
+                }
+            }
+        });
+        out
+    }
+
+    fn press_release(pos: Pos2, to: Pos2) -> [Vec<egui::Event>; 3] {
+        [
+            vec![egui::Event::PointerMoved(pos),
+                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            vec![egui::Event::PointerMoved(to)],
+            vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        ]
+    }
+
+    #[test]
+    fn the_delay_ping_button_toggles_on_a_click_and_drives_the_engine() {
+        let (mut app, ctx, mut drain, mut t) = app_with_bus();
+        let (du, ki, node) = ping(&app);
+        assert!(app.units[du].knobs[ki].is_switch());
+        assert_eq!(app.units[du].knobs[ki].value, 0.0, "PING starts off");
+        let _ = pingpong_sets(&mut drain, node);
+        let pos = app.xf.p(app.knob_center(du, ki));
+
+        for ev in press_release(pos, pos) {
+            run_at(&mut app, &ctx, &mut t, ev);
+        }
+        assert_eq!(app.units[du].knobs[ki].value, 1.0, "a click turns it on");
+        assert_eq!(app.units[du].knobs[ki].display_value, 1.0, "and the button shows it at once");
+        assert_eq!(pingpong_sets(&mut drain, node), vec![1.0], "the engine gets exactly one on");
+        assert_eq!(app.knob_value_text(du, ki), "On");
+
+        for ev in press_release(pos, pos) {
+            run_at(&mut app, &ctx, &mut t, ev);
+        }
+        assert_eq!(app.units[du].knobs[ki].value, 0.0, "a second click turns it off");
+        assert_eq!(pingpong_sets(&mut drain, node), vec![0.0]);
+        assert_eq!(app.knob_value_text(du, ki), "Off");
+
+        // A drag is no click: it neither turns the button like a knob nor toggles it.
+        for ev in press_release(pos, Pos2::new(pos.x, pos.y - 80.0)) {
+            run_at(&mut app, &ctx, &mut t, ev);
+        }
+        assert_eq!(app.units[du].knobs[ki].value, 0.0, "dragging off a button changes nothing");
+        assert!(pingpong_sets(&mut drain, node).is_empty());
+        assert!(!matches!(app.drag, Drag::Knob { .. }));
+    }
+
+    #[test]
+    fn a_locked_rack_does_not_toggle_a_button() {
+        let (mut app, ctx, _drain, mut t) = app_with_bus();
+        let (du, ki, _) = ping(&app);
+        app.rack_locked = true;
+        let pos = app.xf.p(app.knob_center(du, ki));
+        for ev in press_release(pos, pos) {
+            run_at(&mut app, &ctx, &mut t, ev);
+        }
+        assert_eq!(app.units[du].knobs[ki].value, 0.0);
+    }
+
+    #[test]
+    fn a_learned_button_binds_on_the_first_cc_as_a_latching_switch() {
+        let (mut app, ctx, _drain, mut t) = app_with_bus();
+        let (_, _, node) = ping(&app);
+        let param = PINGPONG;
+        assert!(app.cc_dest_is_switch_of(node, param, CcTarget::Knob));
+        assert!(!app.cc_dest_is_switch_of(node, crate::engine::P_MIX, CcTarget::Knob), "MIX stays a knob");
+        app.cc_learn = Some(CcLearn::new(SourceId::Keys, node, param, CcTarget::Knob, true));
+        app.feed_cc_learn(SourceId::Hardware(0), 80, 127);
+        assert!(app.cc_learn.is_none(), "a button learn finishes on its first CC, no range capture");
+        let e = app.rule_edits.get(&(SourceId::Hardware(0), node)).expect("binding stored");
+        let m = e.cc_map.iter().find(|m| m.cc == 80).expect("CC 80 bound");
+        assert_eq!((m.param, m.target, m.scale), (param, CcTarget::Knob, SWITCH_CC_SCALE), "{:?}", e.cc_map);
+        assert_eq!(SWITCH_CC_SCALE.norm(127), 1.0);
+        assert_eq!(SWITCH_CC_SCALE.norm(64), 1.0);
+        assert_eq!(SWITCH_CC_SCALE.norm(63), 0.0);
+        assert_eq!(SWITCH_CC_SCALE.norm(0), 0.0);
+        run_at(&mut app, &ctx, &mut t, vec![]);
+    }
+
+    #[test]
+    fn a_plugin_switch_parameter_becomes_a_button_and_a_continuous_one_a_knob() {
+        let control = |stepped: bool, max: f64| crate::main_controls::MainControl {
+            id: 7, name: "Unison".into(), page: "Main".into(), min: 0.0, max, default: 0.0, stepped,
+        };
+        let k = main_knob(&control(true, 1.0), 1.0, MainTarget::Clap);
+        assert!(k.is_switch() && k.value == 1.0, "a 0..1 stepped parameter is a button");
+        assert!(!main_knob(&control(true, 4.0), 1.0, MainTarget::Clap).is_switch(), "a list stays a knob");
+        assert!(!main_knob(&control(false, 1.0), 1.0, MainTarget::Lv2).is_switch(), "continuous stays a knob");
+    }
+
+    #[test]
+    fn a_button_value_can_be_typed_as_on_or_off() {
+        assert_eq!(parse_on_off(" ON "), Some(true));
+        assert_eq!(parse_on_off("off"), Some(false));
+        assert_eq!(parse_on_off("50%"), None);
+        let (mut app, _ctx, _drain, _t) = app_with_bus();
+        let (du, ki, _) = ping(&app);
+        assert_eq!(app.parse_knob_value(du, ki, "on"), Some(1.0));
+        assert_eq!(app.parse_knob_value(du, ki, "Off"), Some(0.0));
+    }
+
+    #[test]
+    fn the_agent_sees_which_knob_is_a_button() {
+        let (mut app, _ctx, _drain, _t) = app_with_bus();
+        let (_, _, node) = ping(&app);
+        let out: serde_json::Value = serde_json::from_str(&app.exec_tool("list_params", &serde_json::json!({"node": node}))).unwrap();
+        let knobs = out["knobs"].as_array().expect("knobs listed");
+        let ping = knobs.iter().find(|k| k["label"] == "PING").expect("PING listed");
+        assert_eq!(ping["switch"], serde_json::json!(true), "{out}");
+        assert!(knobs.iter().filter(|k| k["label"] != "PING").all(|k| k.get("switch").is_none()), "{out}");
+    }
+
+    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat switch_button_shots -- --ignored`
+    #[test]
+    #[ignore = "writes PNGs"]
+    fn switch_button_shots() {
+        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, on, bound) in [("ping-off", false, false), ("ping-on", true, false), ("ping-on-cc", true, true)] {
+            let mut app = DemoApp::new_with_sink(None); // rule 148: a fresh app per image
+            add_ping_buttons(&mut app);
+            let (du, ki, node) = ping(&app);
+            app.units[du].knobs[ki].set_immediate(if on { 1.0 } else { 0.0 });
+            if bound {
+                app.set_cc_scaled(SourceId::Hardware(0), node, 80, Some(PINGPONG), CcTarget::Knob, SWITCH_CC_SCALE);
+            }
+            super::offline_shots::shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join(format!("{name}.png")));
+        }
     }
 }

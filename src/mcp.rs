@@ -5748,7 +5748,7 @@ impl McpServer {
     }
 
     /// Play a live demo note phrase through a rig.
-    #[tool(name = "play_demo", description = "Play a short live note phrase through one rig in a loop on the engine's clock at the current tempo (Command::DemoPlay; never recorded audio; stop with stop_demo). rig is the 0-based rig index (0 = first rig / 'rig 1', 1 = 'rig 2'; omit for the active rig). Optional phrase overrides the automatic choice: keys | bass | lead | pad | organ | drums | wind (the wind phrase also sends CC 2 and channel pressure breath). Gives listen a full phrase to judge.")]
+    #[tool(name = "play_demo", description = "Play a short live note phrase through one rig in a loop on the engine's clock at the current tempo (Command::DemoPlay; never recorded audio; stop with stop_demo). rig is the 0-based rig index (0 = first rig / 'rig 1', 1 = 'rig 2'; omit for the active rig). Optional phrase overrides the automatic choice: keys | bass | lead | pad | organ | drums | wind (the wind phrase also sends CC 2 and channel pressure breath). Gives listen a full phrase to judge. The user hears it: play it only when they asked to hear something or for a listen their request needs, and stop it once done (in the attached app it also stops by itself after the stops_after_seconds its result names).")]
     fn play_demo(&self, Parameters(args): Parameters<PlayDemoArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {

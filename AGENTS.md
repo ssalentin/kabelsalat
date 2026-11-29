@@ -2174,3 +2174,12 @@ Learned so far (2026-11-15, UI polish pass):
     badge dismisses it (`a_restart_notice_fades_after_a_while_and_a_click_removes_any_notice`).
     A badge never covers the unit's title: when it does not fit beside it, it
     goes under the subtitle (`strip_notice_shots`).
+240. **A fader's travel follows how loud it sounds, not an even dB scale:**
+    the mixer faders used the meters' even −60…0 dB scale, so 0 and −12 dB
+    sat in the top fifth and the lower half moved between −30 and −60 dB,
+    nearly inaudible; only the stretch between the marks did anything.
+    Faders and send knobs use `FADER_TAPER` (0…−15 dB over the upper half),
+    the strip meter beside a fader is drawn on that taper
+    (`paint_fader_meter`), and a new fader or level control uses
+    `fader_pos`/`fader_gain`, never `meter_db_pos`
+    (`the_whole_fader_travel_is_usable_not_only_between_the_marks`).

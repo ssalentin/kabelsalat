@@ -3,7 +3,9 @@ name: Tag release
 # When a release PR merges to main (including when auto-merged by
 # github-actions[bot] via GITHUB_TOKEN, which suppresses the push event),
 # tag that merge commit vX.Y.Z and start release.yml on it. A tag pushed
-# with GITHUB_TOKEN starts no workflow by itself, hence the dispatch.
+# with GITHUB_TOKEN starts no workflow by itself, hence the dispatch; a tag
+# created with the bot App's token (BOT_APP_ID / BOT_APP_KEY, as in
+# prepare-release.yml) starts release.yml through its own `push: tags`.
 on:
   push:
     branches: [main]
@@ -32,6 +34,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - id: app
+        name: Bot App token (optional)
+        if: ${{ vars.BOT_APP_ID != '' }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_KEY }}
       - uses: actions/checkout@v7
       - id: target
         name: Resolve the release commit to tag
@@ -88,6 +97,8 @@ jobs:
         if: ${{ steps.target.outputs.sha != '' }}
         env:
           TARGET_SHA: ${{ steps.target.outputs.sha }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          AS_APP: ${{ steps.app.outputs.token != '' }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           tag=v$version
@@ -97,5 +108,9 @@ jobs:
           fi
           scripts/ci/release-notes.sh "$version" > /dev/null
           gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$TARGET_SHA"
-          gh workflow run release.yml --ref "$tag"
-          echo "tagged $TARGET_SHA as $tag and started release.yml"
+          if [ "$AS_APP" = true ]; then
+            echo "tagged $TARGET_SHA as $tag; its push starts release.yml"
+          else
+            gh workflow run release.yml --ref "$tag"
+            echo "tagged $TARGET_SHA as $tag and started release.yml"
+          fi

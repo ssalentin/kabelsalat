@@ -12,7 +12,7 @@ Install these with your distribution's package manager:
 | --- | --- | --- | --- |
 | LV2 hosting | `lilv` | `liblilv-0-0` | `lilv-libs` |
 | Audio and MIDI | `alsa-lib` | `libasound2` | `alsa-lib` |
-| Realtime audio (rtkit) | `dbus` | `libdbus-1-3` | `dbus-libs` |
+| Realtime audio (rtkit) | `dbus`, `rtkit` | `libdbus-1-3`, `rtkit` | `dbus-libs`, `rtkit` |
 | Window | `libxkbcommon`, `wayland`, `libglvnd` | `libxkbcommon0`, `libwayland-client0`, `libegl1` | `libxkbcommon`, `libwayland-client`, `libglvnd-egl` |
 
 Optional:

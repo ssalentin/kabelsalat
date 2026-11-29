@@ -2165,3 +2165,12 @@ Learned so far (2026-11-15, UI polish pass):
     any user demo control clears the deadline. A new agent tool that starts
     lasting sound gets a deadline too, and its prompt line says when to use it
     (`an_agents_demo_stops_by_itself_but_waits_for_a_listen`).
+236. **A notice about something that already recovered fades, and every
+    notice can be clicked away:** the sandbox's "RESTARTED (…)" badge was set
+    on a restart and never cleared, so after a burst of restarts every strip
+    kept one for good, with no way to remove it. `sandbox::live_notice` hides
+    a "RESTARTED" notice after `RESTART_NOTICE` (8 s; a re-published LV2
+    notice keeps its age), "CRASHED" stays until clicked, and a click on the
+    badge dismisses it (`a_restart_notice_fades_after_a_while_and_a_click_removes_any_notice`).
+    A badge never covers the unit's title: when it does not fit beside it, it
+    goes under the subtitle (`strip_notice_shots`).

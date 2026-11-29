@@ -66,6 +66,21 @@ const DEFAULT_DEADLINE_US: u64 = 4_000;
 /// worker (absorbs OS thread scheduling jitter on loaded CI runners).
 const FIRST_BLOCK_DEADLINE_US: u64 = 50_000;
 
+/// How long a strip shows "RESTARTED (…)" after its worker came back. The
+/// plugin plays again, so the badge is news, not a state: it stayed on the
+/// strip for good and piled up across a rack. "CRASHED" (no restart) stays.
+pub const RESTART_NOTICE: Duration = Duration::from_secs(8);
+
+/// The strip notice to show now: a "RESTARTED" one only within
+/// [`RESTART_NOTICE`] of `since`.
+pub fn live_notice(notice: Option<&str>, since: Option<Instant>, now: Instant) -> Option<&str> {
+    let n = notice?;
+    if n.starts_with("RESTARTED") && since.is_none_or(|t| now.saturating_duration_since(t) >= RESTART_NOTICE) {
+        return None;
+    }
+    Some(n)
+}
+
 // ---------------------------------------------------------------------------
 // Shared-memory ABI (host audio thread <-> worker audio thread)
 // ---------------------------------------------------------------------------
@@ -1831,6 +1846,7 @@ pub struct SandboxMain {
     last_crash_reason: Option<String>,
     /// Short strip status message (e.g. `"Restarted after SIGSEGV"`).
     strip_notice: Option<String>,
+    notice_at: Option<Instant>,
 }
 
 struct SpawnedWorker {
@@ -1999,6 +2015,7 @@ pub fn spawn_sandboxed_clap(
         crash_count: 0,
         last_crash_reason: None,
         strip_notice: None,
+        notice_at: None,
     };
     Ok((voice, main))
 }
@@ -2013,7 +2030,13 @@ impl SandboxMain {
     }
 
     pub fn strip_notice(&self) -> Option<&str> {
-        self.strip_notice.as_deref()
+        live_notice(self.strip_notice.as_deref(), self.notice_at, Instant::now())
+    }
+
+    /// The player clicked the badge away.
+    pub fn dismiss_notice(&mut self) {
+        self.strip_notice = None;
+        self.notice_at = None;
     }
 
     fn rpc(&mut self, req: CtrlReq) -> Option<CtrlResp> {
@@ -2088,11 +2111,13 @@ impl SandboxMain {
                 let _ = self.swap_tx.push(w.shm);
                 let msg = format!("Plugin {} crashed ({reason}) — restarted with saved state", self.plugin_id);
                 self.strip_notice = Some(format!("RESTARTED ({reason})"));
+                self.notice_at = Some(Instant::now());
                 Some(msg)
             }
             Err(e) => {
                 let msg = format!("Plugin {} crashed ({reason}) and failed to restart: {e}", self.plugin_id);
                 self.strip_notice = Some(format!("CRASHED ({reason})"));
+                self.notice_at = Some(Instant::now());
                 Some(msg)
             }
         }
@@ -2792,6 +2817,7 @@ pub struct SandboxLv2Main {
     crash_count: u32,
     last_crash_reason: Option<String>,
     strip_notice: Option<String>,
+    notice_at: Option<Instant>,
     editor_open: bool,
 }
 
@@ -2813,7 +2839,13 @@ impl SandboxLv2Main {
     }
 
     pub fn strip_notice(&self) -> Option<&str> {
-        self.strip_notice.as_deref()
+        live_notice(self.strip_notice.as_deref(), self.notice_at, Instant::now())
+    }
+
+    /// The player clicked the badge away.
+    pub fn dismiss_notice(&mut self) {
+        self.strip_notice = None;
+        self.notice_at = None;
     }
 
     pub fn is_crashed(&self) -> bool {
@@ -2987,12 +3019,14 @@ impl SandboxLv2Main {
                 let badge = format!("RESTARTED ({reason})");
                 let msg = format!("LV2 plugin {} crashed ({reason}) — restarted with saved state", self.uri);
                 self.strip_notice = Some(badge.clone());
+                self.notice_at = Some(Instant::now());
                 Some((badge, msg))
             }
             Err(e) => {
                 let badge = format!("CRASHED ({reason})");
                 let msg = format!("LV2 plugin {} crashed ({reason}) and failed to restart: {e}", self.uri);
                 self.strip_notice = Some(badge.clone());
+                self.notice_at = Some(Instant::now());
                 Some((badge, msg))
             }
         }
@@ -3083,6 +3117,7 @@ pub fn spawn_sandboxed_lv2(
         crash_count: 0,
         last_crash_reason: None,
         strip_notice: None,
+        notice_at: None,
         editor_open: false,
     };
     Ok((audio, main))
@@ -3629,6 +3664,16 @@ mod tests {
         assert_eq!(main.crash_count(), 0);
         assert!(sounding, "the worker never caught up");
         main.shutdown();
+    }
+
+    #[test]
+    fn a_restarted_notice_fades_and_a_crashed_one_stays() {
+        let t0 = Instant::now();
+        let later = t0 + RESTART_NOTICE;
+        assert_eq!(live_notice(Some("RESTARTED (SIGSEGV)"), Some(t0), t0), Some("RESTARTED (SIGSEGV)"));
+        assert_eq!(live_notice(Some("RESTARTED (SIGSEGV)"), Some(t0), later), None);
+        assert_eq!(live_notice(Some("CRASHED (SIGSEGV)"), Some(t0), later), Some("CRASHED (SIGSEGV)"));
+        assert_eq!(live_notice(None, Some(t0), t0), None);
     }
 
     #[test]

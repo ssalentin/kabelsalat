@@ -7,7 +7,7 @@ pkgdesc='Live audio/MIDI wiring, alive: an AUM-style CLAP and LV2 plugin host wi
 arch=('x86_64' 'aarch64')
 url='https://github.com/ssalentin/kabelsalat'
 license=('MIT')
-depends=('alsa-lib' 'lilv' 'dbus' 'gcc-libs' 'glibc' 'libxkbcommon' 'wayland' 'libglvnd')
+depends=('alsa-lib' 'lilv' 'dbus' 'rtkit' 'gcc-libs' 'glibc' 'libxkbcommon' 'wayland' 'libglvnd')
 makedepends=('cargo' 'git')
 optdepends=(
   'pipewire-alsa: low-latency output through PipeWire'

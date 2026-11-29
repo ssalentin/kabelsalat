@@ -20,7 +20,9 @@ provides=("$_pkgname")
 conflicts=("$_pkgname")
 source=("git+$url.git")
 sha256sums=('SKIP')
-options=('!lto')
+# Cargo.toml builds with fat LTO and strip=true; Arch's default `debug` option
+# injects `-C debuginfo=2`, which OOM-kills rustc during LTO and yields an empty -debug package.
+options=('!lto' '!debug')
 
 pkgver() {
   cd "$_pkgname"

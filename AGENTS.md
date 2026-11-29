@@ -2138,3 +2138,10 @@ Learned so far (2026-11-15, UI polish pass):
     stage gained a "★ Favorites" shelf tab, which the catalog test's "no stars
     without a fetched count" matched. Count star texts through one filter that
     leaves out the tab (`instrument_catalog_renders_install_cards_in_stage`).
+238. **Arch `PKGBUILD` disables `debug` alongside `lto` when `Cargo.toml` strips
+    a fat-LTO release:** Arch x86_64's `makepkg` enables `debug` by default,
+    injecting `DEBUG_RUSTFLAGS="-C debuginfo=2"` into `rustc`. Combined with
+    `lto = "fat"` and `codegen-units = 1`, that OOM-kills `rustc` (`SIGKILL`) on
+    CI runners while `strip = true` discards the symbols anyway (leaving an
+    empty `0.00 MiB` `-debug` package). Keep `options=('!lto' '!debug')` in
+    `packaging/PKGBUILD`.

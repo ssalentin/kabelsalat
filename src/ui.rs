@@ -4778,7 +4778,11 @@ struct DemoApp {
     lv2_preset_name: Option<String>,
     /// Per-node LV2 sandbox strip badges (e.g. `RESTARTED (SIGSEGV)`),
     /// keyed by node id (#413).
-    lv2_strip_notices: HashMap<u32, String>,
+    /// LV2 strip notices by node: text and when it first appeared (a
+    /// "RESTARTED" one fades after `sandbox::RESTART_NOTICE`).
+    lv2_strip_notices: HashMap<u32, (String, std::time::Instant)>,
+    /// LV2 notices the player clicked away, by node, until the text changes.
+    lv2_notice_dismissed: HashMap<u32, String>,
     last_lv2_notice_rev: u64,
     last_lv2_crash_rev: u64,
     /// Plugin state the app restored into an LV2 node (a Vital patch), by
@@ -5304,6 +5308,7 @@ impl DemoApp {
             lv2_editor_presets: Vec::new(),
             lv2_preset_name: None,
             lv2_strip_notices: HashMap::new(),
+            lv2_notice_dismissed: HashMap::new(),
             last_lv2_notice_rev: 0,
             last_lv2_crash_rev: 0,
             lv2_states: HashMap::new(),
@@ -6923,12 +6928,19 @@ impl DemoApp {
         }
         if g.lv2_notice_rev != self.last_lv2_notice_rev {
             self.last_lv2_notice_rev = g.lv2_notice_rev;
-            self.lv2_strip_notices.clear();
+            let old = std::mem::take(&mut self.lv2_strip_notices);
+            let now = std::time::Instant::now();
             for entry in &g.lv2_notices {
                 if entry.node != u32::MAX && !entry.as_str().is_empty() {
-                    self.lv2_strip_notices.insert(entry.node, entry.as_str().to_string());
+                    let text = entry.as_str().to_string();
+                    // A re-publish of the same notice keeps its age, or it
+                    // would never fade.
+                    let at = old.get(&entry.node).filter(|(t, _)| *t == text).map_or(now, |(_, at)| *at);
+                    self.lv2_strip_notices.insert(entry.node, (text, at));
                 }
             }
+            let live = &self.lv2_strip_notices;
+            self.lv2_notice_dismissed.retain(|n, t| live.get(n).is_some_and(|(cur, _)| cur == t));
         }
         if g.lv2_crash_rev != self.last_lv2_crash_rev {
             self.last_lv2_crash_rev = g.lv2_crash_rev;
@@ -30181,6 +30193,10 @@ impl DemoApp {
                             }
                         }
                         Some(Hit::Unit(ui)) if self.side == Side::Front
+                            && self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
+                            self.dismiss_strip_notice(ui);
+                        }
+                        Some(Hit::Unit(ui)) if self.side == Side::Front
                             && self.audio_in_tuner_rect(ui).is_some_and(|c| c.contains(l.to_pos2())) => {
                             self.tuner_on = !self.tuner_on;
                         }
@@ -30352,6 +30368,10 @@ impl DemoApp {
                         } else if let Some(stop) = a.stops.iter().position(|r| r.contains(l.to_pos2())) {
                             if let Err(e) = self.toggle_aeolus_stop(node, stop) { self.plugin_msg = e; }
                         }
+                    }
+                    Some(Hit::Unit(ui)) if self.side == Side::Front
+                        && self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
+                        self.dismiss_strip_notice(ui);
                     }
                     Some(Hit::Unit(ui)) if self.side == Side::Front
                         && self.bypass_badge_rect(ui).is_some_and(|b| b.contains(l.to_pos2())) => {
@@ -32395,6 +32415,61 @@ impl DemoApp {
         None
     }
 
+    /// The sandbox notice a unit's front shows now ("RESTARTED (…)" fades
+    /// after `sandbox::RESTART_NOTICE`; a clicked-away one is gone).
+    fn strip_notice_of(&self, ui: usize) -> Option<&str> {
+        let u = self.units.get(ui)?;
+        if matches!(u.node_kind, UnitKind::Clap) {
+            self.rig_of_unit(ui)
+                .and_then(|rig| self.clap_pool_idx(rig))
+                .and_then(|idx| self._surge_main.get(idx))
+                .and_then(|m| m.strip_notice())
+        } else {
+            let (text, at) = self.lv2_strip_notices.get(&u.node_id)?;
+            if self.lv2_notice_dismissed.get(&u.node_id) == Some(text) {
+                return None;
+            }
+            crate::host::sandbox::live_notice(Some(text), Some(*at), std::time::Instant::now())
+        }
+    }
+
+    /// Rack-local rect of the sandbox notice badge and its text; clicking it
+    /// dismisses it (`dismiss_strip_notice`). Hidden under a BYPASSED chip.
+    fn notice_badge_rect(&self, ui: usize) -> Option<(Rect, &str)> {
+        if self.bypass_badge_rect(ui).is_some() {
+            return None;
+        }
+        let notice = self.strip_notice_of(ui)?;
+        let r = *self.unit_rects.get(ui)?;
+        if !(r.width() >= 120.0 && r.height() >= 64.0) {
+            return None;
+        }
+        let u = self.units.get(ui)?;
+        let bw = ((notice.len() + 3) as f32 * 5.8 + 14.0).min(r.width() - FACE_X - FACE_PAD_R);
+        // Top right, between the title and the LED, when it fits there.
+        let x = r.right() - 32.0 - bw;
+        let name_right = r.left() + FACE_X + u.name_g.as_ref().map_or(0.0, |g| g.size().x);
+        if x >= name_right + 8.0 {
+            return Some((Rect::from_min_size(Pos2::new(x, r.top() + 11.0), Vec2::new(bw, BYPASS_BADGE_H)), notice));
+        }
+        // Otherwise on its own line under the subtitle, never over the title.
+        Some((Rect::from_min_size(Pos2::new(r.left() + FACE_X, r.top() + 62.0), Vec2::new(bw, BYPASS_BADGE_H)), notice))
+    }
+
+    fn dismiss_strip_notice(&mut self, ui: usize) {
+        let Some(u) = self.units.get(ui) else { return };
+        let node = u.node_id;
+        if matches!(u.node_kind, UnitKind::Clap) {
+            if let Some(idx) = self.rig_of_unit(ui).and_then(|rig| self.clap_pool_idx(rig)) {
+                if let Some(m) = self._surge_main.get_mut(idx) {
+                    m.dismiss_notice();
+                }
+            }
+        } else if let Some((text, _)) = self.lv2_strip_notices.get(&node) {
+            self.lv2_notice_dismissed.insert(node, text.clone());
+        }
+    }
+
     /// Rack-local rect for the back-face `BYPASSED` chip (#305): top-right,
     /// clear of the back label and the centered jack row.
     fn back_bypass_badge_rect(&self, ui: usize) -> Option<Rect> {
@@ -32516,27 +32591,14 @@ impl DemoApp {
             if let Some(badge) = self.bypass_badge_rect(ui) {
                 self.draw_bypass_badge(painter, badge);
             } else {
-                let strip_notice: Option<&str> = if matches!(u.node_kind, UnitKind::Clap) {
-                    self.rig_of_unit(ui)
-                        .and_then(|rig| self.clap_pool_idx(rig))
-                        .and_then(|idx| self._surge_main.get(idx))
-                        .and_then(|m| m.strip_notice())
-                } else {
-                    self.lv2_strip_notices.get(&u.node_id).map(String::as_str)
-                };
-                if let Some(notice) = strip_notice {
-                    if r.width() >= 120.0 && r.height() >= 64.0 && self.text_alpha > 0.01 {
+                if let Some((badge, notice)) = self.notice_badge_rect(ui) {
+                    if self.text_alpha > 0.01 {
                         let is_crashed = notice.starts_with("CRASHED");
                         let col = if is_crashed { theme::CLIP_RED } else { theme::CABLE_AMBER };
-                        let bw = (notice.len() as f32 * 5.8 + 14.0).min(r.width() - 24.0);
-                        let badge = Rect::from_min_size(
-                            Pos2::new(r.right() - 12.0 - bw, r.top() + 8.0),
-                            Vec2::new(bw, BYPASS_BADGE_H),
-                        );
                         let sr = self.xf.rect(badge);
                         painter.rect_filled(sr, 2.0, alpha(theme::DARK_PANEL_HI, self.text_alpha));
                         painter.rect_stroke(sr, 2.0, Stroke::new(1.0, alpha(col, self.text_alpha)), egui::StrokeKind::Inside);
-                        self.face_text(painter, badge.center(), notice, theme::medium_font(9.0), col);
+                        self.face_text(painter, badge.center(), &format!("{notice}  ×"), theme::medium_font(9.0), col);
                     }
                 }
             }
@@ -55872,6 +55934,42 @@ mod navigator_tests {
     }
 
     #[test]
+    fn a_restart_notice_fades_after_a_while_and_a_click_removes_any_notice() {
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1280.0, 800.0);
+        let mut app = DemoApp::new_with_sink(None);
+        for _ in 0..3 { run_frame_at(&mut app, &ctx, size, vec![]); }
+        let di = app.units.iter().position(|u| matches!(u.node_kind, UnitKind::Dsp(DspKind::Delay))).unwrap();
+        let node = app.units[di].node_id;
+        let has_text = |shapes: &[egui::epaint::ClippedShape], want: &str| shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Text(t) if t.galley.text().starts_with(want))
+        });
+        let now = std::time::Instant::now();
+
+        // A fresh restart shows; one older than RESTART_NOTICE is gone.
+        app.lv2_strip_notices.insert(node, ("RESTARTED (SIGSEGV)".into(), now));
+        let shapes = run_frame_at(&mut app, &ctx, size, vec![]);
+        assert!(has_text(&shapes, "RESTARTED (SIGSEGV)"), "a fresh restart notice is drawn");
+        let old = now - crate::host::sandbox::RESTART_NOTICE - std::time::Duration::from_millis(1);
+        app.lv2_strip_notices.insert(node, ("RESTARTED (SIGSEGV)".into(), old));
+        let shapes = run_frame_at(&mut app, &ctx, size, vec![]);
+        assert!(!has_text(&shapes, "RESTARTED"), "the restart notice faded");
+        assert!(app.notice_badge_rect(di).is_none());
+
+        // CRASHED stays until it is clicked away, and a click on the badge
+        // removes it.
+        app.lv2_strip_notices.insert(node, ("CRASHED (hung (deadline exceeded))".into(), old));
+        let shapes = run_frame_at(&mut app, &ctx, size, vec![]);
+        assert!(has_text(&shapes, "CRASHED"), "a failed restart stays on the strip");
+        let (badge, _) = app.notice_badge_rect(di).expect("notice badge");
+        let pos = app.xf.p(badge.center().to_vec2());
+        click_at(&mut app, &ctx, size, pos);
+        let shapes = run_frame_at(&mut app, &ctx, size, vec![]);
+        assert!(!has_text(&shapes, "CRASHED"), "clicking the badge removed it");
+        assert!(app.notice_badge_rect(di).is_none());
+    }
+
+    #[test]
     fn unit_context_menu_and_bypass_faces_work_front_back_shortcuts_undo_and_parity() {
         // 1. Parity: assistant tools + UI_BRIDGE_TOOLS + undoable (not read-only).
         let tools = crate::assistant::tools();
@@ -56033,6 +56131,22 @@ mod navigator_tests {
         assert_eq!(dest_rig, 0);
         assert_eq!(multi.units.len(), before_count + 1);
         assert!(multi.units.iter().any(|u| u.node_id == multi_dup && u.rig == 0));
+    }
+
+    #[test]
+    #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat strip_notice_shots -- --ignored"]
+    fn strip_notice_shots() {
+        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = Vec2::new(1280.0, 800.0);
+        let mut app = DemoApp::new_with_sink(None);
+        let delays: Vec<u32> = app.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Dsp(DspKind::Delay))).map(|u| u.node_id).collect();
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        app.lv2_strip_notices.insert(delays[0], ("RESTARTED (SIGSEGV)".into(), now));
+        if let Some(&b) = delays.get(1) {
+            app.lv2_strip_notices.insert(b, ("CRASHED (hung (deadline exceeded))".into(), now));
+        }
+        super::offline_shots::shot(&mut app, size, &dir.join("strip-notices.png"));
     }
 
     #[test]

@@ -475,6 +475,13 @@ impl HostedClapMain {
         }
     }
 
+    /// Clear the strip notice (the player clicked it away).
+    pub fn dismiss_notice(&mut self) {
+        if let HostedClapMain::Sandbox(sb) = self {
+            sb.dismiss_notice();
+        }
+    }
+
     pub fn has_editor(&mut self) -> bool {
         match self {
             HostedClapMain::Local(m) => m.has_editor(),

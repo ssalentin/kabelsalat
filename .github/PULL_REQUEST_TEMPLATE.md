@@ -4,7 +4,7 @@
 
 ## Evidence
 
-- [ ] Unit tests of the changed code pass locally (`cargo test --bin kabelsalat <filter>`; the full suite runs in CI on releases)
+- [ ] Unit tests of the changed code pass locally (`cargo test --bin kabelsalat <filter>`; the full suite runs in CI on every PR)
 - [ ] Relevant self-test(s) run (e.g. `kabelsalat rig-mix-test`)
 - [ ] Screenshots (before/after) for visible changes
 - [ ] CHANGELOG.md updated under **Unreleased**

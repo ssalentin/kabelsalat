@@ -1,0 +1,2 @@
+### Fixed
+- **Mixer faders use their whole travel:** a fader spread −60…0 dB evenly, so 0 and −12 dB sat in its top fifth and the lower half only moved between nearly inaudible levels. Faders and send knobs now follow a console taper: the upper half covers 0 to −15 dB, the lower half −15 dB down to off, with marks at 0, −6, −12, −24 and −48 dB, and each strip's meter is drawn on the same scale so the cap and the meter agree.

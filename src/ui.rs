@@ -31632,10 +31632,10 @@ impl DemoApp {
                 if cresp.clicked() { clip_clicked = true; }
                 cresp.on_hover_text("0 dBFS reached — click to clear");
             }
-            // Meter + held peak line.
-            paint_meter(ui.painter(), mr, meter_db_pos(level), 0.0);
+            // Meter + held peak line, on the fader's own taper.
+            paint_fader_meter(ui.painter(), mr, level);
             if ph.held > 0.02 {
-                let y = mr.bottom() - mr.height() * ph.held.clamp(0.0, 1.0);
+                let y = mr.bottom() - mr.height() * fader_pos(meter_pos_amp(ph.held));
                 ui.painter().rect_filled(Rect::from_min_size(Pos2::new(mr.left(), y - 1.0), egui::vec2(mr.width(), 2.0)), 1.0, theme::CHIP_ON);
             }
             if clip_clicked { ph.clip = false; }
@@ -31645,9 +31645,10 @@ impl DemoApp {
         let cap_h = 12.0;
         let (y0, y1) = (fr.bottom() - cap_h / 2.0, fr.top() + cap_h / 2.0);
         ui.painter().line_segment([Pos2::new(fr.center().x, y0), Pos2::new(fr.center().x, y1)], Stroke::new(2.0, theme::HAIRLINE));
-        // Unity + −12 dB ticks (the meter's dB curve, rule 62).
-        for (g, len) in [(1.0f32, 6.0), (10f32.powf(-12.0 / 20.0), 4.0)] {
-            let y = y0 + (y1 - y0) * fader_pos(g);
+        // dB ticks on the fader's taper; unity longest.
+        for db in FADER_TICKS_DB {
+            let len = if db == 0.0 { 6.0 } else { 4.0 };
+            let y = y0 + (y1 - y0) * fader_pos(10f32.powf(db / 20.0));
             ui.painter().line_segment([Pos2::new(fr.center().x - len, y), Pos2::new(fr.center().x + len, y)], Stroke::new(1.0, theme::CREAM_DIM));
         }
         if resp.dragged() {
@@ -36984,20 +36985,76 @@ fn quick_knob(u: &Unit, explicit: Option<&str>, kind: Option<&NodeKind>) -> Opti
 
 /// ---- dB faders (#72) ----------------------------------------------------
 
-/// Fader position of a gain: the SAME dB curve the meters use (`meter_db_pos`,
-/// −60 dBFS … 0 dBFS), so a fader's travel matches its meter and the readout
-/// is what the ear hears. 0 gain = fully down.
+/// A fader's taper: (travel position, dB) breakpoints, linear in dB between
+/// them, like a console fader. The upper half spans 0 … −15 dB, where a mix
+/// is set; the lower half spends its travel on −15 … −60 dB, ever more
+/// compressed. The meters' even −60 … 0 dB scale put 0 and −12 dB in the top
+/// fifth and left the bottom half at −30 … −60 dB, nearly inaudible, so only
+/// the stretch between the marks did anything.
+const FADER_TAPER: [(f32, f32); 6] = [
+    (FADER_FLOOR_POS, -60.0),
+    (0.15, -40.0),
+    (0.30, -25.0),
+    (0.50, -15.0),
+    (0.75, -6.0),
+    (1.00, 0.0),
+];
+/// dB values that get a tick on every fader (unity longest).
+const FADER_TICKS_DB: [f32; 5] = [0.0, -6.0, -12.0, -24.0, -48.0];
+
+/// Fader position of a gain on [`FADER_TAPER`]. 0 gain (and anything below
+/// −60 dB) = fully down; unity = the top.
 fn fader_pos(gain: f32) -> f32 {
-    meter_db_pos(gain)
+    if !(gain > 0.0) { return 0.0; }
+    let db = 20.0 * gain.log10();
+    if db >= 0.0 { return 1.0; }
+    if db <= FADER_TAPER[0].1 { return 0.0; }
+    for w in FADER_TAPER.windows(2) {
+        let ((p0, d0), (p1, d1)) = (w[0], w[1]);
+        if db <= d1 {
+            return p0 + (p1 - p0) * (db - d0) / (d1 - d0);
+        }
+    }
+    1.0
 }
 
 /// The gain a fader position means (inverse of [`fader_pos`]). The bottom of
-/// the travel (pos ≤ 0) is silence — a fader pulled all the way down mutes.
+/// the travel (pos ≤ [`FADER_FLOOR_POS`]) is silence — a fader pulled all the
+/// way down mutes.
 fn fader_gain(pos: f32) -> f32 {
     let pos = pos.clamp(0.0, 1.0);
-    // The bottom of the travel is a detent too: −∞, not −58 dB.
+    // The bottom of the travel is a detent too: −∞, not −60 dB.
     if pos <= FADER_FLOOR_POS { return 0.0; }
-    10f32.powf((60.0 * pos - 60.0) / 20.0)
+    for w in FADER_TAPER.windows(2) {
+        let ((p0, d0), (p1, d1)) = (w[0], w[1]);
+        if pos <= p1 {
+            let db = d0 + (d1 - d0) * (pos - p0) / (p1 - p0);
+            return 10f32.powf(db / 20.0);
+        }
+    }
+    1.0
+}
+
+/// The amplitude at a position of the meters' even dB scale
+/// (inverse of [`meter_db_pos`]).
+fn meter_pos_amp(pos: f32) -> f32 {
+    10f32.powf((60.0 * pos.clamp(0.0, 1.0) - 60.0) / 20.0)
+}
+
+/// A strip meter drawn on the fader's taper, so the cap and the meter read
+/// the same dB at the same height. Segment colours keep their dB stops
+/// (rule 152).
+fn paint_fader_meter(p: &egui::Painter, r: Rect, level: f32) {
+    let segs = ((r.height() / 6.0) as usize).max(4);
+    let seg_h = r.height() / segs as f32;
+    let lit = if level < 0.001 { 0 } else { lit_segments(fader_pos(level).max(0.001), segs) };
+    for i in 0..segs {
+        let y = r.bottom() - (i + 1) as f32 * seg_h;
+        let sr = Rect::from_min_size(Pos2::new(r.left(), y + 1.0), egui::vec2(r.width(), seg_h - 2.0));
+        let t = (i as f32 + 0.5) / segs as f32;
+        let colour = theme::meter_color(meter_db_pos(fader_gain(t)));
+        p.rect_filled(sr, 1.0, if i < lit { colour } else { theme::METER_TRACK });
+    }
 }
 
 /// Unity (0 dB) sits at the top of the travel; dragging within this distance
@@ -50104,9 +50161,43 @@ mod mixer_parity_tests {
         }
         // Unity is the top of the travel; silence the bottom.
         assert_eq!(fader_pos(1.0), 1.0);
-        assert_eq!(fader_gain(fader_pos(0.5)), 0.5);
+        assert!((fader_gain(fader_pos(0.5)) - 0.5).abs() < 1e-4);
         assert_eq!(fader_gain(0.0), 0.0);
         assert_eq!(fader_pos(0.0), 0.0);
+        assert_eq!(fader_gain(FADER_FLOOR_POS), 0.0);
+        // Both directions are monotonic over the whole travel.
+        let mut last = 0.0;
+        for i in 1..=200 {
+            let g = fader_gain(i as f32 / 200.0);
+            assert!(g >= last, "gain falls at {}", i as f32 / 200.0);
+            last = g;
+        }
+    }
+
+    /// The whole travel does something you can hear: the even −60…0 dB scale
+    /// put 0 and −12 dB in the top fifth and spent the lower half on
+    /// −30…−60 dB, so only the stretch between the marks was usable.
+    #[test]
+    fn the_whole_fader_travel_is_usable_not_only_between_the_marks() {
+        let db = |pos: f32| 20.0 * fader_gain(pos).log10();
+        // Half way up is a quiet but clearly audible −15 dB, not −30 dB.
+        assert!((db(0.5) + 15.0).abs() < 0.01, "half way reads {} dB", db(0.5));
+        // The −12 dB mark sits just above the middle, not in the top fifth.
+        let p12 = fader_pos(10f32.powf(-12.0 / 20.0));
+        assert!((0.55..0.65).contains(&p12), "−12 dB at {p12}");
+        // The quarter mark is still in a usable range (−25…−35 dB).
+        assert!((-35.0..-25.0).contains(&db(0.25)), "a quarter up reads {} dB", db(0.25));
+        // Near unity the fader is fine: the top quarter spans only 6 dB …
+        assert!((db(0.75) + 6.0).abs() < 0.01);
+        // … and no tenth of the travel jumps more than 13 dB.
+        for i in 1..10 {
+            let (a, b) = (i as f32 / 10.0, (i + 1) as f32 / 10.0);
+            assert!(db(b) - db(a) <= 13.0, "{a}..{b} jumps {} dB", db(b) - db(a));
+        }
+        // Every tick lies on the travel, in order, unity at the top.
+        let ys: Vec<f32> = FADER_TICKS_DB.iter().map(|d| fader_pos(10f32.powf(d / 20.0))).collect();
+        assert_eq!(ys[0], 1.0);
+        assert!(ys.windows(2).all(|w| w[0] > w[1]) && *ys.last().unwrap() > FADER_FLOOR_POS);
         // Readouts (#72): `−3.2 dB`, `0 dB` at unity, `−∞` when silent.
         assert_eq!(db_readout(1.0), "0 dB");
         assert_eq!(db_readout(0.0), "\u{2212}\u{221e}");

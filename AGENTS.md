@@ -2183,3 +2183,13 @@ Learned so far (2026-11-15, UI polish pass):
     (`paint_fader_meter`), and a new fader or level control uses
     `fader_pos`/`fader_gain`, never `meter_db_pos`
     (`the_whole_fader_travel_is_usable_not_only_between_the_marks`).
+241. **The Enter that leaves a text field belongs to that field:** a singleline
+    `TextEdit` gives up its focus on Enter, so `typing()` read false by the
+    time `handle_input` ran in the same frame, and the Enter that sent an
+    Assistant message also opened the rack's quick-add picker (#503).
+    `frame_ui` records `typing_at_start` and drops that frame's Enter press
+    before `handle_input` when the focus left a field. Never strip it on a
+    later frame (a picker closed by a click must still reopen on Enter), and
+    leave Escape alone: egui drops focus for it before the frame, and it is
+    meant to close the popup or dock
+    (`enter_in_the_chat_never_opens_the_racks_quick_add`).

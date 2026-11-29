@@ -4134,6 +4134,12 @@ struct DemoApp {
     stage_view: StageView,
     /// Whether any dropdown popup was open at the start of this frame.
     popup_open_at_start: bool,
+    /// Whether a text field had the focus when this frame began. Enter in a
+    /// singleline field releases its focus, so `typing()` reads false by the
+    /// time rack shortcuts run, and the Enter that sent a chat message also
+    /// opened the rack's quick-add picker. (Escape out of a field still
+    /// reaches `handle_input` on purpose: it closes the popup or dock.)
+    typing_at_start: bool,
     settings_decide_input: String,
     settings_act_input: String,
     /// The top bar's Assistant button, NOTHING while the assistant is off.
@@ -4955,6 +4961,7 @@ impl DemoApp {
             rig_levels: Vec::new(),
             stage_view: StageView::Rack,
             popup_open_at_start: false,
+            typing_at_start: false,
             settings_decide_input: String::new(),
             settings_act_input: String::new(),
             assistant_chip_rect: Rect::NOTHING,
@@ -37424,6 +37431,7 @@ impl DemoApp {
         let ctx = ui.ctx().clone();
         theme::use_fonts_of(&ctx);
         self.popup_open_at_start = egui::Popup::is_any_open(&ctx);
+        self.typing_at_start = typing(&ctx);
         // Subtitles first: a changed instrument name is laid out this frame.
         self.refresh_instrument_subs();
         self.ensure_galleys(&ctx);
@@ -37578,7 +37586,16 @@ impl DemoApp {
             self.mixer_flash = None;
         }
         self.fit_plugin_knobs();
-        if !typing(&ctx) {
+        // The Enter that leaves a text field belongs to the field: the Enter
+        // that submits the chat must not also open quick-add. Only in the
+        // frame the focus left a field; one that keeps it (quick-add's search,
+        // the knob value) still reads its Enter later in the frame.
+        let typing_now = typing(&ctx);
+        if self.typing_at_start && !typing_now {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+                egui::Event::Key { key: Key::Enter, pressed: true, .. })));
+        }
+        if !typing_now {
             self.handle_input(&ctx, rect);
         }
         self.update(dt);
@@ -46692,6 +46709,35 @@ mod ui_polish_agent_tests {
         }
         assert_eq!(app.chat_input, "cv", "letters reach the chat");
         assert_eq!(app.dock, DockView::Assistant, "typing does not swap the dock");
+    }
+
+    #[test]
+    fn enter_in_the_chat_never_opens_the_racks_quick_add() {
+        let mut app = DemoApp::new_with_sink(None);
+        app.assistant.key_set = true;
+        // Busy: Enter releases the field's focus without sending to a model.
+        app.assistant.busy = true;
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1600.0, 1000.0);
+        app.dock = DockView::Assistant;
+        app.focus_chat_request = true;
+        for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
+        run_frame(&mut app, &ctx, size, vec![egui::Event::Text("add to rack".into())]);
+        assert_eq!(app.chat_input, "add to rack");
+        assert!(ctx.text_edit_focused(), "the chat field has the focus");
+        let ev = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        run_frame(&mut app, &ctx, size, vec![ev(true)]);
+        assert!(!ctx.text_edit_focused(), "Enter released the chat field");
+        run_frame(&mut app, &ctx, size, vec![ev(false)]);
+        assert!(app.quick_add.is_none(), "Enter in the chat opened the rack's quick-add");
+        assert_eq!(app.dock, DockView::Assistant);
+        assert_eq!(app.stage_view, StageView::Rack);
+        // With no field focused, Enter on the rack still opens quick-add.
+        ctx.memory_mut(|m| m.stop_text_input());
+        for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
+        assert!(!ctx.text_edit_focused());
+        run_frame(&mut app, &ctx, size, vec![ev(true)]);
+        assert!(app.quick_add.is_some(), "Enter on the rack opens quick-add");
     }
 
     /// #30: every text field went dead while the rest of the app reacted. A

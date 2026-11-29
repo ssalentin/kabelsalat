@@ -18,8 +18,9 @@ run only on release and manual runs; packaging is checked by the nightly
 build and tag releases, not per PR. Public repositories run GitHub-hosted
 runners without a minute limit, so the per-PR suite costs nothing but time.
 
-- Each shard runs `cargo build --locked`, then `scripts/ci/test.sh --shard
-  I/3`: it lists the tests, takes every third of the sorted list and runs
+- Shard 1 runs `cargo build --locked` (the app binary, for the perf budgets
+  and to check that the non-test build compiles); every shard runs
+  `scripts/ci/test.sh --shard I/3`, which builds the test harness itself: it lists the tests, takes every third of the sorted list and runs
   those by exact name in one `cargo test --bin kabelsalat` process (green
   only when cargo exits 0 and prints `test result: ok`, AGENTS.md rule 50).
   The first shard of a release or manual run also runs

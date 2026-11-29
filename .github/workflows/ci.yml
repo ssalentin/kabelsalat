@@ -61,7 +61,12 @@ jobs:
         with:
           shared-key: test-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      # The app binary (dev profile): shard 1 only. `cargo test` builds its
+      # own harness, so the other shards would compile the crate twice for
+      # nothing; shard 1 keeps the check that the non-test build compiles
+      # and feeds the perf budgets.
       - name: Build
+        if: ${{ matrix.shard == 1 }}
         run: cargo build --locked
       - name: Test
         run: scripts/ci/test.sh --shard ${{ matrix.shard }}/3

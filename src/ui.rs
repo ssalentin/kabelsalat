@@ -66,6 +66,16 @@ use crate::theme;
 const YELLOW: Color32 = theme::MIDI_BLUE; // MIDI
 const GREEN: Color32 = theme::LIVE_TEAL; // active / playing / sources
 const ORANGE: Color32 = theme::ACCENT; // cable warming
+
+/// How long a demo phrase an agent started plays before it stops by itself:
+/// two passes of the phrase, at least 8 s (enough for a listen) and at most
+/// 20 s. Agents started demos and never stopped them, so the rig looped on
+/// until the user found a Stop button.
+fn agent_demo_secs(phrase_secs: f32) -> f32 {
+    (2.0 * phrase_secs).clamp(8.0, 20.0)
+}
+/// How much longer an agent's demo may play while a listen still runs.
+const AGENT_DEMO_LISTEN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 const CHASSIS: Color32 = theme::DARK_PANEL;
 const BORDER: Color32 = theme::HAIRLINE_DARK;
 const RING: Color32 = theme::CREAM_DIM;
@@ -4557,6 +4567,10 @@ struct DemoApp {
     octave: u8,
     held_keys: Vec<(Key, usize)>,
     note_offs: Vec<(std::time::Instant, usize, u8)>,
+    /// When a demo phrase an agent started stops on its own (`play_demo`).
+    /// A demo the user starts (rail ▶, rig menu) has none and loops until
+    /// stopped; an agent's never plays on after it was heard.
+    agent_demo_until: Option<std::time::Instant>,
     /// Hardware notes for the UI (key LEDs, cable pulses). `true` = the MIDI
     /// thread already sent it to the engine (`hw_direct`), so the frame only
     /// animates it.
@@ -5172,6 +5186,7 @@ impl DemoApp {
             octave: 4,
             held_keys: Vec::new(),
             note_offs: Vec::new(),
+            agent_demo_until: None,
             hw_queue: Arc::new(Mutex::new(VecDeque::new())),
             hw_cc_queue: Arc::new(Mutex::new(VecDeque::new())),
             hw_program_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -10568,6 +10583,8 @@ impl DemoApp {
                 }
                 let p = crate::demo::phrase(kind);
                 let secs = p.seconds(self.bpm);
+                let stops_after = agent_demo_secs(secs);
+                self.agent_demo_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(stops_after));
                 let nodes: Vec<u32> = self.units.iter()
                     .filter(|u| (n_rigs <= 1 || u.rig as usize == rig) && !matches!(u.node_kind, UnitKind::Master))
                     .map(|u| u.node_id)
@@ -10584,10 +10601,13 @@ impl DemoApp {
                     "beats": p.beats,
                     "bpm": self.bpm,
                     "seconds": (secs * 100.0).round() / 100.0,
+                    "stops_after_seconds": stops_after.round(),
+                    "note": "the user hears this now: tell them it is playing; it stops by itself (or when a listen you start next has finished), call stop_demo as soon as you are done",
                 })
                 .to_string()
             }
             "stop_demo" => {
+                self.agent_demo_until = None;
                 if let Some(bus) = &self.bus {
                     let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
                 }
@@ -17896,6 +17916,7 @@ impl DemoApp {
             }
         }
         if let Some(cmd) = demo_cmd {
+            self.agent_demo_until = None;
             if let Some(bus) = &self.bus {
                 let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
             }
@@ -20233,6 +20254,7 @@ impl DemoApp {
             self.open_soundcheck();
         }
         if let Some(cmd) = inline_demo {
+            self.agent_demo_until = None;
             if let Some(bus) = &self.bus {
                 let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
             }
@@ -25216,6 +25238,7 @@ impl DemoApp {
         self.assistant_input_rect = input_rect;
         self.focus_chat_request = focus_chat;
         if stop_demo {
+            self.agent_demo_until = None;
             if let Some(bus) = &self.bus {
                 let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
             }
@@ -37399,6 +37422,20 @@ impl DemoApp {
 
     /// What every frame serves, whatever the screen shows: agents, the
     /// engine's publications, plugins, scans and hardware MIDI.
+    /// Stops a demo phrase an agent started once its time is up, but never
+    /// under a listen that is still recording or judging it (up to
+    /// `AGENT_DEMO_LISTEN_GRACE` longer).
+    fn expire_agent_demo(&mut self, now: std::time::Instant) {
+        let Some(until) = self.agent_demo_until else { return };
+        if now < until || (self.listening.is_some() && now < until + AGENT_DEMO_LISTEN_GRACE) {
+            return;
+        }
+        self.agent_demo_until = None;
+        if let Some(bus) = &self.bus {
+            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
+        }
+    }
+
     fn frame_feeds(&mut self, ctx: &egui::Context) {
         // Before the assistant and remote edits: a part they pick this frame
         // wins over a foot-switch step the engine took before it.
@@ -37434,6 +37471,10 @@ impl DemoApp {
 
         // Scheduled note-offs (assistant play_note tool).
         let now = std::time::Instant::now();
+        if self.agent_demo_until.is_some() {
+            self.expire_agent_demo(now);
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let mut i = 0;
         while i < self.note_offs.len() {
             if self.note_offs[i].0 <= now {
@@ -55139,6 +55180,55 @@ mod navigator_tests {
     }
 
     #[test]
+    fn an_agents_demo_stops_by_itself_but_waits_for_a_listen() {
+        let (mut app, _) = two_rigs_with_inserts(false);
+        let (bus, mut drain) = crate::control::command_bus();
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+        app.bpm = 120.0;
+        let stops = |drain: &mut crate::control::CommandDrain| {
+            let mut n = 0;
+            drain.drain(|c| if matches!(c, Command::DemoStop) { n += 1 });
+            n
+        };
+
+        let res: serde_json::Value =
+            serde_json::from_str(&app.exec_tool("play_demo", &serde_json::json!({"rig": 0}))).unwrap();
+        let after = res["stops_after_seconds"].as_f64().expect("result names when it stops");
+        assert!((8.0..=20.0).contains(&after), "{res}");
+        let until = app.agent_demo_until.expect("an agent's demo has a deadline");
+        stops(&mut drain);
+
+        app.expire_agent_demo(until - std::time::Duration::from_millis(1));
+        assert_eq!(stops(&mut drain), 0, "plays until its time is up");
+
+        // A listen still recording/judging keeps it playing.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.listening = Some(rx);
+        app.expire_agent_demo(until + std::time::Duration::from_secs(5));
+        assert_eq!(stops(&mut drain), 0, "never cut under a running listen");
+        app.expire_agent_demo(until + AGENT_DEMO_LISTEN_GRACE);
+        assert_eq!(stops(&mut drain), 1, "a stuck listen does not keep it forever");
+        assert_eq!(app.agent_demo_until, None);
+        app.listening = None;
+
+        let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
+        let until = app.agent_demo_until.unwrap();
+        stops(&mut drain);
+        app.expire_agent_demo(until);
+        assert_eq!(stops(&mut drain), 1, "stops on time with no listen");
+        app.expire_agent_demo(until + std::time::Duration::from_secs(1));
+        assert_eq!(stops(&mut drain), 0, "stops once");
+
+        // stop_demo clears the deadline, and a user's demo has none.
+        let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
+        let _ = app.exec_tool("stop_demo", &serde_json::json!({}));
+        assert_eq!(app.agent_demo_until, None);
+        assert_eq!(agent_demo_secs(1.0), 8.0);
+        assert_eq!(agent_demo_secs(6.0), 12.0);
+        assert_eq!(agent_demo_secs(30.0), 20.0);
+    }
+
+    #[test]
     fn demo_stop_buttons_show_in_top_bar_and_assistant_when_playing_and_stop_demo() {
         use crate::engine::{GraphEngine, GraphPub};
 
@@ -55188,6 +55278,7 @@ mod navigator_tests {
             run_frame_at(&mut app, &ctx, size, vec![]);
         }
         assert_eq!(app.demo_playing, None, "clicking top-bar Stop demo stops the demo");
+        assert_eq!(app.agent_demo_until, None, "a user's stop clears the agent demo's deadline");
         assert_eq!(app.top_demo_stop_rect, Rect::NOTHING, "top-bar Stop demo hides once stopped");
 
         // 2. With Assistant panel open, both the top-bar and Assistant-header Stop demo

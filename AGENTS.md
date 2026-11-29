@@ -2157,3 +2157,11 @@ Learned so far (2026-11-15, UI polish pass):
     `kabelsalat sandbox-test` on a machine with rtkit
     (`a_slow_plugin_is_not_restarted_as_hung`,
     `a_late_worker_seq_is_waited_for_asleep_not_spun`).
+235. **Sound an agent starts ends without the user:** `play_demo` looped until
+    `stop_demo`, the prompt never asked the model to stop it or to play only on
+    request, so assistants started demos unasked and left them running. An
+    agent's demo carries `agent_demo_until` (`agent_demo_secs`: two passes,
+    8..20 s) and `expire_agent_demo` stops it, waiting for a running listen;
+    any user demo control clears the deadline. A new agent tool that starts
+    lasting sound gets a deadline too, and its prompt line says when to use it
+    (`an_agents_demo_stops_by_itself_but_waits_for_a_listen`).

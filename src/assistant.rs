@@ -710,7 +710,12 @@ fn system_prompt() -> String {
      It hears only what plays during the recording: call play_note for a note or play_demo \
      for a musical phrase first, in the same step. Use it to check a sound you made against \
      what the user asked for, change one thing, then listen again to compare; stop after 3 rounds.\n\
-     - Play: play_note, play_demo, stop_demo, set_octave.\n\
+     - Play: play_note, play_demo, stop_demo, set_octave. Sound reaches the user's speakers \
+     at once, so never play a demo the user did not ask for: play_demo only when they asked \
+     to hear something, or as the phrase for a listen you are running for their request, and \
+     say in your answer that a demo played on which rig. Call stop_demo in the step after \
+     the listen that needed it (an agent's demo also stops by itself after the \
+     stops_after_seconds its result names).\n\
      - Routing: set_rig_source (which source classes feed a rig: keyboard — on-screen      keys and laptop typing are ONE source — and hardware), set_rig_device (which \
      hardware keyboard), set_device_instrument (which hardware instrument is on a MIDI port, \
      so its drawbars and switches drive the rack: see list_instrument_profiles; prefer it over \
@@ -932,7 +937,7 @@ pub(crate) fn tools() -> Value {
         }},
         {"type":"function","function":{
             "name":"play_demo",
-            "description":"Play a short live note phrase through one rig in a loop on the engine's clock at the current tempo (never recorded audio; stop with stop_demo). rig is the 0-based rig index (rig 0 = first rig / 'rig 1', rig 1 = 'rig 2'; omit for the rig in view). Optional phrase overrides the automatic choice: keys | bass | lead | pad | organ | drums | wind (the wind phrase also sends CC 2 and channel pressure breath). Gives listen a full phrase to judge.",
+            "description":"Play a short live note phrase through one rig in a loop on the engine's clock at the current tempo (never recorded audio; stop with stop_demo). rig is the 0-based rig index (rig 0 = first rig / 'rig 1', rig 1 = 'rig 2'; omit for the rig in view). Optional phrase overrides the automatic choice: keys | bass | lead | pad | organ | drums | wind (the wind phrase also sends CC 2 and channel pressure breath). Gives listen a full phrase to judge. The user hears it: only when they asked to hear something or for a listen their request needs; stop it with stop_demo once done (it also stops by itself after stops_after_seconds).",
             "parameters":{"type":"object","properties":{
                 "rig":{"type":"integer","description":"0-based rig index (0 = first rig, 1 = second rig); omit for the rig in view"},
                 "phrase":{"type":"string","enum":["keys","bass","lead","pad","organ","drums","wind"],"description":"Phrase kind (keys | bass | lead | pad | organ | drums | wind); omit to pick from the rig's loaded sound"}

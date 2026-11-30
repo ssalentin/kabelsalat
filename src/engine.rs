@@ -1751,6 +1751,7 @@ impl Default for GraphPub {
             rules: Vec::new(),
             mix: [RigMix::DEFAULT; MAX_RIGS],
             zones: [RigZone::OPEN; MAX_RIGS],
+            focus_rig: None,
             show_part: None,
             show_steps: 0,
             show_presses: [0; crate::show::ShowAction::ALL.len()],
@@ -1911,6 +1912,9 @@ pub struct GraphPub {
     pub mix: [RigMix; MAX_RIGS],
     /// Per-rig zones (#204), published with the mix (same `mix_rev`).
     pub zones: [RigZone; MAX_RIGS],
+    /// The one rig that plays in "only the shown rig plays" (`SetFocusRig`),
+    /// published with the zones; the zones above are the ones asked for.
+    pub focus_rig: Option<u8>,
     /// The active setlist part (index into `SetShowParts`) and how many
     /// parts the engine stepped to on a show control (#261), published with
     /// the mix. A changed `show_steps` means the engine moved the part.
@@ -2238,6 +2242,11 @@ pub struct GraphEngine {
     /// Per-rig zone (SetRigZones, #204): what each rig takes from its
     /// sources. All OPEN = no gate. Read only through `zone_of`.
     rig_zones: [RigZone; MAX_RIGS],
+    /// The zones loads and the setlist asked for (`SetRigZones`); `rig_zones`
+    /// is this with every rig but `focus_rig` taken out of play.
+    zones_wanted: [RigZone; MAX_RIGS],
+    /// "Only the shown rig plays" (`SetFocusRig`): the one rig that plays.
+    focus_rig: Option<u8>,
     /// Show levels (#273): closed aux buses and pinned bindings.
     show_gates: show_gates::ShowGates,
     /// Show controls and the setlist parts they step through (#261).
@@ -2562,6 +2571,8 @@ impl GraphEngine {
             rig_mix: [RigMix::DEFAULT; MAX_RIGS],
             rig_gain: [gain_ramp::GainRamp::UNITY; MAX_RIGS],
             rig_zones: [RigZone::OPEN; MAX_RIGS],
+            zones_wanted: [RigZone::OPEN; MAX_RIGS],
+            focus_rig: None,
             show_gates: show_gates::ShowGates::new(),
             show: crate::show::Show::default(),
             macros: None,
@@ -3952,7 +3963,8 @@ impl GraphEngine {
                 self.latency_unpublished = false;
                 g.rules = self.matrix.rules.clone();
                 g.mix = self.rig_mix;
-                g.zones = self.rig_zones;
+                g.zones = self.zones_wanted;
+                g.focus_rig = self.focus_rig;
                 g.show_part = self.show.part();
                 g.show_steps = self.show.steps();
                 g.show_presses = self.show.presses();
@@ -5512,6 +5524,39 @@ impl GraphEngine {
     /// float gate only note-ons, so they need no release.
     /// Allocation-free: index loops over the graph.
     fn set_rig_zones(&mut self, zones: [RigZone; MAX_RIGS]) {
+        self.zones_wanted = zones;
+        self.apply_zones();
+    }
+
+    /// "Only the shown rig plays" (`SetFocusRig`): every other rig goes out
+    /// of play like a rig out of a song, its held notes still get their
+    /// note-offs and its tails ring out before it sleeps (#206).
+    fn set_focus_rig(&mut self, rig: Option<u8>) {
+        let rig = rig.filter(|&r| (r as usize) < MAX_RIGS);
+        if rig == self.focus_rig {
+            return;
+        }
+        self.focus_rig = rig;
+        self.apply_zones();
+        self.mix_dirty = true;
+    }
+
+    /// The zones the engine plays: what was asked for, minus every rig the
+    /// focus leaves out. Allocation-free.
+    fn apply_zones(&mut self) {
+        let mut zones = self.zones_wanted;
+        if let Some(f) = self.focus_rig {
+            for (r, z) in zones.iter_mut().enumerate() {
+                if r != f as usize {
+                    z.live = false;
+                }
+            }
+        }
+        self.apply_rig_zones(zones);
+    }
+
+    /// Take `zones` into play (see `set_rig_zones` for what a zone does).
+    fn apply_rig_zones(&mut self, zones: [RigZone; MAX_RIGS]) {
         let before = self.rig_zones;
         for (rig, z) in zones.into_iter().enumerate() {
             if !z.live {
@@ -6773,6 +6818,9 @@ impl GraphEngine {
                 self.rig_gain = [gain_ramp::GainRamp::UNITY; MAX_RIGS];
                 self.master_mute = false;
                 self.rig_zones = [RigZone::OPEN; MAX_RIGS];
+                self.zones_wanted = [RigZone::OPEN; MAX_RIGS];
+                // The focus outlives a load: the app picks the rig it shows.
+                self.apply_zones();
                 self.show_gates.reset();
                 self.zone_hands = Hands::default();
                 self.strips.clear();
@@ -6938,6 +6986,7 @@ impl GraphEngine {
                 self.set_rig_mix(rig, crate::matrix::MixEdit { vol, pan, mute, solo, send: None });
             }
             Command::SetRigZones { zones } => self.set_rig_zones(zones),
+            Command::SetFocusRig { rig } => self.set_focus_rig(rig),
             Command::ClearShowGates => self.show_gates.clear(),
             Command::SetBusLive { bus, live } => self.show_gates.set_bus(bus, live),
             Command::SetBindingLive { source, dest, cc, live } => self.show_gates.set_binding(source, dest, cc, live),
@@ -7859,7 +7908,8 @@ impl GraphEngine {
             match &self.graph_pub {
                 Some(p) => if let Ok(mut g) = p.try_lock() {
                     g.mix = self.rig_mix;
-                    g.zones = self.rig_zones;
+                    g.zones = self.zones_wanted;
+                    g.focus_rig = self.focus_rig;
                     g.show_part = self.show.part();
                     g.show_steps = self.show.steps();
                     g.show_presses = self.show.presses();
@@ -15172,6 +15222,86 @@ mod idle_sleep_tests {
             .windows(3)
             .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
             .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn only_the_focused_rig_takes_notes_and_the_others_ring_out_and_sleep() {
+        let mut g = Graph::default();
+        let mut synths = [0u32; 2];
+        for r in 0..2usize {
+            let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
+            synths[r] = g.add_node(probe_clap_kind(), name_bytes("SYNTH"));
+            let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
+            for id in [keys, synths[r], master] {
+                g.set_rig(id, r as u8);
+            }
+            let e = 1 + 3 * r as u32;
+            g.connect_with_id(e, PortRef { node: keys, port: 0 }, PortRef { node: synths[r], port: 0 }, PortKind::Midi);
+            g.connect_with_id(e + 1, PortRef { node: synths[r], port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio);
+            g.connect_with_id(e + 2, PortRef { node: synths[r], port: 0 }, PortRef { node: master, port: 1 }, PortKind::Audio);
+        }
+        let (v0, _m0, p0) = host_probe();
+        let (v1, _m1, p1) = host_probe();
+        let (mut bus, drain) = command_bus();
+        let mut engine = GraphEngine::new(g, drain, SR, vec![(synths[0], v0), (synths[1], v1)]);
+        let mut out = vec![0.0f32; FRAMES * 2];
+        let mut send = |engine: &mut GraphEngine, c: Command| {
+            assert!(bus.send(c));
+            engine.render(&mut out, 2);
+        };
+        let on = |note| Command::NoteOn { note, velocity: 0.8, source: SourceId::Keys, channel: 0 };
+        let off = |note| Command::NoteOff { note, source: SourceId::Keys, channel: 0 };
+        // Note-ons only: a rig out of play still gets every note-off (a
+        // control back at rest always passes, #204), wanted or not.
+        let notes = |p: &crate::host::probe::Probe| {
+            let n: Vec<u16> = p.note_events().into_iter().filter(|e| e.1).map(|e| e.0).collect();
+            p.clear_note_events();
+            n
+        };
+
+        // Rig B in view: a key plays rig B alone.
+        send(&mut engine, Command::SetFocusRig { rig: Some(1) });
+        send(&mut engine, on(60));
+        assert_eq!((notes(&p0), notes(&p1)), (vec![], vec![60]), "only the shown rig takes the key");
+
+        // Switch the view to rig A with the key still down: rig B still gets
+        // its note-off, and the next key plays rig A alone.
+        send(&mut engine, Command::SetFocusRig { rig: Some(0) });
+        send(&mut engine, off(60));
+        assert_eq!(p1.note_events(), vec![(60, false)], "the rig left behind is released, never left droning");
+        notes(&p0);
+        notes(&p1);
+        send(&mut engine, on(62));
+        send(&mut engine, off(62));
+        assert_eq!((notes(&p0), notes(&p1)), (vec![62], vec![]));
+
+        // The rig out of view rings out and sleeps: it costs no CPU.
+        p1.set_level(0.0);
+        let mut idle = vec![0.0f32; FRAMES * 2];
+        for _ in 0..(3.0 * SR / FRAMES as f64) as usize {
+            engine.render(&mut idle, 2);
+            if engine.sleeping_rigs_mask() == 0b10 {
+                break;
+            }
+        }
+        assert_eq!(engine.sleeping_rigs_mask(), 0b10, "the rig out of view sleeps");
+
+        // A setlist part on top of the focus: the focus only takes rigs out,
+        // the part's zones are kept for when it ends.
+        send(&mut engine, Command::SetRigZones { zones: only_rig_live(1) });
+        send(&mut engine, on(64));
+        assert_eq!((notes(&p0), notes(&p1)), (vec![], vec![]), "the part has rig A out, the focus rig B");
+        assert_eq!(engine.zones_wanted, only_rig_live(1), "the part's zones are kept as asked");
+        send(&mut engine, off(64));
+        send(&mut engine, Command::SetFocusRig { rig: None });
+        send(&mut engine, on(65));
+        assert_eq!((notes(&p0), notes(&p1)), (vec![], vec![65]), "without the focus the part plays as asked");
+        send(&mut engine, off(65));
+        send(&mut engine, Command::SetRigZones { zones: all_live() });
+        notes(&p0);
+        notes(&p1);
+        send(&mut engine, on(67));
+        assert_eq!((notes(&p0), notes(&p1)), (vec![67], vec![67]), "mode off: every rig plays");
     }
 
     #[test]

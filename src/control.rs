@@ -1293,6 +1293,12 @@ pub enum Command {
     /// started. A live rig whose transpose changes is released first
     /// (rule 41). Resets to [`RigZone::OPEN`] on graph loads.
     SetRigZones { zones: [RigZone; MAX_RIGS] },
+    /// "Only the shown rig plays": `Some(rig)` takes every other rig out of
+    /// play the way a setlist takes a rig out of a song (no new notes, its
+    /// tails ring out, then it sleeps); `None` lets every rig play again.
+    /// Applied over the zones, which keep what `SetRigZones` asked for, and
+    /// kept across graph loads.
+    SetFocusRig { rig: Option<u8> },
     /// Show levels (#273): every aux bus takes its sends again and every
     /// binding goes back to its default. Sent before the gates of a part.
     ClearShowGates,
@@ -1658,6 +1664,7 @@ impl Command {
             | Command::SetRigMix { .. }
             // Zones gate live input; the demo plays past them.
             | Command::SetRigZones { .. }
+            | Command::SetFocusRig { .. }
             | Command::ClearShowGates
             | Command::SetBusLive { .. }
             | Command::SetBindingLive { .. }
@@ -1874,6 +1881,8 @@ mod tests {
                 z[MAX_RIGS - 1].live = false;
                 z
             } },
+            Command::SetFocusRig { rig: Some(2) },
+            Command::SetFocusRig { rig: None },
             Command::Cc { source: SourceId::Hardware(1), channel: 2, cc: 74, value: 99 },
             Command::SetShowControls { controls: {
                 let mut t = crate::show::NO_SHOW_CONTROLS;

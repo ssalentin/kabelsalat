@@ -269,7 +269,7 @@ fn a_rigs_device_is_saved_and_follows_its_port() {
     let loaded = saved_and_loaded(&mut app, "hw-ports-rig-device");
 
     let (app, sent) = opened(&loaded, &[(U6_PORT, "28:0"), (FM1_PORT, "36:0")]);
-    assert_eq!(loaded_rig_devices(&sent), [None, Some(0)], "the organ's rig on the U6MIDI Pro, device 0 now");
+    assert_eq!(loaded_rig_devices(&sent), [None, Some(0)], "the organ's rack on the U6MIDI Pro, device 0 now");
     let shown: Vec<Option<u32>> = app.rig_snapshot.lock().unwrap().rigs.iter().map(|m| m.midi_device).collect();
     assert_eq!(shown, [None, Some(0)]);
 
@@ -302,7 +302,7 @@ fn a_rig_preset_keeps_its_device_and_the_other_rigs_synths_keep_theirs() {
     let dir = app.rig_presets_dir.clone();
     app.save_rig_preset_to_dir(&dir, 1, "Bass on the U6").unwrap();
     let lead = app.capture_rig_preset(0, "Lead").unwrap();
-    assert!(lead.session.hw_ports().is_empty(), "a rig that uses no device names none");
+    assert!(lead.session.hw_ports().is_empty(), "a rack that uses no device names none");
 
     let (mut app, _) = opened(&session_of(&rigs), &[(U6_PORT, "28:0"), (FM1_PORT, "36:0")]);
     app.matrix_toggle(unit(&app, "LEAD"), MatrixRow::HwDev(1), true);
@@ -313,13 +313,13 @@ fn a_rig_preset_keeps_its_device_and_the_other_rigs_synths_keep_theirs() {
         assert_eq!(app.load_rig_preset_from_dir(&dir, "Bass on the U6", target).unwrap(), rig);
         let mut sent = Vec::new();
         drain.drain(|c| sent.push(c));
-        assert_eq!(synth_inputs(&app, "LEAD"), (true, true, Some(FM1_PORT.into())), "rig A's synth keeps the FM-1, load into {target:?}");
+        assert_eq!(synth_inputs(&app, "LEAD"), (true, true, Some(FM1_PORT.into())), "rack A's synth keeps the FM-1, load into {target:?}");
         assert_eq!(engine_inputs_device(&sent, node(&app, "LEAD")), Some(index_of(&app, FM1_PORT)));
-        assert_eq!(loaded_rig_devices(&sent)[rig], Some(0), "the preset's rig on the U6MIDI Pro, device 0 now");
+        assert_eq!(loaded_rig_devices(&sent)[rig], Some(0), "the preset's rack on the U6MIDI Pro, device 0 now");
     }
     let bass = app.units.iter().filter(|u| u.name == "BASS").map(|u| u.node_id).last().unwrap();
     let slot = app.voice_slot_of_node(bass).unwrap();
-    assert_eq!(app.rig_device[slot].map(|d| port_of(&app, d)), Some(U6_PORT.into()), "the preset's synth follows its rig");
+    assert_eq!(app.rig_device[slot].map(|d| port_of(&app, d)), Some(U6_PORT.into()), "the preset's synth follows its rack");
 }
 
 fn engine_inputs_sources(sent: &[Command], node: u32) -> Option<(bool, bool)> {

@@ -232,7 +232,7 @@ pub fn run(s: &Session, installed: &Installed, buffer_frames: u32, sample_rate: 
     rigs.sort_unstable();
     rigs.dedup();
     for &rig in &rigs {
-        let first = graph.nodes.iter().find(|n| n.rig == rig && is_instrument(n, &graph, installed)).expect("a rig with an instrument");
+        let first = graph.nodes.iter().find(|n| n.rig == rig && is_instrument(n, &graph, installed)).expect("a rack with an instrument");
         let ty = s.rig_types.get(rig as usize).copied().flatten().unwrap_or_else(|| crate::keyboard::classify_instrument(&first.kind, None, None, &[]));
         rack.send(Command::SetRigMix { rig, vol: None, pan: None, mute: None, solo: Some(true) });
         rack.settle(SETTLE);
@@ -335,8 +335,8 @@ mod tests {
         let (probe, render) = run(&s, &installed, 256, 48_000.0);
         assert!(probe.failed.is_empty(), "{:?}", probe.failed);
         assert_eq!(probe.rigs.len(), 2, "{:?}", probe.rigs);
-        assert!(probe.rigs[0].1 >= HEARD, "the wired rig sounds: {:?}", probe.rigs);
-        assert!(probe.rigs[1].1 < HEARD, "the rig without a cable to Master is silent: {:?}", probe.rigs);
+        assert!(probe.rigs[0].1 >= HEARD, "the wired rack sounds: {:?}", probe.rigs);
+        assert!(probe.rigs[1].1 < HEARD, "the rack without a cable to Master is silent: {:?}", probe.rigs);
         assert_eq!((render.buffer_frames, render.sample_rate), (256, 48_000));
         assert!(render.avg_us > 0.0 && render.max_us >= render.avg_us, "{render:?}");
     }

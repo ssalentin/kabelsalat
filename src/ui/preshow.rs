@@ -101,7 +101,7 @@ impl DemoApp {
         let name = self.open_session.clone().unwrap_or_else(|| "Untitled".into());
         let session = match self.capture_session(&name) {
             Ok(s) => s,
-            Err(e) => return self.finish_preshow(Err(format!("could not read the rigs: {e:#}"))),
+            Err(e) => return self.finish_preshow(Err(format!("could not read the racks: {e:#}"))),
         };
         let facts = self.preshow_facts();
         let (tx, rx) = mpsc::channel();
@@ -199,7 +199,7 @@ impl DemoApp {
                 if busy {
                     ui.add(egui::Spinner::new().size(16.0).color(theme::INK_2));
                 } else if theme::primary_button(ui, if self.preshow.report.is_some() { "Check again" } else { "Check" })
-                    .on_hover_text("devices, outputs, plugins, every rig, backing tracks, disk, buffer and power; changes nothing")
+                    .on_hover_text("devices, outputs, plugins, every rack, backing tracks, disk, buffer and power; changes nothing")
                     .clicked()
                 {
                     again = true;
@@ -208,7 +208,7 @@ impl DemoApp {
         });
         ui.add_space(4.0);
         let summary = if busy {
-            egui::RichText::new("Checking every device, plugin and rig…").color(theme::INK_2)
+            egui::RichText::new("Checking every device, plugin and rack…").color(theme::INK_2)
         } else if let Some(e) = &self.preshow.error {
             egui::RichText::new(format!("The check failed: {e}")).color(theme::CLIP_BRIGHT)
         } else if let Some(r) = &self.preshow.report {

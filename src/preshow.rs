@@ -61,7 +61,7 @@ pub const CHECKS: [Check; 9] = [
     Check { id: "audio_output", title: "Audio output", run: audio_output },
     Check { id: "audio_inputs", title: "Audio inputs", run: audio_inputs },
     Check { id: "plugins", title: "Plugins", run: plugins },
-    Check { id: "rigs_sound", title: "Every rig sounds", run: rigs_sound },
+    Check { id: "rigs_sound", title: "Every rack sounds", run: rigs_sound },
     Check { id: "backing_tracks", title: "Backing tracks", run: backing_tracks },
     Check { id: "disk", title: "Disk space", run: disk },
     Check { id: "render", title: "Buffer and headroom", run: render },
@@ -440,7 +440,7 @@ fn plugins(s: &Session, f: &Facts) -> Outcome {
     let missing: Vec<String> = not_installed(s, installed).into_iter().map(|n| node_label(s, n)).collect();
     if !missing.is_empty() {
         problems.push(format!(
-            "Not installed: {}. Install {} in the Plugins view, or take {} out of the rig.",
+            "Not installed: {}. Install {} in the Plugins view, or take {} out of the rack.",
             missing.join(", "),
             if missing.len() == 1 { "it" } else { "them" },
             if missing.len() == 1 { "it" } else { "them" }
@@ -464,9 +464,9 @@ fn plugins(s: &Session, f: &Facts) -> Outcome {
 fn rigs_sound(s: &Session, f: &Facts) -> Outcome {
     let Some(probe) = &f.probe else {
         return Outcome::warning(if f.plugins.is_none() {
-            "The rigs were not probed: the plugin scan has not finished."
+            "The racks were not probed: the plugin scan has not finished."
         } else {
-            "The rigs were not probed."
+            "The racks were not probed."
         });
     };
     // A rig with a plugin that is missing or did not load is under Plugins.
@@ -493,11 +493,11 @@ fn rigs_sound(s: &Session, f: &Facts) -> Outcome {
         .map(|(r, peak)| format!("{} ({:.0} dBFS)", rig_label(s, *r), 20.0 * peak.log10()))
         .collect();
     if s.master_mute && !heard.is_empty() {
-        return Outcome::problem("Every rig sounds, but kabelsalat's master mix is muted: unmute it in the Mixer.");
+        return Outcome::problem("Every rack sounds, but kabelsalat's master mix is muted: unmute it in the Mixer.");
     }
     let skipped: Vec<String> = probe.rigs.iter().filter(|(r, _)| broken(*r)).map(|(r, _)| rig_label(s, *r)).collect();
     let mut text = if heard.is_empty() && skipped.is_empty() {
-        "No rig has an instrument to play.".to_string()
+        "No rack has an instrument to play.".to_string()
     } else if heard.is_empty() {
         String::new()
     } else {
@@ -630,7 +630,7 @@ pub fn rig_label(s: &Session, rig: u8) -> String {
         .get(rig as usize)
         .filter(|n| !n.trim().is_empty())
         .cloned()
-        .unwrap_or_else(|| format!("Rig {}", crate::control::rig_letter(rig as usize)))
+        .unwrap_or_else(|| format!("Rack {}", crate::control::rig_letter(rig as usize)))
 }
 
 fn node_label(s: &Session, n: &Node) -> String {
@@ -866,7 +866,7 @@ pub(crate) mod tests {
         f.probe.as_mut().unwrap().failed.push((surge, "the plugin refused to activate".into()));
         let r = run(&s, &f);
         assert_eq!(row(&r, "plugins").text, "Surge (Pads) is installed but did not load: the plugin refused to activate.");
-        assert_eq!(row(&r, "rigs_sound").status, Status::Ok, "its rig is under Plugins, not reported twice");
+        assert_eq!(row(&r, "rigs_sound").status, Status::Ok, "its rack is under Plugins, not reported twice");
         f.plugins = None;
         assert_eq!(row(&run(&s, &f), "plugins").status, Status::Warning, "a scan still running is no pass");
     }

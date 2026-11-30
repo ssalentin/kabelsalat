@@ -352,8 +352,8 @@ impl DemoApp {
                 }
                 (caption, s.name.clone(), Some(p.name.clone()))
             }
-            None if sl.songs.is_empty() => ("No setlist".into(), "Every rig plays".into(), None),
-            None => ("Setlist not started · → or PageDown starts".into(), "Every rig plays".into(), None),
+            None if sl.songs.is_empty() => ("No setlist".into(), "Every rack plays".into(), None),
+            None => ("Setlist not started · → or PageDown starts".into(), "Every rack plays".into(), None),
         };
         let rigs = if self.show_mode_cfg.show_rig_meters {
             (0..self.rig_count())

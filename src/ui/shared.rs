@@ -213,7 +213,7 @@ impl DemoApp {
         let mut imported = canonical_rig_session(&imported);
         let (imp_graphs, imp_bases) = crate::control::split_rigs(&imported.graph);
         if imp_graphs.is_empty() {
-            return Err(format!("Session '{session_name}' has no rigs."));
+            return Err(format!("Session '{session_name}' has no racks."));
         }
         let rules: Vec<SavedRule> = imported
             .matrix()
@@ -231,7 +231,7 @@ impl DemoApp {
 
         let mut cur = self
             .capture_session("Import")
-            .map_err(|e| format!("Could not capture the current rigs: {e}"))?;
+            .map_err(|e| format!("Could not capture the current racks: {e}"))?;
         let cur_n = self.rig_count();
 
         // Decide for each imported rig whether it shares an existing rig or
@@ -297,7 +297,7 @@ impl DemoApp {
 
         if cur_n + append_count > Self::MAX_RIGS {
             return Err(format!(
-                "Cannot import {} new rig(s) from '{session_name}': {cur_n} rig(s) already loaded (max {}).",
+                "Cannot import {} new rack(s) from '{session_name}': {cur_n} rack(s) already loaded (max {}).",
                 append_count,
                 Self::MAX_RIGS
             ));
@@ -664,10 +664,10 @@ mod tests {
         }));
         for i in 1..20 {
             let out = app.add_song_from_session_shared(&dir, &format!("PianoSong{i}"), None, true).unwrap();
-            assert_eq!(out.shared_rigs, vec![0], "song {i} shares rig 0");
+            assert_eq!(out.shared_rigs, vec![0], "song {i} shares rack 0");
             assert!(out.new_rigs.is_empty(), "song {i} adds no new piano instance");
         }
-        assert_eq!(app.rig_count(), 1, "20 songs sharing one piano stay on 1 rig");
+        assert_eq!(app.rig_count(), 1, "20 songs sharing one piano stay on 1 rack");
         let summary = app.show_instances();
         assert_eq!(summary.hosted, 1, "20 songs host 1 piano instance");
         assert_eq!(summary.shared, 1);
@@ -689,7 +689,7 @@ mod tests {
         felt.save(&felt_pkg).unwrap();
         let out = app.add_song_from_session_shared(&dir, "FeltSong", None, true).unwrap();
         assert!(out.shared_rigs.is_empty());
-        assert_eq!(out.new_rigs, vec![1], "different preset gets its own rig/instance");
+        assert_eq!(out.new_rigs, vec![1], "different preset gets its own rack/instance");
         assert!(out.reasons[0].contains("different preset"), "{:?}", out.reasons);
         assert_eq!(app.show_instances().hosted, 2);
 

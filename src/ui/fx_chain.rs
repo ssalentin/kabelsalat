@@ -107,7 +107,7 @@ impl DemoApp {
             return Err("rack is locked for editing — unlock it first (Ctrl+L or set_rack_locked)".into());
         }
         if (rig as usize) >= self.rig_count() {
-            return Err(format!("no rig {rig}: there are {}", self.rig_count()));
+            return Err(format!("no rack {rig}: there are {}", self.rig_count()));
         }
         let order = preset.fx_chain_order().map_err(|e| e.to_string())?;
         let source = source.or_else(|| self.fx_chain_source(rig, false));
@@ -160,7 +160,7 @@ impl DemoApp {
         let units = order.len();
         let rig_name = self.rig_name(tag as usize);
         Ok(match source {
-            Some(_) => format!("Inserted chain '{}' ({units} units) in {rig_name} — before the rig bus", preset.name),
+            Some(_) => format!("Inserted chain '{}' ({units} units) in {rig_name} — before the rack bus", preset.name),
             None => format!("Added chain '{}' ({units} units) to {rig_name} — it has no strip chain to join, patch it on the back (Tab)", preset.name),
         })
     }
@@ -217,7 +217,7 @@ impl DemoApp {
                 let Some(name) = name else { return "save_fx_chain needs 'name'".into() };
                 let rig = rig.unwrap_or(self.active_rig);
                 let Some(source) = source.or_else(|| self.fx_chain_source(rig as u8, true)) else {
-                    return format!("save_fx_chain: rig {rig} has no strip with a linear chain of effects (add some with add_insert)");
+                    return format!("save_fx_chain: rack {rig} has no strip with a linear chain of effects (add some with add_insert)");
                 };
                 let dir = self.fx_chains_dir.clone();
                 match self.save_fx_chain_to_dir(&dir, source, name) {
@@ -457,13 +457,13 @@ mod tests {
         // Same nodes in the same order with the same values, wired between
         // rig B's source and its master.
         assert_eq!(chain_of(&mut app, 1), before);
-        assert_eq!(chain_of(&mut app, 0), before, "the source rig is untouched");
+        assert_eq!(chain_of(&mut app, 0), before, "the source rack is untouched");
         // Audio passes through the chain, and sounds like the original.
         let a = render_rig(&mut app, 0);
         let b = render_rig(&mut app, 1);
         assert!(a.iter().fold(0.0f32, |m, s| m.max(s.abs())) > 0.01, "the original chain is audible");
         let diff = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
-        assert!(diff < 1e-4, "rig B through the inserted chain sounds like rig A: max diff {diff}");
+        assert!(diff < 1e-4, "rack B through the inserted chain sounds like rack A: max diff {diff}");
     }
 
     #[test]
@@ -591,7 +591,7 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t == "Click FX"), "listed by name");
         assert!(texts.iter().any(|(t, _)| t.contains("Eq 3 → Saturation → Delay")), "with its units in order");
         b.click_text(&mut app, "Insert");
-        assert_eq!(chain_of(&mut app, 1).len(), 3, "inserted into rig B from the Plugins view");
+        assert_eq!(chain_of(&mut app, 1).len(), 3, "inserted into rack B from the Plugins view");
         assert_eq!(app.stage_view, StageView::Rack);
 
         // Quick-add lists it too: type its name, Enter inserts a second copy into the rig in view.

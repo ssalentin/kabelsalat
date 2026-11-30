@@ -1034,7 +1034,7 @@ impl Setlist {
                 for pr in &part.rigs {
                     if pr.rig as usize >= MAX_RIGS {
                         bail!(
-                            "Setlist song '{}' part '{}' references rig {} (at most {} rigs).",
+                            "Setlist song '{}' part '{}' references rack {} (at most {} racks).",
                             song.name,
                             part.name,
                             pr.rig + 1,
@@ -1043,7 +1043,7 @@ impl Setlist {
                     }
                     if !pr.level.is_finite() || !(0.0..=1.0).contains(&pr.level) {
                         bail!(
-                            "Setlist song '{}' part '{}' has a rig level outside 0..1.",
+                            "Setlist song '{}' part '{}' has a rack level outside 0..1.",
                             song.name,
                             part.name
                         );
@@ -1051,7 +1051,7 @@ impl Setlist {
                     if let Some(pan) = pr.pan {
                         if !pan.is_finite() || !(-1.0..=1.0).contains(&pan) {
                             bail!(
-                                "Setlist song '{}' part '{}' has a rig pan outside -1..1.",
+                                "Setlist song '{}' part '{}' has a rack pan outside -1..1.",
                                 song.name,
                                 part.name
                             );
@@ -1129,7 +1129,7 @@ impl Setlist {
         for level in levels {
             if let Level::Set(id) = level {
                 if self.set(id).is_none() {
-                    bail!("A rig, bus or binding is at the level of a set that does not exist.");
+                    bail!("A rack, bus or binding is at the level of a set that does not exist.");
                 }
             }
         }
@@ -1288,13 +1288,13 @@ mod tests {
     #[test]
     fn stepping_crosses_song_boundaries_and_stops_at_ends() {
         let mut sl = sample_setlist();
-        assert_eq!(sl.active_zones(), [RigZone::OPEN; MAX_RIGS], "inactive setlist leaves every rig open");
+        assert_eq!(sl.active_zones(), [RigZone::OPEN; MAX_RIGS], "inactive setlist leaves every rack open");
         assert_eq!(sl.next_part(), Some(SetlistPos { song: 0, part: 0 }));
         assert_eq!(sl.next_part(), Some(SetlistPos { song: 0, part: 1 }));
         let z = sl.active_zones();
         assert!(z[0].live && z[0].key_lo == 0 && z[0].key_hi == 59);
         assert!(z[1].live && z[1].key_lo == 60 && z[1].key_hi == 127 && z[1].transpose == 12);
-        assert_eq!(z[2], RigZone::OPEN, "rig 2, which no part names, is at show level (#273)");
+        assert_eq!(z[2], RigZone::OPEN, "rack 2, which no part names, is at show level (#273)");
         assert_eq!(sl.next_part(), Some(SetlistPos { song: 1, part: 0 }));
         assert_eq!(sl.next_part(), None, "stops at the end");
         assert_eq!(sl.prev_part(), Some(SetlistPos { song: 0, part: 1 }));

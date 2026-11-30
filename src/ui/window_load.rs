@@ -825,11 +825,11 @@ mod tests {
             let m = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
             g.connect_with_id(1, PortRef { node: k, port: 0 }, PortRef { node: s, port: 0 }, CPortKind::Midi);
             g.connect_with_id(2, PortRef { node: s, port: 0 }, PortRef { node: m, port: 0 }, CPortKind::Audio);
-            rigs.push(crate::control::Rig::new(format!("Rig {}", i + 1), g, None));
+            rigs.push(crate::control::Rig::new(format!("Rack {}", i + 1), g, None));
         }
         let merged = crate::control::merge_rigs(&rigs);
         let mut s = crate::session::Session::new("Long Gig", merged);
-        s.rig_names = (0..n_rigs).map(|i| format!("Rig {}", i + 1)).collect();
+        s.rig_names = (0..n_rigs).map(|i| format!("Rack {}", i + 1)).collect();
         let clap_nodes: Vec<(NodeId, u8)> = s
             .graph
             .nodes
@@ -912,7 +912,7 @@ mod tests {
         drain.drain(|c| cmds.push(c));
         assert!(
             cmds.iter().any(|c| matches!(c, Command::SetHostedRigs { mask: Some(0b1110_0000), for_next_load: false })),
-            "expected SetHostedRigs for rigs 5,6,7: {cmds:?}"
+            "expected SetHostedRigs for racks 5,6,7: {cmds:?}"
         );
 
         // Stepping backwards into an unloaded song via action:"prev_song" also reports loading.
@@ -930,7 +930,7 @@ mod tests {
         drain.drain(|c| cmds.push(c));
         assert!(
             cmds.iter().any(|c| matches!(c, Command::SetHostedRigs { mask: Some(m), for_next_load: false } if (m & 1) != 0)),
-            "pinning Rig 0 to Show level must host Rig 0 immediately: {cmds:?}"
+            "pinning Rack 0 to Show level must host Rack 0 immediately: {cmds:?}"
         );
 
         // Saving and reloading a windowed session keeps load_ahead AND cached plugin states of unloaded songs.
@@ -939,7 +939,7 @@ mod tests {
         assert_eq!(
             snap.plugin_states().len(),
             8,
-            "all 8 rigs keep their saved plugin state blobs even while unloaded"
+            "all 8 racks keep their saved plugin state blobs even while unloaded"
         );
         let dir = std::env::temp_dir().join(format!("kabelsalat-window-207-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1041,11 +1041,11 @@ mod tests {
             let m = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
             g.connect_with_id(1, PortRef { node: k, port: 0 }, PortRef { node: s, port: 0 }, CPortKind::Midi);
             g.connect_with_id(2, PortRef { node: s, port: 0 }, PortRef { node: m, port: 0 }, CPortKind::Audio);
-            rigs.push(crate::control::Rig::new(format!("Rig {}", i + 1), g, None));
+            rigs.push(crate::control::Rig::new(format!("Rack {}", i + 1), g, None));
         }
         let merged = crate::control::merge_rigs(&rigs);
         let mut sess = crate::session::Session::new("Real Windowed Gig", merged);
-        sess.rig_names = (0..n_rigs).map(|i| format!("Rig {}", i + 1)).collect();
+        sess.rig_names = (0..n_rigs).map(|i| format!("Rack {}", i + 1)).collect();
         // Custom LEVEL on Rig 0 and hardware-only + device binding on Rig 0.
         let synth0 = sess
             .graph
@@ -1131,7 +1131,7 @@ mod tests {
         for _ in 0..8 {
             step(&mut app, &mut engine, &mut buf);
         }
-        assert!((app.setlist_window.rig_held_mask & 1) != 0, "engine must report Rig 0 held");
+        assert!((app.setlist_window.rig_held_mask & 1) != 0, "engine must report Rack 0 held");
 
         app.select_setlist(4, 0).unwrap();
         for _ in 0..10 {
@@ -1140,7 +1140,7 @@ mod tests {
         }
         assert!(
             engine.voice_settings_for_test(synth0).is_some(),
-            "held Rig 0 must NOT retire while note is held!"
+            "held Rack 0 must NOT retire while note is held!"
         );
 
         // Release note and advance simulated time past QUIET_RETIRE_SECS.
@@ -1153,7 +1153,7 @@ mod tests {
         while engine.voice_settings_for_test(synth0).is_some()
             || app.song_load_state(4) != SongLoadState::Ready
         {
-            assert!(t1.elapsed() < std::time::Duration::from_secs(15), "Rig 0 never retired or Song 4 never loaded");
+            assert!(t1.elapsed() < std::time::Duration::from_secs(15), "Rack 0 never retired or Song 4 never loaded");
             step(&mut app, &mut engine, &mut buf);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }

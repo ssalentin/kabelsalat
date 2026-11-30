@@ -173,7 +173,7 @@ impl DemoApp {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
             if theme::wrapped_chip_button(ui, "Save setlist…", false)
-                .on_hover_text("Save this setlist and all its rigs to disk (.ksalat-setlist)")
+                .on_hover_text("Save this setlist and all its racks to disk (.ksalat-setlist)")
                 .clicked()
             {
                 open_save = true;
@@ -363,7 +363,7 @@ impl DemoApp {
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("Saves songs, parts, sets, show controls and all loaded rigs, sounds, mix and MIDI routes.")
+                    egui::RichText::new("Saves songs, parts, sets, show controls and all loaded racks, sounds, mix and MIDI routes.")
                         .size(12.0)
                         .color(theme::INK_2),
                 )

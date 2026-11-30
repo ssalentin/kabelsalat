@@ -400,7 +400,7 @@ impl DemoApp {
             let line = if self.soundcheck.scanning.load(Ordering::Acquire) {
                 "Looking for takes…"
             } else {
-                "No takes yet. A gig take is what REC writes while rig stems are armed (R on a mixer strip): the master, the stems, every Audio In and the MIDI."
+                "No takes yet. A gig take is what REC writes while rack stems are armed (R on a mixer strip): the master, the stems, every Audio In and the MIDI."
             };
             ui.add(egui::Label::new(egui::RichText::new(line).size(12.5).color(theme::INK_2)).wrap());
             return;
@@ -781,7 +781,7 @@ pub(super) mod tests {
         let frames = 48_000 * seconds;
         let wave = |amp: f32| (0..frames).flat_map(|i| { let v = amp * ((i as f32) * 0.05).sin(); [v, -v] }).collect::<Vec<f32>>();
         crate::take::write_test_wav(&folder.join("master.wav"), 48_000, &wave(0.4));
-        crate::take::write_test_wav(&folder.join("Rig A.wav"), 48_000, &wave(0.3));
+        crate::take::write_test_wav(&folder.join("Rack A.wav"), 48_000, &wave(0.3));
         crate::take::write_test_wav(&folder.join("input-1 Vocal.wav"), 48_000, &wave(0.2));
         let marker = |s: u64, song: &str, part: &str, i: usize| Marker { frame: s * 48_000, part: Some(i), song: song.into(), name: part.into() };
         Manifest {
@@ -789,7 +789,7 @@ pub(super) mod tests {
             sample_rate: 48_000,
             frames: frames as u64,
             master: Some("master.wav".into()),
-            stems: vec![StemFile { rig: 0, name: "Rig A".into(), file: "Rig A.wav".into() }],
+            stems: vec![StemFile { rig: 0, name: "Rack A".into(), file: "Rack A.wav".into() }],
             inputs: vec![InputFile { node: 1, name: "Vocal".into(), file: "input-1 Vocal.wav".into() }],
             markers: if seconds >= 3 {
                 vec![marker(0, "Song A", "Verse", 0), marker(1, "Song A", "Chorus", 1), marker(2, "Song B", "Intro", 2)]

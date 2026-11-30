@@ -22,16 +22,16 @@
 </p>
 
 <p align="center">
-  <img src="docs/shots/front.png" width="100%" alt="The front of the kabelsalat rack: keys feed Surge XT and a delay into the master bus with live signal meters, session and rig pills and view tabs in the top bar"/>
+  <img src="docs/shots/front.png" width="100%" alt="The front of the kabelsalat rack: keys feed Surge XT and a delay into the master bus with live signal meters, session and rack pills and view tabs in the top bar"/>
 </p>
 
 kabelsalat is a host for playing live. Synths and effects sit in a rack,
 connected by patch cables you can see and grab, and everything you play goes
-straight to the speakers. Several setups ("rigs") sound at once, each from its
+straight to the speakers. Several setups ("racks") sound at once, each from its
 own keyboard, and a setlist switches between songs without a gap.
 
 It is for keyboard players, organists, guitarists and anyone who wants a
-stage rig on a Linux laptop or a Raspberry Pi: think AUM on the iPad or
+stage rack on a Linux laptop or a Raspberry Pi: think AUM on the iPad or
 MainStage on the Mac. It hosts any CLAP, VST3 or LV2 plugin.
 
 ## Quick start
@@ -45,7 +45,7 @@ chmod +x kabelsalat-x86_64.AppImage
 ./kabelsalat-x86_64.AppImage
 ```
 
-**2. Get a synth.** The first rig plays [Surge XT](https://surge-synthesizer.github.io/).
+**2. Get a synth.** The first rack plays [Surge XT](https://surge-synthesizer.github.io/).
 If it is not installed, open **Plugins** (key **B**) → **Install** and click
 **Install** on its card (or install `surge-xt` from your distribution).
 
@@ -58,10 +58,10 @@ keyboard.
 
 | Key | What happens |
 |---|---|
-| **F5–F7**, **Shift+F5–F7** | Load a starter rig: pipe organ, jazz organ, rock organ, guitar, ambient pad, synth lead; **Shift+F8**: singer or guitarist with send scenes |
+| **F5–F7**, **Shift+F5–F7** | Load a starter rack: pipe organ, jazz organ, rock organ, guitar, ambient pad, synth lead; **Shift+F8**: singer or guitarist with send scenes |
 | **Tab** | Turn the rack around and patch cables on the back |
 | **M** | Open the mixer |
-| **Q** | Open the left rail with your rigs and saved sessions |
+| **Q** | Open the left rail with your racks and saved sessions |
 | **?** | Show every shortcut |
 
 Then press **Ctrl+S** to save your session. Something is silent or crackles?
@@ -74,7 +74,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 <table>
   <tr>
     <td width="50%"><img src="docs/shots/keyboard-consoles.png" alt="Four full-window instrument consoles: piano, jazz organ, pipe organ and synth"/></td>
-    <td width="50%"><img src="docs/shots/mixer.png" alt="The mixer: a channel strip per source with faders, inserts, the rig bus and the master"/></td>
+    <td width="50%"><img src="docs/shots/mixer.png" alt="The mixer: a channel strip per source with faders, inserts, the rack bus and the master"/></td>
   </tr>
   <tr>
     <td><img src="docs/shots/setlist.png" alt="The setlist: songs with tempo on the left, parts with per-rig key ranges and levels on the right"/></td>
@@ -83,7 +83,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 </table>
 
 **Play**
-- **An on-screen instrument for every rig:** piano with pedals, organ drawbars
+- **An on-screen instrument for every rack:** piano with pedals, organ drawbars
   and Leslie, pipe organ stops, synth wheels and X/Y pad, bass neck, wind
   breath, drum pads. **Shift+V** fills the window with it.
   → [Instruments and the on-screen keyboard](docs/GUIDE.md#instruments-and-the-on-screen-keyboard)
@@ -98,19 +98,23 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
   the input. → [Play your guitar](docs/GUIDE.md#play-your-guitar)
 
 - **One control, several parameters, and scene morph:** a macro moves any number
-  of parameters over their own ranges and curves; store a rig's knobs as A and
+  of parameters over their own ranges and curves; store a rack's knobs as A and
   B and fade between them with a pedal.
   → [Macros and scene morph](docs/GUIDE.md#one-control-for-several-parameters-macros-and-scene-morph)
 
-**Build rigs**
+**Build racks**
+- **Save a rack and load it again:** **Save rack…** above the rack keeps it
+  under a name; **Load rack…** shows your saved racks as cards and replaces
+  the rack you see, or adds one beside it.
+  → [Navigate racks, sessions and plugins](docs/GUIDE.md#navigate-racks-sessions-and-plugins)
 - **Patch with real cables** on the back of the rack; they light up when
   signal flows. Lock the rack once it is dialled in.
   → [Patch with real cables](docs/GUIDE.md#patch-with-real-cables)
 - **Zoom the rack** with **Ctrl+scroll**, fit it all with **Ctrl+0**, or
   fill the window with one unit (**Ctrl+Shift+F**), on front and back.
   → [Zoom the rack](docs/GUIDE.md#zoom-the-rack)
-- **Run up to 32 rigs at once**, each on its own keyboard, with splits,
-  layers and velocity ranges. → [Several rigs](docs/GUIDE.md#run-several-rigs-at-once),
+- **Run up to 32 racks at once**, each on its own keyboard, with splits,
+  layers and velocity ranges. → [Several racks](docs/GUIDE.md#run-several-rigs-at-once),
   [MIDI matrix](docs/GUIDE.md#route-midi-anywhere)
 - **Play only the rig in view:** one switch lets the keyboard follow the rig
   you look at, while the others ring out and sleep at no CPU.
@@ -135,7 +139,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
   empty rack space for a fuzzy-search picker, with your starred **Favorites**
   and **Recent** plugins on top.
   → [Favorites, recents and quick-add](docs/GUIDE.md#favorites-recents-and-quick-add)
-- **Save a chain of effects and insert it into any rig:** **save chain** on a
+- **Save a chain of effects and insert it into any rack:** **save chain** on a
   mixer strip stores its effects, knobs and cables under a name; insert it
   from the strip's **+ insert**, quick-add or the Plugins view's **FX chains**.
   → [FX chains](docs/GUIDE.md#fx-chains)
@@ -144,14 +148,14 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
   [tested plugins](docs/PLUGINS.md)
 - **Out-of-process plugin sandboxing:** each CLAP, VST3 and LV2 plugin runs in
   its own helper process over shared memory — a crash silences only that strip
-  and restarts it with its last saved state while every other rig keeps playing.
+  and restarts it with its last saved state while every other rack keeps playing.
   → [Plugin crash isolation](docs/GUIDE.md#plugin-crash-isolation)
 
 **Mix**
 - **A channel strip per source** with inserts, sends, aux buses and a
   loudness target for the master. → [Mix](docs/GUIDE.md#mix),
   [Sends](docs/GUIDE.md#share-an-effect-with-sends)
-- **Other apps in the same mixer** (turn the browser down under your rig),
+- **Other apps in the same mixer** (turn the browser down under your rack),
   and any bus on its own sound card, such as a click to the headphones.
   → [System audio](docs/GUIDE.md#mix-the-other-apps-and-pick-your-sound-card),
   [Bus outputs](docs/GUIDE.md#send-a-bus-to-its-own-sound-card)
@@ -219,7 +223,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 | Package | For | Notes |
 |---|---|---|
 | [AppImage x86_64](https://github.com/ssalentin/kabelsalat/releases/latest/download/kabelsalat-x86_64.AppImage) | most PCs and laptops | recommended; finds your system's plugins, realtime audio |
-| [AppImage aarch64](https://github.com/ssalentin/kabelsalat/releases/latest/download/kabelsalat-aarch64.AppImage) | Raspberry Pi 4/5, Asahi, Snapdragon | same as above; see [Raspberry Pi & headless rigs](docs/GUIDE.md#raspberry-pi-and-headless-rigs-arm64) |
+| [AppImage aarch64](https://github.com/ssalentin/kabelsalat/releases/latest/download/kabelsalat-aarch64.AppImage) | Raspberry Pi 4/5, Asahi, Snapdragon | same as above; see [Raspberry Pi & headless racks](docs/GUIDE.md#raspberry-pi-and-headless-rigs-arm64) |
 | Arch / Omarchy | Arch-based systems | `git clone https://github.com/ssalentin/kabelsalat.git && cd kabelsalat/packaging && makepkg -si` (launcher entry and icon) |
 | Flatpak, tarball | | on the [releases page](https://github.com/ssalentin/kabelsalat/releases); the Flatpak is sandboxed: no realtime priority yet, and `kabelsalat mcp --attach` cannot reach it |
 
@@ -300,8 +304,8 @@ How it is built: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   and LV2 via lilv on a loader thread — all hosted in isolated per-plugin worker
   sandboxes with native X11 / LV2 GUIs and live parameter sync. A plugin's own
   editor opens in its own window.
-- **Rigs:** every rig is a graph of units and cables; the rigs are merged into
-  one engine graph and mixed per rig. A routing change releases held notes
+- **Racks:** every rack is a graph of units and cables; the racks are merged into
+  one engine graph and mixed per rack. A routing change releases held notes
   first, checked exhaustively by a test.
 - **UI:** egui on native Wayland, physics-simulated cables, fractional HiDPI,
   follows the [Omarchy](https://omarchy.org) desktop theme.

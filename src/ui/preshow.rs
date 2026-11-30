@@ -101,7 +101,7 @@ impl DemoApp {
         let name = self.open_session.clone().unwrap_or_else(|| "Untitled".into());
         let session = match self.capture_session(&name) {
             Ok(s) => s,
-            Err(e) => return self.finish_preshow(Err(format!("could not read the rack: {e:#}"))),
+            Err(e) => return self.finish_preshow(Err(format!("could not read the rigs: {e:#}"))),
         };
         let facts = self.preshow_facts();
         let (tx, rx) = mpsc::channel();

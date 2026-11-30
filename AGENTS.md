@@ -2193,3 +2193,13 @@ Learned so far (2026-11-15, UI polish pass):
     leave Escape alone: egui drops focus for it before the frame, and it is
     meant to close the popup or dock
     (`enter_in_the_chat_never_opens_the_racks_quick_add`).
+238. **A rig is what users build, save and load; the rack is only a view:**
+    UI text said "rack" for the user's setup (agent "working on this rack",
+    "a pre-wired rack", "nothing in the rack to drive") while save/load spoke
+    of rigs and the Library of "patches", so the app had no single concept
+    (#507). Text a user reads names the content "rig" (or "rigs", or
+    "session" for the whole file) and uses "rack" only for the Rack view
+    itself (flip, zoom, lock, rack knobs on its faces); rig menus use the
+    same labels in the left rail, the top-bar pill and the Library
+    ("Save as rig preset…", "Replace from rig preset…"). `docs/GUIDE.md`
+    ("Navigate rigs, sessions and plugins") defines both words.

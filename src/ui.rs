@@ -2030,7 +2030,7 @@ pub(crate) fn sentence_case(s: &str) -> String {
 /// Hover shortcut hint for a workspace view tab in the top bar.
 fn view_tooltip(view: StageView) -> &'static str {
     match view {
-        StageView::Rack => "Rack · key Tab",
+        StageView::Rack => "Rack: the active rig's units, front and back · key Tab",
         StageView::Mixer => "Mixer · key M",
         StageView::Matrix => "Matrix · key N",
         StageView::Setlist => "Setlist · key F12",
@@ -7438,7 +7438,7 @@ impl DemoApp {
                 }
             }
             "listen" => "Listen to the master".into(),
-            "get_graph" => "Read rack graph".into(),
+            "get_graph" => "Read rig graph".into(),
             "get_status" => "Check status".into(),
             "get_rigs" => "List rigs".into(),
             "list_channels" => "List channels".into(),
@@ -9100,7 +9100,7 @@ impl DemoApp {
             self.notify_patch(msg);
             return Err(msg.into());
         };
-        let mut current = self.capture_undo().ok_or_else(|| "could not capture the current rack".to_string())?;
+        let mut current = self.capture_undo().ok_or_else(|| "could not capture the current rigs".to_string())?;
         current.is_agent = target.is_agent;
         if undo { self.undo_future.push(current) } else { self.undo_past.push(current) }
         let kind = if target.is_agent { "agent change" } else { "edit" };
@@ -9532,7 +9532,7 @@ impl DemoApp {
             self.lv2_sandbox_guis.clear();
         }
         if std::mem::take(&mut self.editor_open) {
-            self.editor_status = "editor closed (rack reloaded)".into();
+            self.editor_status = "editor closed (rigs reloaded)".into();
         }
         self.editor_params.clear();
         // Reset per-rig filters for the new graph (Keys splits travel IN the
@@ -13356,7 +13356,7 @@ impl DemoApp {
                     if menu.item(current.is_some_and(|c| c.id == p.id), &p.title()) { pick = Some(p.id.clone()); }
                 }
             })
-            .on_hover_text("The instrument on this port: its knobs, drawbars and switches drive the rack");
+            .on_hover_text("The instrument on this port: its knobs, drawbars and switches drive the rig's units");
         if current.is_some() {
             let src = SourceId::Hardware(d);
             let mut dests: Vec<u32> = self.instrument_bound.iter().filter(|(s, _, _)| *s == src).map(|(_, n, _)| *n).collect();
@@ -13367,7 +13367,7 @@ impl DemoApp {
                 .map(|u| sentence_case(&u.name))
                 .collect();
             let noun = if count == 1 { "control" } else { "controls" };
-            let text = if names.is_empty() { "nothing in the rack to drive".to_string() } else { format!("{count} {noun} → {}", names.join(", ")) };
+            let text = if names.is_empty() { "nothing in the rigs to drive".to_string() } else { format!("{count} {noun} → {}", names.join(", ")) };
             ui.add(egui::Label::new(egui::RichText::new(text).size(11.5).color(theme::INK_2)).wrap_mode(egui::TextWrapMode::Extend));
         }
         pick
@@ -14102,7 +14102,7 @@ impl DemoApp {
                 "unit": unit_name,
                 "format": "builtin",
                 "kind": "system_audio",
-                "summary": "System desktop audio capture mixed into the rack.",
+                "summary": "System desktop audio capture mixed into the rigs.",
             }),
             NodeKind::Arp => serde_json::json!({
                 "name": "Arpeggiator",
@@ -17856,7 +17856,7 @@ impl DemoApp {
                                                 let hov = sresp.hovered();
                                                 ui.painter().rect_filled(sr, theme::RADIUS_CONTROL, if hov { theme::alpha(theme::ACCENT, 0.16) } else { theme::DARK_PANEL_HI });
                                                 ui.painter().rect_stroke(sr, theme::RADIUS_CONTROL, Stroke::new(1.0, if hov { theme::ACCENT } else { theme::mix(theme::HAIRLINE, theme::ACCENT, 0.48) }), egui::StrokeKind::Inside);
-                                                let save_lbl = format!("Save '{} · {}' as preset…", active_rig + 1, active_rig_name);
+                                                let save_lbl = format!("Save rig {} · {} as rig preset…", active_rig + 1, active_rig_name);
                                                 let g = Self::ellipsized(ui.painter(), &save_lbl, theme::medium_font(11.0), theme::CREAM, (sr.width() - 10.0).max(16.0));
                                                 ui.painter().galley(sr.center() - g.size() * 0.5, g, theme::CREAM);
                                                 if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
@@ -18178,7 +18178,7 @@ impl DemoApp {
                     if menu_row(ui, "Rename rig…", false, !locked) { action = Some("rename"); close = true; }
                     if n < Self::MAX_RIGS && menu_row(ui, "Clone rig", false, !locked) { action = Some("clone"); close = true; }
                     if menu_row(ui, "Save as rig preset…", false, true) { action = Some("save_preset"); close = true; }
-                    if menu_row(ui, "Replace from preset…", false, !locked) { action = Some("replace_preset"); close = true; }
+                    if menu_row(ui, "Replace from rig preset…", false, !locked) { action = Some("replace_preset"); close = true; }
                     if menu_row(ui, "MIDI input → Matrix", false, true) { action = Some("matrix"); close = true; }
                     if n > 1 {
                         ui.add_space(2.0);
@@ -19649,7 +19649,7 @@ impl DemoApp {
                     if presets.is_empty() {
                         ui.add_space(10.0);
                         ui.label(
-                            egui::RichText::new("No saved rig presets yet. Use Save rig to save one.")
+                            egui::RichText::new("No saved rig presets yet. Use Save as rig preset… in a rig's menu to save one.")
                                 .size(13.0)
                                 .color(theme::INK_2),
                         );
@@ -19779,10 +19779,10 @@ impl DemoApp {
                 let agent_recent = agent_last > 0 && crate::bridge::now_ms().saturating_sub(agent_last) < 15_000;
                 let agent_visible = agent_paused || agent_recent;
                 let (agent_label, agent_tip) = match (agent_paused, compact) {
-                    (true, false) => ("Agent paused", "external agents (MCP) may not change this rack — click to allow"),
-                    (true, true) => ("Paused", "external agents (MCP) may not change this rack — click to allow"),
-                    (false, false) => ("● Agent connected", "an external agent (MCP) is working on this rack — click to pause it"),
-                    (false, true) => ("●", "an external agent (MCP) is working on this rack — click to pause it"),
+                    (true, false) => ("Agent paused", "external agents (MCP) may not change your rigs — click to allow"),
+                    (true, true) => ("Paused", "external agents (MCP) may not change your rigs — click to allow"),
+                    (false, false) => ("● Agent connected", "an external agent (MCP) is working on your rigs — click to pause it"),
+                    (false, true) => ("●", "an external agent (MCP) is working on your rigs — click to pause it"),
                 };
 
                 let recording = self.recorder.as_ref().map(|r| r.is_recording()).unwrap_or(false);
@@ -19963,10 +19963,10 @@ impl DemoApp {
                                             if n < Self::MAX_RIGS && menu.item_enabled(false, !locked, "Clone rig") {
                                                 clone_rig = Some(rig);
                                             }
-                                            if menu.item(false, "Save rig preset…") {
+                                            if menu.item(false, "Save as rig preset…") {
                                                 self.save_rig_dialog = Some((rig, name.clone()));
                                             }
-                                            if menu.item_enabled(false, !locked, "Replace from preset…") {
+                                            if menu.item_enabled(false, !locked, "Replace from rig preset…") {
                                                 self.load_rig_dialog = Some(Some(rig));
                                             }
                                             if let Some(kind) = self.rig_demo_phrase(rig) {
@@ -21845,7 +21845,7 @@ impl DemoApp {
                 Self::stage_header(
                     ui,
                     "Sessions",
-                    "save and load patches · starter templates · Tab / Esc: back to the rack",
+                    "save and load sessions and rig presets · starter templates · Tab / Esc: back to the rack",
                     status,
                 );
 
@@ -21926,7 +21926,7 @@ impl DemoApp {
                         }
                         let desc = format!("{} · {}", t.blurb(), template_key_hint(*t));
                         if missing.is_empty() {
-                            if template_row(ui, t.title(), &desc, "load a playable pre-wired rack") {
+                            if template_row(ui, t.title(), &desc, "load a playable pre-wired rig") {
                                 *load_tpl = Some(*t);
                             }
                             continue;
@@ -23495,7 +23495,7 @@ impl DemoApp {
                                     "No favorites here yet. Click the ☆ on a plugin card to keep it on this shelf.".to_string()
                                 }
                                 (true, Some(ShelfView::Recent)) => {
-                                    "Nothing added yet. Plugins you add to the rack show up here, newest first.".to_string()
+                                    "Nothing added yet. Plugins you add to a rig show up here, newest first.".to_string()
                                 }
                                 (true, None) => "No plugins found in this category.".to_string(),
                                 (false, _) => format!("No plugins match '{filter}'."),
@@ -24364,7 +24364,7 @@ impl DemoApp {
             let choices = crate::assistant::role_model_choices(role, &model);
             let desc = match role {
                 Role::Decide => "Classifies simple requests into direct tool plans before the chat model runs.",
-                Role::Act => "Handles conversation, questions, and multi-step rack edits.",
+                Role::Act => "Handles conversation, questions, and multi-step rig edits.",
                 Role::Listen => "Hears a recording of the master when the assistant checks a sound. Needs a model that takes audio.",
             };
             ui.horizontal(|ui| {
@@ -47223,7 +47223,7 @@ mod ui_polish_agent_tests {
         for (phase, after, doing, detail) in [
             (RunPhase::Deciding, None, "Reading your request", "Jev"),
             (thinking(1), None, "Thinking", "claude-haiku-5.5"),
-            (thinking(2), Some("Read rack graph"), "Planning the next step", "after Read rack graph · claude-haiku-5.5"),
+            (thinking(2), Some("Read rig graph"), "Planning the next step", "after Read rig graph · claude-haiku-5.5"),
             (RunPhase::Deciding, Some("Add Reverb"), "Carrying out the plan", "after Add Reverb · Jev"),
         ] {
             app.assistant.phase = Some(phase);
@@ -47505,7 +47505,7 @@ mod ui_polish_agent_tests {
         assert_eq!(texts.iter().filter(|(t, _)| t == "Planning the next step").count(), 1, "live status must appear once: {texts:?}");
         assert!(texts.iter().any(|(t, _)| t.starts_with("after Wire 1 → 2 · claude-haiku-5.5")), "the status names what the step follows: {texts:?}");
         assert!(texts.iter().any(|(t, _)| t.contains("Wire 1 → 2")), "missing running chip: {texts:?}");
-        assert!(texts.iter().all(|(t, _)| !t.contains("Read rack graph")), "read-only step must not appear as chip: {texts:?}");
+        assert!(texts.iter().all(|(t, _)| !t.contains("Read rig graph")), "read-only step must not appear as chip: {texts:?}");
         assert!(texts.iter().all(|(t, _)| !t.contains("thinking…")), "static thinking… text remains: {texts:?}");
         // Confirm / Cancel prompt + Replay chip.
         assert!(texts.iter().all(|(t, _)| !t.contains("px)")), "debug size text must be gone: {texts:?}");
@@ -47628,7 +47628,7 @@ mod ui_polish_agent_tests {
         theme::install_fonts(&ctx);
         let texts = run_frame(&mut app, &ctx, Vec2::new(781.0, 950.0), vec![]);
         assert!(texts.iter().any(|(t, _)| t.contains("Mix Rig A")), "mutating chip painted: {texts:?}");
-        for hidden in ["Read rack graph", "List rigs", "Search patches"] {
+        for hidden in ["Read rig graph", "List rigs", "Search patches"] {
             assert!(texts.iter().all(|(t, _)| !t.contains(hidden)), "read-only chip '{hidden}' leaked: {texts:?}");
         }
         assert!(texts.iter().any(|(t, _)| t.contains("3 reads")), "read count in cost line: {texts:?}");

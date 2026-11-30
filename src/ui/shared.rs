@@ -231,7 +231,7 @@ impl DemoApp {
 
         let mut cur = self
             .capture_session("Import")
-            .map_err(|e| format!("Could not capture current rack: {e}"))?;
+            .map_err(|e| format!("Could not capture the current rigs: {e}"))?;
         let cur_n = self.rig_count();
 
         // Decide for each imported rig whether it shares an existing rig or

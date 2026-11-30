@@ -63,6 +63,14 @@ every keyboard shortcut.
 
 ### Navigate rigs, sessions and plugins
 
+Two words name what you build and where you see it. A **rig** is one
+playable setup: an instrument with its effects, its MIDI input and its own
+channel in the mixer. A **session** holds up to 32 rigs; you save one rig on
+its own as a **rig preset** and load it into any session. The **rack** is the
+view where the active rig's units hang, played on the front and patched on
+the back (**Tab**); the Mixer, Matrix and Setlist are other views of the same
+rigs.
+
 One top bar holds the session, the rigs and the views. The **session pill**
 on the left (`● Untitled ▾`, teal once saved) opens a small popover to save,
 load or delete sessions and start from a template (**Ctrl+O**). While the

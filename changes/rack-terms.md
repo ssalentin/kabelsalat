@@ -1,0 +1,2 @@
+### Changed
+- **One word for what you build: the rig (#507):** a rig is what you play, save and load (a session holds rigs, one rig saves as a rig preset); the rack is only the view where the active rig's units hang. Menus, tooltips and messages that said "rack" for your setup now say "rig", the rig menus read "Save as rig preset…" and "Replace from rig preset…" everywhere, the Library no longer calls sessions "patches", and the guide explains both words.

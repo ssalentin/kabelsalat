@@ -1238,6 +1238,8 @@ fn remap_session(
     for (&old, label) in s.strip_knobs() {
         if let Some(node) = remap(old) { ns.set_strip_knob(node, label.clone()); }
     }
+    // The rack layout (rack stacks) follows its units.
+    ns.set_places(s.places().iter().filter_map(|p| Some(crate::session::UnitPlace { node: remap(p.node)?, ..*p })));
     // Each synth's input selection (#124) follows its node.
     for m in s.midi_sources() {
         if let Some(node) = remap(m.node) { ns.set_midi_sources(crate::session::MidiSources { node, ..m.clone() }); }
@@ -3637,6 +3639,15 @@ const AGENT_FADE_SECS: f32 = 1.2;
 /// One agent-undo step: everything a rig edit or session load restores
 /// (graph + knobs + plugin states + matrix via the session, plus the rig
 /// list, mixer, rig in view and patch names that the session does not carry).
+/// Where a Ctrl-dragged unit lands (rack stacks): row `.1` of column
+/// `.0`, a new column at index `.0`, or place `.0` of the joint row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropAt {
+    Col(usize, usize),
+    NewCol(usize),
+    Joint(usize),
+}
+
 struct UndoSnap {
     session: crate::session::Session,
     rigs: Vec<crate::control::RigMeta>,
@@ -4105,6 +4116,13 @@ struct DemoApp {
     master_unit: Option<usize>,
     /// Middle columns, each a top→bottom list of unit indices (instrument+FX).
     stack_cols: Vec<Vec<usize>>,
+    /// The joint row of the rack in view: units that belong to no single
+    /// stack, left to right under every column (rack stacks).
+    joint_units: Vec<usize>,
+    /// Unit places the user arranged (rack stacks), keyed by node like
+    /// `strip_order`: session content that every rack remembers.
+    unit_places: Vec<crate::session::UnitPlace>,
+    /// Stack rows of the tallest rack, plus one when any rack has a joint row.
     layout_rows: usize,
     /// The loaded graph's nodes (edges are mirrored from the living cables).
     base_graph: Graph,
@@ -4123,6 +4141,7 @@ struct DemoApp {
     /// Captions for the face activity displays (Surge output bars, Delay
     /// echo dots) — unlabeled they read as broken meters (vision review).
     caption_output_g: Option<Arc<theme::TrackedLabel>>,
+    caption_joint_g: Option<Arc<theme::TrackedLabel>>,
     caption_echoes_g: Option<Arc<theme::TrackedLabel>>,
     caption_notes_g: Option<Arc<theme::TrackedLabel>>,
     /// The arp face's caption (issue #90).
@@ -4182,6 +4201,10 @@ struct DemoApp {
     col_x: Vec<f32>,
     /// Each stack's committed (left x, width) in rack-local points.
     col_span: Vec<(f32, f32)>,
+    /// Rack-local top of the joint row (rack stacks), None without one.
+    joint_top: Option<f32>,
+    /// Rack-local x and width of the middle (stacks and joint row).
+    mid_span: (f32, f32),
     stack_tall_h: f32,
     /// Every instrument's sound library, scanned off this thread (rule 46).
     sounds: crate::sounds::Libraries,
@@ -4968,6 +4991,8 @@ impl DemoApp {
             keys_unit: None,
             master_unit: None,
             stack_cols: Vec::new(),
+            joint_units: Vec::new(),
+            unit_places: Vec::new(),
             layout_rows: 1,
             base_graph: Graph::demo_patch(),
             xf: Xform { center: Pos2::ZERO, lc: Vec2::ZERO, sx: 1.0, sy: 1.0, zoom: 1.0, pivot: Pos2::ZERO },
@@ -4977,6 +5002,7 @@ impl DemoApp {
             topbar_word_g: None,
             state_play_g: None,
             caption_output_g: None,
+            caption_joint_g: None,
             caption_echoes_g: None,
             caption_notes_g: None,
             state_pause_g: None,
@@ -5009,6 +5035,8 @@ impl DemoApp {
             drop_ghost: None,
             col_x: Vec::new(),
             col_span: Vec::new(),
+            joint_top: None,
+            mid_span: (0.0, 0.0),
             stack_tall_h: 0.0,
             // Tests never scan the machine's patch folders.
             sounds: if cfg!(test) { crate::sounds::Libraries::blocking(|_| Default::default()) } else { crate::sounds::Libraries::installed() },
@@ -5517,23 +5545,75 @@ impl DemoApp {
         let in_rig = |u: &Unit| !multi || u.rig == rig;
         self.keys_unit = self.units.iter().position(|u| in_rig(u) && matches!(u.node_kind, UnitKind::Keys));
         self.master_unit = self.units.iter().position(|u| in_rig(u) && matches!(u.node_kind, UnitKind::Master));
-        let cols = self.stack_columns(rig, multi);
+        let (cols, joint) = self.arranged_columns(rig, multi);
         // Every rig is laid out with the TALLEST rig's row count (user
         // 2026-11-15: "rig B is smaller than rig A") — the rack keeps one
         // size across rig switches; shorter stacks stretch to fill (layout).
+        // A joint row counts as one more row, in every rack alike.
+        let rows_of = |(c, j): &(Vec<Vec<usize>>, Vec<usize>)| {
+            c.iter().map(|c| c.len()).max().unwrap_or(1).max(1) + usize::from(!j.is_empty())
+        };
         let rows_all = if multi {
-            (0..self.rig_count()).map(|r| self.stack_columns(r as u8, true).iter().map(|c| c.len()).max().unwrap_or(1)).max().unwrap_or(1)
+            (0..self.rig_count()).map(|r| rows_of(&self.arranged_columns(r as u8, true))).max().unwrap_or(1)
         } else {
-            cols.iter().map(|c| c.len()).max().unwrap_or(1)
+            rows_of(&(cols.clone(), joint.clone()))
         };
         self.layout_rows = rows_all.max(1);
         self.stack_cols = cols;
+        self.joint_units = joint;
         // Hidden units (other rigs) keep no rect: layout/draw/hit skip them.
         for (i, u) in self.units.iter().enumerate() {
             if !in_rig(u) {
                 if let Some(r) = self.unit_rects.get_mut(i) { *r = Rect::NOTHING; }
             }
         }
+    }
+
+    /// One rack's stacks and joint row as the user arranged them (rack
+    /// stacks): placed units sit where their place says, in column and row
+    /// order (gaps closed). A unit without a place follows the unit above it
+    /// in its automatic stack (an effect added to an arranged chain joins
+    /// it), or else the rest of its automatic stack opens a column of its
+    /// own after the arranged ones. Without places this is `stack_columns`.
+    fn arranged_columns(&self, rig: u8, multi: bool) -> (Vec<Vec<usize>>, Vec<usize>) {
+        let auto = self.stack_columns(rig, multi);
+        let place_of = |u: usize| self.unit_places.iter().find(|p| p.node == self.units[u].node_id).copied();
+        if !auto.iter().flatten().any(|&u| place_of(u).is_some()) {
+            return (auto, Vec::new());
+        }
+        let mut by_col: std::collections::BTreeMap<u16, Vec<(u16, usize)>> = std::collections::BTreeMap::new();
+        let mut joint: Vec<(u16, usize)> = Vec::new();
+        for &u in auto.iter().flatten() {
+            match place_of(u) {
+                Some(p) => match p.col {
+                    Some(c) => by_col.entry(c).or_default().push((p.row, u)),
+                    None => joint.push((p.row, u)),
+                },
+                None => {}
+            }
+        }
+        let mut cols: Vec<Vec<usize>> = by_col.into_values()
+            .map(|mut c| { c.sort(); c.into_iter().map(|(_, u)| u).collect() })
+            .collect();
+        joint.sort();
+        let joint: Vec<usize> = joint.into_iter().map(|(_, u)| u).collect();
+        for col in &auto {
+            let mut prev: Option<usize> = None;
+            let mut rest: Vec<usize> = Vec::new();
+            for &u in col {
+                if place_of(u).is_some() { prev = Some(u); continue; }
+                // Follow the unit above it, if that one sits in a stack.
+                let after = prev.and_then(|p| cols.iter().enumerate()
+                    .find_map(|(j, c)| c.iter().position(|&x| x == p).map(|r| (j, r))));
+                match after {
+                    Some((j, r)) => cols[j].insert(r + 1, u),
+                    None => rest.push(u),
+                }
+                prev = Some(u);
+            }
+            if !rest.is_empty() { cols.push(rest); }
+        }
+        (cols, joint)
     }
 
     /// One rig's middle stacks: each instrument followed down its audio
@@ -5752,12 +5832,42 @@ impl DemoApp {
         None
     }
 
-    /// Where a Ctrl-dragged `unit` would land at rack-local `drop`:
-    /// (target column, target row). Columns are judged from the COMMITTED
-    /// layout's centers (`col_x`), rows from the drop height.
-    fn drop_target(&self, unit: usize, drop: Vec2) -> Option<(usize, usize)> {
+    /// Where a Ctrl-dragged `unit` would land at rack-local `drop`. Columns
+    /// are judged from the COMMITTED layout's centers (`col_x`), rows from
+    /// the drop height. Beside the outermost columns (over Keys or Master)
+    /// a new column opens; at the bottom of the rack, the joint row.
+    fn drop_target(&self, unit: usize, drop: Vec2) -> Option<DropAt> {
         if self.keys_unit == Some(unit) || self.master_unit == Some(unit) { return None; }
-        self.stack_cols.iter().flatten().position(|&u| u == unit)?;
+        let in_stack = self.stack_cols.iter().flatten().any(|&u| u == unit);
+        if !in_stack && !self.joint_units.contains(&unit) { return None; }
+        if !self.rack_flat {
+            let pad = self.rack_chrome.pad;
+            let gap = self.rack_chrome.gap;
+            // The joint row, or the bottom edge of the rack (its last 16
+            // points and the frame under them) while there is none.
+            let joint_from = match self.joint_top {
+                Some(y) => y - gap / 2.0,
+                None => pad + self.stack_tall_h - 16.0,
+            };
+            if drop.y >= joint_from {
+                let at = self.joint_units.iter()
+                    .filter(|&&u| u != unit && self.unit_rects[u].center().x < drop.x)
+                    .count();
+                return Some(DropAt::Joint(at));
+            }
+            let (left, right) = match (self.col_span.first(), self.col_span.last()) {
+                (Some(&(x0, _)), Some(&(xl, wl))) => (x0, xl + wl),
+                _ => return Some(DropAt::NewCol(0)),
+            };
+            // Leaving a column it is alone in for a new one is no move.
+            let alone = self.stack_cols.iter().any(|c| c.len() == 1 && c[0] == unit);
+            if drop.x < left - gap / 2.0 && !(alone && self.stack_cols.first().is_some_and(|c| c[0] == unit)) {
+                return Some(DropAt::NewCol(0));
+            }
+            if drop.x > right + gap / 2.0 && !(alone && self.stack_cols.last().is_some_and(|c| c[0] == unit)) {
+                return Some(DropAt::NewCol(self.stack_cols.len()));
+            }
+        }
         let tj = self.col_x.iter().enumerate()
             .min_by(|a, b| (drop.x - a.1).abs().total_cmp(&(drop.x - b.1).abs()))
             .map(|(j, _)| j)?;
@@ -5771,26 +5881,91 @@ impl DemoApp {
         };
         let slot = span / (others + 1) as f32;
         let tr = (((along - start) / slot.max(1.0)).floor() as i32).clamp(0, others as i32) as usize;
-        Some((tj, tr))
+        Some(DropAt::Col(tj, tr))
     }
 
-    /// The stack columns after moving `unit` to `(tj, tr)` — empty columns
-    /// are KEPT (stable geometry while previewing); `drop_unit` prunes them.
-    fn cols_after(&self, unit: usize, (tj, tr): (usize, usize)) -> Vec<Vec<usize>> {
+    /// The stack columns and joint row after moving `unit` to `at`. Empty
+    /// columns are KEPT (stable geometry while previewing); `drop_unit`
+    /// prunes them.
+    fn cols_after(&self, unit: usize, at: DropAt) -> (Vec<Vec<usize>>, Vec<usize>) {
         let mut cols = self.stack_cols.clone();
+        let mut joint = self.joint_units.clone();
         for c in cols.iter_mut() { c.retain(|&u| u != unit); }
-        if let Some(c) = cols.get_mut(tj) { let tr = tr.min(c.len()); c.insert(tr, unit); }
-        cols
+        joint.retain(|&u| u != unit);
+        match at {
+            DropAt::Col(tj, tr) => {
+                if let Some(c) = cols.get_mut(tj) { let tr = tr.min(c.len()); c.insert(tr, unit); }
+            }
+            DropAt::NewCol(j) => cols.insert(j.min(cols.len()), vec![unit]),
+            DropAt::Joint(i) => joint.insert(i.min(joint.len()), unit),
+        }
+        (cols, joint)
     }
 
     /// Ctrl+drag release (task-21): commit exactly the previewed order;
     /// layout() then reflows. Unit indices (cable endpoints) are untouched.
+    /// The rack remembers the order (rack stacks): it becomes the places of
+    /// every unit in its stacks and joint row.
     fn drop_unit(&mut self, unit: usize, drop: Vec2) {
         let Some(t) = self.drop_target(unit, drop) else { return };
-        let mut cols = self.cols_after(unit, t);
+        let (mut cols, joint) = self.cols_after(unit, t);
         cols.retain(|c| !c.is_empty());
-        self.stack_cols = cols;
-        self.layout_rows = self.layout_rows.max(self.stack_cols.iter().map(|c| c.len()).max().unwrap_or(1)).max(1);
+        if cols == self.stack_cols && joint == self.joint_units { return; }
+        self.push_user_undo();
+        self.commit_arrangement(cols, joint);
+    }
+
+    /// Store the rack in view's stacks and joint row as unit places, then
+    /// lay the rack out again from them.
+    fn commit_arrangement(&mut self, cols: Vec<Vec<usize>>, joint: Vec<usize>) {
+        use crate::session::UnitPlace;
+        let mine: Vec<u32> = self.stack_cols.iter().flatten().chain(&self.joint_units)
+            .chain(cols.iter().flatten()).chain(&joint)
+            .map(|&u| self.units[u].node_id).collect();
+        self.unit_places.retain(|p| !mine.contains(&p.node));
+        for (j, c) in cols.iter().enumerate() {
+            for (r, &u) in c.iter().enumerate() {
+                self.unit_places.push(UnitPlace { node: self.units[u].node_id, col: Some(j as u16), row: r as u16 });
+            }
+        }
+        for (i, &u) in joint.iter().enumerate() {
+            self.unit_places.push(UnitPlace { node: self.units[u].node_id, col: None, row: i as u16 });
+        }
+        self.unit_places.sort_by_key(|p| p.node);
+        self.compute_groups();
+    }
+
+    /// Unit menu (rack stacks): move `unit` into the joint row, at its end,
+    /// or out of it into a column of its own at the right.
+    fn toggle_joint(&mut self, unit: usize) {
+        let at = if self.joint_units.contains(&unit) {
+            DropAt::NewCol(self.stack_cols.len())
+        } else if self.stack_cols.iter().flatten().any(|&u| u == unit) {
+            DropAt::Joint(self.joint_units.len())
+        } else {
+            return;
+        };
+        let (mut cols, joint) = self.cols_after(unit, at);
+        cols.retain(|c| !c.is_empty());
+        self.push_user_undo();
+        self.commit_arrangement(cols, joint);
+    }
+
+    /// True when the rack in view has an arrangement of its own.
+    fn rack_arranged(&self) -> bool {
+        self.stack_cols.iter().flatten().chain(&self.joint_units)
+            .any(|&u| self.unit_places.iter().any(|p| p.node == self.units[u].node_id))
+    }
+
+    /// Unit menu: forget the rack in view's arrangement; it is laid out as
+    /// its chains say again.
+    fn reset_arrangement(&mut self) {
+        if !self.rack_arranged() { return; }
+        self.push_user_undo();
+        let mine: Vec<u32> = self.stack_cols.iter().flatten().chain(&self.joint_units)
+            .map(|&u| self.units[u].node_id).collect();
+        self.unit_places.retain(|p| !mine.contains(&p.node));
+        self.compute_groups();
     }
 
     /// Galleys are laid out on the first frame: egui loads fonts only once
@@ -5858,6 +6033,7 @@ impl DemoApp {
         })));
         self.state_play_g = Some(tracked("PLAYING", 10.0, 0.14));
         self.caption_output_g = Some(tracked("OUTPUT", 10.0, 0.14));
+        self.caption_joint_g = Some(tracked("JOINT · ALL STACKS", 9.0, 0.14));
         self.caption_echoes_g = Some(tracked("ECHOES", 10.0, 0.14));
         self.caption_notes_g = Some(tracked("NOTES", 10.0, 0.14));
         self.state_pause_g = Some(tracked("STOPPED", 10.0, 0.14));
@@ -5956,9 +6132,13 @@ impl DemoApp {
         let floor = |u: usize| self.face_min_w(u);
         let keys_floor = self.keys_unit.map_or(FACE_MIN_W, floor);
         let master_floor = self.master_unit.map_or(FACE_MIN_W, floor);
-        let mid_floor = self.stack_cols.iter().flatten().map(|&u| floor(u)).fold(FACE_MIN_W, f32::max);
-        let n_stacks = self.stack_cols.len();
-        let n_flat: usize = self.stack_cols.iter().map(|c| c.len()).sum();
+        let mid_floor = self.stack_cols.iter().flatten().chain(&self.joint_units)
+            .map(|&u| floor(u)).fold(FACE_MIN_W, f32::max);
+        let n_joint = self.joint_units.len();
+        // The middle is as many column widths as the stacks, or the joint
+        // row's units if there are more of them (each needs its face floor).
+        let n_stacks = self.stack_cols.len().max(n_joint);
+        let n_flat: usize = self.stack_cols.iter().map(|c| c.len()).sum::<usize>() + n_joint;
         // Caps sized for the 1.6x design scale (1600x1000 points): the rack
         // uses the stage instead of floating small in it.
         let usable = |c: &RackChrome, n_mid: usize| (rect.width() - 2.0 * c.margin).min(1480.0)
@@ -6019,16 +6199,32 @@ impl DemoApp {
         if let Some(m) = self.master_unit {
             self.unit_rects[m] = mk(mid_x(n_mid), pad, master_w, tall_h);
         }
+        // The middle span (stacks above, joint row below) and the height the
+        // stacks keep when a joint row takes the bottom row (rack stacks).
+        let mid_span = n_mid as f32 * mid_w + (n_mid as f32 - 1.0).max(0.0) * gap;
+        let joint_h = if !flat && n_joint > 0 { self.unit_h } else { 0.0 };
+        let stacks_h = if joint_h > 0.0 { tall_h - joint_h - gap } else { tall_h };
+        // Stack columns share the middle span evenly.
+        let col_w = |n: usize| (mid_span - (n as f32 - 1.0).max(0.0) * gap) / n.max(1) as f32;
+        let col_xn = |j: usize, n: usize| mid_x(0) + j as f32 * (col_w(n) + gap);
         // Stack spans of the COMMITTED layout: the drop target is judged
         // from these, so the live preview below cannot feed back into it.
         let mut first = 0;
-        self.col_span = self.stack_cols.iter().map(|c| {
-            let (x0, n) = if flat { (mid_x(first), c.len().max(1)) } else { (mid_x(first), 1) };
-            first += if flat { c.len() } else { 1 };
-            (x0, n as f32 * mid_w + (n as f32 - 1.0) * gap)
+        let n_cols_now = self.stack_cols.len();
+        self.col_span = self.stack_cols.iter().enumerate().map(|(j, c)| {
+            if flat {
+                let n = c.len().max(1);
+                let x0 = mid_x(first);
+                first += c.len();
+                (x0, n as f32 * mid_w + (n as f32 - 1.0) * gap)
+            } else {
+                (col_xn(j, n_cols_now), col_w(n_cols_now))
+            }
         }).collect();
         self.col_x = self.col_span.iter().map(|(x, w)| x + w / 2.0).collect();
-        self.stack_tall_h = tall_h;
+        self.stack_tall_h = stacks_h;
+        self.joint_top = (joint_h > 0.0).then_some(pad + stacks_h + gap);
+        self.mid_span = (mid_x(0), mid_span);
         // While Ctrl-dragging a unit, lay the others out AS IF it were
         // released here (user: show the layout before release); the ghost
         // rect marks where the dragged unit lands.
@@ -6036,7 +6232,8 @@ impl DemoApp {
             (&Drag::Unit { unit, .. }, Some(at)) => self.drop_target(unit, at).map(|t| (unit, self.cols_after(unit, t))),
             _ => None,
         };
-        let cols = preview.as_ref().map(|(_, c)| c.clone()).unwrap_or_else(|| self.stack_cols.clone());
+        let (cols, joint) = preview.as_ref().map(|(_, c)| c.clone())
+            .unwrap_or_else(|| (self.stack_cols.clone(), self.joint_units.clone()));
         self.drop_ghost = None;
         let mut place = |u: usize, rr: Rect| {
             if preview.as_ref().map_or(false, |(d, _)| *d == u) {
@@ -6046,18 +6243,33 @@ impl DemoApp {
             }
         };
         if flat {
-            for (i, &u) in cols.iter().flatten().enumerate().take(n_mid) {
+            for (i, &u) in cols.iter().flatten().chain(&joint).enumerate().take(n_mid) {
                 place(u, mk(mid_x(i), pad, mid_w, tall_h));
             }
         } else {
-            for j in 0..n_mid.min(cols.len()) {
+            // A preview may hold a joint row the committed layout has not
+            // got yet: it takes the bottom row from the stacks meanwhile.
+            let (stacks_h, joint_y, joint_h) = if joint.is_empty() {
+                (tall_h, 0.0, 0.0)
+            } else if joint_h > 0.0 {
+                (stacks_h, pad + stacks_h + gap, joint_h)
+            } else {
+                let jh = (tall_h - gap) / 2.0;
+                (tall_h - jh - gap, pad + tall_h - jh, jh)
+            };
+            let n = cols.len();
+            for (j, col) in cols.iter().enumerate() {
                 // A shorter stack stretches its units to the full column height
                 // (one rack size for every rig, no empty rows).
-                let len = cols[j].len().max(1);
-                let uh = (tall_h - (len as f32 - 1.0) * gap) / len as f32;
-                for r in 0..cols[j].len() {
-                    place(cols[j][r], mk(mid_x(j), pad + r as f32 * (uh + gap), mid_w, uh));
+                let len = col.len().max(1);
+                let uh = (stacks_h - (len as f32 - 1.0) * gap) / len as f32;
+                for (r, &u) in col.iter().enumerate() {
+                    place(u, mk(col_xn(j, n), pad + r as f32 * (uh + gap), col_w(n), uh));
                 }
+            }
+            let k = joint.len();
+            for (i, &u) in joint.iter().enumerate() {
+                place(u, mk(col_xn(i, k), joint_y, col_w(k), joint_h));
             }
         }
         // Stage view for the rack: above the hint line.
@@ -7399,6 +7611,7 @@ impl DemoApp {
         self.build_rack(&adopted, &[]);
         self.rule_edits = rules;
         self.strip_knobs.retain(|n, _| self.units.iter().any(|u| u.node_id == *n));
+        self.unit_places.retain(|p| self.units.iter().any(|u| u.node_id == p.node));
         self.lv2_main_restore = carried.into_iter().map(|p| (p, false)).collect();
         for (nid, param, ki, disp, from, gt) in knob_glides {
             if let Some(u) = self.units.iter_mut().find(|u| u.node_id == nid) {
@@ -9327,6 +9540,7 @@ impl DemoApp {
             .filter(|n| self.units.iter().any(|u| u.node_id == **n))
             .copied().collect();
         if !order.is_empty() { s.set_strip_order(order); }
+        s.set_places(self.unit_places.iter().copied());
         for (&node, label) in &self.strip_knobs {
             if s.graph.node(node).is_some() {
                 s.set_strip_knob(node, label.clone());
@@ -9634,6 +9848,8 @@ impl DemoApp {
         self.strips = s.strips().iter().map(StripUiRow::from_saved).collect();
         self.strip_order = s.strip_order().to_vec();
         self.strip_knobs = s.strip_knobs().clone();
+        self.unit_places = s.places().to_vec();
+        self.compute_groups();
         self.sends = s.sends().to_vec();
         self.bus_outs = s.bus_outs().to_vec();
         self.stage_out.routes = s.out_routes().to_vec();
@@ -10448,6 +10664,8 @@ impl DemoApp {
         self.stage_out.routes.clear();
         self.strip_order.clear();
         self.strip_knobs.clear();
+        self.unit_places.clear();
+        self.compute_groups();
         self.master_mute = false;
         self.set_rack_locked(false);
         self.mixer_knob_drag = None;
@@ -19200,6 +19418,10 @@ impl DemoApp {
                 ns.set_strip_knob(node, label.clone());
             }
         }
+        // The clone is laid out like its rack (rack stacks).
+        let mut places = ns.places().to_vec();
+        places.extend(s.places().iter().filter_map(|p| Some(crate::session::UnitPlace { node: remap_clone(p.node)?, ..*p })));
+        ns.set_places(places);
         for m in s.midi_sources() {
             if let Some(node) = remap_clone(m.node) {
                 ns.set_midi_sources(crate::session::MidiSources { node, ..m.clone() });
@@ -19504,6 +19726,8 @@ impl DemoApp {
                 combined.set_strip_knob(node, label.clone());
             }
         }
+        // Each rack keeps its layout (rack stacks), the loaded one included.
+        combined.set_places(ns_existing.places().iter().chain(ns_preset.places()).copied());
         // Per-synth input selection and bound MIDI device of the loaded preset (#124, #322).
         // Existing rigs' synths are restored from `voice_rows` after `apply_session`.
         for m in ns_preset.midi_sources() {
@@ -32787,6 +33011,23 @@ impl DemoApp {
         self.face_text(painter, rect.center(), "BYPASSED", theme::medium_font(9.5), theme::CABLE_AMBER);
     }
 
+    /// A unit's label rule (§4.3). A joint unit's (rack stacks) is dashed in
+    /// the warm sand of the audio family, so the row under the stacks reads
+    /// as shared at a glance.
+    fn draw_label_rule(&self, painter: &egui::Painter, strip: Rect, col: Color32, joint: bool) {
+        if !joint {
+            painter.rect_filled(self.xf.rect(strip), 1.0, col);
+            return;
+        }
+        let (dash, step) = (6.0, 10.0);
+        let mut y = strip.top();
+        while y < strip.bottom() {
+            let seg = Rect::from_x_y_ranges(strip.x_range(), y..=(y + dash).min(strip.bottom()));
+            painter.rect_filled(self.xf.rect(seg), 1.0, alpha(theme::CABLE_SAND, 0.85));
+            y += step;
+        }
+    }
+
     fn draw_front(&self, painter: &egui::Painter) {
         let xf = &self.xf;
         for (ui, u) in self.units.iter().enumerate() {
@@ -32817,13 +33058,18 @@ impl DemoApp {
             } else {
                 BORDER
             };
-            painter.rect_filled(xf.rect(strip), 1.0, strip_col);
+            let joint = self.joint_units.contains(&ui);
+            self.draw_label_rule(painter, strip, strip_col, joint && strip_col == BORDER);
 
             // Labels are fitted to the unit (ensure_galleys) AND clipped to
             // it: no label pixel may leave its box into a neighbor (C4).
             let label_painter = painter.with_clip_rect(sr.intersect(painter.clip_rect()));
             self.text(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 17.0), &u.name_g, if bypassed { SUBTEXT } else { TEXT });
             self.text_tracked(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 42.0), &u.sub_g, SUBTEXT);
+            if joint {
+                // Rack stacks: says what the dashed rule means, under the subtitle.
+                self.text_tracked(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 60.0), &self.caption_joint_g, theme::CABLE_SAND);
+            }
 
             // Activity LED: flat teal disc (+ optional flat halo), accent
             // while dragged, dimmed dark dot when bypassed. No glow stack.
@@ -35392,6 +35638,11 @@ impl DemoApp {
         let cable_count = self.unit_cable_count(ui_idx);
         let native_gui = self.unit_native_gui_state(node_id);
         let has_param_ed = self.unit_has_param_editor(node_id);
+        // Rack stacks: a stack unit can join the joint row and back.
+        let in_joint = self.joint_units.contains(&ui_idx);
+        let can_place = !self.rack_locked && self.side == Side::Front
+            && (in_joint || self.stack_cols.iter().flatten().any(|&u| u == ui_idx));
+        let arranged = !self.rack_locked && self.rack_arranged();
 
         #[derive(Clone, Copy)]
         enum Action {
@@ -35408,6 +35659,8 @@ impl DemoApp {
             NativeGui,
             ParamEditor,
             Tuner,
+            Joint,
+            ResetLayout,
             Remove,
         }
         let mut chosen: Option<Action> = None;
@@ -35531,6 +35784,18 @@ impl DemoApp {
                             let lbl = if self.tuner_on { "Close tuner" } else { "Open tuner" };
                             if menu_row(ui, "tuner", lbl, "Ctrl+T", true, false) { chosen = Some(Action::Tuner); }
                         }
+                        if can_place || arranged {
+                            ui.add_space(2.0);
+                            Self::stage_hairline(ui);
+                            ui.add_space(2.0);
+                        }
+                        if can_place {
+                            let lbl = if in_joint { "Move into a stack of its own" } else { "Move to the joint row" };
+                            if menu_row(ui, "joint", lbl, "", true, false) { chosen = Some(Action::Joint); }
+                        }
+                        if arranged {
+                            if menu_row(ui, "reset_layout", "Reset rack layout", "", true, false) { chosen = Some(Action::ResetLayout); }
+                        }
                         if can_remove {
                             ui.add_space(2.0);
                             Self::stage_hairline(ui);
@@ -35565,6 +35830,8 @@ impl DemoApp {
                 })
             }
             Action::UnplugAll => self.unplug_unit_cables(node_id, true).map(|_| ()),
+            Action::Joint => { self.toggle_joint(ui_idx); Ok(()) }
+            Action::ResetLayout => { self.reset_arrangement(); Ok(()) }
             Action::NativeGui => {
                 self.toggle_unit_native_gui(node_id);
                 Ok(())
@@ -35622,7 +35889,7 @@ impl DemoApp {
             } else {
                 BORDER
             };
-            painter.rect_filled(xf.rect(strip), 1.0, strip_col);
+            self.draw_label_rule(painter, strip, strip_col, self.joint_units.contains(&ui) && strip_col == BORDER);
         }
 
         let (hl, has_focus, is_selection) = self.back_cable_highlights();
@@ -53541,6 +53808,8 @@ mod recovery;
 mod hw_ports_tests;
 #[cfg(test)]
 mod zoom_tests;
+#[cfg(test)]
+mod rack_stacks_tests;
 
 #[cfg(test)]
 mod window_size_layout_tests {

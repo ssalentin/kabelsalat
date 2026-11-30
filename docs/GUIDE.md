@@ -16,6 +16,7 @@ every keyboard shortcut.
 - [Build racks](#build-racks)
   - [Patch with real cables](#patch-with-real-cables)
   - [Zoom the rack](#zoom-the-rack)
+  - [Arrange a rack in stacks](#arrange-a-rack-in-stacks)
   - [Run several racks at once](#run-several-racks-at-once)
   - [Route MIDI anywhere](#route-midi-anywhere)
   - [Put MIDI effects in front of an instrument](#put-midi-effects-in-front-of-an-instrument)
@@ -247,6 +248,34 @@ on the back; knobs, jacks, cables and Ctrl-dragging a unit work at any zoom.
 
 The wheel pans a zoomed rack, and the hint line shows the zoom level while it
 is not 100 %. **F4** (multi-rig demo) is unchanged.
+
+### Arrange a rack in stacks
+
+A rack lays itself out on its own: Keys on the left, Master on the right, and
+one stack (column) per instrument with its effects below it. You can arrange
+it your way, and the rack remembers it.
+
+- **Move a unit:** hold **Ctrl** and drag a unit's plate. The other units
+  move aside to show where it lands; let go to place it. Drop it in another
+  stack, at another height in its own stack, or beside the outermost stacks
+  (over Keys or Master) to open a new stack.
+- **Joint row:** a unit that belongs to no single stack, like a shared
+  reverb or delay, goes into the joint row under every stack. Ctrl-drag it to
+  the bottom edge of the rack, or right-click it and pick **Move to the joint
+  row**. Joint units have a dashed rule and say **JOINT · ALL STACKS**; one
+  joint unit spans the whole width, several share it. **Move into a stack of
+  its own** takes a unit back out.
+- **Wiring is yours:** where a unit sits never changes the sound or the
+  cables. Patch on the back as before, from any stack to any other.
+- **The rack remembers:** the arrangement is saved with the session and with
+  **Save rack…**, so **Load rack…** brings it back, in any slot. Every move is
+  one undo step. **Reset rack layout** in a unit's right-click menu forgets it.
+- A unit added later joins the stack of the unit it is cabled after.
+
+Keys and Master stay at the sides for now. A locked rack cannot be
+rearranged.
+
+<p align="center"><img src="shots/rack-stacks.png" width="85%" alt="A rack in two stacks: Surge A alone in the first, Surge B over Delay B in the second, and Delay A in the joint row under both, marked JOINT · ALL STACKS with a dashed rule"/></p>
 
 ### Run several racks at once
 

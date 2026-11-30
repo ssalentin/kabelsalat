@@ -110,6 +110,9 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **Patch with real cables** on the back of the rack; they light up when
   signal flows. Lock the rack once it is dialled in.
   → [Patch with real cables](docs/GUIDE.md#patch-with-real-cables)
+- **Arrange a rack in stacks:** Ctrl-drag units between stacks, open new
+  ones, and put shared units in a joint row under all of them. The rack
+  remembers its layout. → [Arrange a rack in stacks](docs/GUIDE.md#arrange-a-rack-in-stacks)
 - **Zoom the rack** with **Ctrl+scroll**, fit it all with **Ctrl+0**, or
   fill the window with one unit (**Ctrl+Shift+F**), on front and back.
   → [Zoom the rack](docs/GUIDE.md#zoom-the-rack)

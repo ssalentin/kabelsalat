@@ -153,6 +153,11 @@ pub struct Session {
     /// `params` (rule 44). A synth without a row listens to the keyboard and
     /// all hardware, which is also what an older file means.
     midi_sources: Vec<MidiSources>,
+    /// Where each unit sits in its rack's layout (rack stacks): a column
+    /// and a row, or the joint row under the columns. Keyed by node like
+    /// `params` (rule 44); a unit without a place goes where the rack's
+    /// own layout puts it, so an older file looks as it always did.
+    places: Vec<UnitPlace>,
     /// The gig's setlist (#204): ordered songs and parts over the loaded rigs.
     pub setlist: crate::setlist::Setlist,
     /// The port name of each hardware MIDI device index the session's
@@ -188,6 +193,24 @@ impl MidiSources {
     /// True for a synth nobody changed: keyboard and all hardware.
     pub fn is_default(&self) -> bool {
         self.keyboard && self.hardware && self.device.is_none()
+    }
+}
+
+/// Where one unit sits in its rack's layout (rack stacks): row `row` of
+/// column `col`, or place `row` of the joint row that runs under every
+/// column (`col: None`). Columns and rows count from 0, left to right and
+/// top to bottom; only their order matters, gaps are closed on use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitPlace {
+    pub node: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u16>,
+    pub row: u16,
+}
+
+impl UnitPlace {
+    pub fn joint(&self) -> bool {
+        self.col.is_none()
     }
 }
 
@@ -304,6 +327,7 @@ impl Session {
             rig_types: Vec::new(),
             time_sig: None,
             midi_sources: Vec::new(),
+            places: Vec::new(),
             setlist: crate::setlist::Setlist::default(),
             hw_ports: BTreeMap::new(),
             rig_devices: Vec::new(),
@@ -331,6 +355,7 @@ impl Session {
             && self.rig_types == other.rig_types
             && self.time_sig == other.time_sig
             && self.midi_sources == other.midi_sources
+            && self.places == other.places
             && self.setlist == other.setlist
             && self.rig_devices == other.rig_devices
             && self.macros == other.macros
@@ -410,6 +435,26 @@ impl Session {
 
     pub fn set_matrix(&mut self, matrix: Option<Value>) {
         self.matrix = matrix;
+    }
+
+    // -- rack layout (rack stacks) ------------------------------------------
+
+    /// Every placed unit, sorted by node.
+    pub fn places(&self) -> &[UnitPlace] {
+        &self.places
+    }
+
+    /// Replace the places; places of nodes not in the patch are dropped,
+    /// and a node placed twice keeps its last place.
+    pub fn set_places(&mut self, places: impl IntoIterator<Item = UnitPlace>) {
+        let mut out: Vec<UnitPlace> = Vec::new();
+        for p in places {
+            if self.graph.node(p.node).is_none() { continue; }
+            out.retain(|q| q.node != p.node);
+            out.push(p);
+        }
+        out.sort_by_key(|p| p.node);
+        self.places = out;
     }
 
     // -- input selection of CLAP synths (#124) -------------------------------
@@ -583,6 +628,7 @@ impl Session {
         self.strip_order.retain(|n| self.graph.node(*n).is_some());
         self.strip_knobs.retain(|n, _| self.graph.node(*n).is_some());
         self.midi_sources.retain(|m| self.graph.node(m.node).is_some());
+        self.places.retain(|p| self.graph.node(p.node).is_some());
         self.macros = crate::macros::remap(&self.macros, |n| self.graph.node(n).map(|_| n));
         self.prune_sends();
         self.prune_bus_outs();
@@ -765,6 +811,7 @@ impl Session {
             keyboard_mode: None,
             time_signature: self.time_sig,
             midi_sources: self.midi_sources.clone(),
+            places: self.places.clone(),
             setlist: self.setlist.clone(),
             hw_ports: self.hw_ports.clone(),
             rig_devices: self.rig_devices.clone(),
@@ -830,6 +877,8 @@ impl Session {
             // A hand-edited file cannot give the clock a bar it cannot count.
             time_sig: manifest.time_signature.map(|s| crate::transport::TimeSig::normalized(s.num, s.den)),
             midi_sources: manifest.midi_sources,
+            // A hand-edited file may place a node that is gone.
+            places: manifest.places.into_iter().filter(|p| has_node.contains(&p.node)).collect(),
             setlist,
             hw_ports: manifest.hw_ports,
             rig_devices: manifest.rig_devices,
@@ -975,6 +1024,9 @@ struct SessionFile {
     /// Input selection of CLAP synths (#124); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     midi_sources: Vec<MidiSources>,
+    /// Unit places in the rack layout (rack stacks); older sessions have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    places: Vec<UnitPlace>,
     /// The setlist (#204); older/plain sessions omit it.
     #[serde(default, skip_serializing_if = "crate::setlist::Setlist::is_empty")]
     setlist: crate::setlist::Setlist,
@@ -1366,6 +1418,7 @@ impl RigPreset {
                 midi_device: self.midi_device,
                 clap_meta: self.clap_meta.clone(),
                 midi_sources: self.session.midi_sources().to_vec(),
+                places: self.session.places().to_vec(),
                 strip_knobs: self.session.strip_knobs().clone(),
                 rig_type: self.session.rig_types.first().copied().flatten(),
                 hw_ports: self.session.hw_ports().clone(),
@@ -1410,6 +1463,7 @@ impl RigPreset {
         for m in manifest.midi_sources {
             session.set_midi_sources(m);
         }
+        session.set_places(manifest.places);
         let preset = RigPreset {
             name: manifest.name,
             rig_name: manifest.rig_name,
@@ -1445,6 +1499,9 @@ struct RigPresetFile {
     /// Input selection of CLAP synths (#124, #322); older presets have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     midi_sources: Vec<MidiSources>,
+    /// The rack's layout (rack stacks); older presets have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    places: Vec<UnitPlace>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     strip_knobs: BTreeMap<NodeId, String>,
     /// The rig's instrument-type mark (#198); absent while it follows its instrument.

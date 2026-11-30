@@ -171,6 +171,8 @@ enum Edit {
     LearnPad(bool),
     /// Per-setlist hosted-rig window mask (#207).
     HostedRigs(Option<u64>),
+    /// "Only the shown rig plays" (`SetFocusRig`).
+    Focus(Option<u8>),
 }
 
 /// Which scenario a search runs: the plain rack, the arp (#90), the rack
@@ -295,6 +297,20 @@ const ZONE_EDITS: [Edit; 11] = [
     Edit::Plug { id: 6, port: 0, dest: SURGE_B },
 ];
 
+/// Edits of the focus run ("only the shown rig plays"): the view moving
+/// between the rigs and the mode off, over the songs whose transpose a rig
+/// out of focus must keep, and a matrix transpose. Its own run: with the
+/// whole zones alphabet the product passes the bound (rule 146).
+const FOCUS_EDITS: [Edit; 7] = [
+    Edit::Focus(Some(0)),
+    Edit::Focus(Some(1)),
+    Edit::Focus(None),
+    Edit::Zones(2),
+    Edit::Zones(4),
+    Edit::Rule { dest: SURGE_A, transpose: 12, enabled: true },
+    Edit::Rule { dest: SURGE_A, transpose: 0, enabled: true },
+];
+
 /// Edits of the foot-switch scenario: both switches, a song picked in the UI
 /// meanwhile, and the matrix transpose and split the zone transpose stacks on.
 const SWITCH_EDITS: [Edit; 10] = [
@@ -406,7 +422,7 @@ impl Edit {
             Edit::FxSemis(_) | Edit::RuleFxIn { .. } | Edit::RuleFxOut { .. } | Edit::PlugFx(_) | Edit::RemoveFx => Kind::Fx,
             Edit::Source { .. } => Kind::Source,
             Edit::DemoPlay(_) | Edit::DemoStop => Kind::Demo,
-            Edit::Zones(_) | Edit::Layers(_) | Edit::Switch(_) | Edit::Program(_) | Edit::LearnPad(_) | Edit::HostedRigs(_) => Kind::Zone,
+            Edit::Zones(_) | Edit::Layers(_) | Edit::Switch(_) | Edit::Program(_) | Edit::LearnPad(_) | Edit::HostedRigs(_) | Edit::Focus(_) => Kind::Zone,
             Edit::Bypass(..) => Kind::Bypass,
         }
     }
@@ -502,6 +518,7 @@ impl Edit {
             Edit::Program(program) => Command::Program { source: SourceId::Hardware(0), channel: 0, program },
             Edit::LearnPad(pad) => Command::SetShowControls { controls: show_controls(pad) },
             Edit::HostedRigs(mask) => Command::SetHostedRigs { mask, for_next_load: false },
+            Edit::Focus(rig) => Command::SetFocusRig { rig },
         }
     }
 }
@@ -961,7 +978,8 @@ impl Run {
             self.held, self.sounding, self.arp_added, self.engine.rig_zones, self.engine.show.part(), self.engine.zone_hands, self.engine.show.edges(),
         )
         .hash(&mut h);
-        (self.pedal, &self.pedal_at, &self.sustained, self.engine.hosted_rigs()).hash(&mut h);
+        (self.pedal, &self.pedal_at, &self.sustained, self.engine.hosted_rigs(), self.engine.focus_rig).hash(&mut h);
+        format!("{:?}", self.engine.zones_wanted).hash(&mut h);
         h.finish()
     }
 }
@@ -1013,6 +1031,7 @@ fn describe(step: Step) -> String {
         Step::Edit(Edit::LearnPad(true)) => format!("Learn key {PAD} of the foot switches' device for Next part"),
         Step::Edit(Edit::LearnPad(false)) => format!("Forget key {PAD} as a show control"),
         Step::Edit(Edit::HostedRigs(m)) => format!("SetHostedRigs {m:?}"),
+        Step::Edit(Edit::Focus(r)) => format!("SetFocusRig {r:?}"),
         Step::Pad(true) => format!("NoteOn {PAD} from the foot switches' device"),
         Step::Pad(false) => format!("NoteOff {PAD} from the foot switches' device"),
         Step::Tick => "Tick (time passes)".to_string(),
@@ -1080,6 +1099,14 @@ pub(super) fn explore_demo(max_states: usize) -> Report {
 pub(super) fn explore_zones(max_states: usize) -> Report {
     let mut alphabet: Vec<Step> = NOTES.iter().flat_map(|&k| [Step::On(k), Step::Off(k)]).collect();
     alphabet.extend(ZONE_EDITS.iter().map(|&e| Step::Edit(e)));
+    alphabet.push(Step::Edit(Edit::LoadStart));
+    explore_with(&alphabet, max_states, Scenario::Zones)
+}
+
+/// "Only the shown rig plays" over the zones scenario's two rigs.
+pub(super) fn explore_focus(max_states: usize) -> Report {
+    let mut alphabet: Vec<Step> = NOTES.iter().flat_map(|&k| [Step::On(k), Step::Off(k)]).collect();
+    alphabet.extend(FOCUS_EDITS.iter().map(|&e| Step::Edit(e)));
     alphabet.push(Step::Edit(Edit::LoadStart));
     explore_with(&alphabet, max_states, Scenario::Zones)
 }
@@ -1221,6 +1248,21 @@ fn held_notes_are_released_across_song_switches() {
     }
     assert!(report.stuck.is_empty(), "stuck notes across song switches (traces above)");
     assert!(report.complete, "state bound hit before fixpoint: the zones alphabet's state space grew");
+}
+
+#[test]
+fn held_notes_are_released_when_only_the_shown_rig_plays() {
+    let report = explore_focus(100_000);
+    let reach = if report.complete { "explored to fixpoint" } else { "explored, STOPPED AT BOUND" };
+    eprintln!("held-notes (focus): {} reachable states {reach}", report.states);
+    for s in &report.stuck {
+        eprintln!("VIOLATION {:?}: still sounding (instrument, pitch) {:?}", s.kinds, s.left);
+        for (i, line) in s.trace.iter().enumerate() {
+            eprintln!("  {}. {line}", i + 1);
+        }
+    }
+    assert!(report.stuck.is_empty(), "stuck notes across focus switches (traces above)");
+    assert!(report.complete, "state bound hit before fixpoint: the focus alphabet's state space grew");
 }
 
 #[test]

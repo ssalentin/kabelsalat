@@ -1565,8 +1565,8 @@ pub(crate) fn tools() -> Value {
         }},
         {"type":"function","function":{
             "name":"select_rig",
-            "description":"Show a rig in the big rack view (view only — every rig keeps sounding).",
-            "parameters":{"type":"object","properties":{"rig":{"type":"integer"}},"required":["rig"]}
+            "description":"Show a rig in the big rack view. By default every rig keeps sounding; only=true turns on \"only the shown rig plays\" (the other rigs take no notes, ring out and sleep, also after later switches), only=false turns it off again.",
+            "parameters":{"type":"object","properties":{"rig":{"type":"integer"},"only":{"type":"boolean","description":"Only the shown rig plays (stays on until only=false)"}},"required":["rig"]}
         }},
         {"type":"function","function":{
             "name":"save_rig",

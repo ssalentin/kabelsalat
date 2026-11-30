@@ -112,6 +112,9 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **Run up to 32 rigs at once**, each on its own keyboard, with splits,
   layers and velocity ranges. → [Several rigs](docs/GUIDE.md#run-several-rigs-at-once),
   [MIDI matrix](docs/GUIDE.md#route-midi-anywhere)
+- **Play only the rig in view:** one switch lets the keyboard follow the rig
+  you look at, while the others ring out and sleep at no CPU.
+  → [Only the shown rig plays](docs/GUIDE.md#only-the-shown-rig-plays)
 - **MIDI effects** (transpose, arpeggiator, chord) in front of any instrument.
   → [MIDI effects](docs/GUIDE.md#put-midi-effects-in-front-of-an-instrument)
 - **Routing units:** an A/B switch and crossfader (foot-switchable) and a

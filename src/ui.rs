@@ -4373,6 +4373,13 @@ struct DemoApp {
     /// Rack edit lock (#363): when true, playing and inspecting work while
     /// patching, unit/rig edits and rack knob changes are blocked.
     rack_locked: bool,
+    /// "Only the shown rig plays": every rig but the one in view takes no
+    /// new notes, rings out and sleeps (`Command::SetFocusRig`). Persisted.
+    only_shown_rig: bool,
+    /// The focus last sent to the engine (`None` = nothing sent yet).
+    focus_sent: Option<Option<u8>>,
+    /// Left Rail toggle rect (for hit-testing & tests).
+    only_shown_rig_rect: Rect,
     /// Top-bar rack lock button rect (for hit-testing & tests).
     rack_lock_btn_rect: Rect,
     /// The pre-show check (#278): its panel, last report and running check.
@@ -5098,6 +5105,9 @@ impl DemoApp {
             setlist_levels_open: false,
             show_mode: None,
             rack_locked: false,
+            only_shown_rig: crate::assistant::load_config_str("only_shown_rig_plays").as_deref() == Some("1"),
+            focus_sent: None,
+            only_shown_rig_rect: Rect::NOTHING,
             rack_lock_btn_rect: Rect::NOTHING,
             preshow: Default::default(),
             audio_doctor: Default::default(),
@@ -5562,8 +5572,40 @@ impl DemoApp {
         self.rig_count() <= 1 || self.units.get(unit).map_or(false, |u| u.rig == self.active_rig as u8)
     }
 
-    /// Switch the big view to another rig. VISUAL ONLY — all rigs keep sounding
-    /// (the engine matrix routes by source, never by UI selection; vibez lesson).
+    /// The rig the engine lets play alone, or `None`: every rig plays.
+    fn focus_rig(&self) -> Option<u8> {
+        (self.only_shown_rig && self.rig_count() > 1).then_some(self.active_rig as u8)
+    }
+
+    /// Turn "only the shown rig plays" on or off (and remember it).
+    fn set_only_shown_rig(&mut self, on: bool) {
+        if on == self.only_shown_rig { return; }
+        self.only_shown_rig = on;
+        let _ = crate::assistant::save_config_field("only_shown_rig_plays", if on { "1" } else { "0" });
+        self.publish_focus();
+    }
+
+    /// Tell the engine which rig plays alone whenever the mode, the view or
+    /// the rig count changed (every frame; sends only a change).
+    fn publish_focus(&mut self) {
+        let want = self.focus_rig();
+        if self.focus_sent == Some(want) { return; }
+        if let Some(bus) = &self.bus {
+            if bus.lock().unwrap().send(Command::SetFocusRig { rig: want }) {
+                self.focus_sent = Some(want);
+            }
+        }
+    }
+
+    /// Does `rig` play right now as far as the view is concerned?
+    fn rig_out_of_focus(&self, rig: usize) -> bool {
+        self.focus_rig().is_some_and(|f| f as usize != rig)
+    }
+
+    /// Switch the big view to another rig. Visual only — all rigs keep
+    /// sounding (the engine matrix routes by source, never by UI selection;
+    /// vibez lesson) — unless "only the shown rig plays" is on
+    /// (`publish_focus` then moves the engine's focus to it).
     fn set_active_rig(&mut self, rig: usize) {
         let n = self.rig_count();
         let rig = rig.min(n.saturating_sub(1));
@@ -12508,9 +12550,17 @@ impl DemoApp {
                 let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if rig >= n { return format!("no rig {rig}: there are {n}"); }
                 self.set_active_rig(rig);
+                if let Some(only) = args.get("only").and_then(|v| v.as_bool()) {
+                    self.set_only_shown_rig(only);
+                }
+                self.publish_focus();
                 self.agent_activity.touch_rig(rig, now);
                 self.agent_activity.record(origin, format!("View {}", self.rig_name(rig)), vec![], now);
-                format!("showing rig {rig} '{}' (view only — every rig keeps sounding)", self.rig_name(rig))
+                if self.only_shown_rig {
+                    format!("showing rig {rig} '{}'; only this rig plays (the others take no notes and sleep)", self.rig_name(rig))
+                } else {
+                    format!("showing rig {rig} '{}' (view only — every rig keeps sounding)", self.rig_name(rig))
+                }
             }
             "save_rig" => {
                 let Some(name) = args.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -17226,6 +17276,17 @@ impl DemoApp {
                                         }
                                     },
                                 );
+                                if rig_count > 1 {
+                                    ui.add_space(2.0);
+                                    let on = self.only_shown_rig;
+                                    let r = theme::live_toggle_chip(ui, "Only the shown rig plays", on).on_hover_text(
+                                        "on: only the rig in view takes notes; the others ring out and sleep (no CPU) · off: every rig plays",
+                                    );
+                                    self.only_shown_rig_rect = r.rect;
+                                    if r.clicked() { self.set_only_shown_rig(!on); }
+                                } else {
+                                    self.only_shown_rig_rect = Rect::NOTHING;
+                                }
                                 ui.add_space(2.0);
 
                                 // Segmented filter: ALL | CHANNELS | PLUGINS
@@ -18880,9 +18941,10 @@ impl DemoApp {
                 "rig": r, "name": self.rig_name(r), "device": self.rig_device_label(r),
                 "type": self.rig_type(r).map(|t| t.as_str()), "type_marked": self.rig_mark(r).is_some(),
                 "units": units, "vol": m.vol, "pan": m.pan, "mute": m.mute, "solo": m.solo,
+                "plays": !self.rig_out_of_focus(r),
             })
         }).collect();
-        serde_json::json!({"rigs": rigs, "active": self.active_rig, "max_rigs": Self::MAX_RIGS})
+        serde_json::json!({"rigs": rigs, "active": self.active_rig, "only_shown_rig_plays": self.only_shown_rig, "max_rigs": Self::MAX_RIGS})
     }
 
     /// Most rigs the UI manages: the one limit of `control.rs` (#205).
@@ -19870,7 +19932,9 @@ impl DemoApp {
                                     let agent_t = self.agent_activity.rig_alpha(rig, self.ui_time);
                                     let zone_active = self.setlist.active.is_some();
                                     let zone = self.rig_zones.get(rig).copied().unwrap_or(crate::control::RigZone::OPEN);
-                                    let zone_tip = if !zone_active {
+                                    let zone_tip = if self.rig_out_of_focus(rig) {
+                                        " · silent: only the shown rig plays".to_string()
+                                    } else if !zone_active {
                                         String::new()
                                     } else if zone.live {
                                         format!(" · LIVE ({}–{})", crate::setlist::note_label(zone.key_lo), crate::setlist::note_label(zone.key_hi))
@@ -37601,6 +37665,7 @@ impl DemoApp {
         self.update(dt);
 
         self.publish_patch();
+        self.publish_focus();
         self.publish_macros();
         self.publish_pins();
         self.refresh_knob_readouts();
@@ -46423,6 +46488,48 @@ mod ui_polish_agent_tests {
         let (_, at) = texts.iter().find(|(t, _)| t == "2 steps · 1.2 s · claude-opus-5.5")
             .unwrap_or_else(|| panic!("no cost line painted: {:?}", texts.iter().map(|(t, _)| t).collect::<Vec<_>>()));
         assert!(app.assistant_rect.contains_rect(*at), "cost line {at:?} outside the panel {:?}", app.assistant_rect);
+    }
+
+    #[test]
+    fn only_the_shown_rig_plays_follows_the_view_and_the_toggle() {
+        let mut app = DemoApp::new_with_sink(None);
+        app.load_multi_rig_demo();
+        let (tx, mut drain) = crate::control::command_bus();
+        app.bus = Some(Arc::new(Mutex::new(tx)));
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1600.0, 1000.0);
+        app.nav_open = true;
+        let mut focus = |drain: &mut crate::control::CommandDrain| {
+            let mut got = Vec::new();
+            drain.drain(|c| if let Command::SetFocusRig { rig } = c { got.push(rig) });
+            got
+        };
+        for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
+        assert!(app.rig_count() > 1);
+        assert_eq!(focus(&mut drain), vec![None], "off by default: every rig plays");
+        assert!(app.only_shown_rig_rect.is_positive() && app.nav_panel_rect.contains_rect(app.only_shown_rig_rect),
+            "the toggle sits in the rail: {:?} vs {:?}", app.only_shown_rig_rect, app.nav_panel_rect);
+
+        let p = app.only_shown_rig_rect.center();
+        click_at(&mut app, &ctx, size, p);
+        for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
+        assert!(app.only_shown_rig);
+        assert_eq!(focus(&mut drain), vec![Some(app.active_rig as u8)], "the shown rig plays alone");
+
+        app.set_active_rig(1);
+        for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
+        assert_eq!(focus(&mut drain), vec![Some(1)], "the focus follows the view, once");
+        assert_eq!(app.rigs_json()["rigs"][0]["plays"], false);
+        assert_eq!(app.rigs_json()["rigs"][1]["plays"], true);
+
+        // The agent can switch it too, and turning it off lets every rig play.
+        let r = app.exec_tool("select_rig", &serde_json::json!({"rig": 0, "only": false}));
+        assert!(r.contains("every rig keeps sounding"), "{r}");
+        for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
+        assert_eq!(focus(&mut drain), vec![None]);
+        let r = app.exec_tool("select_rig", &serde_json::json!({"rig": 1, "only": true}));
+        assert!(r.contains("only this rig plays"), "{r}");
+        assert_eq!(focus(&mut drain), vec![Some(1)]);
     }
 
     #[test]

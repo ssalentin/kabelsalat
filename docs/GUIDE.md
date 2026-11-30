@@ -262,20 +262,20 @@ organ, drums, or wind with CC 2 and aftertouch breath) on the engine clock at
 the session tempo — turn knobs, swap sounds or add effects and hear them right
 away without a MIDI keyboard (`play_demo` / `stop_demo` for agents).
 
-#### Only the shown rig plays
+#### Only the shown rack plays
 
-Turn on **Only the shown rig plays** at the top of the Left Rail's rig list
-(it appears once there are two rigs) and the rig you are looking at is the
-only one that takes notes: your keyboard plays whichever rig is in view,
-and switching rigs with **1–9** or **← →** switches the sound with it. The
-other rigs behave like a rig that is out of a setlist song: keys you still
+Turn on **Only the shown rack plays** at the top of the Left Rail's rack list
+(it appears once there are two racks) and the rack you are looking at is the
+only one that takes notes: your keyboard plays whichever rack is in view,
+and switching racks with **1–9** or **← →** switches the sound with it. The
+other racks behave like a rack that is out of a setlist song: keys you still
 hold on them get their note-offs, reverb and delay tails ring out, and
 then they sleep and cost no CPU until you show them again. Their top-bar
-pills say "silent: only the shown rig plays". A setlist still decides key
-ranges and which rigs are in a song; this mode only takes rigs out, never
+pills say "silent: only the shown rack plays". A setlist still decides key
+ranges and which racks are in a song; this mode only takes racks out, never
 adds one. The setting is remembered across starts. Agents turn it on or off
 with `select_rig` (`only: true` / `only: false`), and `get_rigs` reports
-`only_shown_rig_plays` and per rig whether it `plays`.
+`only_shown_rig_plays` and per rack whether it `plays`.
 
 ### Route MIDI anywhere
 

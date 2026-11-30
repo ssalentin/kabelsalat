@@ -4398,7 +4398,7 @@ struct DemoApp {
     /// Rack edit lock (#363): when true, playing and inspecting work while
     /// patching, unit/rig edits and rack knob changes are blocked.
     rack_locked: bool,
-    /// "Only the shown rig plays": every rig but the one in view takes no
+    /// "Only the shown rack plays": every rig but the one in view takes no
     /// new notes, rings out and sleeps (`Command::SetFocusRig`). Persisted.
     only_shown_rig: bool,
     /// The focus last sent to the engine (`None` = nothing sent yet).
@@ -17318,8 +17318,8 @@ impl DemoApp {
                                 if rig_count > 1 {
                                     ui.add_space(2.0);
                                     let on = self.only_shown_rig;
-                                    let r = theme::live_toggle_chip(ui, "Only the shown rig plays", on).on_hover_text(
-                                        "on: only the rig in view takes notes; the others ring out and sleep (no CPU) · off: every rig plays",
+                                    let r = theme::live_toggle_chip(ui, "Only the shown rack plays", on).on_hover_text(
+                                        "on: only the rack in view takes notes; the others ring out and sleep (no CPU) · off: every rack plays",
                                     );
                                     self.only_shown_rig_rect = r.rect;
                                     if r.clicked() { self.set_only_shown_rig(!on); }
@@ -20047,7 +20047,7 @@ impl DemoApp {
                                     let zone_active = self.setlist.active.is_some();
                                     let zone = self.rig_zones.get(rig).copied().unwrap_or(crate::control::RigZone::OPEN);
                                     let zone_tip = if self.rig_out_of_focus(rig) {
-                                        " · silent: only the shown rig plays".to_string()
+                                        " · silent: only the shown rack plays".to_string()
                                     } else if !zone_active {
                                         String::new()
                                     } else if zone.live {
@@ -43451,7 +43451,7 @@ mod split_bpm_tests {
         assert_eq!(rigs["rigs"][1]["name"], "Bass");
         assert_eq!(rigs["rigs"][1]["units"].as_array().unwrap().len(), 3);
         let r = app.exec_tool("select_rig", &serde_json::json!({"rig": 0}));
-        assert!(r.contains("showing rack 0") && app.active_rig == 0, "{r}");
+        assert!(r.contains("showing rig 0") && app.active_rig == 0, "{r}");
         assert!(app.exec_tool("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 5})).contains("no rack 5"));
         assert!(app.exec_tool("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 1})).contains("rack 1 'Bass'"));
         // Destructive: refused without confirm, done with it.

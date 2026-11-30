@@ -114,11 +114,11 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
   fill the window with one unit (**Ctrl+Shift+F**), on front and back.
   → [Zoom the rack](docs/GUIDE.md#zoom-the-rack)
 - **Run up to 32 racks at once**, each on its own keyboard, with splits,
-  layers and velocity ranges. → [Several racks](docs/GUIDE.md#run-several-rigs-at-once),
+  layers and velocity ranges. → [Several racks](docs/GUIDE.md#run-several-racks-at-once),
   [MIDI matrix](docs/GUIDE.md#route-midi-anywhere)
-- **Play only the rig in view:** one switch lets the keyboard follow the rig
+- **Play only the rack in view:** one switch lets the keyboard follow the rack
   you look at, while the others ring out and sleep at no CPU.
-  → [Only the shown rig plays](docs/GUIDE.md#only-the-shown-rig-plays)
+  → [Only the shown rack plays](docs/GUIDE.md#only-the-shown-rack-plays)
 - **MIDI effects** (transpose, arpeggiator, chord) in front of any instrument.
   → [MIDI effects](docs/GUIDE.md#put-midi-effects-in-front-of-an-instrument)
 - **Routing units:** an A/B switch and crossfader (foot-switchable) and a
@@ -223,7 +223,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 | Package | For | Notes |
 |---|---|---|
 | [AppImage x86_64](https://github.com/ssalentin/kabelsalat/releases/latest/download/kabelsalat-x86_64.AppImage) | most PCs and laptops | recommended; finds your system's plugins, realtime audio |
-| [AppImage aarch64](https://github.com/ssalentin/kabelsalat/releases/latest/download/kabelsalat-aarch64.AppImage) | Raspberry Pi 4/5, Asahi, Snapdragon | same as above; see [Raspberry Pi & headless racks](docs/GUIDE.md#raspberry-pi-and-headless-rigs-arm64) |
+| [AppImage aarch64](https://github.com/ssalentin/kabelsalat/releases/latest/download/kabelsalat-aarch64.AppImage) | Raspberry Pi 4/5, Asahi, Snapdragon | same as above; see [Raspberry Pi & headless racks](docs/GUIDE.md#raspberry-pi-and-headless-racks-arm64) |
 | Arch / Omarchy | Arch-based systems | `git clone https://github.com/ssalentin/kabelsalat.git && cd kabelsalat/packaging && makepkg -si` (launcher entry and icon) |
 | Flatpak, tarball | | on the [releases page](https://github.com/ssalentin/kabelsalat/releases); the Flatpak is sandboxed: no realtime priority yet, and `kabelsalat mcp --attach` cannot reach it |
 

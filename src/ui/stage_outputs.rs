@@ -40,7 +40,7 @@ impl DemoApp {
             OutSource::Master => "Master".into(),
             OutSource::Click => "Click".into(),
             OutSource::Player => "Backing track".into(),
-            OutSource::Bus(SendSource::Rig(r)) => format!("{}'s rig bus", self.rig_name(r as usize)),
+            OutSource::Bus(SendSource::Rig(r)) => format!("{}'s rack bus", self.rig_name(r as usize)),
             OutSource::Bus(SendSource::Node(n)) => self.unit_display_name(n),
         }
     }
@@ -51,10 +51,10 @@ impl DemoApp {
     pub(super) fn set_out_route(&mut self, source: OutSource, to: Option<OutChannels>) -> Result<(), String> {
         match source {
             OutSource::Bus(SendSource::Rig(r)) if r as usize >= self.rig_count() => {
-                return Err(format!("no rig {r} (rigs are 0..{})", self.rig_count().saturating_sub(1)));
+                return Err(format!("no rack {r} (racks are 0..{})", self.rig_count().saturating_sub(1)));
             }
             OutSource::Bus(SendSource::Node(n)) if !self.bus_units().iter().any(|&u| self.units[u].node_id == n) => {
-                return Err(format!("node {n} is not an aux bus (get_output_routes lists the buses; a rig bus is rig=)"));
+                return Err(format!("node {n} is not an aux bus (get_output_routes lists the buses; a rack bus is rig=)"));
             }
             _ => {}
         }
@@ -339,7 +339,7 @@ mod tests {
         // Refusals name what is wrong, and nothing changes.
         for (args, needle) in [
             (serde_json::json!({ "source": "wedge", "output": 3 }), "wedge"),
-            (serde_json::json!({ "rig": 9, "output": 3 }), "no rig 9"),
+            (serde_json::json!({ "rig": 9, "output": 3 }), "no rack 9"),
             (serde_json::json!({ "bus": 9999, "output": 3 }), "not an aux bus"),
             (serde_json::json!({ "source": "click", "output": 0 }), "out of range"),
         ] {

@@ -127,7 +127,7 @@ impl DemoApp {
     pub(super) fn store_morph(&mut self, rig: u8, state: MorphState) -> Result<usize, String> {
         let home = self.units.iter().find(|u| u.rig == rig && matches!(u.node_kind, UnitKind::Master))
             .map(|u| u.node_id)
-            .ok_or_else(|| format!("rig {rig} has no Master out unit"))?;
+            .ok_or_else(|| format!("rack {rig} has no Master out unit"))?;
         let mut snap: Vec<(u32, u32, CcTarget, f32, bool)> = Vec::new();
         for u in self.units.iter().filter(|u| u.rig == rig) {
             for k in u.knobs.iter().filter(|k| k.macro_id.is_none()) {
@@ -275,7 +275,7 @@ impl DemoApp {
                 let Some(rig) = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize) else {
                     return "error: set_morph needs 'rig' (0-based)".into();
                 };
-                if rig >= self.rig_count() { return format!("error: rig {rig} out of range ({} rigs)", self.rig_count()); }
+                if rig >= self.rig_count() { return format!("error: rack {rig} out of range ({} racks)", self.rig_count()); }
                 let rig = rig as u8;
                 let mut stored = None;
                 match args.get("store").and_then(|v| v.as_str()).map(str::to_lowercase).as_deref() {
@@ -286,14 +286,14 @@ impl DemoApp {
                 }
                 if let Some(Err(e)) = stored { return format!("error: {e}"); }
                 if let Some(v) = args.get("value").and_then(|v| v.as_f64()) {
-                    let Some(i) = self.morph_of(rig) else { return "error: this rig has no stored morph: store state 'a' and 'b' first".into() };
+                    let Some(i) = self.morph_of(rig) else { return "error: this rack has no stored morph: store state 'a' and 'b' first".into() };
                     let id = self.macros[i].id;
                     self.set_macro_value(id, v);
                 }
                 if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
                 match self.morph_of(rig) {
                     Some(i) => self.macros[i].json().to_string(),
-                    None => "error: this rig has no stored morph yet: pass store 'a' or 'b'".into(),
+                    None => "error: this rack has no stored morph yet: pass store 'a' or 'b'".into(),
                 }
             }
             _ => format!("error: unknown macro tool {name}"),

@@ -360,7 +360,7 @@ pub fn device_report(d: u32, name: &str, profile: Option<&Profile>, bound: &[Bou
         "drives": drives,
     });
     if profile.is_some() && v["drives"].as_array().is_some_and(|a| a.is_empty()) {
-        v["note"] = json!("nothing in the rack for this profile to drive yet (add a matching instrument on a rig this device plays); the bindings appear when there is");
+        v["note"] = json!("nothing in the rigs for this profile to drive yet (add a matching instrument on a rig this device plays); the bindings appear when there is");
     }
     v
 }

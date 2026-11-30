@@ -741,7 +741,7 @@ impl DemoApp {
         let show_meters = self.show_mode_cfg.show_rig_meters;
         Self::settings_row(
             ui,
-            "Rig meters",
+            "Rack meters",
             "Shows live per-rig meters beside the Master meter in Show mode.",
             |ui| {
                 if theme::chip_button(ui, if show_meters { "On" } else { "Off" }, show_meters).clicked() {

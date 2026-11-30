@@ -2193,3 +2193,15 @@ Learned so far (2026-11-15, UI polish pass):
     leave Escape alone: egui drops focus for it before the frame, and it is
     meant to close the popup or dock
     (`enter_in_the_chat_never_opens_the_racks_quick_add`).
+242. **Users see racks, never rigs; tools keep `rig`:** the app said "rack"
+    for the view and "rig" for what you save and load, so it had no single
+    concept (#507). Every text a user reads (UI, assistant answers, pre-show,
+    setlist and session errors, GUIDE/README) says "rack"; the engine, the
+    code and the agent tool API keep `rig` (`rig=` arguments, `get_rigs`,
+    `save_rig`), and tool results that echo a `rig=` index say "rig N" so
+    the 0-based number stays tied to its argument. The assistant prompt
+    tells the model to read "rack" as a rig and to answer with "rack";
+    Jev's `sound_words` strips both words. A default name saved as "Rig B"
+    shows as "Rack B" (`display_rack_name`). Check a renamed UI string with
+    `grep` for code that matches it (`starts_with("Loaded template 'Guitar
+    Rack'")` broke silently once).

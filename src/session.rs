@@ -597,7 +597,7 @@ impl Session {
             bail!("The session needs a name before it can be saved.");
         }
         if let Some(n) = self.graph.nodes.iter().find(|n| n.rig as usize >= crate::control::MAX_RIGS) {
-            bail!("The patch has a rig {} — a session holds at most {} rigs.", n.rig as usize + 1, crate::control::MAX_RIGS);
+            bail!("The patch has a rack {} — a session holds at most {} racks.", n.rig as usize + 1, crate::control::MAX_RIGS);
         }
         let mut node_ids: Vec<NodeId> = self.graph.nodes.iter().map(|n| n.id).collect();
         node_ids.sort_unstable();
@@ -1147,40 +1147,40 @@ impl MultiRigSession {
             bail!("The session needs a name before it can be saved.");
         }
         if self.rigs.is_empty() {
-            bail!("A multi-rig session needs at least one rig.");
+            bail!("A multi-rack session needs at least one rack.");
         }
         if self.rigs.len() > crate::control::MAX_RIGS {
-            bail!("A session holds at most {} rigs; this one has {}.", crate::control::MAX_RIGS, self.rigs.len());
+            bail!("A session holds at most {} racks; this one has {}.", crate::control::MAX_RIGS, self.rigs.len());
         }
         if self.active >= self.rigs.len() {
             bail!(
-                "The active rig index {} is out of range ({} rigs).",
+                "The active rack index {} is out of range ({} racks).",
                 self.active,
                 self.rigs.len()
             );
         }
         for (i, rig) in self.rigs.iter().enumerate() {
             if rig.name.trim().is_empty() {
-                bail!("Rig {} needs a name before the session can be saved.", i + 1);
+                bail!("Rack {} needs a name before the session can be saved.", i + 1);
             }
             let g = &rig.graph;
             let mut node_ids: Vec<NodeId> = g.nodes.iter().map(|n| n.id).collect();
             node_ids.sort_unstable();
             if node_ids.windows(2).any(|w| w[0] == w[1]) {
-                bail!("Rig '{}' contains duplicate node ids.", rig.name);
+                bail!("Rack '{}' contains duplicate node ids.", rig.name);
             }
             let mut edge_ids: Vec<EdgeId> = g.edges.iter().map(|e| e.id).collect();
             edge_ids.sort_unstable();
             if edge_ids.windows(2).any(|w| w[0] == w[1]) {
-                bail!("Rig '{}' contains duplicate cable ids.", rig.name);
+                bail!("Rack '{}' contains duplicate cable ids.", rig.name);
             }
             for e in &g.edges {
                 if e.from.node == e.to.node {
-                    bail!("Rig '{}': a cable plugs a node into itself.", rig.name);
+                    bail!("Rack '{}': a cable plugs a node into itself.", rig.name);
                 }
                 if g.node(e.from.node).is_none() || g.node(e.to.node).is_none() {
                     bail!(
-                        "Rig '{}': cable {} references a node that no longer exists.",
+                        "Rack '{}': cable {} references a node that no longer exists.",
                         rig.name,
                         e.id
                     );
@@ -1214,21 +1214,21 @@ impl MultiRigSession {
             let s = Session::load(package)?;
             return Ok(MultiRigSession {
                 name: s.name,
-                rigs: vec![Rig::new("Rig 1", s.graph, None)],
+                rigs: vec![Rig::new("Rack 1", s.graph, None)],
                 active: 0,
             });
         }
         let text = fs::read_to_string(&manifest_path).with_context(|| {
             format!(
-                "Could not read {} — is this a kabelsalat multi-rig package?",
+                "Could not read {} — is this a kabelsalat multi-rack package?",
                 manifest_path.display()
             )
         })?;
         let manifest: MultiRigFile = serde_json::from_str(&text)
-            .with_context(|| format!("{} is not valid multi-rig JSON.", manifest_path.display()))?;
+            .with_context(|| format!("{} is not valid multi-rack JSON.", manifest_path.display()))?;
         if manifest.format != MULTI_RIG_FORMAT_VERSION {
             bail!(
-                "This multi-rig session uses format version {} but this build understands \
+                "This multi-rack session uses format version {} but this build understands \
                  version {}. It may have been written by a newer kabelsalat.",
                 manifest.format,
                 MULTI_RIG_FORMAT_VERSION
@@ -1295,24 +1295,24 @@ impl RigPreset {
     }
 
     pub fn package_path(parent: &Path, name: &str) -> Result<PathBuf> {
-        validate_package_path(parent, name, RIG_PRESET_EXT, "rig preset")
+        validate_package_path(parent, name, RIG_PRESET_EXT, "saved rack")
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() {
-            bail!("The rig preset needs a name before it can be saved.");
+            bail!("The saved rack needs a name before it can be saved.");
         }
         self.session.validate()?;
         if self.session.graph.nodes.iter().any(|n| n.rig != 0) {
-            bail!("A rig preset must hold one rig-relative graph (node.rig == 0).");
+            bail!("A saved rack must hold one rig-relative graph (node.rig == 0).");
         }
         if !self.mix.vol.is_finite() || !self.mix.pan.is_finite() {
-            bail!("The rig mixer settings contain a non-finite number.");
+            bail!("The rack mixer settings contain a non-finite number.");
         }
         for m in &self.clap_meta {
             match self.session.graph.node(m.node) {
                 Some(n) if n.kind.is_hosted_voice() => {}
-                _ => bail!("Rig preset metadata references node {} which is not a hosted synth.", m.node),
+                _ => bail!("Saved rack metadata references node {} which is not a hosted synth.", m.node),
             }
         }
         Ok(())
@@ -1352,7 +1352,7 @@ impl RigPreset {
 
     pub fn save(&self, package: &Path) -> Result<()> {
         self.validate()?;
-        stage_package(package, "rig preset", |staging| {
+        stage_package(package, "saved rack", |staging| {
             let refs = write_state_files(staging, self.session.plugin_states())?;
             let manifest = RigPresetFile {
                 format: RIG_PRESET_FORMAT_VERSION,
@@ -1379,21 +1379,21 @@ impl RigPreset {
         let manifest_path = package.join(RIG_PRESET_FILE);
         let text = fs::read_to_string(&manifest_path).with_context(|| {
             format!(
-                "Could not read {} — is this a kabelsalat rig preset?",
+                "Could not read {} — is this a kabelsalat saved rack?",
                 manifest_path.display()
             )
         })?;
         let manifest: RigPresetFile = serde_json::from_str(&text)
-            .with_context(|| format!("{} is not valid rig preset JSON.", manifest_path.display()))?;
+            .with_context(|| format!("{} is not valid saved rack JSON.", manifest_path.display()))?;
         if manifest.format != RIG_PRESET_FORMAT_VERSION {
             bail!(
-                "This rig preset uses format version {} but this build understands version {}. \
+                "This saved rack uses format version {} but this build understands version {}. \
                  It may have been written by a newer kabelsalat.",
                 manifest.format,
                 RIG_PRESET_FORMAT_VERSION
             );
         }
-        let states = read_state_files(package, &manifest.states, "rig preset")?;
+        let states = read_state_files(package, &manifest.states, "saved rack")?;
         let mut session = Session::new(manifest.name.clone(), manifest.graph);
         for p in manifest.params {
             session.set_param(p.node, p.param, p.value);
@@ -1515,11 +1515,56 @@ fn list_packages(dir: &Path, ext: &str) -> Vec<String> {
     names
 }
 
+/// What the saved-racks gallery shows of one saved rack: read from its
+/// manifest only (no plugin state blobs), so listing many stays cheap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigPresetSummary {
+    pub name: String,
+    /// The units of the rack in the order they were added, Keys and Master
+    /// left out (raw graph names; the UI sentence-cases them).
+    pub units: Vec<String>,
+    /// How many of `units` make sound or carry plugin state: hosted
+    /// instruments and plugins, Audio In, desktop audio.
+    pub sources: usize,
+    pub saved: Option<std::time::SystemTime>,
+}
+
+/// Summaries of every saved rig preset in `dir`, newest first. A package
+/// that cannot be read is left out.
+pub fn rig_preset_summaries(dir: &Path) -> Vec<RigPresetSummary> {
+    #[derive(Deserialize)]
+    struct Head {
+        graph: Graph,
+    }
+    let mut out: Vec<RigPresetSummary> = list_rig_presets(dir)
+        .into_iter()
+        .filter_map(|name| {
+            let pkg = RigPreset::package_path(dir, &name).ok()?;
+            let manifest = pkg.join(RIG_PRESET_FILE);
+            let head: Head = serde_json::from_str(&fs::read_to_string(&manifest).ok()?).ok()?;
+            let saved = fs::metadata(&manifest).and_then(|m| m.modified()).ok();
+            let mut units = Vec::new();
+            let mut sources = 0;
+            for n in &head.graph.nodes {
+                match &n.kind {
+                    NodeKind::Keys | NodeKind::MasterOut => continue,
+                    k if k.is_hosted_voice() || matches!(k, NodeKind::AudioIn { .. } | NodeKind::SystemAudio) => sources += 1,
+                    _ => {}
+                }
+                units.push(crate::control::name_str(&n.name).to_string());
+            }
+            Some(RigPresetSummary { name, units, sources, saved })
+        })
+        .collect();
+    out.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
 /// Delete a saved rig preset package by name from `dir`.
 pub fn delete_rig_preset(dir: &Path, name: &str) -> Result<()> {
     let path = RigPreset::package_path(dir, name)?;
     if !path.exists() {
-        bail!("rig preset '{name}' does not exist");
+        bail!("saved rack '{name}' does not exist");
     }
     fs::remove_dir_all(&path)?;
     Ok(())
@@ -1895,7 +1940,7 @@ impl Template {
             Template::RockOrgan => "Rock Organ",
             Template::AmbientPad => "Ambient Pad",
             Template::SynthLead => "Synth Lead",
-            Template::GuitarRig => "Guitar Rig",
+            Template::GuitarRig => "Guitar Rack",
             Template::StageSends => "Stage Sends",
         }
     }
@@ -2460,7 +2505,7 @@ mod tests {
         let pkg2 = dir.join("plain.ksalat");
         s.save(&pkg2).unwrap();
         let json = std::fs::read_to_string(pkg2.join(SESSION_FILE)).unwrap();
-        assert!(!json.contains("rig_types"), "absent when no rig is marked: old readers stay happy");
+        assert!(!json.contains("rig_types"), "absent when no rack is marked: old readers stay happy");
         assert!(Session::load(&pkg2).unwrap().rig_types.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2645,7 +2690,7 @@ mod tests {
         let loaded = Session::load(&pkg).unwrap();
         assert_eq!(loaded.hw_ports(), &ports(&[(0, FM1), (2, U6)]));
         assert_eq!(loaded.rig_devices, [None, Some(2)]);
-        assert!(!loaded.same_content(&Session::new("devices", Graph::demo_patch())), "a rig device is content");
+        assert!(!loaded.same_content(&Session::new("devices", Graph::demo_patch())), "a rack device is content");
 
         let mut preset = RigPreset::new("Bass", "Bass", Session::new("Bass", Graph::demo_patch()));
         preset.session.set_hw_ports(ports(&[(2, U6)]));
@@ -2890,18 +2935,18 @@ mod tests {
         let max = crate::control::MAX_RIGS;
         MultiRigSession::new("full", rigs(max), 0).validate().unwrap();
         let err = MultiRigSession::new("over", rigs(max + 1), 0).validate().unwrap_err();
-        assert!(err.to_string().contains("at most 32 rigs"), "{err}");
+        assert!(err.to_string().contains("at most 32 racks"), "{err}");
         let over = Session::new("over", crate::control::merge_rigs(&rigs(max + 1)));
-        assert!(over.validate().unwrap_err().to_string().contains("at most 32 rigs"));
+        assert!(over.validate().unwrap_err().to_string().contains("at most 32 racks"));
         Session::new("full", crate::control::merge_rigs(&rigs(max))).validate().unwrap();
     }
 
     #[test]
     fn multi_rig_save_load_round_trip() {
         let dir = test_dir("multi-rig-roundtrip");
-        let pkg = dir.join("Two Rigs.ksalat");
+        let pkg = dir.join("Two Racks.ksalat");
         let original = MultiRigSession::new(
-            "Two Rigs",
+            "Two Racks",
             vec![mini_rig("A", Some(2)), mini_rig("B", None)],
             1,
         );
@@ -2936,7 +2981,7 @@ mod tests {
     #[test]
     fn multi_rig_failed_save_keeps_original() {
         let dir = test_dir("multi-rig-failed-save");
-        let pkg = dir.join("Precious Rigs.ksalat");
+        let pkg = dir.join("Precious Racks.ksalat");
         let good = MultiRigSession::new("Good", vec![mini_rig("A", Some(2))], 0);
         good.save(&pkg).unwrap();
         let before = fs::read(pkg.join(MULTI_RIG_FILE)).unwrap();
@@ -2984,7 +3029,7 @@ mod tests {
     #[test]
     fn multi_rig_load_rejects_future_versions() {
         let dir = test_dir("multi-rig-bad-load");
-        let pkg = dir.join("Future Rigs.ksalat");
+        let pkg = dir.join("Future Racks.ksalat");
         fs::create_dir_all(&pkg).unwrap();
         let manifest = json!({
             "format": MULTI_RIG_FORMAT_VERSION + 1,
@@ -3048,7 +3093,7 @@ mod tests {
         assert_eq!(loaded.clap_meta, preset.clap_meta);
         assert_eq!(content(&loaded.session), content(&preset.session));
         assert_eq!(blobs(&loaded.session), blobs(&preset.session));
-        assert!(loaded.session.rig_types.is_empty(), "an unmarked rig loads unmarked");
+        assert!(loaded.session.rig_types.is_empty(), "an unmarked rack loads unmarked");
 
         // A marked rig's preset keeps the mark (#198).
         let mut marked = preset.clone();
@@ -3179,7 +3224,7 @@ mod tests {
             assert!(!manifest.contains(key), "the setlist is in the old shape ({key} is new)");
         }
         let loaded = Session::load(&gig).unwrap();
-        assert_eq!(loaded.setlist.rig_level(0), Level::Song, "the rig its song plays stays song by song, as it played");
+        assert_eq!(loaded.setlist.rig_level(0), Level::Song, "the rack its song plays stays song by song, as it played");
         assert_eq!(loaded.setlist.bus_level(bus), Level::Show);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3208,7 +3253,7 @@ mod tests {
         let pkg = RigPreset::package_path(&dir, "Lead Preset").unwrap();
         preset.save(&pkg).unwrap();
         let raw = fs::read_to_string(pkg.join(RIG_PRESET_FILE)).unwrap();
-        assert!(raw.contains("midi_sources"), "rig.json must persist midi_sources");
+        assert!(raw.contains("midi_sources"), "rack.json must persist midi_sources");
 
         let loaded = RigPreset::load(&pkg).unwrap();
         assert_eq!(loaded.session.midi_sources(), [row]);

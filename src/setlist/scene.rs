@@ -170,7 +170,7 @@ impl SendScene {
             }
             match s.from {
                 SendSource::Rig(r) if r as usize >= MAX_RIGS || !graph.nodes.iter().any(|n| n.rig == r) => {
-                    return Err(format!("no rig {r} in the patch"));
+                    return Err(format!("no rack {r} in the patch"));
                 }
                 SendSource::Node(n) if graph.node(n).is_none() => return Err(format!("node {n} is not in the patch")),
                 SendSource::Node(n) if is_send_fx(graph, n) => {
@@ -224,9 +224,9 @@ impl SendScene {
         for e in list("sends")? {
             let from = match (id(e, "rig")?, id(e, "node")?) {
                 (Some(r), None) if (r as usize) < MAX_RIGS => SendSource::Rig(r as u8),
-                (Some(r), None) => return Err(format!("no rig {r}")),
+                (Some(r), None) => return Err(format!("no rack {r}")),
                 (None, Some(n)) => SendSource::Node(n),
-                _ => return Err("a send names its source: 'rig' (0-based rig index) or 'node' (one source's node id), not both".to_string()),
+                _ => return Err("a send names its source: 'rig' (0-based rack index) or 'node' (one source's node id), not both".to_string()),
             };
             let bus = id(e, "bus")?.ok_or("a send needs 'bus' (the aux bus's node id; get_sends lists them)")?;
             let level = e.get("level").and_then(Value::as_f64).ok_or("a send needs 'level' (0..1)")?;

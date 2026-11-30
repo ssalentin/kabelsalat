@@ -535,7 +535,7 @@ impl DemoApp {
                     } else if total > rows.len() {
                         format!("{} of {total} shown · type to narrow", rows.len())
                     } else {
-                        "↑↓ choose · Enter adds to the rig · Shift+Enter: new rig or master FX".to_string()
+                        "↑↓ choose · Enter adds to the rack · Shift+Enter: new rack or master FX".to_string()
                     };
                     ui.add(egui::Label::new(egui::RichText::new(foot).size(10.5).color(theme::CREAM_DIM)).truncate());
                 });
@@ -725,7 +725,7 @@ mod tests {
         app.plugin_shelf_view = None;
         app.plugin_filter = "limiter".into();
         let texts = b.settle(&mut app);
-        let add = find(&texts, "Add to rig").expect("the Limiter card's button").center();
+        let add = find(&texts, "Add to rack").expect("the Limiter card's button").center();
         let before = count(&app, DspKind::Limiter);
         b.click(&mut app, add, egui::PointerButton::Primary);
         assert_eq!(count(&app, DspKind::Limiter), before + 1, "{}", app.plugin_msg);
@@ -770,7 +770,7 @@ mod tests {
         let texts = b.settle(&mut app);
         assert!(app.quick_add.is_some());
         assert!(typing(&b.ctx), "the search field has the keyboard");
-        assert!(find(&texts, &format!("Add to {}", app.rig_name(app.active_rig))).is_some(), "it names the rig it adds to");
+        assert!(find(&texts, &format!("Add to {}", app.rig_name(app.active_rig))).is_some(), "it names the rack it adds to");
         let qa = app.quick_add.as_ref().unwrap().rect;
         assert!(app.stage_rect.expand(1.0).contains_rect(qa), "over the rack: {qa:?} in {:?}", app.stage_rect);
 

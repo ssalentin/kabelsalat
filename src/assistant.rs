@@ -820,13 +820,15 @@ fn system_prompt() -> String {
      master, click or player (the backing track), or rig= / bus= for a bus, and output = \
      the first output number (3 = outputs 3-4; mono=true = output 3 alone); get_output_routes \
      lists them and how many outputs the interface has. \
-     Wire only nodes of the same rig. Every rig sounds at once. A tool's rig argument is \
-     the 0-based index: the user's \"rig 1\" is rig=0, \"rig 2\" is rig=1.\n\
+     Wire only nodes of the same rig. Every rig sounds at once. The user and the app call \
+     a rig a \"rack\" (Rack A, rack 1, the organ rack): a tool's rig argument and get_rigs \
+     are racks; always say \"rack\" to the user, never \"rig\". A tool's rig argument is \
+     the 0-based index: the user's \"rack 1\" is rig=0, \"rack 2\" is rig=1.\n\
      - Destructive tools (delete_rig, install_instrument): call them WITHOUT confirm first; \
      the chat then shows Confirm / Cancel buttons. Ask the user in one short sentence and \
      wait — their click runs or cancels it.\n\
      UI shortcuts the user can press: F5/F6/F7 load the Cathedral, Jazz and Rock organ \
-     templates, Shift+F5/F6/F7 the Guitar Rig, Ambient Pad and Synth Lead (a template \
+     templates, Shift+F5/F6/F7 the Guitar Rack, Ambient Pad and Synth Lead (a template \
      whose plugins are missing is greyed out with an Install button), F8 restores the demo, F9 opens the plugin browser, F2/F3 \
      embed the Surge editor.\n\n\
      WORK IN FEW STEPS: every round trip costs the user seconds. Call several \
@@ -843,7 +845,7 @@ fn system_prompt() -> String {
      from the context or get_graph; do not create a new rig unless asked.\n\
      STYLE: answer in at most 2-3 short sentences (or a short list) — no \
      preamble, no recap. Name rigs and units EXACTLY as the app shows them \
-     (e.g. Rig A, Surge B, Delay, Reverb, Master) so the UI can highlight them; \
+     (e.g. Rack A, Surge B, Delay, Reverb, Master) so the UI can highlight them; \
      do not use markdown headings.\n\
      INSTRUMENTS VS SOUNDS: when the user asks for a specific instrument plugin by name \
      (e.g. Unsampled Piano, Dexed, Odin 2, Six Sines, Starbreath, OneTrick KEYS, setBfree, \
@@ -1809,7 +1811,7 @@ impl Facts<'_> {
         let mut kept = Vec::new();
         let mut i = 0;
         while i < words.len() {
-            if words[i] == "rig" {
+            if matches!(words[i].as_str(), "rig" | "rack") {
                 // "the organ rig": the word before names it. "rig 2",
                 // "rig B": the word after does.
                 if i > 0 && kept.last() == Some(&words[i - 1]) { kept.pop(); }
@@ -1910,7 +1912,7 @@ fn say_result(result: &str) -> String {
 /// tool's line is passed on instead when it reports a problem.
 fn say_mix(f: &Facts, result: &str, what: &str) -> String {
     match f.rig {
-        Some(rig) if result.starts_with(&format!("rig {rig}:")) => format!("Rig {} {what}.", rig + 1),
+        Some(rig) if result.starts_with(&format!("rig {rig}:")) => format!("Rack {} {what}.", rig + 1),
         _ => say_result(result),
     }
 }
@@ -1952,7 +1954,7 @@ fn nudge(f: &Facts, done: &[String], field: &str, step: fn(f64) -> f64, say: fn(
     let next = (step(now) * 100.0).round() / 100.0;
     match set.last() {
         Some(result) => Some(Step::Say(say_mix(f, result, &format!("is now {}", say(next))))),
-        None if (next - now).abs() < 0.005 => Some(Step::Say(format!("Rig {} is already {}.", rig + 1, say(now)))),
+        None if (next - now).abs() < 0.005 => Some(Step::Say(format!("Rack {} is already {}.", rig + 1, say(now)))),
         None => run("set_rig_mix", json!({ "rig": rig, field: next })),
     }
 }
@@ -2035,7 +2037,7 @@ fn add_effect(f: &Facts, done: &[String]) -> Option<Step> {
             }
             Some(Step::Run(calls))
         }
-        [_, _, wired @ ..] => applied(wired).then(|| Step::Say(format!("{name} added to Rig {}, in front of Master.", rig + 1))),
+        [_, _, wired @ ..] => applied(wired).then(|| Step::Say(format!("{name} added to Rack {}, in front of Master.", rig + 1))),
     }
 }
 
@@ -2060,7 +2062,7 @@ fn remove_effect(f: &Facts, done: &[String]) -> Option<Step> {
             }
             Some(Step::Run(calls))
         }
-        [_, removed @ ..] => applied(removed).then(|| Step::Say(format!("{name} removed from Rig {}.", rig + 1))),
+        [_, removed @ ..] => applied(removed).then(|| Step::Say(format!("{name} removed from Rack {}.", rig + 1))),
     }
 }
 
@@ -2082,7 +2084,7 @@ fn metronome(f: &Facts, done: &[String]) -> Option<Step> {
         },
         ([_], Some(node)) => Some(Step::Run(vec![wire(node), start(node)])),
         ([.., started], _) if applied(since) && started.ends_with(" playing") => Some(Step::Say(
-            if added.is_some() { format!("Metronome added to Rig {} and running.", rig + 1) } else { "The metronome is running.".to_string() },
+            if added.is_some() { format!("Metronome added to Rack {} and running.", rig + 1) } else { "The metronome is running.".to_string() },
         )),
         _ => None,
     }
@@ -2133,7 +2135,7 @@ fn load_sound(f: &Facts, done: &[String]) -> Option<Step> {
     match done.last().map(String::as_str) {
         Some(hits) if hits.starts_with('{') => run("load_sound", json!({ "query": query, "rig": rig })),
         // A sound's name may hold an apostrophe ("8' solo").
-        Some(loaded) if loaded.starts_with("loaded '") => Some(Step::Say(format!("Rig {} now plays {}.", rig + 1, loaded.strip_prefix("loaded '")?.rsplit_once("' into ")?.0))),
+        Some(loaded) if loaded.starts_with("loaded '") => Some(Step::Say(format!("Rack {} now plays {}.", rig + 1, loaded.strip_prefix("loaded '")?.rsplit_once("' into ")?.0))),
         Some(other) if !other.starts_with("no ") => None,
         _ => run("list_sounds", json!({ "query": query, "rig": rig })),
     }
@@ -2180,7 +2182,7 @@ const SHORTCUTS: &[Shortcut] = &[
     Shortcut { key: "metronome", means: "Add a metronome (a click), or start the metronome.", plan: metronome },
     Shortcut { key: "guitar_rig", means: "Load the Guitar rig template: a live Audio In unit (guitar, mic or interface — its face carries the tuner) run through overdrive, delay and reverb into a guitar amp and cabinet, replacing the current patch. Only a request that asks for a GUITAR rig (it may name its stomps or the input); 'a new rig with a sound' is not this.",
         plan: |_, done| once(done, || Some(call("load_template", json!({ "name": "guitar_rig" }))), |r| {
-            if r.starts_with("Loaded template 'Guitar Rig'") {
+            if r.starts_with("Loaded template 'Guitar Rack'") {
                 "Guitar rig loaded: Audio In → Scream → Delay → Reverb → Amp → Cabinet → Master. Pick the input device on the Audio In unit's face (its tuner is there); the Delay unit's TIME and MIX are on its face.".to_string()
             } else {
                 say_result(r)
@@ -2218,8 +2220,8 @@ fn decision_questions() -> Value {
          named instrument plugin (e.g. Unsampled Piano, Dexed, Odin 2, setBfree, Aeolus), a new rig with a sound or a level, \
          an effect with settings or placed between two other units, or anything unclear."));
     let mut rigs = serde_json::Map::new();
-    for n in 1..=crate::control::MAX_RIGS { rigs.insert(format!("rig_{n}"), json!(format!("The request names rig {n} (by number, letter or name; see 'all rigs' in the context)."))); }
-    rigs.insert(NO_PICK.to_string(), json!("The request names no rig, or says 'this rig' / 'the current rig'."));
+    for n in 1..=crate::control::MAX_RIGS { rigs.insert(format!("rig_{n}"), json!(format!("The request names rack {n} (also called rig {n}; by number, letter or name; see 'all rigs' in the context)."))); }
+    rigs.insert(NO_PICK.to_string(), json!("The request names no rack, or says 'this rack' / 'the current rack'."));
     let mut questions = json!({
         "action": { "type": "choice", "instructions": "Which ONE action does the user's request (the text after the [context] line) ask for?", "criteria": actions },
         "rig": { "type": "choice", "instructions": "Which rig does the user's request name?", "criteria": rigs },
@@ -2281,17 +2283,17 @@ pub fn run_shortcut(key: &str, request: &str, view: u64, picks: &[(&'static str,
 const JEV_SAMPLES: &[&str] = &[
     "Set the tempo to 100 BPM.", "What tempo are we at?", "Split the keyboard at C4.",
     "Split the keyboard at C4: Surge A plays the low half, Surge B the high half.", "Load a warm pad.",
-    "Load a bass sound into rig 2.", "give me a rhodes", "load a flute", "Load the patch Pads/Dreamscape.",
-    "Load a bass sound on the YANES rig.", "Give the organ rig a jazz drawbar preset.",
-    "Load Unsampled Piano.", "Use Dexed on rig 1.",
-    "Add a reverb to rig 1 and wire it in.", "Add a reverb to this rig", "Insert a reverb into rig 2.",
-    "Put a delay after the synth.", "Put a filter between the synth and the delay.", "Add a reverb with a long tail to rig 1.",
-    "Add a chorus to rig 1.", "Add a reverb to rig 1 and set the tempo to 120 BPM.", "Remove the delay from rig 1.",
+    "Load a bass sound into rack 2.", "give me a rhodes", "load a flute", "Load the patch Pads/Dreamscape.",
+    "Load a bass sound on the YANES rack.", "Give the organ rack a jazz drawbar preset.",
+    "Load Unsampled Piano.", "Use Dexed on rack 1.",
+    "Add a reverb to rack 1 and wire it in.", "Add a reverb to this rack", "Insert a reverb into rack 2.",
+    "Put a delay after the synth.", "Put a filter between the synth and the delay.", "Add a reverb with a long tail to rack 1.",
+    "Add a chorus to rack 1.", "Add a reverb to rack 1 and set the tempo to 120 BPM.", "Remove the delay from rack 1.",
     "Add a metronome and start it.", "Start the metronome.", "play", "stop", "Start recording.", "stop the recording",
-    "Add a new rig.", "Make a new rig with a bass sound, quieter than rig 1.", "Set rig 2 volume to 50 %.",
-    "Make rig 2 a bit quieter.", "make rig B a bit louder", "turn rig 1 down by 6 dB", "Pan rig 1 to the left.",
-    "pan rig 2 right", "Pan rig 1 hard left and rig 2 hard right.", "Mute rig 1.", "unmute rig 1", "solo the second rig",
-    "Delete rig 2.", "show rig 2", "undo that", "Why is there no sound?",
+    "Add a new rack.", "Make a new rack with a bass sound, quieter than rack 1.", "Set rack 2 volume to 50 %.",
+    "Make rack 2 a bit quieter.", "make rack B a bit louder", "turn rack 1 down by 6 dB", "Pan rack 1 to the left.",
+    "pan rack 2 right", "Pan rack 1 hard left and rack 2 hard right.", "Mute rack 1.", "unmute rack 1", "solo the second rack",
+    "Delete rack 2.", "show rack 2", "undo that", "Why is there no sound?",
     "Build me a guitar rig.", "Give me a guitar rig with a warm delay.",
 ];
 
@@ -3048,7 +3050,7 @@ mod tests {
         assert!(requests[0]["questions"]["action"]["criteria"]["volume"].is_string(), "it is a decisions request");
         assert_eq!(requests[0]["model"], "~typesafe/jev-latest");
         assert_eq!(ran(&events), vec![ToolCall { name: "set_rig_mix".into(), args: json!({"rig": 1, "vol": 0.5}) }]);
-        assert_eq!(said(&events), vec!["Rig 2 is at 50 %."]);
+        assert_eq!(said(&events), vec!["Rack 2 is at 50 %."]);
         let step = events.iter().find_map(|e| match e { FromWorker::Step(s) => Some(s.model.clone()), _ => None });
         assert_eq!(step.as_deref(), Some("typesafe/jev-1.14"));
         assert!(matches!(events.last(), Some(FromWorker::Done)));
@@ -3104,20 +3106,20 @@ mod tests {
         );
         assert_eq!(requests.len(), 1, "no chat model");
         assert_eq!(ran(&events), vec![call("get_rigs", json!({})), call("set_rig_mix", json!({"rig": 1, "vol": 0.7}))]);
-        assert_eq!(said(&events), vec!["Rig 2 is now at 70 %."]);
+        assert_eq!(said(&events), vec!["Rack 2 is now at 70 %."]);
     }
 
     #[test]
     fn a_nudge_that_has_nowhere_to_go_says_so_and_changes_nothing() {
         let (events, _) = drive_with_jev(vec![decision("louder", 0.99, "rig_1")], vec![asked("rig 1 a bit louder"), results(&[RIGS])]);
         assert_eq!(ran(&events), vec![call("get_rigs", json!({}))]);
-        assert_eq!(said(&events), vec!["Rig 1 is already at 100 %."]);
+        assert_eq!(said(&events), vec!["Rack 1 is already at 100 %."]);
         let (events, _) = drive_with_jev(
             vec![decision("pan_right", 0.99, "rig_2")],
             vec![asked("pan rig 2 right"), results(&[RIGS]), results(&["rig 1: vol 1.00 pan 1.00 mute false solo false"])],
         );
         assert_eq!(ran(&events)[1], call("set_rig_mix", json!({"rig": 1, "pan": 1.0})), "half a side further, capped");
-        assert_eq!(said(&events), vec!["Rig 2 is now panned 100 % right."]);
+        assert_eq!(said(&events), vec!["Rack 2 is now panned 100 % right."]);
     }
 
     /// Rig A of the app's two-rig demo: Keys → Surge → Delay → Master (left
@@ -3165,7 +3167,7 @@ mod tests {
         ]);
         let batches = events.iter().filter(|e| matches!(e, FromWorker::ToolCalls(_))).count();
         assert_eq!(batches, 3, "read, add, rewire");
-        assert_eq!(said(&events), vec!["Reverb added to Rig 1, in front of Master."]);
+        assert_eq!(said(&events), vec!["Reverb added to Rack 1, in front of Master."]);
     }
 
     #[test]
@@ -3213,7 +3215,7 @@ mod tests {
             call("remove_node", json!({"node": delay})),
             call("connect", json!({"from_node": synth, "from_port": 0, "to_node": master, "to_port": 0})),
         ]);
-        assert_eq!(said(&events), vec!["Delay removed from Rig 1."]);
+        assert_eq!(said(&events), vec!["Delay removed from Rack 1."]);
     }
 
     #[test]
@@ -3241,7 +3243,7 @@ mod tests {
             call("connect", json!({"from_node": 3, "to_node": master})),
             call("set_node_playing", json!({"node": 3, "playing": true})),
         ]);
-        assert_eq!(said(&events), vec!["Metronome added to Rig 1 and running."]);
+        assert_eq!(said(&events), vec!["Metronome added to Rack 1 and running."]);
 
         let mut with_click = bare.clone();
         let click = with_click.add_node(NodeKind::Dsp(DspKind::Metronome), name_bytes("METRONOME"));
@@ -3263,7 +3265,7 @@ mod tests {
         );
         assert_eq!(requests.len(), 1);
         assert_eq!(ran(&events), vec![call("list_sounds", json!({"query": "warm pad", "rig": 0})), call("load_sound", json!({"query": "warm pad", "rig": 0}))]);
-        assert_eq!(said(&events), vec!["Rig 1 now plays Pads/Warm Pad."]);
+        assert_eq!(said(&events), vec!["Rack 1 now plays Pads/Warm Pad."]);
 
         let miss = "no Surge patches of Surge match 'wobbly growling bass' (3008 in its library, e.g. Basses/Attacky): search with other words";
         let (events, _) = drive_with_jev(
@@ -3275,7 +3277,7 @@ mod tests {
         let queries: Vec<&str> = ran.iter().map(|c| c.args["query"].as_str().unwrap()).collect();
         assert_eq!(queries, vec!["wobbly growling bass", "bass", "bass"], "the words, then the kind alone, which is loaded");
         assert!(ran.iter().all(|c| c.args["rig"] == 1), "the search and the load both name the rig: its instrument's library is searched");
-        assert_eq!(said(&events), vec!["Rig 2 now plays Basses/Attacky."]);
+        assert_eq!(said(&events), vec!["Rack 2 now plays Basses/Attacky."]);
     }
 
     #[test]
@@ -3292,7 +3294,7 @@ mod tests {
             call("list_sounds", json!({"query": "jazz drawbar organ", "rig": 1})),
             call("load_sound", json!({"query": "jazz drawbar organ", "rig": 1})),
         ]);
-        assert_eq!(said(&events), vec!["Rig 2 now plays Jazz 1 all."]);
+        assert_eq!(said(&events), vec!["Rack 2 now plays Jazz 1 all."]);
 
         // A request that names one sound by its label is not a kind of sound.
         let (events, requests) = drive_with_jev(
@@ -3324,7 +3326,7 @@ mod tests {
                 results(&["loaded 'Bass 1' into YANES (node 4), rig 1 'YANES'"])],
         );
         assert_eq!(requests.len(), 1, "a rig named YANES still uses the shortcut for 'bass'");
-        assert_eq!(said(&events), vec!["Rig 2 now plays Bass 1."]);
+        assert_eq!(said(&events), vec!["Rack 2 now plays Bass 1."]);
 
         // A name with an apostrophe is said whole.
         let (events, _) = drive_with_jev(
@@ -3332,7 +3334,7 @@ mod tests {
             vec![asked("Load a solo organ."), results(&[r#"{"instrument":"Setbfree","node":1,"rig":0,"library":"MIDI programmes","total":110,"sounds":["8' solo"]}"#]),
                 results(&["loaded '8' solo' into Setbfree (node 1), rig 0 'Rig A'"])],
         );
-        assert_eq!(said(&events), vec!["Rig 1 now plays 8' solo."]);
+        assert_eq!(said(&events), vec!["Rack 1 now plays 8' solo."]);
 
         // An instrument without sounds to browse is the chat model's to explain.
         let nothing = "Lsp osc has no sounds to browse (it has no LV2 presets). It is shaped by its parameters (Frequency, Waveform): see list_params(node=1)";
@@ -3363,6 +3365,8 @@ mod tests {
         assert_eq!(facts("split the keyboard somewhere").note(), None);
         assert_eq!(facts("Load a warm pad into rig 2, please.").sound_words(), vec!["warm", "pad"]);
         assert_eq!(facts("give me a Rhodes on rig B").sound_words(), vec!["rhodes"]);
+        assert_eq!(facts("Load a warm pad into rack 2, please.").sound_words(), vec!["warm", "pad"]);
+        assert_eq!(facts("Give the organ rack a jazz drawbar preset.").sound_words(), vec!["jazz", "drawbar"], "the word before 'rack' names it");
         assert_eq!(facts("Give the organ rig a jazz drawbar preset.").sound_words(), vec!["jazz", "drawbar"], "the word before 'rig' names the rig");
         assert_eq!(facts("Load a bass sound on the YANES rig.").sound_words(), vec!["bass"]);
         assert_eq!(facts("give this rig jazz chords").sound_words(), vec!["jazz", "chords"], "only a number or a letter after 'rig' names it");

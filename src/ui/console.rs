@@ -184,7 +184,7 @@ impl DemoApp {
                 let rig = self.rig_name(u.rig as usize);
                 if u.sub.is_empty() { rig } else { format!("{rig} · {}", u.sub) }
             }
-            None => "no instrument in this rig".into(),
+            None => "no instrument in this rack".into(),
         }
     }
 
@@ -210,7 +210,7 @@ impl DemoApp {
 
     pub(super) fn kb_arp_toggle(&mut self) {
         let Some(on) = self.kb_arp_on() else {
-            let msg = "No Arp unit in this rig — add one from the Plugins view or ask the agent.";
+            let msg = "No Arp unit in this rack — add one from the Plugins view or ask the agent.";
             self.plugin_msg = msg.into();
             self.notify_patch(msg);
             return;
@@ -1340,7 +1340,7 @@ impl DemoApp {
             let resp = match *id {
                 "scale" => resp.on_hover_text("scale snap + key of the Keys unit"),
                 "fold" => resp.on_hover_text("only the scale's keys (set a scale first)"),
-                "arp" => resp.on_hover_text(if arp.is_some() { "arpeggiator: on runs the pattern, off plays chords" } else { "no Arp unit in this rig" }),
+                "arp" => resp.on_hover_text(if arp.is_some() { "arpeggiator: on runs the pattern, off plays chords" } else { "no Arp unit in this rack" }),
                 "drag" => resp.on_hover_text("dragging across the keys: GLISS slides note to note, SLIDE bends the held note"),
                 _ => resp.on_hover_text("hold pedal (CC 64)"),
             };

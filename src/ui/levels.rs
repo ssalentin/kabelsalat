@@ -244,7 +244,7 @@ impl DemoApp {
                     });
                 };
                 for r in 0..self.rig_count().min(crate::setlist::MAX_RIGS) {
-                    let label = format!("Rig {} · {}", r + 1, self.rig_name(r));
+                    let label = format!("Rack {} · {}", r + 1, self.rig_name(r));
                     row(self, ui, label, LevelItem::Rig(r as u8));
                 }
                 let buses: Vec<(NodeId, String)> = self.bus_units().into_iter().map(|u| (self.units[u].node_id, sentence_case(&self.units[u].name))).collect();
@@ -440,7 +440,7 @@ mod tests {
             let mut cmds = Vec::new();
             drain.drain(|c| cmds.push(c));
             let zones = cmds.iter().find_map(|c| match c { Command::SetRigZones { zones } => Some(*zones), _ => None }).expect("zones");
-            assert_eq!(zones[0], crate::control::RigZone::OPEN, "song {}: the vocal rig takes the whole keyboard", song + 1);
+            assert_eq!(zones[0], crate::control::RigZone::OPEN, "song {}: the vocal rack takes the whole keyboard", song + 1);
             assert!(!cmds.iter().any(|c| matches!(c, Command::SetRigMix { rig: 0, .. })), "song {}: its fader is not recalled", song + 1);
             let closed = cmds.iter().any(|c| matches!(c, Command::SetBusLive { bus, live: false } if *bus == hall));
             assert_eq!(closed, song != 0, "song {}: the Hall takes signal only where a part names it", song + 1);
@@ -483,7 +483,7 @@ mod tests {
             pump(&mut drain, &mut engine, &mut ebus);
             let moved = |n: NodeId| engine.cc_log.iter().any(|e| e.0 == n);
             assert!(moved(piano), "song {}: the show-level pedal reaches the piano", song + 1);
-            assert!(moved(organ_master), "song {}: a master volume pedal is no rig's, whichever master it was learned on", song + 1);
+            assert!(moved(organ_master), "song {}: a master volume pedal is no rack's, whichever master it was learned on", song + 1);
             assert_eq!(moved(organ), song % 2 == 1, "song {}: the organ's pedal works only while the organ plays", song + 1);
         }
     }
@@ -587,12 +587,12 @@ mod tests {
         ten_songs(&mut app);
         tool(&mut app, "set_setlist_set", serde_json::json!({"name": "Encore", "songs": "9"}));
         let texts = frame_texts(&mut app, &ctx, size);
-        assert!(texts.iter().filter(|t| t.as_str() == "Show level").count() >= 2, "the vocal rig bus and the Hall: {texts:?}");
+        assert!(texts.iter().filter(|t| t.as_str() == "Show level").count() >= 2, "the vocal rack bus and the Hall: {texts:?}");
         assert!(texts.iter().any(|t| t == "Song level"), "piano and organ, which the parts use");
         app.stage_view = StageView::Setlist;
         app.setlist_levels_open = true;
         let texts = frame_texts(&mut app, &ctx, size);
-        let vocals = format!("Rig 1 · {}", app.rig_name(0));
+        let vocals = format!("Rack 1 · {}", app.rig_name(0));
         for want in ["+ Set", "Encore", vocals.as_str(), "Bus · Hall"] {
             assert!(texts.iter().any(|t| t == want), "the Sets & levels panel shows {want}: {texts:?}");
         }
@@ -600,7 +600,7 @@ mod tests {
         app.setlist_edit_song = Some(9);
         let texts = frame_texts(&mut app, &ctx, size);
         assert!(texts.iter().any(|t| t.contains("Encore")), "a song's set is in its row");
-        assert!(texts.iter().any(|t| t == "Show level: plays in every part"), "the part editor marks the vocal rig: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Show level: plays in every part"), "the part editor marks the vocal rack: {texts:?}");
     }
 
     #[test]

@@ -295,12 +295,12 @@ mod tests {
         assert_eq!(sl.window_rigs(&g), Some(vec![0, 2, 4]));
         // Priority order: Song 4's nodes (0, 4, master_fx) first, then Song 5's (2).
         let wnodes = sl.window_plugin_nodes(&g).unwrap();
-        assert!(wnodes.contains(&synths[0]), "show rig stays hosted");
-        assert!(wnodes.contains(&synths[4]), "active song rig hosted");
-        assert!(wnodes.contains(&synths[2]), "next song rig hosted");
-        assert!(wnodes.contains(&master_fx), "master insert stays hosted even when rig 0 is song-level");
-        assert!(!wnodes.contains(&synths[1]), "out-of-window set rig is unloaded");
-        assert!(!wnodes.contains(&synths[3]), "out-of-window song rig is unloaded");
+        assert!(wnodes.contains(&synths[0]), "show rack stays hosted");
+        assert!(wnodes.contains(&synths[4]), "active song rack hosted");
+        assert!(wnodes.contains(&synths[2]), "next song rack hosted");
+        assert!(wnodes.contains(&master_fx), "master insert stays hosted even when rack 0 is song-level");
+        assert!(!wnodes.contains(&synths[1]), "out-of-window set rack is unloaded");
+        assert!(!wnodes.contains(&synths[3]), "out-of-window song rack is unloaded");
         // Current song (4) comes before next song (5).
         let pos4 = wnodes.iter().position(|&id| id == synths[4]).unwrap();
         let pos2 = wnodes.iter().position(|&id| id == synths[2]).unwrap();
@@ -343,6 +343,6 @@ mod tests {
         let loaded = [synths[0]];
         assert_eq!(sl.song_load_state(0, &g, &loaded, &[]), SongLoadState::Ready);
         assert_eq!(sl.song_load_state(5, &g, &loaded, &[]), SongLoadState::Ready, "shared piano is already hosted");
-        assert_eq!(sl.song_load_state(9, &g, &loaded, &[]), SongLoadState::Unloaded, "song 9 needs unloaded rig 1");
+        assert_eq!(sl.song_load_state(9, &g, &loaded, &[]), SongLoadState::Unloaded, "song 9 needs unloaded rack 1");
     }
 }

@@ -7,16 +7,16 @@ every keyboard shortcut.
 ## Contents
 
 - [Find your way around](#find-your-way-around)
-  - [Navigate rigs, sessions and plugins](#navigate-rigs-sessions-and-plugins)
+  - [Navigate racks, sessions and plugins](#navigate-racks-sessions-and-plugins)
 - [Play](#play)
   - [Instruments and the on-screen keyboard](#instruments-and-the-on-screen-keyboard)
   - [First start](#first-start)
   - [Factory sounds](#factory-sounds)
   - [Play your guitar](#play-your-guitar)
-- [Build rigs](#build-rigs)
+- [Build racks](#build-racks)
   - [Patch with real cables](#patch-with-real-cables)
   - [Zoom the rack](#zoom-the-rack)
-  - [Run several rigs at once](#run-several-rigs-at-once)
+  - [Run several racks at once](#run-several-racks-at-once)
   - [Route MIDI anywhere](#route-midi-anywhere)
   - [Put MIDI effects in front of an instrument](#put-midi-effects-in-front-of-an-instrument)
   - [Switch, blend and split audio](#switch-blend-and-split-audio)
@@ -55,28 +55,38 @@ every keyboard shortcut.
 - [Engine and audio](#engine-and-audio)
   - [Keep an eye on the engine](#keep-an-eye-on-the-engine)
   - [Diagnose latency and xruns with Audio Doctor](#diagnose-latency-and-xruns-with-audio-doctor)
-  - [Raspberry Pi and headless rigs (ARM64)](#raspberry-pi-and-headless-rigs-arm64)
+  - [Raspberry Pi and headless racks (ARM64)](#raspberry-pi-and-headless-racks-arm64)
 - [The assistant and AI agents](#the-assistant-and-ai-agents)
   - [Ask the assistant — or your own AI agent](#ask-the-assistant--or-your-own-ai-agent)
 
 ## Find your way around
 
-### Navigate rigs, sessions and plugins
+### Navigate racks, sessions and plugins
 
-One top bar holds the session, the rigs and the views. The **session pill**
+Everything you build is a **rack**: an instrument with its effects, its MIDI
+input and its own channel in the mixer, shown on the Rack view, played on the
+front and patched on the back (**Tab**). A **session** holds up to 32 racks
+that all sound at once. Above the rack, **Save rack…** saves the rack you see
+under a name, and **Load rack…** opens your **saved racks** as cards (name,
+units, when it was saved): **Replace** puts one in place of the rack you see,
+or pick **Add as a new rack** to load it beside the others.
+
+<p align="center"><img src="shots/saved-racks.png" width="85%" alt="The saved racks gallery over the Rack view: a card per saved rack with its name, units and save time, Replace and Delete buttons, and the choice to replace rack 2 or add the saved rack as a new rack"/></p>
+
+One top bar holds the session, the racks and the views. The **session pill**
 on the left (`● Untitled ▾`, teal once saved) opens a small popover to save,
 load or delete sessions and start from a template (**Ctrl+O**). While the
-left rail is closed, the bar shows the rigs as compact pills: the active one
+left rail is closed, the bar shows the racks as compact pills: the active one
 as `1 · Lead` with a live level bar, the others as numbers with an activity
-dot, and **+** adds a rig.
+dot, and **+** adds a rack.
 
 Press **Q** (or the rail button left of the session pill) to open the
-**left rail**. Its **Rigs** tab lists every rig with its MIDI input, level and
-a **⋯** menu (rename, save as or replace from a rig preset, MIDI input, delete), its channels in their mixer
+**left rail**. Its **Racks** tab lists every rack with its MIDI input, level and
+a **⋯** menu (rename, save as or replace from a rack preset, MIDI input, delete), its channels in their mixer
 colours and their plugin chains (**CLAP**, **LV2** and **built-in**); filter
 with **ALL**, **CHANNELS** and **PLUGINS**. Clicking an entry switches to that
-rig and selects the unit in the rack or scrolls and flashes its strip in the
-mixer. The **Library** tab keeps sessions, rig presets and starter templates
+rack and selects the unit in the rack or scrolls and flashes its strip in the
+mixer. The **Library** tab keeps sessions, rack presets and starter templates
 in one place.
 
 ## Play
@@ -86,18 +96,18 @@ in one place.
 Open the app and play with your laptop keyboard, the on-screen keyboard, or any
 USB MIDI keyboard — devices are found while the app runs, just plug them in.
 Starter setups (**F5–F7**, **Shift+F5–F7**) give you a cathedral pipe organ,
-a jazz or rock tonewheel organ, an ambient pad, a synth lead or a guitar rig
+a jazz or rock tonewheel organ, an ambient pad, a synth lead or a guitar rack
 with one key. They use a handful of free plugins (Aeolus, setBfree, Surge XT,
 Guitarix); a setup whose plugins are missing routes straight to **Plugins → Install**.
 
-Every rig is a kind of instrument: piano, e-piano, jazz organ, pipe organ,
+Every rack is a kind of instrument: piano, e-piano, jazz organ, pipe organ,
 synth, bass, wind or drums. kabelsalat knows it from the plugin (setBfree is an
 organ, AVL Drumkits are drums, Starbreath is a wind) or from the sound you load
-(a Surge XT "Winds/Flute" makes the rig a wind). You can also mark a rig as a
+(a Surge XT "Winds/Flute" makes the rack a wind). You can also mark a rack as a
 type yourself; the mark is saved with the session. The left rail, the Plugins
 browser, the demo phrase and the agent all use the same type.
 
-The on-screen keyboard (**V**) turns into the instrument the active rig is:
+The on-screen keyboard (**V**) turns into the instrument the active rack is:
 
 - **Piano:** damper and soft pedals, touch velocity from where you hit the key
   (soft at the top, loud at the bottom), sustained notes marked in teal.
@@ -169,8 +179,8 @@ minute.
 kabelsalat carries three instruments of its own: a **piano** (an upright), an
 **electric piano** (FM) and a **drum kit** (synthesized hits on the General MIDI
 notes the drum pads play). They play with no CLAP or LV2 plugin installed. When
-Surge XT is not found at start, the starter rigs use the piano and the electric
-piano in its place, so the first key press makes a sound. Add one to a rig like
+Surge XT is not found at start, the starter racks use the piano and the electric
+piano in its place, so the first key press makes a sound. Add one to a rack like
 any instrument (`add_node` with the plugin id `kabelsalat.factory.piano`,
 `kabelsalat.factory.epiano` or `kabelsalat.factory.drums`); each has one sound
 (`list_sounds`) and the sustain pedal works. The samples are reduced copies of
@@ -181,17 +191,17 @@ of each without any plugin.
 ### Play your guitar
 
 Plug a guitar (or a microphone) into your audio interface and press **⇧F5**: the
-Guitar rig loads **Audio In → Scream → Delay → Reverb → Amp → Cabinet →
+Guitar rack loads **Audio In → Scream → Delay → Reverb → Amp → Cabinet →
 Master**. The Audio In unit picks any input by name, has a gain knob, a live
-level meter, a **MON** switch for monitoring through the rig, and a built-in
+level meter, a **MON** switch for monitoring through the rack, and a built-in
 **tuner** (note and cents) on its face. The stomps, amp and cabinet are the
 Guitarix LV2 plugins from the Plugins browser (install the *Guitarix* card).
 Monitoring goes through the same low-latency path as everything else; a missing
 input says so instead of falling back to the laptop microphone.
 
-<p align="center"><img src="shots/guitar-rig.png" width="85%" alt="The Guitar rig: Audio In with level meter and tuner, Scream, Delay, Reverb, Amp and Cabinet in one stack beside Master out"/></p>
+<p align="center"><img src="shots/guitar-rig.png" width="85%" alt="The Guitar rack: Audio In with level meter and tuner, Scream, Delay, Reverb, Amp and Cabinet in one stack beside Master out"/></p>
 
-## Build rigs
+## Build racks
 
 ### Patch with real cables
 
@@ -208,7 +218,7 @@ dense racks without losing cable physics.
 
 Right-click any unit plate on the front or back to open its context menu:
 **Bypass / Enable** (**Ctrl+E**), **Duplicate unit** (**Ctrl+D**, copying its
-parameters and plugin state into the rig), **Initialize parameters**,
+parameters and plugin state into the rack), **Initialize parameters**,
 **Randomize parameters** (**Ctrl+R**, within sensible musical bounds as one
 undo step), **Copy / Paste settings** between compatible units, **Unplug all
 cables**, **Open plugin GUI**, or **Remove unit**. Bypassed units dim on both
@@ -217,7 +227,7 @@ sync with the mixer, release held notes safely, and keep delay compensation
 intact. Agents and MCP clients have the same actions (`set_node_bypass`,
 `duplicate_node`, `reset_node_params`, `randomize_node_params`).
 
-Click the **padlock** button next to the view tabs (or press **Ctrl+L**) to **lock the rack for editing** once your patch is dialed in (saved with the session; agents/MCP: `set_rack_locked`). While locked, playing, transport, rig switching, setlist stepping, and flipping front/back to inspect cables all keep working, while patching, unplugging, reordering, adding or removing units and rigs, rack knob edits, and mutating agent calls are blocked.
+Click the **padlock** button next to the view tabs (or press **Ctrl+L**) to **lock the rack for editing** once your patch is dialed in (saved with the session; agents/MCP: `set_rack_locked`). While locked, playing, transport, rack switching, setlist stepping, and flipping front/back to inspect cables all keep working, while patching, unplugging, reordering, adding or removing units and racks, rack knob edits, and mutating agent calls are blocked.
 
 <p align="center"><img src="shots/rack-locked.png" width="85%" alt="The rack locked for editing: the top-bar padlock button is engaged, a LOCKED · CTRL+L TO UNLOCK badge sits above the rack, and the rack stays playable and inspectable without accidental edits"/></p>
 
@@ -225,7 +235,7 @@ Click the **padlock** button next to the view tabs (or press **Ctrl+L**) to **lo
 
 ### Zoom the rack
 
-Zoom the rack to see all of a big rig or to tweak one unit, on the front and
+Zoom the rack to see all of a big rack or to tweak one unit, on the front and
 on the back; knobs, jacks, cables and Ctrl-dragging a unit work at any zoom.
 
 | Keys | What it does |
@@ -238,42 +248,42 @@ on the back; knobs, jacks, cables and Ctrl-dragging a unit work at any zoom.
 The wheel pans a zoomed rack, and the hint line shows the zoom level while it
 is not 100 %. **F4** (multi-rig demo) is unchanged.
 
-### Run several rigs at once
+### Run several racks at once
 
-**+ Rig** adds an independent setup with its own synth and output — for example
-bass on one keyboard and pads on another. A session holds up to 32 rigs, enough
-to keep every sound of a gig loaded. All rigs play together; switch the one you
-are looking at with **1–9** or **← →**, or pick any rig from the Left Rail or
+**+ Rack** adds an independent setup with its own synth and output — for example
+bass on one keyboard and pads on another. A session holds up to 32 racks, enough
+to keep every sound of a gig loaded. All racks play together; switch the one you
+are looking at with **1–9** or **← →**, or pick any rack from the Left Rail or
 the top bar, which scroll when there are many. Any installed CLAP, VST3 or LV2 instrument works
 (Surge XT, Dexed, Vitalium, …), and each unit shows which instrument and sound
-it has loaded. Every rig row in the Left Rail (**Q**) has a **▶** demo button
+it has loaded. Every rack row in the Left Rail (**Q**) has a **▶** demo button
 that loops a live musical phrase suited to its sound (keys, bass, lead, pad,
 organ, drums, or wind with CC 2 and aftertouch breath) on the engine clock at
 the session tempo — turn knobs, swap sounds or add effects and hear them right
 away without a MIDI keyboard (`play_demo` / `stop_demo` for agents).
 
-#### Only the shown rig plays
+#### Only the shown rack plays
 
-Turn on **Only the shown rig plays** at the top of the Left Rail's rig list
-(it appears once there are two rigs) and the rig you are looking at is the
-only one that takes notes: your keyboard plays whichever rig is in view,
-and switching rigs with **1–9** or **← →** switches the sound with it. The
-other rigs behave like a rig that is out of a setlist song: keys you still
+Turn on **Only the shown rack plays** at the top of the Left Rail's rack list
+(it appears once there are two racks) and the rack you are looking at is the
+only one that takes notes: your keyboard plays whichever rack is in view,
+and switching racks with **1–9** or **← →** switches the sound with it. The
+other racks behave like a rack that is out of a setlist song: keys you still
 hold on them get their note-offs, reverb and delay tails ring out, and
 then they sleep and cost no CPU until you show them again. Their top-bar
-pills say "silent: only the shown rig plays". A setlist still decides key
-ranges and which rigs are in a song; this mode only takes rigs out, never
+pills say "silent: only the shown rack plays". A setlist still decides key
+ranges and which racks are in a song; this mode only takes racks out, never
 adds one. The setting is remembered across starts. Agents turn it on or off
 with `select_rig` (`only: true` / `only: false`), and `get_rigs` reports
-`only_shown_rig_plays` and per rig whether it `plays`.
+`only_shown_rig_plays` and per rack whether it `plays`.
 
 ### Route MIDI anywhere
 
-The MIDI matrix decides which keyboard plays which rig. Each connection can be
+The MIDI matrix decides which keyboard plays which rack. Each connection can be
 shaped: only some keys (keyboard splits), another MIDI channel, transposed, or
 only loud notes.
 
-<p align="center"><img src="shots/matrix.png" width="85%" alt="The MIDI matrix: keyboard and hardware sources routed to two rigs"/></p>
+<p align="center"><img src="shots/matrix.png" width="85%" alt="The MIDI matrix: keyboard and hardware sources routed to two racks"/></p>
 
 ### Put MIDI effects in front of an instrument
 
@@ -289,7 +299,7 @@ with kind `midi_fx`).
 
 ### Switch, blend and split audio
 
-Two built-in units in **Plugins → Mixer & routing** (*Add to rig*, then patch
+Two built-in units in **Plugins → Mixer & routing** (*Add to rack*, then patch
 them on the back with **Tab**), both with no latency:
 
 - **Crossfader** has two stereo inputs, **IN A** and **IN B**, and one
@@ -318,9 +328,9 @@ rather than by plugin format: **Instruments**, **Effects**, **MIDI FX**,
 **Utilities** and the **Install** catalog. Narrow **Effects** by subcategory
 (**Delay & Reverb**, **EQ & Filter**, **Dynamics**, **Drive & Amp**,
 **Modulation**, **Pitch & Spatial**, **Multi-FX**) or filter by format
-(**Built-in**, **CLAP**, **VST3**, **LV2**). Add an instrument as a **New rig** alongside
-your existing rigs or layer it into the active rig, insert any effect onto the
-active rig or straight onto the **Master FX** bus, and filter the mixer's
+(**Built-in**, **CLAP**, **VST3**, **LV2**). Add an instrument as a **New rack** alongside
+your existing racks or layer it into the active rack, insert any effect onto the
+active rack or straight onto the **Master FX** bus, and filter the mixer's
 **+ insert** picker by the same effect categories. The assistant and MCP agents
 search the same taxonomy with `list_plugins`.
 
@@ -371,8 +381,8 @@ matches vendor, category and format. **↑ ↓** choose a row, and:
 
 | Key | Instrument | Effect or utility | MIDI FX |
 |---|---|---|---|
-| **Enter** or a click | layered into the rig in view | added to the rig in view | MIDI strip in front of the rig's instruments |
-| **Shift+Enter** or Shift+click | a new rig | master insert | the same |
+| **Enter** or a click | layered into the rack in view | added to the rack in view | MIDI strip in front of the rack's instruments |
+| **Shift+Enter** or Shift+click | a new rack | master insert | the same |
 
 **Esc** or a click outside closes it. The chips narrow the list to
 **★ Favorites**, **Recent** or one type. On a locked rack (Ctrl+L) quick-add
@@ -385,21 +395,21 @@ tools they always had (`add_node`, `add_insert`, `add_rig`).
 ### FX chains
 
 A chain of effects you like (an amp, a delay and a reverb, say) is saved once
-and inserted into any rig. Open the **Mixer**, pick a strip with two or more
+and inserted into any rack. Open the **Mixer**, pick a strip with two or more
 inserts and press **save chain**: name it, and kabelsalat stores the effects in
 signal order with their knob values, plugin states, bypass settings and the
 cables between them, in `~/kabelsalat-fx-chains`.
 
 Insert it where one effect would go, at the end of a strip's chain before the
-rig bus:
+rack bus:
 
 - the strip's **+ insert** picker lists saved chains under **FX chains**;
 - quick-add (**Enter**) lists them first, badged **FX CHAIN**, and adds to the
-  rig in view;
-- the Plugins view's **FX chains** chip lists them with **Insert** (into the rig
+  rack in view;
+- the Plugins view's **FX chains** chip lists them with **Insert** (into the rack
   in view) and **Delete** (asks twice).
 
-A rig with no linear strip chain gets the units and their own cables, to patch
+A rack with no linear strip chain gets the units and their own cables, to patch
 on the back. An insert is one undo step and is refused on a locked rack
 (Ctrl+L). Agents use `save_fx_chain`, `list_fx_chains` and `insert_fx_chain`
 (running app only).
@@ -451,7 +461,7 @@ Every hosted CLAP, VST3, and LV2 plugin runs in its own isolated
 over an anonymous Linux shared-memory block (`memfd_create` + cross-process
 futex) and a control socket for parameters, state, and X11 plugin editor
 windows. If a plugin crashes (`SIGSEGV`, `SIGABRT`) or hangs past its per-block
-deadline, the engine plays silence for that strip while every other rig keeps
+deadline, the engine plays silence for that strip while every other rack keeps
 sounding without an xrun. kabelsalat automatically restarts the dead helper
 with the unit's last saved state (and live control port values for LV2) and
 shows a `RESTARTED` badge on the strip so you know what happened.
@@ -459,7 +469,7 @@ shows a `RESTARTED` badge on the strip so you know what happened.
 Toggle **Plugin sandboxing** under **Settings → Plugins** (or set
 `KABELSALAT_SANDBOX=0`) to host CLAP, VST3, and LV2 plugins in-process instead.
 Run `kabelsalat sandbox-test` to verify `SIGSEGV` recovery across
-live rigs (CLAP and LV2) and measure the shared-memory IPC round-trip time at
+live racks (CLAP and LV2) and measure the shared-memory IPC round-trip time at
 64 and 256 frames.
 
 ## Mix
@@ -499,21 +509,21 @@ bypassed unit keeps its delay, so switching it in and out never shifts
 anything in time. A strip that sounds late says by how much, in milliseconds
 under its fader: what its plugins report plus what keeping it in phase adds.
 
-<p align="center"><img src="shots/mixer.png" width="85%" alt="The mixer: a channel strip per source with dB faders, pan, mute and solo, the rig bus, and the master with its inserts"/></p>
+<p align="center"><img src="shots/mixer.png" width="85%" alt="The mixer: a channel strip per source with dB faders, pan, mute and solo, the rack bus, and the master with its inserts"/></p>
 
 ### Share an effect with sends
 
 **+ Aux bus** under the mixer's master strip adds a bus: a channel that nothing is cabled into.
-Every rig bus and every source strip gets a **SENDS** row for it. Turn the
+Every rack bus and every source strip gets a **SENDS** row for it. Turn the
 row's knob to send some of that signal to the bus (double-click: off or 0 dB)
 and click **PRE** to tap it before the strip's fader, so the send keeps its
 level when the fader moves. Put a reverb or a delay on the bus as an insert
-and several rigs share it. The bus has its own fader, pan, mute and solo and
-returns to the master past the rig faders; soloing it leaves only the returns.
+and several racks share it. The bus has its own fader, pan, mute and solo and
+returns to the master past the rack faders; soloing it leaves only the returns.
 Right-click a send knob to bind it to a hardware controller, like the faders.
 Sends are saved with the session.
 
-<p align="center"><img src="shots/sends.png" width="85%" alt="The mixer with an aux bus called Verb carrying a reverb, and SENDS rows under the rig buses and source strips that feed it"/></p>
+<p align="center"><img src="shots/sends.png" width="85%" alt="The mixer with an aux bus called Verb carrying a reverb, and SENDS rows under the rack buses and source strips that feed it"/></p>
 
 ### Mix the other apps and pick your sound card
 
@@ -527,7 +537,7 @@ and **ALSA** (with direct ALSA PCM device selection).
 The backing track in your browser sits in the same mixer. Under **System
 audio** every other app that is playing gets its own strip, named after the
 app and what it plays, with a live meter, a volume fader and a mute button, so
-you can turn YouTube down under your rig without leaving kabelsalat.
+you can turn YouTube down under your rack without leaving kabelsalat.
 System-audio capture records those other apps' streams rather than the output
 monitor, so mixing them into the master never feeds kabelsalat's own output
 back, whichever sound card is chosen. At **Master out** a menu lists your sound
@@ -542,11 +552,11 @@ strips and live sink moves use PipeWire's Pulse layer (`pactl`, `parec`).
 
 ### Send a bus to its own sound card
 
-Every **rig bus** and every **aux bus** has an output menu under its name:
+Every **rack bus** and every **aux bus** has an output menu under its name:
 **Master out**, or one of your sound cards. A bus on its own card plays there
-only and leaves the main mix. Put the metronome in a rig of its own and send
-that rig's bus to the headphones, and the click never reaches the PA. For a
-monitor mix, send your rigs pre-fader into an aux bus and give that bus the
+only and leaves the main mix. Put the metronome in a rack of its own and send
+that rack's bus to the headphones, and the click never reaches the PA. For a
+monitor mix, send your racks pre-fader into an aux bus and give that bus the
 headphones. The bus keeps its fader, pan, mute, solo and inserts. Up to four
 cards besides the master's can play at once. The choice is saved with the
 session. While its card is unplugged a bus is silent and its menu reads **not
@@ -556,7 +566,7 @@ arrive a few milliseconds apart from the master. The assistant and MCP agents
 do the same (`set_bus_output`, `get_bus_outputs`). This needs PipeWire
 (`pw-cat`, `pactl`).
 
-<p align="center"><img src="shots/bus-outputs.png" width="85%" alt="The mixer with rig B's bus sent to the headphones and an aux bus called Mon sent to a second sound card, each naming its output under the strip name"/></p>
+<p align="center"><img src="shots/bus-outputs.png" width="85%" alt="The mixer with rack B's bus sent to the headphones and an aux bus called Mon sent to a second sound card, each naming its output under the strip name"/></p>
 
 ### Stage outputs: FOH, in-ears and click on one interface
 
@@ -567,7 +577,7 @@ and the **Track** (the backing track or cue file) play. Pick **Outputs 3–4**
 for the click and the drummer's in-ears get it on 3–4 while Front of House
 gets the master on 1–2 without it. Each assignment has its own level and
 balance; a single output (**Output 5 (mono)**) sums left and right for a
-wedge. The output menu of every rig bus and aux bus lists the interface's
+wedge. The output menu of every rack bus and aux bus lists the interface's
 outputs too, next to the other sound cards. A click, track or bus on outputs
 of its own leaves the master mix and passes no master limiter (a soft knee
 still keeps it below full scale). Outputs 1–2 belong to the master; move it
@@ -614,13 +624,13 @@ below, so a latching button or a foot switch both work. Type **on** or
 <p align="center"><img src="shots/switch-buttons.png" width="85%" alt="Two delay units, each with TIME and MIX knobs and a PING button; on Delay A the button is lit and learned to CC 80, on Delay B it is off"/></p>
 
 The mixer learns the same way. Right-click a fader, a pan field, or a mute or
-solo button on a source strip, a rig bus or the master, then move a fader or
+solo button on a source strip, a rack bus or the master, then move a fader or
 press a button on your controller. A learned fader shows its CC beside the dB
 readout, and every learned control gets a blue outline. Mute and solo follow
 the button: on while it is latched (CC value 64 or more), off when it is
 released. Right-click a learned control to limit a fader's range, learn it
 again or clear it. The bindings are saved with the session and stay with their
-rig when you add or delete rigs.
+rack when you add or delete racks.
 
 A whole hardware instrument maps in one step with an instrument profile. Pick
 it for the instrument's port in the MIDI matrix (Nord Electro 2, Akai EWI 4000s
@@ -632,7 +642,7 @@ respond (and the EWI 5000 is matched automatically by its USB port name). The
 assistant and MCP agents do the same with `list_instrument_profiles` and
 `set_device_instrument`: "the Nord is on the second port".
 
-<p align="center"><img src="shots/mixer-midi-learn.png" width="85%" alt="The mixer with learned controls: rig bus faders showing CC 7 and CC 8 beside their dB readouts, and blue outlines on the learned faders, mute buttons and a pan field"/></p>
+<p align="center"><img src="shots/mixer-midi-learn.png" width="85%" alt="The mixer with learned controls: rack bus faders showing CC 7 and CC 8 beside their dB readouts, and blue outlines on the learned faders, mute buttons and a pan field"/></p>
 
 ### Count in any metre
 
@@ -649,7 +659,7 @@ told it too, and it is saved with the session.
 
 A **macro** is one named knob that drives any number of parameters, each over
 its own range: one expression pedal opens the filter from 20 to 80 %, brings
-the delay mix in on a slow curve and pulls the rig fader down. Right-click a
+the delay mix in on a slow curve and pulls the rack fader down. Right-click a
 unit and choose **New macro on this unit**; its knob appears on that unit's
 face, and a right-click on it starts MIDI learn like on any knob (CC range
 and "Clear MIDI map" work the same). The agent adds the targets: `set_macro`
@@ -659,9 +669,9 @@ toe), a **curve** (linear, slow, fast, smooth or switch) and **invert**.
 `list_macros` and `list_cc_maps` report every target. Macros are saved with the
 session and come back after an undo.
 
-**Scene morph** is the same mechanism for a whole rig. Right-click any unit of
-the rig, choose **Store rig as morph A**, change the knobs, then **Store rig as
-morph B**. The rig's Master out unit now has a **MORPH** knob (or bind a pedal
+**Scene morph** is the same mechanism for a whole rack. Right-click any unit of
+the rack, choose **Store rack as morph A**, change the knobs, then **Store rack as
+morph B**. The rack's Master out unit now has a **MORPH** knob (or bind a pedal
 to it): from A to B every stored knob moves together, and stepped knobs (MODE,
 RATE, OCT) switch at the middle. Knobs that A and B agree on stay where your hand
 puts them. The agent does the same with `set_morph` (`store` a or b, `value`
@@ -698,18 +708,18 @@ time with hardware and with other software that sends or follows MIDI clock.
 ### Play a setlist without a gap
 
 Press **F12** or click **Setlist** in the top bar to organize a gig into songs and parts
-(Verse, Chorus, Solo) over the loaded rigs. By default every rig stays loaded;
+(Verse, Chorus, Solo) over the loaded racks. By default every rack stays loaded;
 for long gigs on small machines (like a Raspberry Pi), turn on **Load ahead**
 on the setlist to keep only the current song and the next few playable songs
-(plus show-level rigs and active set-level rigs) hosted in memory. Upcoming
+(plus show-level racks and active set-level racks) hosted in memory. Upcoming
 songs load in the background on dedicated CLAP and LV2 loader threads while you
-play, outgoing rigs stay hosted until held notes and tails finish ringing out,
+play, outgoing racks stay hosted until held notes and tails finish ringing out,
 and the song list shows which songs are **Ready**, **Loading**, or **Unloaded**.
 Jumping directly to an unloaded song announces that it is loading and loads it
 in the background without blocking the audio thread (`set_setlist_window` for
 agents and MCP; `kabelsalat setlist-window-test` measures memory scaling and
 gapless in-order switching with real Surge XT). Each part
-says which rigs take new notes, with per-rig key range, transpose, level, pan,
+says which racks take new notes, with per-rig key range, transpose, level, pan,
 effect-chain bypasses and stored knob values (including pinned plugin knobs),
 and each song can set its own tempo and time signature.
 One hosted instrument can be shared across as many songs as you like (a piano in
@@ -719,19 +729,19 @@ effect chain and knobs applied at the switch without cutting held notes);
 saved preset) automatically, while a different preset or **Own instance** hosts
 a separate instance so switching never reloads plugin state mid-show. The
 Setlist header shows how many instrument instances the show really hosts, and a
-show-level rig has **Vary per song** to keep that one instance in every song
+show-level rack has **Vary per song** to keep that one instance in every song
 while customizing it per song.
-Each rig also takes a velocity range and curve, so a soft pad can sit under a
+Each rack also takes a velocity range and curve, so a soft pad can sit under a
 hard-struck piano, and a floating split: its key range's edges follow the hand
 that plays across them, by up to the set number of keys.
-Switching parts never cuts held notes or reverb tails — outgoing rigs keep
+Switching parts never cuts held notes or reverb tails — outgoing racks keep
 sounding until you release the keys or sustain pedal, while new notes play the
-next part from the same audio block on. Once an inactive non-live rig has rung
+next part from the same audio block on. Once an inactive non-live rack has rung
 out below -100 dBFS (honouring CLAP `sleep` / `tail` hints and built-in
 delay/compensation tails), it automatically enters allocation-free CPU sleep so
-large multi-song shows only pay DSP cost for live rigs, waking in the exact
+large multi-song shows only pay DSP cost for live racks, waking in the exact
 audio block a note, control, or part switch targets it. A part that moves a
-rig's fader, pan, an instrument's level or an effect's bypass ramps it over
+rack's fader, pan, an instrument's level or an effect's bypass ramps it over
 5 ms, so a chord held through the switch does not click.
 `kabelsalat setlist-switch-test` measures a switch under a held chord with real
 Surge XT voices (including switching between two songs that share one instance):
@@ -751,7 +761,7 @@ assistant and MCP agents can read, build and step the setlist.
 
 Save a complete show with **Save setlist…** / **Load setlist…** (as a
 standalone `<name>.ksalat-setlist` package storing songs, parts, sets, levels,
-show controls, loaded rigs, plugin state, knobs, mix and MIDI routes). Saved
+show controls, loaded racks, plugin state, knobs, mix and MIDI routes). Saved
 setlists live in `~/kabelsalat-setlists` by default — change the folder directly
 from the Save/Load dialogs, **Settings → Session → Setlists folder**,
 `KABELSALAT_SETLISTS_DIR`, or the `set_setlist_folder` agent/MCP tool, and
@@ -765,33 +775,33 @@ assistant and MCP tools.
 
 ### Keep what stays through the whole show
 
-A vocal mic, a guitar input FX rig, a master reverb or a volume pedal is set up
-once and stays through every song. Each rig, aux bus and MIDI controller binding
+A vocal mic, a guitar input FX rack, a master reverb or a volume pedal is set up
+once and stays through every song. Each rack, aux bus and MIDI controller binding
 lives at **show** level (no song switch touches it: it keeps the whole keyboard,
-its fader and its knobs — or turn on **Vary per song** on a show-level rig to
+its fader and its knobs — or turn on **Vary per song** on a show-level rack to
 keep one persistent input chain while changing per-song bypasses and knobs), at
 the level of a **set** (a named group of songs) or at **song** level (only where
-the setlist's parts use it). A rig or bus a part uses is at
+the setlist's parts use it). A rack or bus a part uses is at
 song level by itself; everything else is at show level, which is also how
 older sessions load. Group songs into sets under **Setlist → Sets & levels**,
 move a set or skip it as a whole, and choose each level there or on the
 mixer's bus strips. Agents read and set them with `get_setlist`, `set_level`
 and `set_setlist_set`.
 
-<p align="center"><img src="shots/setlist-levels.png" width="85%" alt="Setlist → Sets & levels: two sets of songs (one skipped) and a level dropdown for each rig, the Hall bus and a CC 11 pedal binding"/></p>
+<p align="center"><img src="shots/setlist-levels.png" width="85%" alt="Setlist → Sets & levels: two sets of songs (one skipped) and a level dropdown for each rack, the Hall bus and a CC 11 pedal binding"/></p>
 
 ### Give each part its own send effects
 
-A singer or guitarist keeps one input rig running through the whole show
+A singer or guitarist keeps one input rack running through the whole show
 (show level, above) and wants a dry verse, a hall reverb on the chorus and an
 echo on the solo. Aux buses (see "Share an effect with sends") hold those
-effects; a part's **send scene** holds how much of the rig goes into each.
+effects; a part's **send scene** holds how much of the rack goes into each.
 
 In the Setlist, **Save sends** on a part stores what the Mixer shows now: every
 open send level, plus the bypass and knobs of the effects in the aux buses'
 chains. The button then reads the scene ("Sends: Hall 50 %"); click it again to
 store the Mixer anew, **Clear sends** removes it. A switch to the part sets all
-of it, also for a rig at show level, whose fader and effects are otherwise
+of it, also for a rack at show level, whose fader and effects are otherwise
 never touched. Each send level ramps over 5 ms and the buses keep running with
 nothing new sent in, so there is no click and the last part's reverb or echo
 tail rings out. A scene is a full picture: a send another part's scene names
@@ -813,12 +823,12 @@ Press **F2** or click **Show mode** in the Setlist header (agents: `set_show_mod
 full-window stage screen you can read from two metres away: the current song
 and part in large type, the upcoming part and next song, top status pills (`REC`,
 `TRACK`, `CLICK`), tempo and time signature, the master
-meter, one meter per rig that plays in this part, and a clock. Editing is
+meter, one meter per rack that plays in this part, and a clock. Editing is
 locked while it is open: no click or key moves a cable, a fader or a song.
 Use **← / →** or **PageUp / PageDown** (**Shift** for songs) and foot switches
 to step the setlist, **↑ / ↓** to scroll song notes, **Space** to start/stop the
 click and transport, **Shift+T** for tap tempo, and **Ctrl+T** for the tuner
-(short **Esc** closes it). **Panic** sends all notes off on every rig (agents:
+(short **Esc** closes it). **Panic** sends all notes off on every rack (agents:
 `panic`), and to leave you hold **Esc** until its line fills (default 1 s), then
 let go. **Settings → Show** customizes the hold duration, 12/24-hour stage clock,
 song notes and per-rig meter visibility, launching directly into Show mode, and
@@ -843,7 +853,7 @@ file (and omitted when empty so existing sessions stay compatible).
 **Setlist → Check show** finds what could go wrong while there is still time to
 fix it, and changes nothing: every MIDI device the show binds is plugged in,
 the chosen output and every Audio In device are connected, every plugin is
-installed and loads, every rig makes sound (each plays its demo phrase in an
+installed and loads, every rack makes sound (each plays its demo phrase in an
 offline engine of its own), every song's backing track is on disk, there is
 room to record, the buffer has headroom, and the laptop runs on mains power.
 Each check says ok, warning or problem, what to do about it, and offers a
@@ -903,7 +913,7 @@ Rig-wide and live-stage preferences live in `~/.config/kabelsalat/config.json`,
 independently of any single `.ksalat` session or starter template:
 
 - **Settings → Show** holds Show mode options (**Exit hold time**, 24-hour or
-  12-hour **Clock format**, **Song notes & charts**, **Rig meters**, and
+  12-hour **Clock format**, **Song notes & charts**, **Rack meters**, and
   **Start in Show mode**), the **ALSA Midi Through** toggle, and permanent MIDI
   Show controls (including **Show mode** to enter/leave Show mode from a switch).
   Each action offers **Learn** as well as inline **Edit** (CC, Note or Program
@@ -926,7 +936,7 @@ values when set. Agents read and change every option with `get_config`,
 `set_config`, `get_show_controls`, and `set_show_control` (`show_mode`,
 `channel`, `device_port`, and `scope`: `"global"` by default or `"session"`).
 
-<p align="center"><img src="shots/settings-show.png" width="85%" alt="Settings → Show: Show mode exit hold time, clock format, notes and rig meters, start in Show mode, permanent MIDI Show controls with Edit and Learn, program change song selection, and ALSA Midi Through"/></p>
+<p align="center"><img src="shots/settings-show.png" width="85%" alt="Settings → Show: Show mode exit hold time, clock format, notes and rack meters, start in Show mode, permanent MIDI Show controls with Edit and Learn, program change song selection, and ALSA Midi Through"/></p>
 
 ### Play along with a backing track
 
@@ -980,8 +990,8 @@ full backing-track show from one session:
 - **Reorder and group sets:** arrange songs in **Setlist** (**F12**) and group
   them into sets under **Setlist → Sets & levels**; skip a set or adjust song
   order between soundcheck and stage without re-exporting audio.
-- **Keep the click out of the PA:** put the **Metronome** in its own rig and
-  route that rig's bus to a dedicated headphone/IEM output in the mixer (see
+- **Keep the click out of the PA:** put the **Metronome** in its own rack and
+  route that rack's bus to a dedicated headphone/IEM output in the mixer (see
   [Send a bus to its own sound card](#send-a-bus-to-its-own-sound-card)), while
   backing tracks and instruments go to **Master out**.
 - **Step hands-free:** bind a MIDI foot switch or page-turner pedal under
@@ -995,14 +1005,14 @@ full backing-track show from one session:
 
 **REC** records exactly what you hear into a WAV file in `~/Music/kabelsalat/`.
 After stopping you can play the take back or open its folder; **SYNC** starts
-and stops the recording with the transport. For stems, press **R** on a rig's
-bus strip in the mixer: every armed rig records its own post-fader WAV, named
-after the rig, into the same take folder as the master mix (**ARM** under
+and stops the recording with the transport. For stems, press **R** on a rack's
+bus strip in the mixer: every armed rack records its own post-fader WAV, named
+after the rack, into the same take folder as the master mix (**ARM** under
 Master out). Pressed while the transport rolls, REC starts and stops on the
 next bar; stopping the transport keeps recording so reverb tails are not cut.
 
 Forgot to press REC? kabelsalat keeps the last two minutes of the master and
-of every armed rig in memory. Right-click **REC** and choose **Save the last
+of every armed rack in memory. Right-click **REC** and choose **Save the last
 2:00**: it becomes a take folder like any recording, so the take you did not
 plan is not lost. Settings → Audio → **Keep the last** sets how far back (1 to
 10 minutes, or off); machines with under 3 GB of memory start with it off.
@@ -1011,7 +1021,7 @@ The assistant and MCP agents save it with `record_save_last`.
 ### Record the gig and soundcheck it again later
 
 Every REC take is a whole gig on disk, not only a mix. Beside `master.wav`
-and the armed rig stems, the take folder holds:
+and the armed rack stems, the take folder holds:
 
 - `input-1 <name>.wav`, … the raw signal of every Audio In (up to eight), as
   it came from the interface, before the unit's channel choice and gain;
@@ -1034,7 +1044,7 @@ with nobody playing it twenty times), and stop to hand the inputs back to the
 stage. Inputs are matched to the rack's Audio In units by the unit they were
 recorded from, else in rack order; MIDI devices by name.
 
-After the gig, **export** the full show mixdown, any rig stems and the raw
+After the gig, **export** the full show mixdown, any rack stems and the raw
 inputs, of the whole take or of one song or part, as 24-bit (default), 16-bit
 or 32-bit float WAV into the take's `export` folder, ready for a DAW.
 
@@ -1085,7 +1095,7 @@ A bumped USB cable never needs a restart:
   ports, they are connected back to the playback ports they had. One
   remaining connection counts as your own routing and is left alone.
 - **MIDI controllers and foot switches.** An unplugged device keeps its place,
-  so its rig binding, learned CCs and setlist foot switch come back with it,
+  so its rack binding, learned CCs and setlist foot switch come back with it,
   also under a new ALSA client number. Keys and the sustain pedal it was
   holding are released at once, so nothing drones on.
 - **Audio inputs.** An input whose device went away opens again once the
@@ -1101,7 +1111,7 @@ an event.
 
 ### Keep an eye on the engine
 
-Beside your rigs, **DSP** shows how much of each audio buffer the engine needs
+Beside your racks, **DSP** shows how much of each audio buffer the engine needs
 to render your rack. It turns amber from 70 % and red above 90 %, and counts
 the dropouts (xruns) the sound card reported. Click it for **Engine info**:
 sample rate and buffer, inputs and outputs, late blocks and xruns, the
@@ -1128,7 +1138,7 @@ comes in plain language with a non-blocking **Fix** button (or the exact
 one-line command when administrator permission is needed). You can also run a
 guided **Round-trip latency** measurement (via a loopback cable or speakers
 and microphone) and a cancellable 60-second **Live xrun check** that plays a
-test rig and explains the likely cause of any late buffers. Whenever
+test rack and explains the likely cause of any late buffers. Whenever
 **Setlist → Check show** flags a buffer or audio warning, **Open Audio Doctor**
 jumps straight here. Agents can run the same read-only diagnostic with the
 `audio_doctor` tool, and `kabelsalat audio-doctor [--json]` prints it in a
@@ -1136,7 +1146,7 @@ terminal.
 
 <p align="center"><img src="shots/audio-doctor.png" width="85%" alt="Settings → Audio → Audio Doctor showing PipeWire, realtime priority, CPU governor, USB autosuspend, buffer and xrun checks with one-click Fix buttons, round-trip latency readout, and live xrun check"/></p>
 
-### Raspberry Pi and headless rigs (ARM64)
+### Raspberry Pi and headless racks (ARM64)
 
 Every release ships a native ARM64 AppImage (`kabelsalat-aarch64.AppImage`) for
 Raspberry Pi 4/5, Asahi Linux, and other ARM64 Linux boards:
@@ -1147,7 +1157,7 @@ chmod +x kabelsalat-aarch64.AppImage
 ./kabelsalat-aarch64.AppImage
 ```
 
-For compact sound modules, battery-powered rigs, or headless setups without a
+For compact sound modules, battery-powered racks, or headless setups without a
 monitor:
 
 - **Headless and remote control:** run `kabelsalat mcp` for a headless engine
@@ -1156,13 +1166,13 @@ monitor:
   show or audio setup over SSH with `kabelsalat preshow-check <session.ksalat>`
   and `kabelsalat audio-doctor --json`.
 - **Save RAM on long setlists:** enable **Load ahead** in **Setlist** so only
-  the current song, show/set-level rigs, and the next few upcoming songs stay
+  the current song, show/set-level racks, and the next few upcoming songs stay
   hosted in memory while the rest load in the background. On machines with under
   3 GB of RAM, retrospective recording (**Keep the last**) starts disabled
   automatically.
-- **Keep CPU and power predictable:** inactive rigs automatically sleep once
+- **Keep CPU and power predictable:** inactive racks automatically sleep once
   their tails drop below −100 dBFS, so large multi-song sessions only pay DSP
-  cost for active rigs. Run `kabelsalat audio-doctor` to check realtime
+  cost for active racks. Run `kabelsalat audio-doctor` to check realtime
   priority, the CPU frequency governor (`performance` instead of `powersave`),
   and USB autosuspend for your audio interface and MIDI controllers; start with
   a 256-frame buffer (5.3 ms at 48 kHz) and raise it to 512 if xruns appear.
@@ -1172,11 +1182,11 @@ monitor:
 ### Ask the assistant — or your own AI agent
 
 Press **C** to open the built-in assistant (**F12** opens the Setlist; **Shift+R**
-resets the selected unit's or active rig's knobs on the rack). Bring your own
+resets the selected unit's or active rack's knobs on the rack). Bring your own
 [OpenRouter](https://openrouter.ai/keys)
 key (entered directly in the dock or under **Settings → Agent → API key**) and
 it can set things up for you:
-"add a reverb to this rig", "split the keys at C4", "load a warm pad". One key
+"add a reverb to this rack", "split the keys at C4", "load a warm pad". One key
 reaches every model: **Settings → Agent → Models** picks the chat model, the
 decisions model and the listening model, or takes any OpenRouter model id. While
 it works, the assistant says what it is doing ("Planning the next step · after

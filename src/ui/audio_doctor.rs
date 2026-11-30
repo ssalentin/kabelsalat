@@ -568,7 +568,7 @@ impl DemoApp {
                                 stop_xrun = true;
                             }
                         } else if theme::chip_button(ui, "Run 60 s test", false)
-                            .on_hover_text("Play a test rig for 60 seconds, count dropouts, and explain any cause")
+                            .on_hover_text("Play a test rack for 60 seconds, count dropouts, and explain any cause")
                             .clicked()
                         {
                             start_xrun = true;
@@ -625,7 +625,7 @@ impl DemoApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                "Plays a test rig for up to 60 s, counts xruns and late buffers, and names the likely cause.",
+                                "Plays a test rack for up to 60 s, counts xruns and late buffers, and names the likely cause.",
                             )
                             .size(11.5)
                             .color(theme::INK_2),

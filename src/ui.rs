@@ -2027,10 +2027,32 @@ pub(crate) fn sentence_case(s: &str) -> String {
         .join(" ")
 }
 
+/// What a click on a saved-rack card asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardAction {
+    None,
+    Load,
+    Delete,
+    ConfirmDelete,
+}
+
+/// "just now", "5 min ago", "3 h ago", "yesterday", "12 days ago": when a
+/// rack was saved, as the gallery says it.
+fn saved_ago(now: std::time::SystemTime, then: std::time::SystemTime) -> String {
+    let s = now.duration_since(then).map(|d| d.as_secs()).unwrap_or(0);
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
 /// Hover shortcut hint for a workspace view tab in the top bar.
 fn view_tooltip(view: StageView) -> &'static str {
     match view {
-        StageView::Rack => "Rack · key Tab",
+        StageView::Rack => "Rack · front plays, back patches · key Tab",
         StageView::Mixer => "Mixer · key M",
         StageView::Matrix => "Matrix · key N",
         StageView::Setlist => "Setlist · key F12",
@@ -3328,25 +3350,25 @@ struct BrowserCard {
 impl BrowserCard {
     fn of(e: &crate::plugins::Entry) -> Self {
         use crate::plugins::Source;
-        const RIG: &str = "add it to the active rig";
+        const RIG: &str = "add it to the active rack";
         const MASTER: &str = "insert it on the master bus, before the limiter";
-        const NEW_RIG: &str = "a new rig: Keys → it → Master";
-        const STRIP: &str = "a MIDI strip between the active rig's keys and its instruments";
+        const NEW_RIG: &str = "a new rack: Keys → it → Master";
+        const STRIP: &str = "a MIDI strip between the active rack's keys and its instruments";
         let name = e.name().to_string();
         let effect = |kind: NodeKind| {
             vec![
-                ("Add to rig", RIG, BrowserAction::AddEffect(kind.clone(), name.clone())),
+                ("Add to rack", RIG, BrowserAction::AddEffect(kind.clone(), name.clone())),
                 ("Master FX", MASTER, BrowserAction::AddMasterEffect(kind, name.clone())),
             ]
         };
         let (subtitle, id, note, actions) = match e.source {
             Source::Builtin(b) => {
                 let actions = match &b.action {
-                    BuiltinAction::Dsp(DspKind::Metronome) => vec![("Add to rig", RIG, BrowserAction::AddMetronome)],
+                    BuiltinAction::Dsp(DspKind::Metronome) => vec![("Add to rack", RIG, BrowserAction::AddMetronome)],
                     // A routing unit has two inputs or two outputs: it is
                     // no insert of a linear chain, it is patched on the back.
                     BuiltinAction::Dsp(kind) if kind.two_inputs() || kind.two_outputs() => {
-                        vec![("Add to rig", "add it to the active rig, to patch on the back", BrowserAction::AddUnwired(NodeKind::Dsp(kind.clone()), name.clone()))]
+                        vec![("Add to rack", "add it to the active rack, to patch on the back", BrowserAction::AddUnwired(NodeKind::Dsp(kind.clone()), name.clone()))]
                     }
                     BuiltinAction::Dsp(kind) => effect(NodeKind::Dsp(kind.clone())),
                     BuiltinAction::Arp => vec![("Add MIDI strip", STRIP, BrowserAction::AddArp)],
@@ -3360,8 +3382,8 @@ impl BrowserCard {
                 let kind = NodeKind::Clap { plugin_id: crate::control::ClapId::new(&p.id) };
                 let actions = match e.ty() {
                     PluginType::Instrument => vec![
-                        ("New rig", NEW_RIG, BrowserAction::NewClapRig(p.id.clone(), name.clone())),
-                        ("Layer in rig", RIG, BrowserAction::AddInstrument(kind, name.clone())),
+                        ("New rack", NEW_RIG, BrowserAction::NewClapRig(p.id.clone(), name.clone())),
+                        ("Layer in rack", RIG, BrowserAction::AddInstrument(kind, name.clone())),
                     ],
                     PluginType::Effect | PluginType::Utility => effect(kind),
                     PluginType::MidiFx => Vec::new(),
@@ -3380,8 +3402,8 @@ impl BrowserCard {
                 let kind = NodeKind::Vst3 { plugin_id: crate::control::ClapId::new(&p.cid) };
                 let actions = match e.ty() {
                     PluginType::Instrument => vec![
-                        ("New rig", NEW_RIG, BrowserAction::NewVst3Rig(p.cid.clone(), name.clone())),
-                        ("Layer in rig", RIG, BrowserAction::AddInstrument(kind, name.clone())),
+                        ("New rack", NEW_RIG, BrowserAction::NewVst3Rig(p.cid.clone(), name.clone())),
+                        ("Layer in rack", RIG, BrowserAction::AddInstrument(kind, name.clone())),
                     ],
                     PluginType::Effect | PluginType::Utility => effect(kind),
                     PluginType::MidiFx => Vec::new(),
@@ -3396,8 +3418,8 @@ impl BrowserCard {
                 let actions = match e.ty() {
                     PluginType::MidiFx => vec![("Add MIDI strip", STRIP, BrowserAction::AddMidiFx(Some(p.uri.clone()), name.clone()))],
                     PluginType::Instrument => vec![
-                        ("New rig", NEW_RIG, BrowserAction::NewLv2Rig(p.uri.clone(), name.clone())),
-                        ("Layer in rig", RIG, BrowserAction::AddInstrument(kind, name.clone())),
+                        ("New rack", NEW_RIG, BrowserAction::NewLv2Rig(p.uri.clone(), name.clone())),
+                        ("Layer in rack", RIG, BrowserAction::AddInstrument(kind, name.clone())),
                     ],
                     PluginType::Effect | PluginType::Utility => effect(kind),
                 };
@@ -4220,6 +4242,9 @@ struct DemoApp {
     cable_menu_rect: Rect,
     /// Last frame's compact back-panel opacity/tension control bar rect.
     back_controls_rect: Rect,
+    /// The Rack view's "Save rack… / Load rack…" buttons (above the rack, or
+    /// on the hint row when there is no room above it); NOTHING when hidden.
+    rack_file_rect: Rect,
     /// User-chosen jacket colors per cable id (validated against family palette).
     cable_colors: std::collections::HashMap<u32, Color32>,
     fading_units: Vec<FadingUnit>,
@@ -4373,7 +4398,7 @@ struct DemoApp {
     /// Rack edit lock (#363): when true, playing and inspecting work while
     /// patching, unit/rig edits and rack knob changes are blocked.
     rack_locked: bool,
-    /// "Only the shown rig plays": every rig but the one in view takes no
+    /// "Only the shown rack plays": every rig but the one in view takes no
     /// new notes, rings out and sleeps (`Command::SetFocusRig`). Persisted.
     only_shown_rig: bool,
     /// The focus last sent to the engine (`None` = nothing sent yet).
@@ -4555,6 +4580,9 @@ struct DemoApp {
     load_rig_dialog: Option<Option<usize>>,
     /// Rig preset storage dir (isolated per test under `cfg(test)`).
     rig_presets_dir: std::path::PathBuf,
+    /// What the saved-racks gallery lists, read once when it opens (and again
+    /// after a save or delete), never per frame.
+    saved_racks: Option<Vec<crate::session::RigPresetSummary>>,
     /// Name of the currently open saved setlist (`<name>.ksalat-setlist`), if any.
     open_setlist: Option<String>,
     /// Default setlists storage dir (isolated per test under `cfg(test)`).
@@ -5013,6 +5041,7 @@ impl DemoApp {
             cable_menu: None,
             cable_menu_rect: Rect::NOTHING,
             back_controls_rect: Rect::NOTHING,
+            rack_file_rect: Rect::NOTHING,
             cable_colors: std::collections::HashMap::new(),
             fading_units: Vec::new(),
             fading_cables: Vec::new(),
@@ -5197,6 +5226,7 @@ impl DemoApp {
             rename_rig_dialog: None,
             save_rig_dialog: None,
             load_rig_dialog: None,
+            saved_racks: None,
             rig_presets_dir: Self::default_rig_presets_dir(),
             open_setlist: None,
             setlists_dir_default: Self::default_setlists_dir_for_app(),
@@ -5638,10 +5668,19 @@ impl DemoApp {
     fn rig_name(&self, rig: usize) -> String {
         if let Ok(s) = self.rig_snapshot.lock() {
             if let Some(m) = s.rigs.get(rig) {
-                if !m.name.is_empty() { return m.name.clone(); }
+                if !m.name.is_empty() { return Self::display_rack_name(&m.name); }
             }
         }
-        format!("Rig {}", crate::control::rig_letter(rig))
+        format!("Rack {}", crate::control::rig_letter(rig))
+    }
+
+    /// A name saved before racks were called racks ("Rig B") reads as the
+    /// default name it was ("Rack B"); any other name is the player's.
+    fn display_rack_name(name: &str) -> String {
+        match name.strip_prefix("Rig ") {
+            Some(rest) if !rest.is_empty() && rest.len() <= 2 && (rest.chars().all(|c| c.is_ascii_uppercase()) || rest.chars().all(|c| c.is_ascii_digit())) => format!("Rack {rest}"),
+            _ => name.to_string(),
+        }
     }
 
     /// Overview device line: the rig's bound hardware MIDI device, or ALL.
@@ -5861,12 +5900,12 @@ impl DemoApp {
                 (&["drag"], "the BPM on a metronome to set the tempo"),
                 (&["SPLIT"], "on the keys: LOW / HIGH MIDI outs"),
                 (&["drag"], "a knob to shape the sound"),
-                (&["Shift", "R"], "reset selected unit / active rig knobs"),
+                (&["Shift", "R"], "reset selected unit / active rack knobs"),
                 (&["double-click"], "a synth to open its editor"),
-                (&["1–9", "←", "→"], "switch the rig in view"),
+                (&["1–9", "←", "→"], "switch the rack in view"),
                 (&["F2"], "Show mode (locked stage screen)"),
                 (&["←", "→", "Shift"], "Show mode: part (Shift: song) · PgUp/Dn · ↑/↓ notes"),
-                (&["F4"], "multi-rig demo"),
+                (&["F4"], "multi-rack demo"),
                 (&["F5–F7", "Shift"], "starter templates (Shift: the second three)"),
                 (&["F8"], "demo patch"),
             ]),
@@ -5880,12 +5919,12 @@ impl DemoApp {
                 (&["Del"], "remove the selected cable"),
                 (&["B", "F9"], "plugin browser"),
                 (&["Enter", "right-click"], "empty rack space: quick-add a plugin"),
-                (&["M", "F10"], "mixer view (sources → rig bus → master)"),
+                (&["M", "F10"], "mixer view (sources → rack bus → master)"),
                 (&["N", "F11"], "MIDI matrix view"),
                 (&["F12"], "setlist view"),
                 (&["V", "Shift", "V"], "keyboard dock (Shift+V expands)"),
                 (&["C"], "chat with the assistant"),
-                (&["Q"], "left rail (rigs, channels & session library)"),
+                (&["Q"], "left rail (racks, channels & session library)"),
                 (&["Ctrl", "O"], "quick session switcher & templates"),
                 (&["Ctrl", "S"], "save current session"),
                 (&["Ctrl", "L"], "lock / unlock the rack for editing"),
@@ -7440,7 +7479,7 @@ impl DemoApp {
             "listen" => "Listen to the master".into(),
             "get_graph" => "Read rack graph".into(),
             "get_status" => "Check status".into(),
-            "get_rigs" => "List rigs".into(),
+            "get_rigs" => "List racks".into(),
             "list_channels" => "List channels".into(),
             "measure_mix" => "Measure mix".into(),
             "get_master_target" => "Read loudness target".into(),
@@ -7599,12 +7638,12 @@ impl DemoApp {
             "list_macros" => "List macros".into(),
             "set_macro" => "Set macro".into(),
             "delete_macro" => "Delete macro".into(),
-            "set_morph" => "Morph rig".into(),
+            "set_morph" => "Morph rack".into(),
             "list_sounds" => "Search patches".into(),
             "load_sound" => format!("Load '{}'", args.get("query").and_then(|v| v.as_str()).unwrap_or("patch")),
             "add_rig" => match args.get("name").and_then(|v| v.as_str()) {
-                Some(n) => format!("Add rig · {n}"),
-                None => "Add rig".into(),
+                Some(n) => format!("Add rack · {n}"),
+                None => "Add rack".into(),
             },
             "clone_rig" => {
                 let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize).unwrap_or(self.active_rig);
@@ -7621,7 +7660,7 @@ impl DemoApp {
                 let new_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("rig");
                 match args.get("rig").and_then(|v| v.as_u64()) {
                     Some(r) => format!("Rename {} → {new_name}", self.rig_name(r as usize)),
-                    None => format!("Rename rig → {new_name}"),
+                    None => format!("Rename rack → {new_name}"),
                 }
             }
             "select_rig" => {
@@ -7701,7 +7740,7 @@ impl DemoApp {
             "record_save_last" => "Save the last minutes".into(),
             "set_record_arm" => match args.get("rig").and_then(|v| v.as_u64()) {
                 Some(r) if !args.get("target").and_then(|v| v.as_str()).is_some_and(|t| t.eq_ignore_ascii_case("master")) =>
-                    format!("Arm rig {} for recording", r + 1),
+                    format!("Arm rack {} for recording", r + 1),
                 _ => "Arm master for recording".into(),
             },
             "system_audio" => "System audio level".into(),
@@ -7747,7 +7786,7 @@ impl DemoApp {
                 ),
                 Waiting::Engine(_) => LiveStatus::new(doing, &["waiting for the engine"]),
                 Waiting::SoundScan { .. } => LiveStatus::new(doing, &["reading the sound library"]),
-                Waiting::Check(_) => LiveStatus::new(doing, &["checking devices, plugins and every rig"]),
+                Waiting::Check(_) => LiveStatus::new(doing, &["checking devices, plugins and every rack"]),
                 Waiting::AudioDoctor(_) => LiveStatus::new(doing, &["checking PipeWire, realtime, governor and USB audio"]),
             });
         }
@@ -7957,7 +7996,7 @@ impl DemoApp {
             let label = match name {
                 "delete_rig" => {
                     let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    format!("Delete rig {} · {}", rig + 1, self.rig_name(rig))
+                    format!("Delete rack {} · {}", rig + 1, self.rig_name(rig))
                 }
                 _ => format!("Install {}", args.get("id").and_then(|v| v.as_str()).unwrap_or("instrument")),
             };
@@ -8402,7 +8441,7 @@ impl DemoApp {
         let src_rig = if n_rigs <= 1 { 0 } else { self.units[ui].rig as usize };
         let dest_rig = target_rig.unwrap_or(src_rig);
         if dest_rig >= n_rigs {
-            return Err(format!("no rig {dest_rig}: there are {n_rigs} (0..{})", n_rigs.saturating_sub(1)));
+            return Err(format!("no rack {dest_rig}: there are {n_rigs} (0..{})", n_rigs.saturating_sub(1)));
         }
         let Some(src_node) = self.base_graph.node(node_id).cloned() else {
             return Err(format!("no node {node_id} in graph"));
@@ -8449,7 +8488,7 @@ impl DemoApp {
         } else {
             let (mut graphs, old_bases) = crate::control::split_rigs(&s.graph);
             if dest_rig >= graphs.len() {
-                return Err(format!("rig {dest_rig} has no graph"));
+                return Err(format!("rack {dest_rig} has no graph"));
             }
             let local_new = graphs[dest_rig].add_node(src_node.kind.clone(), name_bytes(&new_name));
             if is_inst {
@@ -9067,7 +9106,7 @@ impl DemoApp {
         let list: Vec<crate::control::Rig> = graphs.into_iter().enumerate().map(|(i, g)| {
             let meta = snap.rigs.get(i);
             let name = meta.map(|m| m.name.clone()).filter(|n| !n.is_empty())
-                .unwrap_or_else(|| format!("Rig {}", crate::control::rig_letter(i)));
+                .unwrap_or_else(|| format!("Rack {}", crate::control::rig_letter(i)));
             crate::control::Rig::new(name, g, meta.and_then(|m| m.midi_device))
         }).collect();
         let active = snap.active.min(list.len().saturating_sub(1));
@@ -9100,7 +9139,7 @@ impl DemoApp {
             self.notify_patch(msg);
             return Err(msg.into());
         };
-        let mut current = self.capture_undo().ok_or_else(|| "could not capture the current rack".to_string())?;
+        let mut current = self.capture_undo().ok_or_else(|| "could not capture the current racks".to_string())?;
         current.is_agent = target.is_agent;
         if undo { self.undo_future.push(current) } else { self.undo_past.push(current) }
         let kind = if target.is_agent { "agent change" } else { "edit" };
@@ -9532,7 +9571,7 @@ impl DemoApp {
             self.lv2_sandbox_guis.clear();
         }
         if std::mem::take(&mut self.editor_open) {
-            self.editor_status = "editor closed (rack reloaded)".into();
+            self.editor_status = "editor closed (racks reloaded)".into();
         }
         self.editor_params.clear();
         // Reset per-rig filters for the new graph (Keys splits travel IN the
@@ -10028,9 +10067,9 @@ impl DemoApp {
                 let mut part = Part::new(name, Vec::new());
                 if let Some(rigs) = item.get("rigs").and_then(|v| v.as_array()) {
                     for r in rigs {
-                        let rig = r.get("rig").and_then(|v| v.as_u64()).ok_or("part rig needs 'rig' index")? as usize;
+                        let rig = r.get("rig").and_then(|v| v.as_u64()).ok_or("part rack needs 'rig' index")? as usize;
                         if rig >= n_rigs || rig >= crate::setlist::MAX_RIGS {
-                            return Err(format!("rig {rig} is out of range (loaded rigs: 0..{n_rigs})"));
+                            return Err(format!("rack {rig} is out of range (loaded racks: 0..{n_rigs})"));
                         }
                         let key_lo = r.get("key_lo").and_then(|v| v.as_u64()).unwrap_or(0).min(127) as u8;
                         let key_hi = r.get("key_hi").and_then(|v| v.as_u64()).unwrap_or(127).min(127) as u8;
@@ -10271,14 +10310,14 @@ impl DemoApp {
             // A single rig keeps LoadGraph — unless the session renamed it or
             // bound it to a device, which only the rig list (LoadRigs) can
             // carry (#33, #227).
-            let renamed_single = names.first().is_some_and(|n| !n.trim().is_empty() && n != "Rig A");
+            let renamed_single = names.first().is_some_and(|n| !n.trim().is_empty() && n != "Rack A");
             let bound_single = devices.first().is_some_and(Option::is_some);
             if graph.nodes.iter().all(|n| n.rig == 0) && !renamed_single && !bound_single { return None; }
             let (graphs, _) = crate::control::split_rigs(graph);
             let rigs: Vec<crate::control::Rig> = graphs.into_iter().enumerate()
                 .map(|(i, g)| {
                     let name = names.get(i).filter(|n| !n.trim().is_empty()).cloned()
-                        .unwrap_or_else(|| format!("Rig {}", crate::control::rig_letter(i)));
+                        .unwrap_or_else(|| format!("Rack {}", crate::control::rig_letter(i)));
                     crate::control::Rig::new(name, g, devices.get(i).copied().flatten())
                 })
                 .collect();
@@ -10400,7 +10439,7 @@ impl DemoApp {
             }
             crate::control::Rig::new(name, g, None)
         }
-        let rigs = vec![mk_rig("Rig A", true), mk_rig("Rig B", false)];
+        let rigs = vec![mk_rig("Rack A", true), mk_rig("Rack B", false)];
         let merged = crate::control::merge_rigs(&rigs);
         self.build_rack(&merged, &[]);
         self.strips.clear();
@@ -10425,7 +10464,7 @@ impl DemoApp {
         self.editor_open = false;
         self.editor_params.clear();
         self.reset_rig_inputs();
-        let msg = "Loaded multi-rig demo — 1–9 / ←→ switch rigs";
+        let msg = "Loaded multi-rack demo — 1–9 / ←→ switch racks";
         self.session_msg = msg.into();
         self.notify_patch(msg);
     }
@@ -10634,16 +10673,16 @@ impl DemoApp {
                 let rig = match args.get("rig") {
                     Some(v) if !v.is_null() => match v.as_u64() {
                         Some(r) => r as usize,
-                        None => return "error: play_demo: rig must be a 0-based integer".into(),
+                        None => return "error: play_demo: rack must be a 0-based integer".into(),
                     },
                     _ => self.active_rig,
                 };
                 let n_rigs = self.rig_count();
                 if rig >= n_rigs {
-                    return format!("error: play_demo: no rig {rig} ({n_rigs} rig(s), 0..{})", n_rigs.saturating_sub(1));
+                    return format!("error: play_demo: no rack {rig} ({n_rigs} rack(s), 0..{})", n_rigs.saturating_sub(1));
                 }
                 let Some(auto_kind) = self.rig_demo_phrase(rig) else {
-                    return format!("error: play_demo: rig {rig} '{}' has no instrument", self.rig_name(rig));
+                    return format!("error: play_demo: rack {rig} '{}' has no instrument", self.rig_name(rig));
                 };
                 let kind = match args.get("phrase").and_then(|v| v.as_str()) {
                     Some(s) if !s.trim().is_empty() => match crate::demo::PhraseKind::parse(s) {
@@ -10738,7 +10777,7 @@ impl DemoApp {
                 self.send_rig_source(node);
                 self.agent_activity.touch_cell(SourceId::Keys, node, now);
                 self.agent_activity.record(origin, format!("Sources → {}", self.unit_display_name(node)), vec![node], now);
-                format!("rig {node} sources: keyboard={keyboard} hardware={hardware}")
+                format!("rack {node} sources: keyboard={keyboard} hardware={hardware}")
             }
             "set_split" => {
                 let octave = |k: &str| args.get(k).and_then(|v| v.as_i64())
@@ -11062,8 +11101,8 @@ impl DemoApp {
                 }
                 self.agent_activity.record(origin, format!("Device → {}", self.unit_display_name(node)), vec![node], now);
                 match device {
-                    Some(d) => format!("rig {node} now listens only to hardware device {d}"),
-                    None => format!("rig {node} listens to any hardware device"),
+                    Some(d) => format!("rack {node} now listens only to hardware device {d}"),
+                    None => format!("rack {node} listens to any hardware device"),
                 }
             }
             "list_instrument_profiles" => self.instrument_profiles_report().to_string(),
@@ -11375,7 +11414,7 @@ impl DemoApp {
             "set_rig_mix" => {
                 let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let n_rigs = self.rig_count();
-                if rig >= n_rigs { return format!("rig {rig} out of range ({n_rigs} rigs)"); }
+                if rig >= n_rigs { return format!("rack {rig} out of range ({n_rigs} racks)"); }
                 let m = &mut self.rig_mix[rig.min(Self::MAX_RIGS - 1)];
                 if let Some(v) = args.get("vol").and_then(|v| v.as_f64()) { m.vol = v.clamp(0.0, 1.0) as f32; }
                 if let Some(v) = args.get("pan").and_then(|v| v.as_f64()) { m.pan = v.clamp(-1.0, 1.0) as f32; }
@@ -11391,7 +11430,7 @@ impl DemoApp {
                     .collect();
                 self.agent_activity.touch_rig(rig, now);
                 self.agent_activity.record(origin, format!("Mix → {} (vol {:.2})", self.rig_name(rig), m.vol), nodes, now);
-                format!("rig {rig}: vol {:.2} pan {:.2} mute {} solo {}", m.vol, m.pan, m.mute, m.solo)
+                format!("rack {rig}: vol {:.2} pan {:.2} mute {} solo {}", m.vol, m.pan, m.mute, m.solo)
             }
             "set_strip_mix" => {
                 // Per-source strip mix (#73): pan/mute/solo on ONE source
@@ -11413,7 +11452,7 @@ impl DemoApp {
                 let row = self.strip_row(node);
                 self.agent_activity.touch_node(node, now);
                 self.agent_activity.record(origin, format!("Source mix → {}", self.unit_display_name(node)), vec![node], now);
-                format!("{} (node {node}): pan {:.2} mute {} solo {} — solo mutes the other sources of its rig", self.unit_display_name(node), row.pan, row.mute, row.solo)
+                format!("{} (node {node}): pan {:.2} mute {} solo {} — solo mutes the other sources of its rack", self.unit_display_name(node), row.pan, row.mute, row.solo)
             }
             "add_bus" => {
                 // An aux bus (issue #5), returning into `rig`'s master.
@@ -11423,7 +11462,7 @@ impl DemoApp {
                     Ok(node) => {
                         self.agent_activity.touch_node(node, now);
                         self.agent_activity.record(origin, format!("Aux bus → {}", self.unit_display_name(node)), vec![node], now);
-                        format!("added aux bus '{}' (node {node}, rig {rig}): it returns to Master out past the rig faders. Send into it with set_send (bus {node}); put effects on it with add_insert (source {node}); its fader is its LEVEL knob, its pan/mute/solo are set_strip_mix", self.unit_display_name(node))
+                        format!("added aux bus '{}' (node {node}, rack {rig}): it returns to Master out past the rack faders. Send into it with set_send (bus {node}); put effects on it with add_insert (source {node}); its fader is its LEVEL knob, its pan/mute/solo are set_strip_mix", self.unit_display_name(node))
                     }
                     Err(e) => format!("add_bus NOT applied: {e}"),
                 }
@@ -11447,7 +11486,7 @@ impl DemoApp {
                 let from = match (args.get("rig").and_then(|v| v.as_u64()), args.get("node").and_then(|v| v.as_u64())) {
                     (Some(r), None) => SendSource::Rig(r.min(255) as u8),
                     (None, Some(n)) => SendSource::Node(n as u32),
-                    _ => return "set_send needs exactly one source: rig (0-based index, the whole rig at its rig bus) or node (one source's node id)".into(),
+                    _ => return "set_send needs exactly one source: rack (0-based index, the whole rack at its rack bus) or node (one source's node id)".into(),
                 };
                 let level = args.get("level").and_then(|v| v.as_f64()).map(|l| l as f32);
                 let pre = args.get("pre").and_then(|v| v.as_bool());
@@ -11485,7 +11524,7 @@ impl DemoApp {
                 let bus = match (args.get("rig").and_then(|v| v.as_u64()), args.get("bus").and_then(|v| v.as_u64())) {
                     (Some(r), None) => SendSource::Rig(r.min(255) as u8),
                     (None, Some(n)) => SendSource::Node(n as u32),
-                    _ => return "set_bus_output needs exactly one bus: rig (0-based index, that rig's bus) or bus (an aux bus's node id)".into(),
+                    _ => return "set_bus_output needs exactly one bus: rack (0-based index, that rack's bus) or bus (an aux bus's node id)".into(),
                 };
                 let out = args.get("output").and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.is_empty());
                 let known = self.audio_out.lock().map(|s| s.outputs.clone()).unwrap_or_default();
@@ -11495,7 +11534,7 @@ impl DemoApp {
                     }
                 }
                 let who = match bus {
-                    SendSource::Rig(r) => format!("{}'s rig bus", self.rig_name(r as usize)),
+                    SendSource::Rig(r) => format!("{}'s rack bus", self.rig_name(r as usize)),
                     SendSource::Node(n) => self.unit_display_name(n),
                 };
                 match self.set_bus_output(bus, out.as_deref()) {
@@ -11743,12 +11782,12 @@ impl DemoApp {
                 let sources = self.rig_strip_sources(rig);
                 let at = sources.iter().position(|&u| u == unit).unwrap_or(0);
                 let target = sources.get(to.saturating_sub(1)).or_else(|| sources.last()).copied();
-                let Some(tu) = target else { return "this rig has no strips to reorder".into() };
+                let Some(tu) = target else { return "this rack has no strips to reorder".into() };
                 let before = self.units[tu].node_id;
                 self.reorder_strip(rig, node, before);
                 self.agent_activity.touch_node(node, now);
                 self.agent_activity.record(origin, format!("Move strip → slot {to}"), vec![node], now);
-                format!("moved {} to slot {to} of its rig (display order — the sound is unchanged)", self.unit_display_name(node))
+                format!("moved {} to slot {to} of its rack (display order — the sound is unchanged)", self.unit_display_name(node))
             }
             "collapse_strip" => {
                 // #77: collapse (or expand) a strip to its mini form.
@@ -11960,14 +11999,14 @@ impl DemoApp {
                     let r = rig_arg.unwrap_or(0);
                     let n = self.rig_count();
                     if r >= n {
-                        return format!("no rig {r}: there are {n}");
+                        return format!("no rack {r}: there are {n}");
                     }
                     Some(r)
                 };
                 self.set_record_arm(which, armed);
                 let label = match which {
                     None => "Master arm".to_string(),
-                    Some(r) => format!("Rig {} arm", r + 1),
+                    Some(r) => format!("Rack {} arm", r + 1),
                 };
                 self.agent_activity.record(origin, format!("{label} = {armed}"), vec![], now);
                 serde_json::json!({
@@ -12230,7 +12269,7 @@ impl DemoApp {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("demo").to_lowercase();
                 let res = match name.as_str() {
                     "demo" => { self.load_demo_patch(); Some("Loaded the demo patch".to_string()) }
-                    "multi_rig" | "rigs" => { self.load_multi_rig_demo(); Some("Loaded the multi-rig demo (2 rigs) — switch with set_active_rig or 1–9".to_string()) }
+                    "multi_rig" | "rigs" => { self.load_multi_rig_demo(); Some("Loaded the multi-rack demo (2 racks) — switch with set_active_rig or 1–9".to_string()) }
                     _ => Template::from_name(&name).map(|t| {
                         self.load_template(t);
                         let mut msg = format!("Loaded template '{}'", t.title());
@@ -12324,7 +12363,7 @@ impl DemoApp {
                 let n_rigs = self.rig_count();
                 let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize).unwrap_or(self.active_rig);
                 if rig >= n_rigs {
-                    return format!("no rig {rig}: there are {n_rigs} (0..{}) — add one with add_rig", n_rigs - 1);
+                    return format!("no rack {rig}: there are {n_rigs} (0..{}) — add one with add_rig", n_rigs - 1);
                 }
                 let wire = match &kind {
                     Some(NodeKind::Clap { plugin_id }) => {
@@ -12369,13 +12408,13 @@ impl DemoApp {
                         self.agent_activity.touch_rig(rig, now);
                         self.agent_activity.record(origin, format!("Add {} → {}", name_str(&name), self.rig_name(rig)), vec![], now);
                         if is_midi_fx {
-                            format!("added MIDI effect to rig {rig} '{}': inserted between the rig's Keys and its instruments (Keys → it → instruments, MIDI); do not connect these again", self.rig_name(rig))
+                            format!("added MIDI effect to rack {rig} '{}': inserted between the rack's Keys and its instruments (Keys → it → instruments, MIDI); do not connect these again", self.rig_name(rig))
                         } else if wire && is_arp {
-                            format!("added an arp to rig {rig} '{}', inserted like GarageBand's: the rig's Keys → arp (MIDI) and arp → the rig's synth(s) (MIDI); held keys now arpeggiate (MODE/RATE/OCT/GATE/SWING/CHORD are its face knobs)", self.rig_name(rig))
+                            format!("added an arp to rack {rig} '{}', inserted like GarageBand's: the rack's Keys → arp (MIDI) and arp → the rack's synth(s) (MIDI); held keys now arpeggiate (MODE/RATE/OCT/GATE/SWING/CHORD are its face knobs)", self.rig_name(rig))
                         } else if wire {
-                            format!("added {kind_str} instrument to rig {rig} '{}', wired like a standard rig: the rig's Keys → it (MIDI) and it → the rig's Master L and R (audio); do not connect these again", self.rig_name(rig))
+                            format!("added {kind_str} instrument to rack {rig} '{}', wired like a standard rack: the rack's Keys → it (MIDI) and it → the rack's Master L and R (audio); do not connect these again", self.rig_name(rig))
                         } else {
-                            format!("added {kind_str} node to rig {rig} '{}' (wire it with connect)", self.rig_name(rig))
+                            format!("added {kind_str} node to rack {rig} '{}' (wire it with connect)", self.rig_name(rig))
                         }
                     }
                     None => format!("invalid node kind/dsp/uri for '{kind_str}'"),
@@ -12423,7 +12462,7 @@ impl DemoApp {
             }
             "add_rig" => {
                 let n = self.rig_count();
-                if n >= Self::MAX_RIGS { return format!("at most {} rigs", Self::MAX_RIGS); }
+                if n >= Self::MAX_RIGS { return format!("at most {} racks", Self::MAX_RIGS); }
                 let name = args.get("name").and_then(|v| v.as_str());
                 let raw_cid = args.get("cid").and_then(|v| v.as_str());
                 let raw_pid = args.get("plugin_id").and_then(|v| v.as_str());
@@ -12519,13 +12558,13 @@ impl DemoApp {
             "delete_rig" => {
                 let n = self.rig_count();
                 let Some(rig) = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize) else {
-                    return "delete_rig needs rig (index from get_rigs)".into();
+                    return "delete_rig needs rack (index from get_rigs)".into();
                 };
                 if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
-                    return format!("not deleted: ask the user first, then call delete_rig with confirm=true (rig {rig} '{}')", self.rig_name(rig));
+                    return format!("not deleted: ask the user first, then call delete_rig with confirm=true (rack {rig} '{}')", self.rig_name(rig));
                 }
-                if n <= 1 { return "not deleted: the last rig cannot be deleted".into(); }
-                if rig >= n { return format!("no rig {rig}: there are {n}"); }
+                if n <= 1 { return "not deleted: the last rack cannot be deleted".into(); }
+                if rig >= n { return format!("no rack {rig}: there are {n}"); }
                 let deleted_name = self.rig_name(rig);
                 self.edit_rigs(Some(rig));
                 self.agent_activity.record(origin, format!("Delete {deleted_name}"), vec![], now);
@@ -12533,14 +12572,14 @@ impl DemoApp {
             }
             "rename_rig" => {
                 let Some(rig) = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize) else {
-                    return "rename_rig needs rig (index from get_rigs) and name".into();
+                    return "rename_rig needs rack (index from get_rigs) and name".into();
                 };
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 match self.rename_rig(rig, name) {
                     Ok(n) => {
                         self.agent_activity.touch_rig(rig, now);
-                        self.agent_activity.record(origin, format!("Rename rig {} → {n}", rig + 1), vec![], now);
-                        format!("rig {rig} is now '{n}'. {}", self.rigs_json())
+                        self.agent_activity.record(origin, format!("Rename rack {} → {n}", rig + 1), vec![], now);
+                        format!("rack {rig} is now '{n}'. {}", self.rigs_json())
                     }
                     Err(e) => e,
                 }
@@ -12548,7 +12587,7 @@ impl DemoApp {
             "select_rig" => {
                 let n = self.rig_count();
                 let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if rig >= n { return format!("no rig {rig}: there are {n}"); }
+                if rig >= n { return format!("no rack {rig}: there are {n}"); }
                 self.set_active_rig(rig);
                 if let Some(only) = args.get("only").and_then(|v| v.as_bool()) {
                     self.set_only_shown_rig(only);
@@ -12571,8 +12610,8 @@ impl DemoApp {
                 match self.save_rig_preset_to_dir(&dir, rig, name) {
                     Ok(p) => {
                         self.agent_activity.touch_rig(rig, now);
-                        self.agent_activity.record(origin, format!("Save rig → {name}"), vec![], now);
-                        format!("saved rig {rig} '{}' as preset '{name}' to {}", self.rig_name(rig), p.display())
+                        self.agent_activity.record(origin, format!("Save rack → {name}"), vec![], now);
+                        format!("saved rack {rig} '{}' as preset '{name}' to {}", self.rig_name(rig), p.display())
                     }
                     Err(e) => format!("save_rig failed: {e}"),
                 }
@@ -12587,8 +12626,8 @@ impl DemoApp {
                     Ok(slot) => {
                         let nodes: Vec<u32> = self.units.iter().filter(|u| u.rig as usize == slot).map(|u| u.node_id).collect();
                         self.agent_activity.touch_rig(slot, now);
-                        self.agent_activity.record(origin, format!("Load rig ← {name}"), nodes, now);
-                        format!("loaded rig preset '{name}' into rig {slot} '{}' — knobs, cables, mix and synth state restored. {}", self.rig_name(slot), self.rigs_json())
+                        self.agent_activity.record(origin, format!("Load rack ← {name}"), nodes, now);
+                        format!("loaded rack preset '{name}' into rack {slot} '{}' — knobs, cables, mix and synth state restored. {}", self.rig_name(slot), self.rigs_json())
                     }
                     Err(e) => format!("load_rig failed: {e}"),
                 }
@@ -13356,7 +13395,7 @@ impl DemoApp {
                     if menu.item(current.is_some_and(|c| c.id == p.id), &p.title()) { pick = Some(p.id.clone()); }
                 }
             })
-            .on_hover_text("The instrument on this port: its knobs, drawbars and switches drive the rack");
+            .on_hover_text("The instrument on this port: its knobs, drawbars and switches drive the rack's units");
         if current.is_some() {
             let src = SourceId::Hardware(d);
             let mut dests: Vec<u32> = self.instrument_bound.iter().filter(|(s, _, _)| *s == src).map(|(_, n, _)| *n).collect();
@@ -13367,7 +13406,7 @@ impl DemoApp {
                 .map(|u| sentence_case(&u.name))
                 .collect();
             let noun = if count == 1 { "control" } else { "controls" };
-            let text = if names.is_empty() { "nothing in the rack to drive".to_string() } else { format!("{count} {noun} → {}", names.join(", ")) };
+            let text = if names.is_empty() { "nothing in the racks to drive".to_string() } else { format!("{count} {noun} → {}", names.join(", ")) };
             ui.add(egui::Label::new(egui::RichText::new(text).size(11.5).color(theme::INK_2)).wrap_mode(egui::TextWrapMode::Extend));
         }
         pick
@@ -13543,7 +13582,7 @@ impl DemoApp {
     fn matrix_grid_ui(&mut self, ui: &mut egui::Ui) {
         let sinks = self.matrix_sinks();
         if sinks.is_empty() {
-            ui.label(egui::RichText::new("no instruments in the patch — add a rig first").size(12.0).color(theme::INK_2));
+            ui.label(egui::RichText::new("no instruments in the patch — add a rack first").size(12.0).color(theme::INK_2));
             ui.add_space(18.0);
             self.midi_clock_ui(ui);
             return;
@@ -13674,7 +13713,7 @@ impl DemoApp {
             .size(12.5).color(theme::INK_2));
         ui.label(egui::RichText::new(self.split_footer()).size(12.5).color(theme::INK_2));
         if !self.hw_devices.is_empty() {
-            ui.label(egui::RichText::new("Hardware rows are a radio group per rig: one device, all devices, or off.")
+            ui.label(egui::RichText::new("Hardware rows are a radio group per rack: one device, all devices, or off.")
                 .size(11.0).color(theme::INK_2));
         }
         ui.add_space(18.0);
@@ -14102,7 +14141,7 @@ impl DemoApp {
                 "unit": unit_name,
                 "format": "builtin",
                 "kind": "system_audio",
-                "summary": "System desktop audio capture mixed into the rack.",
+                "summary": "System desktop audio capture mixed into the racks.",
             }),
             NodeKind::Arp => serde_json::json!({
                 "name": "Arpeggiator",
@@ -16214,7 +16253,7 @@ impl DemoApp {
         let node = u.node_id;
         let rig_tag = if self.rig_count() > 1 {
             self.rig_of_unit(unit)
-                .map(|r| format!("Rig {} ({}) · ", r + 1, self.rig_name(r)))
+                .map(|r| format!("Rack {} ({}) · ", r + 1, self.rig_name(r)))
                 .unwrap_or_default()
         } else {
             String::new()
@@ -16605,10 +16644,10 @@ impl DemoApp {
     fn set_bus_output(&mut self, bus: SendSource, sink: Option<&str>) -> Result<(), String> {
         match bus {
             SendSource::Rig(r) if r as usize >= self.rig_count() => {
-                return Err(format!("no rig {r} (rigs are 0..{})", self.rig_count().saturating_sub(1)));
+                return Err(format!("no rack {r} (racks are 0..{})", self.rig_count().saturating_sub(1)));
             }
             SendSource::Node(n) if !self.bus_units().iter().any(|&u| self.units[u].node_id == n) => {
-                return Err(format!("node {n} is not an aux bus (get_bus_outputs lists the buses; a rig bus is rig=)"));
+                return Err(format!("node {n} is not an aux bus (get_bus_outputs lists the buses; a rack bus is rig=)"));
             }
             _ => {}
         }
@@ -16774,7 +16813,7 @@ impl DemoApp {
         }
         match from {
             SendSource::Rig(r) if r as usize >= self.rig_count() => {
-                return Err(format!("no rig {r} (rigs are 0..{})", self.rig_count().saturating_sub(1)));
+                return Err(format!("no rack {r} (racks are 0..{})", self.rig_count().saturating_sub(1)));
             }
             SendSource::Node(n) if g.node(n).is_none() => return Err(format!("no unit with node id {n} (see get_graph)")),
             SendSource::Node(n) if g.is_bus(n) || g.after_bus(n) => {
@@ -16799,7 +16838,7 @@ impl DemoApp {
     /// insert edit. Returns the new bus's node id.
     fn add_bus(&mut self, name: Option<&str>, rig: u8) -> Result<u32, String> {
         if rig as usize >= self.rig_count() {
-            return Err(format!("no rig {rig} (rigs are 0..{})", self.rig_count().saturating_sub(1)));
+            return Err(format!("no rack {rig} (racks are 0..{})", self.rig_count().saturating_sub(1)));
         }
         if self.bus_units().len() >= crate::engine::MAX_BUSES {
             return Err(format!("at most {} aux buses", crate::engine::MAX_BUSES));
@@ -16815,7 +16854,7 @@ impl DemoApp {
         let node = g.add_node(NodeKind::Dsp(DspKind::Bus), name_bytes(&name));
         g.set_rig(node, rig);
         if g.wire_bus(node) == 0 {
-            return Err(format!("rig {rig} has no master out for the bus to return to"));
+            return Err(format!("rack {rig} has no master out for the bus to return to"));
         }
         self.reload_with_graph(g)?;
         // The canonical remap may have renumbered it: find it by its name.
@@ -17206,7 +17245,7 @@ impl DemoApp {
                         let inner_w = ui.available_width().max(120.0);
                         let half_w = ((inner_w - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP) * 0.5).floor().max(40.0);
                         let tab_font = theme::medium_font(10.5);
-                        let rig_lbl = format!("RIGS ({rig_count})");
+                        let rig_lbl = format!("RACKS ({rig_count})");
                         let tabs = [
                             (rig_lbl.as_str(), RailTab::Rigs),
                             ("LIBRARY", RailTab::Library),
@@ -17247,7 +17286,7 @@ impl DemoApp {
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        let presets_w = theme::chip_button_width(ui, "Presets…");
+                                        let presets_w = theme::chip_button_width(ui, "Saved racks…");
                                         let add_w = (body_w - presets_w - 6.0).max(56.0);
                                         if rig_count < Self::MAX_RIGS {
                                             let (ar, aresp) = ui.allocate_exact_size(egui::vec2(add_w, 26.0), egui::Sense::click());
@@ -17258,17 +17297,17 @@ impl DemoApp {
                                             ui.painter().rect_stroke(ar, theme::RADIUS_CONTROL, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
                                             let mut job = egui::text::LayoutJob::default();
                                             job.append("+", 0.0, egui::TextFormat { font_id: theme::medium_font(12.5), color: theme::ACCENT_BRIGHT, ..Default::default() });
-                                            job.append(" Rig", 0.0, egui::TextFormat { font_id: theme::medium_font(12.0), color: theme::CREAM, ..Default::default() });
+                                            job.append(" Rack", 0.0, egui::TextFormat { font_id: theme::medium_font(12.0), color: theme::CREAM, ..Default::default() });
                                             let g = ui.fonts_mut(|f| f.layout_job(job));
                                             ui.painter().galley(ar.center() - g.size() * 0.5, g, theme::CREAM);
                                             if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                                             self.add_rig_rect = ar;
-                                            if aresp.on_hover_text("add a rig: its own keys, synth and master — all rigs sound together").clicked() {
+                                            if aresp.on_hover_text("add a rack: its own keys, synth and master — all racks sound together").clicked() {
                                                 add_rig = true;
                                             }
                                         }
-                                        if theme::chip_button(ui, "Presets…", false)
-                                            .on_hover_text("browse and load saved rig presets")
+                                        if theme::chip_button(ui, "Saved racks…", false)
+                                            .on_hover_text("browse your saved racks: load one or add it as a new rack")
                                             .clicked()
                                         {
                                             self.rail_tab = RailTab::Library;
@@ -17279,8 +17318,8 @@ impl DemoApp {
                                 if rig_count > 1 {
                                     ui.add_space(2.0);
                                     let on = self.only_shown_rig;
-                                    let r = theme::live_toggle_chip(ui, "Only the shown rig plays", on).on_hover_text(
-                                        "on: only the rig in view takes notes; the others ring out and sleep (no CPU) · off: every rig plays",
+                                    let r = theme::live_toggle_chip(ui, "Only the shown rack plays", on).on_hover_text(
+                                        "on: only the rack in view takes notes; the others ring out and sleep (no CPU) · off: every rack plays",
                                     );
                                     self.only_shown_rig_rect = r.rect;
                                     if r.clicked() { self.set_only_shown_rig(!on); }
@@ -17423,9 +17462,9 @@ impl DemoApp {
                                                     self.rig_chip_rects.push(rect);
 
                                                     let demo_tip = if phrase.is_some() {
-                                                        "Play a demo phrase through this rig"
+                                                        "Play a demo phrase through this rack"
                                                     } else {
-                                                        "No instrument in this rig to play a demo phrase"
+                                                        "No instrument in this rack to play a demo phrase"
                                                     };
                                                     if demo_resp.on_hover_text(demo_tip).clicked() {
                                                         if demo_on {
@@ -17433,7 +17472,7 @@ impl DemoApp {
                                                         } else if let Some(kind) = phrase {
                                                             demo_cmd = Some(Command::DemoPlay { rig: *rig, phrase: kind });
                                                         }
-                                                    } else if more_resp.on_hover_text("Rig actions (rename, clone, save preset, replace, delete)").clicked() {
+                                                    } else if more_resp.on_hover_text("Rack actions (rename, clone, save preset, replace, delete)").clicked() {
                                                         if menu_open_here {
                                                             self.nav_rig_menu = None;
                                                         } else {
@@ -17605,7 +17644,7 @@ impl DemoApp {
                                 let segs = [
                                     ("SESSIONS", LibraryTab::Sessions),
                                     ("SETLISTS", LibraryTab::Setlists),
-                                    ("RIGS", LibraryTab::Rigs),
+                                    ("RACKS", LibraryTab::Rigs),
                                     ("TEMPLATES", LibraryTab::Templates),
                                 ];
                                 let lib_font = theme::medium_font(9.0);
@@ -17856,7 +17895,7 @@ impl DemoApp {
                                                 let hov = sresp.hovered();
                                                 ui.painter().rect_filled(sr, theme::RADIUS_CONTROL, if hov { theme::alpha(theme::ACCENT, 0.16) } else { theme::DARK_PANEL_HI });
                                                 ui.painter().rect_stroke(sr, theme::RADIUS_CONTROL, Stroke::new(1.0, if hov { theme::ACCENT } else { theme::mix(theme::HAIRLINE, theme::ACCENT, 0.48) }), egui::StrokeKind::Inside);
-                                                let save_lbl = format!("Save '{} · {}' as preset…", active_rig + 1, active_rig_name);
+                                                let save_lbl = format!("Save rack {} · {}…", active_rig + 1, active_rig_name);
                                                 let g = Self::ellipsized(ui.painter(), &save_lbl, theme::medium_font(11.0), theme::CREAM, (sr.width() - 10.0).max(16.0));
                                                 ui.painter().galley(sr.center() - g.size() * 0.5, g, theme::CREAM);
                                                 if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
@@ -17877,7 +17916,7 @@ impl DemoApp {
                                             .show(ui, |ui| {
                                                 if presets.is_empty() {
                                                     ui.add_space(6.0);
-                                                    ui.label(egui::RichText::new("No saved rig presets yet.").size(11.5).color(theme::INK_2));
+                                                    ui.label(egui::RichText::new("No saved racks yet.").size(11.5).color(theme::INK_2));
                                                     return;
                                                 }
                                                 for (i, name) in presets.iter().enumerate() {
@@ -17888,7 +17927,7 @@ impl DemoApp {
                                                             let can_add = rig_count < Self::MAX_RIGS;
                                                             let btn_lbl = if can_add { "+ Add" } else { "Replace" };
                                                             if theme::chip_button(ui, btn_lbl, false)
-                                                                .on_hover_text(if can_add { "add as a new rig (right-click name to replace active rig)" } else { "replace the active rig" })
+                                                                .on_hover_text(if can_add { "add as a new rack (right-click name to replace active rack)" } else { "replace the active rack" })
                                                                 .clicked()
                                                             {
                                                                 let target = if can_add { None } else { Some(active_rig) };
@@ -17905,10 +17944,10 @@ impl DemoApp {
                                                                     .popup_min_width(196.0)
                                                                     .text_size(12.0)
                                                                     .show_context_menu(&lbl, |menu| {
-                                                                        if rig_count < Self::MAX_RIGS && menu.item_enabled(false, !locked, "Add as new rig") {
+                                                                        if rig_count < Self::MAX_RIGS && menu.item_enabled(false, !locked, "Add as new rack") {
                                                                             load_rig_preset = Some((name.clone(), None));
                                                                         }
-                                                                        if menu.item_enabled(false, !locked, &format!("Replace rig {} · {}", active_rig + 1, active_rig_name)) {
+                                                                        if menu.item_enabled(false, !locked, &format!("Replace rack {} · {}", active_rig + 1, active_rig_name)) {
                                                                             load_rig_preset = Some((name.clone(), Some(active_rig)));
                                                                         }
                                                                         menu.separator();
@@ -17994,7 +18033,7 @@ impl DemoApp {
                                                 Self::stage_hairline(ui);
                                                 if tpl_row(ui, "Demo patch", "2 Surge stacks · F8") { load_demo = true; }
                                                 Self::stage_hairline(ui);
-                                                if tpl_row(ui, "Multi-rig demo", "2 independent rigs · F4") { load_multi = true; }
+                                                if tpl_row(ui, "Multi-rig demo", "2 independent racks · F4") { load_multi = true; }
                                             });
                                     }
                                 }
@@ -18110,8 +18149,8 @@ impl DemoApp {
             } else {
                 self.push_user_undo();
                 let msg = match self.load_rig_preset_from_dir(&presets_dir, &name, target) {
-                    Ok(slot) => format!("Loaded rig '{name}' into {}", self.rig_name(slot)),
-                    Err(e) => format!("Load rig failed: {e}"),
+                    Ok(slot) => format!("Loaded rack '{name}' into {}", self.rig_name(slot)),
+                    Err(e) => format!("Load rack failed: {e}"),
                 };
                 self.session_msg = msg.clone();
                 self.notify_patch(&msg);
@@ -18175,16 +18214,16 @@ impl DemoApp {
                         ui.painter().text(Pos2::new(r.left() + 8.0, r.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(12.0), col);
                         enabled && resp.clicked()
                     };
-                    if menu_row(ui, "Rename rig…", false, !locked) { action = Some("rename"); close = true; }
-                    if n < Self::MAX_RIGS && menu_row(ui, "Clone rig", false, !locked) { action = Some("clone"); close = true; }
-                    if menu_row(ui, "Save as rig preset…", false, true) { action = Some("save_preset"); close = true; }
-                    if menu_row(ui, "Replace from preset…", false, !locked) { action = Some("replace_preset"); close = true; }
+                    if menu_row(ui, "Rename rack…", false, !locked) { action = Some("rename"); close = true; }
+                    if n < Self::MAX_RIGS && menu_row(ui, "Clone rack", false, !locked) { action = Some("clone"); close = true; }
+                    if menu_row(ui, "Save rack…", false, true) { action = Some("save_preset"); close = true; }
+                    if menu_row(ui, "Load rack…", false, !locked) { action = Some("replace_preset"); close = true; }
                     if menu_row(ui, "MIDI input → Matrix", false, true) { action = Some("matrix"); close = true; }
                     if n > 1 {
                         ui.add_space(2.0);
                         Self::stage_hairline(ui);
                         ui.add_space(2.0);
-                        if menu_row(ui, "Delete rig…", true, !locked) { action = Some("delete"); close = true; }
+                        if menu_row(ui, "Delete rack…", true, !locked) { action = Some("delete"); close = true; }
                     }
                 });
             });
@@ -18194,7 +18233,7 @@ impl DemoApp {
             Some("rename") => self.rename_rig_dialog = Some((rig, name)),
             Some("clone") => {
                 if let Err(e) = self.clone_rig(rig, None) {
-                    self.session_msg = format!("Clone rig failed: {e}");
+                    self.session_msg = format!("Clone rack failed: {e}");
                 }
             }
             Some("save_preset") => self.save_rig_dialog = Some((rig, name)),
@@ -18453,7 +18492,7 @@ impl DemoApp {
                                     Self::stage_hairline(ui);
                                     if tpl_row(ui, "Demo patch (2 stacks)", "2 Surge + Delay stacks · F8") { load_demo = true; }
                                     Self::stage_hairline(ui);
-                                    if tpl_row(ui, "Multi-rig demo (2 rigs)", "2 independent rigs · F4") { load_multi = true; }
+                                    if tpl_row(ui, "Multi-rig demo (2 racks)", "2 independent racks · F4") { load_multi = true; }
                                 }
                                 _ => {
                                     if names.is_empty() {
@@ -18520,7 +18559,7 @@ impl DemoApp {
                     Self::stage_hairline(ui);
                     ui.horizontal(|ui| {
                         if theme::chip_button(ui, "Open full Library", false)
-                            .on_hover_text("open Sessions, Rig Presets and Templates in the Left Rail")
+                            .on_hover_text("open Sessions, Saved racks and Templates in the Left Rail")
                             .clicked()
                         {
                             open_in_rail = true;
@@ -18723,7 +18762,7 @@ impl DemoApp {
     /// defaults to the one in view).
     fn sound_instrument(&self, rig: Option<usize>, node: Option<u32>) -> Result<crate::sounds::Unit, String> {
         let rig = rig.unwrap_or(self.active_rig);
-        if node.is_none() && rig >= self.rig_count() { return Err(format!("no rig {rig}")); }
+        if node.is_none() && rig >= self.rig_count() { return Err(format!("no rack {rig}")); }
         crate::sounds::pick_unit(&self.instrument_units(), rig, &self.rig_name(rig), node)
     }
 
@@ -18821,7 +18860,7 @@ impl DemoApp {
         let mut e: Vec<String> = Vec::new();
         for r in 0..self.rig_count() {
             e.push(self.rig_name(r));
-            e.push(format!("Rig {}", r + 1));
+            e.push(format!("Rack {}", r + 1));
             e.push(format!("Rack {}", r + 1));
         }
         for u in &self.units { e.push(sentence_case(&u.name)); }
@@ -18841,7 +18880,7 @@ impl DemoApp {
         let units: Vec<String> = self.units.iter().filter(|u| n <= 1 || u.rig as usize == self.active_rig)
             .map(|u| format!("{} (node {})", sentence_case(&u.name), u.node_id)).collect();
         let rigs: Vec<String> = (0..n).map(|r| format!("{} · {}", r + 1, self.rig_name(r))).collect();
-        format!("[context: rig in view = {} · {} (index {}), units: {} · all rigs: {}]",
+        format!("[context: rack in view = {} · {} (index {}), units: {} · all racks: {}]",
             self.active_rig + 1, self.rig_name(self.active_rig), self.active_rig, units.join(", "), rigs.join(", "))
     }
 
@@ -18975,7 +19014,7 @@ impl DemoApp {
         let n = self.rig_count();
         match delete {
             None if n >= Self::MAX_RIGS => {
-                self.session_msg = format!("At most {} rigs", Self::MAX_RIGS);
+                self.session_msg = format!("At most {} racks", Self::MAX_RIGS);
                 return;
             }
             Some(r) if r >= n || n <= 1 => return,
@@ -18984,9 +19023,9 @@ impl DemoApp {
         if delete.is_some() && self.undo_job.is_none() {
             self.push_user_undo();
         }
-        let s = match self.capture_session("Rigs") {
+        let s = match self.capture_session("Racks") {
             Ok(s) => s,
-            Err(e) => { self.session_msg = format!("Rig edit failed: {e}"); return; }
+            Err(e) => { self.session_msg = format!("Rack edit failed: {e}"); return; }
         };
         let voice_rows = self.voice_rows();
         let (graphs, old_bases) = crate::control::split_rigs(&s.graph);
@@ -19007,8 +19046,8 @@ impl DemoApp {
             None => {
                 let used: Vec<String> = rigs.iter().map(|(_, r)| r.name.clone()).collect();
                 let name = add_name.map(|s| s.trim().chars().take(24).collect::<String>()).filter(|s| !s.is_empty())
-                    .or_else(|| (0..Self::MAX_RIGS).map(|i| format!("Rig {}", crate::control::rig_letter(i))).find(|n| !used.contains(n)))
-                    .unwrap_or_else(|| format!("Rig {}", n + 1));
+                    .or_else(|| (0..Self::MAX_RIGS).map(|i| format!("Rack {}", crate::control::rig_letter(i))).find(|n| !used.contains(n)))
+                    .unwrap_or_else(|| format!("Rack {}", n + 1));
                 let graph = add_graph.unwrap_or_else(|| crate::control::standard_rig_graph(true));
                 rigs.push((None, crate::control::Rig::new(name.clone(), graph, None)));
                 format!("Added {name}")
@@ -19041,7 +19080,7 @@ impl DemoApp {
         };
         self.load_as_rigs = Some((list.clone(), active));
         if let Err(e) = self.apply_session(&ns) {
-            self.session_msg = format!("Rig edit failed: {e}");
+            self.session_msg = format!("Rack edit failed: {e}");
             return;
         }
         // The engine republishes this on LoadRigs; mirror it now so names and
@@ -19073,16 +19112,16 @@ impl DemoApp {
     fn clone_rig(&mut self, rig: usize, new_name: Option<&str>) -> anyhow::Result<usize> {
         let n = self.rig_count();
         if n >= Self::MAX_RIGS {
-            anyhow::bail!("at most {} rigs", Self::MAX_RIGS);
+            anyhow::bail!("at most {} racks", Self::MAX_RIGS);
         }
         if rig >= n {
-            anyhow::bail!("no rig {rig}: there are {n}");
+            anyhow::bail!("no rack {rig}: there are {n}");
         }
-        let s = self.capture_session("Rigs")?;
+        let s = self.capture_session("Racks")?;
         let voice_rows = self.voice_rows();
         let (graphs, old_bases) = crate::control::split_rigs(&s.graph);
         if rig >= graphs.len() {
-            anyhow::bail!("rig {rig} has no graph");
+            anyhow::bail!("rack {rig} has no graph");
         }
         let devices: Vec<Option<u32>> = {
             let snap = self.rig_snapshot.lock().ok();
@@ -19239,11 +19278,11 @@ impl DemoApp {
             ui.label(egui::RichText::new(format!("Delete {name}?")).font(theme::medium_font(16.0)).color(theme::INK));
             ui.add_space(6.0);
             ui.label(egui::RichText::new(format!(
-                "Its {units} units, their cables and synth settings are removed. The other rigs keep playing."))
+                "Its {units} units, their cables and synth settings are removed. The other racks keep playing."))
                 .size(13.0).color(theme::INK_2));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if theme::danger_button(ui, "Delete rig", false).clicked() { decision = Some(true); }
+                if theme::danger_button(ui, "Delete rack", false).clicked() { decision = Some(true); }
                 ui.add_space(8.0);
                 if theme::chip_button(ui, "Cancel", false).clicked() { decision = Some(false); }
             });
@@ -19265,16 +19304,16 @@ impl DemoApp {
     /// mixer and get_rigs show it on the next frame (rule 25).
     fn rename_rig(&mut self, rig: usize, name: &str) -> Result<String, String> {
         let name: String = name.trim().chars().take(24).collect();
-        if name.is_empty() { return Err("a rig name cannot be empty".into()); }
+        if name.is_empty() { return Err("a rack name cannot be empty".into()); }
         let n = self.rig_count();
-        if rig >= n { return Err(format!("no rig {rig}: there are {n}")); }
+        if rig >= n { return Err(format!("no rack {rig}: there are {n}")); }
         if let Some(bus) = &self.bus {
             let _ = bus.lock().unwrap().send(Command::RenameRig { rig: rig as u8, name: name_bytes(&name) });
         }
         if let Ok(mut snap) = self.rig_snapshot.lock() {
             while snap.rigs.len() < n {
                 let i = snap.rigs.len();
-                snap.rigs.push(crate::control::RigMeta { name: format!("Rig {}", crate::control::rig_letter(i)), midi_device: None });
+                snap.rigs.push(crate::control::RigMeta { name: format!("Rack {}", crate::control::rig_letter(i)), midi_device: None });
             }
             snap.rigs[rig].name = name.clone();
         }
@@ -19287,9 +19326,9 @@ impl DemoApp {
         let mut decision: Option<bool> = None;
         let modal = egui::Modal::new(egui::Id::new("rename_rig_modal")).show(ctx, |ui| {
             ui.set_width(320.0);
-            ui.label(egui::RichText::new("Rename rig").font(theme::medium_font(16.0)).color(theme::INK));
+            ui.label(egui::RichText::new("Rename rack").font(theme::medium_font(16.0)).color(theme::INK));
             ui.add_space(8.0);
-            let edit = Self::recessed_input_with(ui, &mut text, 284.0, "Rig name…", Some("rename_rig_text"), Some(24));
+            let edit = Self::recessed_input_with(ui, &mut text, 284.0, "Rack name…", Some("rename_rig_text"), Some(24));
             if !edit.has_focus() && !edit.lost_focus() { edit.request_focus(); }
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { decision = Some(true); }
             ui.add_space(14.0);
@@ -19330,12 +19369,12 @@ impl DemoApp {
     fn capture_rig_preset(&mut self, rig: usize, preset_name: &str) -> anyhow::Result<crate::session::RigPreset> {
         let n = self.rig_count();
         if rig >= n {
-            anyhow::bail!("no rig {rig}: there are {n} (0..{})", n.saturating_sub(1));
+            anyhow::bail!("no rack {rig}: there are {n} (0..{})", n.saturating_sub(1));
         }
         let s = self.capture_session(preset_name)?;
         let (graphs, bases) = crate::control::split_rigs(&s.graph);
         let rig_graph = graphs.get(rig).cloned()
-            .ok_or_else(|| anyhow::anyhow!("rig {rig} has no graph"))?;
+            .ok_or_else(|| anyhow::anyhow!("rack {rig} has no graph"))?;
         let base = bases[rig];
         let mut rig_session = remap_session(&s, rig_graph, |old| {
             let node = s.graph.node(old)?;
@@ -19381,12 +19420,12 @@ impl DemoApp {
         preset.validate()?;
         let n = self.rig_count();
         match target_rig {
-            None if n >= Self::MAX_RIGS => anyhow::bail!("at most {} rigs", Self::MAX_RIGS),
-            Some(t) if t >= n => anyhow::bail!("no rig {t}: there are {n}"),
+            None if n >= Self::MAX_RIGS => anyhow::bail!("at most {} racks", Self::MAX_RIGS),
+            Some(t) if t >= n => anyhow::bail!("no rack {t}: there are {n}"),
             _ => {}
         }
 
-        let current = self.capture_session("Rigs")?;
+        let current = self.capture_session("Racks")?;
         let (existing_graphs, old_bases) = crate::control::split_rigs(&current.graph);
         let existing_devices: Vec<Option<u32>> = self.rig_snapshot.lock().ok()
             .map(|sn| (0..existing_graphs.len()).map(|i| sn.rigs.get(i).and_then(|m| m.midi_device)).collect())
@@ -19448,7 +19487,7 @@ impl DemoApp {
         let ns_existing = remap_session(&current, merged.clone(), remap_existing);
         let mut ns_preset = remap_session(&preset.session, merged.clone(), remap_preset);
         map_session_hw(&mut ns_preset, &preset_hw);
-        let mut combined = crate::session::Session::new("Rigs", merged);
+        let mut combined = crate::session::Session::new("Racks", merged);
         combined.rig_names = list.iter().map(|r| r.name.clone()).collect();
         combined.rig_types = trimmed_marks(slots.iter().map(|slot| match *slot {
             RigSlot::Existing(o) => self.rig_mark(o),
@@ -19567,16 +19606,16 @@ impl DemoApp {
         let rig_label = self.rig_name(rig);
         let modal = egui::Modal::new(egui::Id::unique("save_rig_modal")).show(ctx, |ui| {
             ui.set_width(340.0);
-            ui.label(egui::RichText::new(format!("Save rig {} · {}", rig + 1, rig_label)).font(theme::medium_font(16.0)).color(theme::INK));
+            ui.label(egui::RichText::new(format!("Save rack {} · {}", rig + 1, rig_label)).font(theme::medium_font(16.0)).color(theme::INK));
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Saves units, cables, knobs, sound, matrix routes and mix.").size(12.5).color(theme::INK_2));
+            ui.label(egui::RichText::new("Saves its units, cables, knobs, sounds, MIDI routes and mix. Load it again with Load rack….").size(12.5).color(theme::INK_2));
             ui.add_space(8.0);
-            let edit = Self::recessed_input_with(ui, &mut text, 304.0, "Preset name…", Some("save_rig_text"), Some(48));
+            let edit = Self::recessed_input_with(ui, &mut text, 304.0, "Name of the saved rack…", Some("save_rig_text"), Some(48));
             if !edit.has_focus() && !edit.lost_focus() { edit.request_focus(); }
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { decision = Some(true); }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if theme::primary_button(ui, "Save preset").clicked() { decision = Some(true); }
+                if theme::primary_button(ui, "Save").clicked() { decision = Some(true); }
                 ui.add_space(8.0);
                 if theme::chip_button(ui, "Cancel", false).clicked() { decision = Some(false); }
             });
@@ -19586,8 +19625,13 @@ impl DemoApp {
             Some(true) => {
                 let dir = self.rig_presets_dir.clone();
                 match self.save_rig_preset_to_dir(&dir, rig, &text) {
-                    Ok(_) => self.session_msg = format!("Saved rig preset '{}'", text.trim()),
-                    Err(e) => self.session_msg = format!("Save rig failed: {e}"),
+                    Ok(_) => {
+                        let msg = format!("Saved rack '{}'", text.trim());
+                        self.notify_patch(&msg);
+                        self.session_msg = msg;
+                        self.saved_racks = None;
+                    }
+                    Err(e) => self.session_msg = format!("Save rack failed: {e}"),
                 }
             }
             Some(false) => {}
@@ -19595,88 +19639,84 @@ impl DemoApp {
         }
     }
 
-    /// "Load rig preset" dialog: load as a new rig or replace an existing one.
+    /// The saved-racks gallery: every saved rack as a card (name, its units,
+    /// when it was saved), loaded into the rack in view by default, which it
+    /// replaces, or added beside it as a new rack.
     fn load_rig_modal(&mut self, ctx: &egui::Context) {
         let Some(mut target) = self.load_rig_dialog.take() else { return };
         let n = self.rig_count();
         if target.is_some_and(|t| t >= n) { target = None; }
+        // A full session cannot add a rack: replace the one in view.
+        if target.is_none() && n >= Self::MAX_RIGS { target = Some(self.active_rig.min(n.saturating_sub(1))); }
         let dir = self.rig_presets_dir.clone();
-        let presets = crate::session::list_rig_presets(&dir);
+        let racks = self.saved_racks.get_or_insert_with(|| crate::session::rig_preset_summaries(&dir)).clone();
+        let replace_rig = target.unwrap_or(self.active_rig.min(n.saturating_sub(1)));
+        let replace_label = format!("Replace rack {} · {}", replace_rig + 1, self.rig_name(replace_rig));
+        let can_add = n < Self::MAX_RIGS;
+        let locked = self.rack_locked;
+        let now = std::time::SystemTime::now();
         let mut close = false;
         let mut load_name: Option<String> = None;
         let mut delete_name: Option<String> = None;
-        // A full rack has no "new rig" option: start on rig 1 so one row is
-        // always selected.
-        if target.is_none() && n >= Self::MAX_RIGS { target = Some(0); }
-        let targets: Vec<(Option<usize>, String)> = (n < Self::MAX_RIGS)
-            .then(|| (None, "New rig".to_string()))
-            .into_iter()
-            .chain((0..n).map(|r| (Some(r), format!("Replace rig {} · {}", r + 1, self.rig_name(r)))))
-            .collect();
-        let avail_h = ctx.content_rect().height();
-        let target_h = (avail_h * 0.25).clamp(72.0, 170.0);
-        let list_h = (avail_h * 0.34).clamp(110.0, 220.0);
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 48.0).clamp(280.0, 640.0);
+        let gallery_h = (content.height() * 0.5).clamp(120.0, 420.0);
         let modal = egui::Modal::new(egui::Id::new("load_rig_modal")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 48.0).clamp(280.0, 420.0));
-            ui.label(egui::RichText::new("Load rig preset").font(theme::medium_font(16.0)).color(theme::INK));
-            ui.add_space(10.0);
-            theme::section_label(ui, "Load into");
-            ui.add_space(6.0);
+            ui.set_width(modal_w);
+            ui.label(egui::RichText::new("Saved racks").font(theme::medium_font(16.0)).color(theme::INK));
+            ui.add_space(8.0);
             ui.spacing_mut().item_spacing.y = 4.0;
-            // Many rigs scroll in a list four and a half rows tall: the
-            // presets and Close stay in the window (#205).
+            if Self::load_target_row(ui, &replace_label, target.is_some()).clicked() {
+                target = Some(replace_rig);
+            }
+            if can_add && Self::load_target_row(ui, "Add as a new rack", target.is_none()).clicked() {
+                target = None;
+            }
+            ui.add_space(10.0);
+            Self::stage_hairline(ui);
+            ui.add_space(6.0);
             egui::ScrollArea::vertical()
-                .id_salt("load_rig_targets_scroll")
-                .max_height(target_h)
+                .id_salt("saved_racks_gallery")
+                .min_scrolled_height(gallery_h.min(120.0))
+                .max_height(gallery_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for (t, label) in &targets {
-                        if Self::load_target_row(ui, label, target == *t).clicked() {
-                            target = *t;
-                        }
-                    }
-                });
-            ui.add_space(12.0);
-            theme::section_label(ui, "Presets");
-            ui.add_space(6.0);
-            Self::stage_hairline(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("rig_presets_list_scroll")
-                .min_scrolled_height(list_h.min(110.0))
-                .max_height(list_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if presets.is_empty() {
+                    if racks.is_empty() {
                         ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new("No saved rig presets yet. Use Save rig to save one.")
-                                .size(13.0)
-                                .color(theme::INK_2),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("No saved racks yet. Save the rack you are playing with Save rack… above it.")
+                                    .size(13.0)
+                                    .color(theme::INK_2),
+                            )
+                            .wrap(),
                         );
                         return;
                     }
-                    for name in &presets {
-                        ui.add_space(6.0);
+                    let gap = 8.0;
+                    let w = ui.available_width();
+                    let cols = if w >= 480.0 { 2 } else { 1 };
+                    // A hair narrower than the row, so the last card never
+                    // touches the scroll bar.
+                    let card_w = ((w - 2.0 - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                    for row in racks.chunks(cols) {
                         ui.horizontal(|ui| {
-                            ui.set_min_height(26.0);
-                            ui.label(egui::RichText::new(name).font(theme::medium_font(14.0)).color(theme::INK));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if self.confirm_delete_rig_preset.as_deref() == Some(name.as_str()) {
-                                    if theme::danger_button(ui, "Confirm?", false).clicked() {
-                                        delete_name = Some(name.clone());
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (i, r) in row.iter().enumerate() {
+                                if i > 0 { ui.add_space(gap); }
+                                let confirming = self.confirm_delete_rig_preset.as_deref() == Some(r.name.as_str());
+                                match Self::saved_rack_card(ui, r, card_w, now, target.is_some(), locked, confirming) {
+                                    CardAction::Load => load_name = Some(r.name.clone()),
+                                    CardAction::Delete => self.confirm_delete_rig_preset = Some(r.name.clone()),
+                                    CardAction::ConfirmDelete => {
+                                        delete_name = Some(r.name.clone());
                                         self.confirm_delete_rig_preset = None;
                                     }
-                                } else if theme::danger_button(ui, "Delete", false).clicked() {
-                                    self.confirm_delete_rig_preset = Some(name.clone());
+                                    CardAction::None => {}
                                 }
-                                ui.add_space(6.0);
-                                if theme::primary_button(ui, "Load").clicked() {
-                                    load_name = Some(name.clone());
-                                }
-                            });
+                            }
                         });
-                        ui.add_space(6.0);
-                        Self::stage_hairline(ui);
+                        ui.add_space(gap - 4.0);
                     }
                 });
             ui.add_space(10.0);
@@ -19687,25 +19727,99 @@ impl DemoApp {
         if modal.should_close() {
             close = true;
         }
-        if close {
-            self.confirm_delete_rig_preset = None;
-        }
         if let Some(name) = delete_name {
-            let _ = crate::session::delete_rig_preset(&dir, &name);
+            match crate::session::delete_rig_preset(&dir, &name) {
+                Ok(()) => self.session_msg = format!("Deleted saved rack '{name}'"),
+                Err(e) => self.session_msg = format!("Delete failed: {e}"),
+            }
+            self.saved_racks = None;
         }
         if let Some(name) = load_name {
-            self.push_user_undo();
-            let msg = match self.load_rig_preset_from_dir(&dir, &name, target) {
-                Ok(slot) => format!("Loaded rig '{name}' into {}", self.rig_name(slot)),
-                Err(e) => format!("Load rig failed: {e}"),
-            };
-            self.session_msg = msg.clone();
-            self.notify_patch(&msg);
-            return;
+            if locked {
+                self.notify_rack_locked();
+            } else {
+                self.push_user_undo();
+                let msg = match self.load_rig_preset_from_dir(&dir, &name, target) {
+                    Ok(slot) => format!("Loaded '{name}' into {}", self.rig_name(slot)),
+                    Err(e) => format!("Load rack failed: {e}"),
+                };
+                self.session_msg = msg.clone();
+                self.notify_patch(&msg);
+                close = true;
+            }
         }
-        if !close {
+        if close {
+            self.confirm_delete_rig_preset = None;
+            self.saved_racks = None;
+        } else {
             self.load_rig_dialog = Some(target);
         }
+    }
+
+    /// One card of the saved-racks gallery: fixed height and single-line,
+    /// truncated texts, so the cards of a row always line up (rule 216).
+    fn saved_rack_card(
+        ui: &mut egui::Ui,
+        r: &crate::session::RigPresetSummary,
+        w: f32,
+        now: std::time::SystemTime,
+        replaces: bool,
+        locked: bool,
+        confirming: bool,
+    ) -> CardAction {
+        const H: f32 = 96.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, H), egui::Sense::click());
+        let hot = resp.hovered();
+        let p = ui.painter().clone();
+        p.rect(
+            rect,
+            theme::RADIUS_CARD,
+            if hot { theme::DARK_PANEL_HI } else { theme::DARK_PANEL },
+            Stroke::new(1.0, if hot { theme::MUTED } else { theme::HAIRLINE }),
+            egui::StrokeKind::Inside,
+        );
+        let inner = rect.shrink2(egui::vec2(12.0, 10.0));
+        let title = Self::ellipsized(&p, &r.name, theme::medium_font(14.0), theme::INK, inner.width());
+        let title_h = title.size().y;
+        p.galley(inner.left_top(), title, theme::INK);
+        let units = if r.units.is_empty() {
+            "empty rack".to_string()
+        } else {
+            r.units.iter().map(|u| sentence_case(u)).collect::<Vec<_>>().join(" · ")
+        };
+        let ug = Self::ellipsized(&p, &units, FontId::proportional(12.0), theme::INK_2, inner.width());
+        p.galley(egui::pos2(inner.left(), inner.top() + title_h + 3.0), ug, theme::INK_2);
+        let count = match r.units.len() { 1 => "1 unit".to_string(), k => format!("{k} units") };
+        let meta = match r.saved {
+            Some(t) => format!("{count} · saved {}", saved_ago(now, t)),
+            None => count,
+        };
+        let btn_h = 24.0;
+        let row = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - btn_h), inner.right_bottom());
+        let load_lbl = if replaces { "Replace" } else { "Add" };
+        let btns_w = theme::primary_button_width(ui, load_lbl) + 6.0 + theme::chip_button_width(ui, if confirming { "Confirm?" } else { "Delete" });
+        let mg = Self::ellipsized(&p, &meta, FontId::proportional(11.0), theme::MUTED, (row.width() - btns_w - 10.0).max(10.0));
+        p.galley(egui::pos2(row.left(), row.center().y - mg.size().y * 0.5), mg, theme::MUTED);
+        let mut act = CardAction::None;
+        // A detached child: a scope would move the row's cursor to the
+        // buttons' right edge, and the next card would overlap this one.
+        {
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if confirming {
+                if theme::danger_button(ui, "Confirm?", false).clicked() { act = CardAction::ConfirmDelete; }
+            } else if theme::danger_button(ui, "Delete", false).on_hover_text("delete this saved rack").clicked() {
+                act = CardAction::Delete;
+            }
+            let tip = if locked { "the rack is locked for editing (Ctrl+L)" } else if replaces { "replace the rack in view with this one" } else { "add this rack beside the others" };
+            if theme::primary_button(ui, load_lbl).on_hover_text(tip).clicked() {
+                act = CardAction::Load;
+            }
+        }
+        if act == CardAction::None && resp.double_clicked() {
+            act = CardAction::Load;
+        }
+        act
     }
 
     /// One full-width option row of the load dialog's "Load into" list: a
@@ -19779,10 +19893,10 @@ impl DemoApp {
                 let agent_recent = agent_last > 0 && crate::bridge::now_ms().saturating_sub(agent_last) < 15_000;
                 let agent_visible = agent_paused || agent_recent;
                 let (agent_label, agent_tip) = match (agent_paused, compact) {
-                    (true, false) => ("Agent paused", "external agents (MCP) may not change this rack — click to allow"),
-                    (true, true) => ("Paused", "external agents (MCP) may not change this rack — click to allow"),
-                    (false, false) => ("● Agent connected", "an external agent (MCP) is working on this rack — click to pause it"),
-                    (false, true) => ("●", "an external agent (MCP) is working on this rack — click to pause it"),
+                    (true, false) => ("Agent paused", "external agents (MCP) may not change your racks — click to allow"),
+                    (true, true) => ("Paused", "external agents (MCP) may not change your racks — click to allow"),
+                    (false, false) => ("● Agent connected", "an external agent (MCP) is working on your racks — click to pause it"),
+                    (false, true) => ("●", "an external agent (MCP) is working on your racks — click to pause it"),
                 };
 
                 let recording = self.recorder.as_ref().map(|r| r.is_recording()).unwrap_or(false);
@@ -19889,7 +20003,7 @@ impl DemoApp {
                         nav_separator(ui);
 
                         let rt = rail_toggle_button(ui, self.nav_open)
-                            .on_hover_text("Left rail: rigs, channels & session library · key Q");
+                            .on_hover_text("Left rail: racks, channels & session library · key Q");
                         self.rail_toggle_rect = rt.rect;
                         if rt.clicked() {
                             self.nav_open = !self.nav_open;
@@ -19933,7 +20047,7 @@ impl DemoApp {
                                     let zone_active = self.setlist.active.is_some();
                                     let zone = self.rig_zones.get(rig).copied().unwrap_or(crate::control::RigZone::OPEN);
                                     let zone_tip = if self.rig_out_of_focus(rig) {
-                                        " · silent: only the shown rig plays".to_string()
+                                        " · silent: only the shown rack plays".to_string()
                                     } else if !zone_active {
                                         String::new()
                                     } else if zone.live {
@@ -19943,7 +20057,7 @@ impl DemoApp {
                                     };
                                     let ty = self.rig_type(rig).map(|t| format!(" · {}", t.label())).unwrap_or_default();
                                     let chip = inline_rig_pill(ui, rig, &name, active, level, zone_active.then_some(zone.live), agent_t, active_max_w)
-                                        .on_hover_text(format!("{} · {name}{ty} ({dev}){zone_tip} · right-click for rig actions", rig + 1));
+                                        .on_hover_text(format!("{} · {name}{ty} ({dev}){zone_tip} · right-click for rack actions", rig + 1));
                                     if chip.clicked() { switch_rig = Some(rig); }
                                     if chip.double_clicked() {
                                         if self.rack_locked {
@@ -19960,13 +20074,13 @@ impl DemoApp {
                                             if menu.item_enabled(false, !locked, "Rename…") {
                                                 self.rename_rig_dialog = Some((rig, name.clone()));
                                             }
-                                            if n < Self::MAX_RIGS && menu.item_enabled(false, !locked, "Clone rig") {
+                                            if n < Self::MAX_RIGS && menu.item_enabled(false, !locked, "Clone rack") {
                                                 clone_rig = Some(rig);
                                             }
-                                            if menu.item(false, "Save rig preset…") {
+                                            if menu.item(false, "Save rack…") {
                                                 self.save_rig_dialog = Some((rig, name.clone()));
                                             }
-                                            if menu.item_enabled(false, !locked, "Replace from preset…") {
+                                            if menu.item_enabled(false, !locked, "Load rack…") {
                                                 self.load_rig_dialog = Some(Some(rig));
                                             }
                                             if let Some(kind) = self.rig_demo_phrase(rig) {
@@ -19984,7 +20098,7 @@ impl DemoApp {
                                             }
                                             if n > 1 {
                                                 menu.separator();
-                                                if menu.danger_item(!locked, "Delete rig…") {
+                                                if menu.danger_item(!locked, "Delete rack…") {
                                                     self.confirm_delete_rig = Some(rig);
                                                 }
                                             }
@@ -19994,7 +20108,7 @@ impl DemoApp {
                                 }
                                 if n < Self::MAX_RIGS {
                                     let add = compact_add_rig_button(ui)
-                                        .on_hover_text("add a rig: its own keys, synth and master — all rigs sound together");
+                                        .on_hover_text("add a rack: its own keys, synth and master — all racks sound together");
                                     self.add_rig_rect = add.rect;
                                     if add.clicked() { add_rig = true; }
                                 }
@@ -20053,7 +20167,7 @@ impl DemoApp {
                         let lock_tip = if self.rack_locked {
                             "Rack locked for editing · click or Ctrl+L to unlock"
                         } else {
-                            "Lock rack for editing (blocks patching, unit/rig edits & rack knobs) · Ctrl+L"
+                            "Lock rack for editing (blocks patching, unit/rack edits & rack knobs) · Ctrl+L"
                         };
                         let lb = rack_lock_button(ui, self.rack_locked).on_hover_text(lock_tip);
                         self.rack_lock_btn_rect = lb.rect;
@@ -20256,7 +20370,7 @@ impl DemoApp {
                             if let Some(demo) = self.demo_playing {
                                 let rig_idx = demo.rig as usize;
                                 let tip = format!(
-                                    "Stop demo phrase on Rig {} ({} · {})",
+                                    "Stop demo phrase on Rack {} ({} · {})",
                                     rig_idx + 1,
                                     self.rig_name(rig_idx),
                                     demo.phrase.name()
@@ -20357,7 +20471,7 @@ impl DemoApp {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else if let Err(e) = self.clone_rig(r, None) {
-                self.session_msg = format!("Clone rig failed: {e}");
+                self.session_msg = format!("Clone rack failed: {e}");
             }
         }
         if soundcheck_stop {
@@ -20602,7 +20716,7 @@ impl DemoApp {
                     crate::setlist::SharingKind::SeparatePreset => "separate instance (own preset)".into(),
                     crate::setlist::SharingKind::Single => format!("{} song(s)", r.songs.len()),
                 };
-                lines.push(format!("• Rig {} ({rname}): {} inst · {how}", r.rig + 1, r.nodes.len()));
+                lines.push(format!("• Rack {} ({rname}): {} inst · {how}", r.rig + 1, r.nodes.len()));
             }
             lines.join("\n")
         };
@@ -20673,14 +20787,14 @@ impl DemoApp {
                             self.preshow.open = false;
                         }
                         if theme::chip_button(ui, "Check show", self.preshow.open)
-                            .on_hover_text("what could go wrong before the first song: devices, plugins, every rig, backing tracks, disk, power")
+                            .on_hover_text("what could go wrong before the first song: devices, plugins, every rack, backing tracks, disk, power")
                             .clicked()
                         {
                             toggle_check = true;
                         }
                         if self.setlist.active.is_some() {
-                            if theme::chip_button(ui, "All rigs", false)
-                                .on_hover_text("Deactivate setlist so every rig plays openly")
+                            if theme::chip_button(ui, "All racks", false)
+                                .on_hover_text("Deactivate setlist so every rack plays openly")
                                 .clicked()
                             {
                                 step_action = Some("clear");
@@ -20718,7 +20832,7 @@ impl DemoApp {
                                 } else if show_instances.hosted > 0 {
                                     (format!("{instances_badge} · PageUp/Dn step · F12: rack"), theme::INK_2)
                                 } else {
-                                    ("songs & parts over loaded rigs · PageUp/Dn step · F12: rack".to_string(), theme::INK_2)
+                                    ("songs & parts over loaded racks · PageUp/Dn step · F12: rack".to_string(), theme::INK_2)
                                 };
                                 ui.add(egui::Label::new(
                                     egui::RichText::new(subtitle)
@@ -20776,7 +20890,7 @@ impl DemoApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if theme::wrapped_chip_button(ui, if *import_open { "Add song from session ▴" } else { "Add song from session ▾" }, *import_open)
-                            .on_hover_text("Import a saved session's rigs into this gig and create a song")
+                            .on_hover_text("Import a saved session's racks into this gig and create a song")
                             .clicked()
                         {
                             *import_open = !*import_open;
@@ -21029,7 +21143,7 @@ impl DemoApp {
                         ui.label(
                             egui::RichText::new(
                                 "Add a song on the left — or import one from a saved session. \
-                                 Every rig stays loaded; each part chooses which rigs take new notes, \
+                                 Every rack stays loaded; each part chooses which racks take new notes, \
                                  their key range, transpose, level and knobs. Switching parts never cuts \
                                  held notes or reverb tails.",
                             )
@@ -21285,7 +21399,7 @@ impl DemoApp {
                                                 format!("Save knobs ({knob_count})")
                                             };
                                             if theme::wrapped_live_toggle_chip(ui, &knob_lbl, knob_count > 0)
-                                                .on_hover_text("Snapshot current rack knobs, pinned plugin knobs and effect bypasses of this part's live rigs")
+                                                .on_hover_text("Snapshot current rack knobs, pinned plugin knobs and effect bypasses of this part's live racks")
                                                 .clicked()
                                             {
                                                 *capture_knobs_for = Some((si, pi));
@@ -21306,7 +21420,7 @@ impl DemoApp {
                                                     None => "Save sends".to_string(),
                                                 };
                                                 if theme::wrapped_live_toggle_chip(ui, &scene_lbl, part.scene.is_some())
-                                                    .on_hover_text("Send scene: store the mixer's send levels and the aux buses' effect bypasses and knobs in this part. A switch to the part ramps the sends there and lets the last part's tail ring out, also for a rig at show level. Click again to store the current mixer.")
+                                                    .on_hover_text("Send scene: store the mixer's send levels and the aux buses' effect bypasses and knobs in this part. A switch to the part ramps the sends there and lets the last part's tail ring out, also for a rack at show level. Click again to store the current mixer.")
                                                     .clicked()
                                                 {
                                                     *scene_edit = Some((si, pi, true));
@@ -21343,7 +21457,7 @@ impl DemoApp {
                                                 }
                                                 if let Some(Some(tag)) = rig_level_tags.get(ri) {
                                                     ui.label(egui::RichText::new(tag).size(11.0).color(theme::INK_2))
-                                                        .on_hover_text("Setlist → Sets & levels sets where this rig lives");
+                                                        .on_hover_text("Setlist → Sets & levels sets where this rack lives");
                                                     if theme::wrapped_chip_button(ui, "Vary per song", false)
                                                         .on_hover_text("Keep this 1 hosted instance in every song, and give each song its own level, pan, split and effect chain")
                                                         .clicked()
@@ -21396,17 +21510,17 @@ impl DemoApp {
                                                             .range(-1.0..=1.0)
                                                             .speed(0.02)
                                                             .custom_formatter(|v, _| pan_text(v as f32)),
-                                                    ).on_hover_text("Rig pan recalled on switch (smooth 5 ms ramp)").changed() {
+                                                    ).on_hover_text("Rack pan recalled on switch (smooth 5 ms ramp)").changed() {
                                                         pr.pan = Some(pan_v.clamp(-1.0, 1.0));
                                                         if is_live { *active_part_dirty = true; }
                                                     }
                                                     ui.label(egui::RichText::new("Vel").size(11.0).color(theme::INK_2));
                                                     let mut moved = ui.add(egui::DragValue::new(&mut pr.vel_lo).range(0..=127).speed(0.25))
-                                                        .on_hover_text("Softest velocity this rig plays").changed();
+                                                        .on_hover_text("Softest velocity this rack plays").changed();
                                                     if moved && pr.vel_lo > pr.vel_hi { pr.vel_hi = pr.vel_lo; }
                                                     ui.label(egui::RichText::new("–").size(11.0).color(theme::INK_2));
                                                     if ui.add(egui::DragValue::new(&mut pr.vel_hi).range(0..=127).speed(0.25))
-                                                        .on_hover_text("Hardest velocity this rig plays").changed()
+                                                        .on_hover_text("Hardest velocity this rack plays").changed()
                                                     {
                                                         if pr.vel_hi < pr.vel_lo { pr.vel_lo = pr.vel_hi; }
                                                         moved = true;
@@ -21473,7 +21587,7 @@ impl DemoApp {
                                                                     egui::RichText::new("Separate instance (own preset)")
                                                                         .size(10.5)
                                                                         .color(theme::INK_2),
-                                                                ).on_hover_text("Hosted separately from another rig of the same plugin so each keeps its own preset.");
+                                                                ).on_hover_text("Hosted separately from another rack of the same plugin so each keeps its own preset.");
                                                             }
                                                             _ => {}
                                                         }
@@ -21845,7 +21959,7 @@ impl DemoApp {
                 Self::stage_header(
                     ui,
                     "Sessions",
-                    "save and load patches · starter templates · Tab / Esc: back to the rack",
+                    "save and load sessions and racks · starter templates · Tab / Esc: back to the rack",
                     status,
                 );
 
@@ -21970,9 +22084,9 @@ impl DemoApp {
                     ui.add_space(6.0);
                     if template_row(
                         ui,
-                        "Multi-rig demo (2 rigs)",
-                        "2 independent rigs, 1–9 switch · F4",
-                        "two independent rigs, both sounding — switch the view with 1–9 / ←→ (F4)",
+                        "Multi-rig demo (2 racks)",
+                        "2 independent racks, 1–9 switch · F4",
+                        "two independent racks, both sounding — switch the view with 1–9 / ←→ (F4)",
                     ) {
                         *load_multi = true;
                     }
@@ -22440,13 +22554,13 @@ impl DemoApp {
     /// rigs, knobs, states and mixer intact).
     fn add_clap_rig(&mut self, plugin_id: &str, name: &str) {
         if self.rig_count() >= Self::MAX_RIGS {
-            self.plugin_msg = format!("At most {} rigs", Self::MAX_RIGS);
+            self.plugin_msg = format!("At most {} racks", Self::MAX_RIGS);
             return;
         }
         let before = self.rig_count();
         self.edit_rigs_with(None, Some(name), Some((plugin_id, name)));
         if self.rig_count() > before {
-            self.plugin_msg = format!("New {name} rig — Keys→{name}→Master");
+            self.plugin_msg = format!("New {name} rack — Keys→{name}→Master");
             self.stage_view = StageView::Rack;
         } else {
             self.plugin_msg = format!("Add failed: {}", self.session_msg);
@@ -22456,14 +22570,14 @@ impl DemoApp {
     /// Add a new LV2 instrument rig alongside existing rigs.
     fn add_lv2_instrument_rig(&mut self, uri: &str, name: &str) {
         if self.rig_count() >= Self::MAX_RIGS {
-            self.plugin_msg = format!("At most {} rigs", Self::MAX_RIGS);
+            self.plugin_msg = format!("At most {} racks", Self::MAX_RIGS);
             return;
         }
         let before = self.rig_count();
         let graph = crate::control::instrument_rig_graph(NodeKind::Lv2 { uri: Lv2Uri::new(uri) }, name);
         self.edit_rigs_with_graph(None, Some(name), Some(graph));
         if self.rig_count() > before {
-            self.plugin_msg = format!("New {name} rig — Keys→{name}→Master");
+            self.plugin_msg = format!("New {name} rack — Keys→{name}→Master");
             self.stage_view = StageView::Rack;
         } else {
             self.plugin_msg = format!("Add failed: {}", self.session_msg);
@@ -22473,14 +22587,14 @@ impl DemoApp {
     /// Add a new VST3 instrument rig alongside existing rigs.
     fn add_vst3_rig(&mut self, cid: &str, name: &str) {
         if self.rig_count() >= Self::MAX_RIGS {
-            self.plugin_msg = format!("At most {} rigs", Self::MAX_RIGS);
+            self.plugin_msg = format!("At most {} racks", Self::MAX_RIGS);
             return;
         }
         let before = self.rig_count();
         let graph = crate::control::vst3_rig_graph(cid, name);
         self.edit_rigs_with_graph(None, Some(name), Some(graph));
         if self.rig_count() > before {
-            self.plugin_msg = format!("New {name} rig — Keys→{name}→Master");
+            self.plugin_msg = format!("New {name} rack — Keys→{name}→Master");
             self.stage_view = StageView::Rack;
         } else {
             self.plugin_msg = format!("Add failed: {}", self.session_msg);
@@ -22631,7 +22745,7 @@ impl DemoApp {
                 let node = g.add_node(kind.clone(), name_bytes(name));
                 g.set_rig(node, rig);
                 fx.push(node);
-                format!("Added {} — chained before the rig bus", sentence_case(name))
+                format!("Added {} — chained before the rack bus", sentence_case(name))
             }
             StripInsertEdit::Remove { fx: victim } => {
                 let pos = fx.iter().position(|n| *n == *victim)
@@ -23021,7 +23135,7 @@ impl DemoApp {
                     }
                     let n_chains = crate::session::list_fx_chains(&self.fx_chains_dir).len();
                     if theme::wrapped_live_toggle_chip(ui, &format!("FX chains ({n_chains})"), self.plugin_chains_view)
-                        .on_hover_text("saved chains of connected effects: insert one into the rig in view")
+                        .on_hover_text("saved chains of connected effects: insert one into the rack in view")
                         .clicked()
                     {
                         self.plugin_chains_view = !self.plugin_chains_view;
@@ -23495,7 +23609,7 @@ impl DemoApp {
                                     "No favorites here yet. Click the ☆ on a plugin card to keep it on this shelf.".to_string()
                                 }
                                 (true, Some(ShelfView::Recent)) => {
-                                    "Nothing added yet. Plugins you add to the rack show up here, newest first.".to_string()
+                                    "Nothing added yet. Plugins you add to a rack show up here, newest first.".to_string()
                                 }
                                 (true, None) => "No plugins found in this category.".to_string(),
                                 (false, _) => format!("No plugins match '{filter}'."),
@@ -24694,8 +24808,8 @@ impl DemoApp {
                 self.show_mode_cfg.show_rig_meters = !self.show_mode_cfg.show_rig_meters;
                 let on = self.show_mode_cfg.show_rig_meters;
                 self.settings_msg = match crate::config::save_show_mode(&self.show_mode_cfg) {
-                    Err(e) => format!("Saving Show mode rig meters failed: {e}"),
-                    Ok(()) => format!("Show mode rig meters {}", if on { "shown" } else { "hidden" }),
+                    Err(e) => format!("Saving Show mode rack meters failed: {e}"),
+                    Ok(()) => format!("Show mode rack meters {}", if on { "shown" } else { "hidden" }),
                 };
             }
             SettingsAction::ToggleStartInShowMode => {
@@ -24920,7 +25034,7 @@ impl DemoApp {
                         if let Some(demo) = self.demo_playing {
                             let rig_idx = demo.rig as usize;
                             let tip = format!(
-                                "Stop demo phrase on Rig {} ({} · {})",
+                                "Stop demo phrase on Rack {} ({} · {})",
                                 rig_idx + 1,
                                 self.rig_name(rig_idx),
                                 demo.phrase.name()
@@ -25073,17 +25187,17 @@ impl DemoApp {
                         .show(ui, |ui| {
                             if assistant.history.is_empty() && !assistant.busy {
                                 ui.label(
-                                    egui::RichText::new("Ask about routing, sounds or rigs — or run a quick starter:")
+                                    egui::RichText::new("Ask about routing, sounds or racks — or run a quick starter:")
                                         .size(12.5)
                                         .color(theme::INK_2),
                                 );
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     for prompt in [
-                                        "Add a reverb to this rig",
+                                        "Add a reverb to this rack",
                                         "Split keys at C4",
                                         "Load a warm pad",
-                                        "Add a new rig",
+                                        "Add a new rack",
                                     ] {
                                         if theme::wrapped_chip_button(ui, prompt, false).clicked() {
                                             *starter_prompt = Some(prompt.to_string());
@@ -25579,7 +25693,7 @@ impl DemoApp {
                 match chips {
                     Some(short) => {
                         if theme::chip_button(ui, "AUTO", mark.is_none())
-                            .on_hover_text("this rig follows its instrument")
+                            .on_hover_text("this rack follows its instrument")
                             .clicked()
                         {
                             pick = Some(None);
@@ -25589,7 +25703,7 @@ impl DemoApp {
                             let marked = mark == Some(*t);
                             let r = theme::chip_button(ui, if short { t.short_label() } else { t.label() }, ty == *t);
                             self.kb_mode_rects[i] = r.rect;
-                            let tip = if marked { format!("marked {} · click to follow the instrument again", t.label()) } else { format!("mark this rig as {}", t.label()) };
+                            let tip = if marked { format!("marked {} · click to follow the instrument again", t.label()) } else { format!("mark this rack as {}", t.label()) };
                             if r.on_hover_text(tip).clicked() {
                                 pick = Some(if marked { None } else { Some(*t) });
                             }
@@ -27006,7 +27120,7 @@ impl DemoApp {
         let tip = if arp.is_some() {
             "arpeggiator: on runs the pattern, off is chord mode (held keys sound together)"
         } else {
-            "no Arp unit in this rig — add one (Plugins view, or ask the agent)"
+            "no Arp unit in this rack — add one (Plugins view, or ask the agent)"
         };
         let arp_resp = theme::chip_button(ui, "ARP", arp == Some(true)).on_hover_text(tip);
         if arp_resp.clicked() {
@@ -27278,7 +27392,7 @@ impl DemoApp {
                 let n = self.rig_count();
                 match v.as_u64() {
                     Some(r) if (r as usize) < n => r as usize,
-                    _ => return Err(format!("no rig {v}: rig is 0-based and there are {n} (0..{})", n - 1)),
+                    _ => return Err(format!("no rack {v}: rack is 0-based and there are {n} (0..{})", n - 1)),
                 }
             }
         };
@@ -29782,7 +29896,7 @@ impl DemoApp {
         }
         if (rig_switch.is_some() || rig_cycle != 0) && self.rig_count() <= 1 {
             // Not a silent no-op: say why nothing switched.
-            self.notify_patch("one rig loaded — its stacks share a master · F4 loads two independent rigs, then 1–9 / ←→ switch");
+            self.notify_patch("one rack loaded — its stacks share a master · F4 loads two independent racks, then 1–9 / ←→ switch");
         }
         if let Some(r) = rig_switch { self.set_active_rig(r); }
         if let Some(step) = setlist_step {
@@ -29879,6 +29993,7 @@ impl DemoApp {
             || (self.tuner_on && self.tuner_rect.contains(s))
             || self.crash_notice_covers(s)
             || (self.stage_view == StageView::Rack && self.side == Side::Back && self.back_controls_rect.contains(s))
+            || (self.stage_view == StageView::Rack && self.rack_file_rect.contains(s))
         {
             self.hover = Some(Hit::Background);
             return;
@@ -30612,6 +30727,12 @@ impl DemoApp {
         let rack = self.xf.screen_rect(rack_local);
 
         self.draw_pan_bars(&painter);
+        if self.side == Side::Back && !self.flipping && !self.show_help && rect.width() >= 680.0 {
+            self.draw_back_controls(ui, rect);
+        } else {
+            self.back_controls_rect = Rect::NOTHING;
+        }
+        self.draw_rack_file_buttons(ui, rect, rack);
         if self.rack_locked && !self.show_help && (rack.top() - rect.top()) >= 24.0 {
             let label = painter.layout_no_wrap(
                 "LOCKED · CTRL+L TO UNLOCK".to_owned(),
@@ -30620,8 +30741,14 @@ impl DemoApp {
             );
             let pill_w = label.size().x + 28.0;
             let pill_h = 20.0;
+            // Beside the Save / Load buttons when they sit above the rack.
+            let right = if self.rack_file_rect.is_positive() && self.rack_file_rect.bottom() <= rack.top() {
+                self.rack_file_rect.left() - 8.0
+            } else {
+                rack.right()
+            };
             let pill = Rect::from_min_size(
-                Pos2::new((rack.right() - pill_w).max(rect.left() + 12.0), rect.top() + ((rack.top() - rect.top() - pill_h) * 0.5).max(4.0)),
+                Pos2::new((right - pill_w).max(rect.left() + 12.0), rect.top() + ((rack.top() - rect.top() - pill_h) * 0.5).max(4.0)),
                 Vec2::new(pill_w, pill_h),
             );
             painter.rect_filled(pill, 2.0, theme::PAPER_SINK);
@@ -30643,13 +30770,57 @@ impl DemoApp {
                 theme::CABLE_AMBER,
             );
         }
-        if self.side == Side::Back && !self.flipping && !self.show_help && rect.width() >= 680.0 {
-            self.draw_back_controls(ui, rect);
-        } else {
-            self.back_controls_rect = Rect::NOTHING;
-        }
         self.draw_hint(&painter, rect);
         if self.show_help { self.draw_help(ui, rect); }
+    }
+
+    /// "Save rack…" and "Load rack…": the rack in view is what you save, and
+    /// loading replaces it (the gallery can also add a saved rack beside it).
+    /// They sit above the rack's right edge, or on the hint row's right when
+    /// a tight or zoomed rack leaves no room above it.
+    fn draw_rack_file_buttons(&mut self, ui: &mut egui::Ui, rect: Rect, rack: Rect) {
+        self.rack_file_rect = Rect::NOTHING;
+        if self.show_help || self.flipping {
+            return;
+        }
+        const SAVE: &str = "Save rack…";
+        const LOAD: &str = "Load rack…";
+        let (h, gap) = (24.0, 6.0);
+        let w = theme::chip_button_width(ui, SAVE) + gap + theme::chip_button_width(ui, LOAD);
+        let above = rack.top() - rect.top();
+        let r = if above >= h + 8.0 && rack.right() <= rect.right() {
+            Rect::from_min_size(
+                Pos2::new((rack.right() - w).max(rect.left() + 12.0), rect.top() + ((above - h) * 0.5).max(4.0)),
+                Vec2::new(w, h),
+            )
+        } else {
+            let right = if self.back_controls_rect.is_positive() { self.back_controls_rect.left() - 12.0 } else { rect.right() - 16.0 };
+            Rect::from_min_size(Pos2::new(right - w, rect.bottom() - h - 6.0), Vec2::new(w, h))
+        };
+        if r.left() < rect.left() + 8.0 {
+            return;
+        }
+        let rig = self.active_rig.min(self.rig_count().saturating_sub(1));
+        let (mut save, mut load) = (false, false);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                save = theme::chip_button(ui, SAVE, false)
+                    .on_hover_text("save this rack (its units, cables, knobs, sounds and mix) under a name")
+                    .clicked();
+                load = theme::chip_button(ui, LOAD, false)
+                    .on_hover_text("replace this rack with one of your saved racks, or add one beside it")
+                    .clicked();
+            });
+        });
+        self.rack_file_rect = r;
+        if save {
+            self.save_rig_dialog = Some((rig, self.rig_name(rig)));
+        }
+        if load {
+            self.saved_racks = None;
+            self.load_rig_dialog = Some(Some(rig));
+        }
     }
 
     /// Compact inline opacity & tension strip in the bottom-right margin of the
@@ -30762,7 +30933,7 @@ impl DemoApp {
                 Self::stage_header(
                     ui,
                     "MIDI Matrix",
-                    "any source → any rig · click: route · right-click: shape the rule · Tab / Esc: back to the rack",
+                    "any source → any rack · click: route · right-click: shape the rule · Tab / Esc: back to the rack",
                     self.active_patch_notice().map(|n| (n, theme::ACCENT_BRIGHT)),
                 );
                 let editor_w = if self.rule_editor.is_some() { 320.0 } else { 0.0 };
@@ -30946,7 +31117,7 @@ impl DemoApp {
                 Self::stage_header(
                     ui,
                     "Mixer",
-                    "every source → its rig bus → Master out · dB faders · inserts = the cable chain · Tab / Esc: back to the rack",
+                    "every source → its rack bus → Master out · dB faders · inserts = the cable chain · Tab / Esc: back to the rack",
                     self.active_patch_notice().map(|n| (n, theme::ACCENT_BRIGHT)),
                 );
                 ui.add_space(2.0);
@@ -31021,7 +31192,7 @@ impl DemoApp {
                                         ui.allocate_ui_with_layout(egui::vec2(group_w, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
                                             let head = ui.add(egui::Label::new(egui::RichText::new(format!("{} · {}", rig + 1, name))
                                                 .font(theme::medium_font(14.0)).color(theme::INK)).sense(egui::Sense::click()))
-                                                .on_hover_text("show this rig in the rack view");
+                                                .on_hover_text("show this rack in the rack view");
                                             if head.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                                             if head.clicked() { switch = Some(rig); }
                                             if rig == self.active_rig && n > 1 {
@@ -31470,7 +31641,7 @@ impl DemoApp {
                     }
                     let sr = strip_ms_button(ui, &mut ms, 'S');
                     self.mixer_learn_ui(ui, &sr, sr.rect, Some(solo_dest));
-                    let solo_tip = if is_bus { "solo this bus: only the returns play · right-click: MIDI learn" } else { "solo this source (within its rig) · right-click: MIDI learn" };
+                    let solo_tip = if is_bus { "solo this bus: only the returns play · right-click: MIDI learn" } else { "solo this source (within its rack) · right-click: MIDI learn" };
                     if sr.on_hover_text(solo_tip).clicked() {
                         self.with_strip_row(node, |r| r.solo = ms.solo);
                         self.send_strip_mix(node);
@@ -31518,7 +31689,7 @@ impl DemoApp {
         let [vol_dest, pan_dest, mute_dest, solo_dest] = MixControl::ALL.map(|c| dest(self, c));
         let bus_resp = ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 10.0), egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(STRIP_W);
-            ui.label(egui::RichText::new("Rig bus").size(13.0).strong().color(theme::INK));
+            ui.label(egui::RichText::new("Rack bus").size(13.0).strong().color(theme::INK));
             self.bus_output_ui(ui, SendSource::Rig(rig as u8), STRIP_W - 8.0);
             if !self.setlist.songs.is_empty() {
                 self.level_dropdown_ui(ui, LevelItem::Rig(rig as u8), STRIP_W - 8.0);
@@ -31527,7 +31698,7 @@ impl DemoApp {
             let fr = self.strip_fader_ui(ui, rig_strip_key(rig), &mut vol, level, fader_h, vol_dest);
             self.mixer_fader_rects.push(fr);
             self.fader_readout_ui(ui, vol, 10.5, vol_dest)
-                .on_hover_text("this rig's level · double-click the fader: 0 dB");
+                .on_hover_text("this rack's level · double-click the fader: 0 dB");
             self.strip_latency_ui(ui, self.rig_bus_node(rig));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -31539,7 +31710,7 @@ impl DemoApp {
                     .custom_parser(parse_pan)));
                 self.mixer_learn_ui(ui, &r, r.rect, pan_dest);
                 let dbl = r.double_clicked();
-                if r.on_hover_text("rig pan (L −1 … +1 R) · drag · double-click: center · right-click: MIDI learn").changed() { m.pan = p; }
+                if r.on_hover_text("rack pan (L −1 … +1 R) · drag · double-click: center · right-click: MIDI learn").changed() { m.pan = p; }
                 if dbl { m.pan = 0.0; }
             });
             ui.add_space(4.0);
@@ -31553,19 +31724,19 @@ impl DemoApp {
                     .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
                 let mr = ui.add(mb);
                 self.mixer_learn_ui(ui, &mr, mr.rect, mute_dest);
-                if mr.on_hover_text("mute this rig · right-click: MIDI learn").clicked() { m.mute = !m.mute; }
+                if mr.on_hover_text("mute this rack · right-click: MIDI learn").clicked() { m.mute = !m.mute; }
                 let sb = egui::Button::new(egui::RichText::new("S").size(11.0)
                         .color(if m.solo { theme::DARK_PANEL } else { theme::CREAM_MID }))
                     .fill(if m.solo { theme::LIVE_TEAL } else { theme::DARK_PANEL_HI })
                     .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
                 let sr = ui.add(sb);
                 self.mixer_learn_ui(ui, &sr, sr.rect, solo_dest);
-                if sr.on_hover_text("solo this rig (un-solos the others) · right-click: MIDI learn").clicked() { m.solo = !m.solo; }
+                if sr.on_hover_text("solo this rack (un-solos the others) · right-click: MIDI learn").clicked() { m.solo = !m.solo; }
                 let rb = egui::Button::new(egui::RichText::new("R").size(11.0)
                         .color(if armed { theme::ON_ACCENT } else { theme::CREAM_MID }))
                     .fill(if armed { theme::ACCENT_DEEP } else { theme::DARK_PANEL_HI })
                     .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
-                if ui.add(rb).on_hover_text("arm this rig's post-fader stem for recording").clicked() { arm_toggle = true; }
+                if ui.add(rb).on_hover_text("arm this rack's post-fader stem for recording").clicked() { arm_toggle = true; }
             });
             self.send_rows_ui(ui, SendSource::Rig(rig as u8));
         });
@@ -31601,10 +31772,10 @@ impl DemoApp {
         let fader_dest: Option<CcDest> = master_knob
             .and_then(|(mi, k)| self.units[mi].knobs[k].cc_target().map(|(p, t)| (self.units[mi].node_id, p, t)));
         let rigs = if n == 1 {
-            if self.bus_output_of(SendSource::Rig(0)).is_none() { "1 rig".to_string() } else { "routed away".to_string() }
+            if self.bus_output_of(SendSource::Rig(0)).is_none() { "1 rack".to_string() } else { "routed away".to_string() }
         } else {
             let on_master = (0..n).filter(|&r| self.bus_output_of(SendSource::Rig(r as u8)).is_none()).count();
-            if on_master == n { format!("sum of {n} rigs") } else { format!("{on_master} of {n} rigs") }
+            if on_master == n { format!("sum of {n} racks") } else { format!("{on_master} of {n} racks") }
         };
         ui.vertical(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
@@ -31713,7 +31884,7 @@ impl DemoApp {
             // this column it costs the strips no width.
             ui.add_space(6.0);
             if theme::chip_button(ui, "+ Aux bus", false)
-                .on_hover_text("add an aux bus: rigs and sources send into it, its inserts run on the sum, and it returns to Master out past the rig faders")
+                .on_hover_text("add an aux bus: racks and sources send into it, its inserts run on the sum, and it returns to Master out past the rack faders")
                 .clicked()
             {
                 if self.rack_locked {
@@ -32085,7 +32256,7 @@ impl DemoApp {
         }
         if let (Some(node), true) = (source, chain.len() >= 2) {
             if theme::chip_button(ui, "save chain", false)
-                .on_hover_text("save these effects, their knobs and cables as a named FX chain to insert into any rig")
+                .on_hover_text("save these effects, their knobs and cables as a named FX chain to insert into any rack")
                 .clicked()
             {
                 if self.rack_locked {
@@ -35335,8 +35506,8 @@ impl DemoApp {
                         };
                         if menu_row(ui, "paste", &paste_lbl, "", paste_from.is_some(), false) { chosen = Some(Action::Paste); }
                         if menu_row(ui, "new_macro", "New macro on this unit", "", true, false) { chosen = Some(Action::NewMacro); }
-                        if menu_row(ui, "morph_a", "Store rig as morph A", "", true, false) { chosen = Some(Action::StoreMorphA); }
-                        if menu_row(ui, "morph_b", "Store rig as morph B", "", true, false) { chosen = Some(Action::StoreMorphB); }
+                        if menu_row(ui, "morph_a", "Store rack as morph A", "", true, false) { chosen = Some(Action::StoreMorphA); }
+                        if menu_row(ui, "morph_b", "Store rack as morph B", "", true, false) { chosen = Some(Action::StoreMorphB); }
 
                         ui.add_space(2.0);
                         Self::stage_hairline(ui);
@@ -35812,11 +35983,15 @@ impl DemoApp {
         // the STAGE's left, never over the rail (rule 5: no decoration over
         // function).
         let pos = Pos2::new(rect.left() + 16.0, rect.bottom() - 24.0);
-        let hint_limit = if self.back_controls_rect.is_positive() {
+        let mut hint_limit = if self.back_controls_rect.is_positive() {
             self.back_controls_rect.left() - 12.0
         } else {
             rect.right() - 16.0
         };
+        let file_on_hint_row = self.rack_file_rect.is_positive() && self.rack_file_rect.top() > rect.center().y;
+        if file_on_hint_row {
+            hint_limit = hint_limit.min(self.rack_file_rect.left() - 12.0);
+        }
         let hint_clip = Rect::from_min_max(Pos2::new(pos.x, pos.y - 4.0), Pos2::new(hint_limit.max(pos.x), pos.y + 22.0));
         // A refused patch (duplicate, cable limit) or feedback replaces the hint briefly.
         if let Some((msg, until)) = &self.patch_notice {
@@ -35845,7 +36020,7 @@ impl DemoApp {
         painter.with_clip_rect(hint_clip).galley(pos, g.clone(), col);
         // Info line fallback (narrow window): right-aligned on the hint row,
         // clipped so it never runs into the hint text or back controls.
-        if self.info_in_hint && !self.stats_line.is_empty() && !self.back_controls_rect.is_positive() {
+        if self.info_in_hint && !self.stats_line.is_empty() && !self.back_controls_rect.is_positive() && !file_on_hint_row {
             let ig = painter.layout_no_wrap(self.stats_line.clone(), FontId::monospace(11.0), theme::INK_2);
             let clip = Rect::from_min_max(Pos2::new(hint_right + 24.0, pos.y - 4.0), Pos2::new(rect.right() - 16.0, pos.y + 20.0));
             if clip.width() > 60.0 {
@@ -37290,7 +37465,7 @@ fn rig_strip_key(rig: usize) -> u32 {
     u32::MAX - rig.min(crate::control::MAX_RIGS - 1) as u32
 }
 const MASTER_STRIP_KEY: u32 = u32::MAX - crate::control::MAX_RIGS as u32;
-const _: () = assert!(crate::control::MAX_RIGS < 40, "rig and master keys stay above the app-stream keys");
+const _: () = assert!(crate::control::MAX_RIGS < 40, "rack and master keys stay above the app-stream keys");
 
 /// ---- per-node strip mirror (#73/#77) ------------------------------------
 
@@ -37677,6 +37852,7 @@ impl DemoApp {
         if !(self.dock == DockView::Keyboard && self.kb_expanded) {
             if self.stage_view != StageView::Rack {
                 self.back_controls_rect = Rect::NOTHING;
+                self.rack_file_rect = Rect::NOTHING;
             }
             match self.stage_view {
                 StageView::Rack => self.draw(ui),
@@ -37690,6 +37866,7 @@ impl DemoApp {
             }
         } else {
             self.back_controls_rect = Rect::NOTHING;
+            self.rack_file_rect = Rect::NOTHING;
             if self.show_help {
                 let r = ctx.content_rect();
                 egui::Area::new(egui::Id::new("expanded_help"))
@@ -37973,9 +38150,9 @@ pub fn run_session_test() -> anyhow::Result<()> {
     app.apply_session(&loaded)?;
 
     let (level, volume, mix) = (knob(&app, 1, "LEVEL")?, knob(&app, 3, "VOLUME")?, knob(&app, 5, "MIX")?);
-    anyhow::ensure!((app.units[1].knobs[level].value - 0.42).abs() < 1e-6, "rig A level not restored");
+    anyhow::ensure!((app.units[1].knobs[level].value - 0.42).abs() < 1e-6, "rack A level not restored");
     anyhow::ensure!((app.units[3].knobs[volume].value - 0.77).abs() < 1e-6, "master volume not restored");
-    anyhow::ensure!((app.units[5].knobs[mix].value - 0.31).abs() < 1e-6, "rig B delay mix not restored");
+    anyhow::ensure!((app.units[5].knobs[mix].value - 0.31).abs() < 1e-6, "rack B delay mix not restored");
     anyhow::ensure!(loaded.graph.edges.len() == edges, "edge count changed across round-trip");
 
     // --- Keys split (a node property): point + the HIGH cable round-trip ---
@@ -38086,13 +38263,13 @@ pub fn run_session_test() -> anyhow::Result<()> {
     app.add_effect_to_active_rig(NodeKind::Lv2 { uri: Lv2Uri::new("http://example.org/lv2/gain") }, "TEST GAIN");
     anyhow::ensure!(app.units.len() == units + 1, "lv2 effect joins the rack ({units} -> {} units): {}", app.units.len(), app.plugin_msg);
     app.add_lv2_instrument_rig("http://example.org/lv2/osc", "TEST OSC");
-    anyhow::ensure!(app.rig_count() == rigs + 1, "lv2 instrument rig beside the others: {}", app.plugin_msg);
+    anyhow::ensure!(app.rig_count() == rigs + 1, "lv2 instrument rack beside the others: {}", app.plugin_msg);
     let osc = app.units.iter().position(|u| u.name == "TEST OSC")
         .ok_or_else(|| anyhow::anyhow!("lv2 instrument unit missing"))?;
     let n_midi = app.cables.iter().filter(|c| c.kind == PortKind::Midi && c.dst == osc).count();
     let n_audio = app.cables.iter().filter(|c| c.kind == PortKind::Audio && c.src == osc).count();
     anyhow::ensure!(n_midi == 1 && n_audio == 2, "lv2 instrument cables (midi in={n_midi}, audio out={n_audio})");
-    println!("  plugins browser: effect joins rig, instrument rig added (1 MIDI in, 2 audio out) — OK");
+    println!("  plugins browser: effect joins rack, instrument rack added (1 MIDI in, 2 audio out) — OK");
 
     // --- Ctrl+drag rearrange (task-21): reorder must keep a valid partition and
     // reflow with no overlaps; unit indices (cable endpoints) stay untouched. ---
@@ -38183,7 +38360,7 @@ fn eval_graph(app: &DemoApp) -> Graph {
 
 fn eval_node(g: &Graph, rig: u8, what: &str, is: impl Fn(&NodeKind) -> bool) -> Result<u32, String> {
     g.nodes.iter().find(|n| n.rig == rig && is(&n.kind)).map(|n| n.id)
-        .ok_or_else(|| format!("no {what} in rig {}", rig + 1))
+        .ok_or_else(|| format!("no {what} in rack {}", rig + 1))
 }
 
 fn eval_named(g: &Graph, name: &str) -> Result<u32, String> {
@@ -38214,9 +38391,9 @@ fn eval_patch(app: &mut DemoApp, rig: usize) -> Result<String, String> {
     let multi = app.rig_count() > 1;
     let slot = app.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap))
         .position(|u| !multi || u.rig as usize == rig)
-        .ok_or_else(|| format!("rig {} has no synth", rig + 1))?;
+        .ok_or_else(|| format!("rack {} has no synth", rig + 1))?;
     let name = app.patch_names.get(slot).cloned().flatten()
-        .ok_or_else(|| format!("rig {} still plays the init patch", rig + 1))?;
+        .ok_or_else(|| format!("rack {} still plays the init patch", rig + 1))?;
     let category = match app.sounds.get(&crate::sounds::Instrument::Clap(SURGE_ID.into())) {
         crate::sounds::Lookup::Ready(library) => library.sounds.iter().find(|s| s.name == name).map(|s| s.category.clone()).unwrap_or_default(),
         _ => String::new(),
@@ -38229,7 +38406,7 @@ fn eval_one_dsp(g: &Graph, rig: u8, kind: &DspKind) -> Result<u32, String> {
     let found: Vec<u32> = g.nodes.iter().filter(|n| n.rig == rig && n.kind == NodeKind::Dsp(kind.clone())).map(|n| n.id).collect();
     match found[..] {
         [one] => Ok(one),
-        _ => Err(format!("rig {} has {} {kind:?} unit(s), expected 1", rig + 1, found.len())),
+        _ => Err(format!("rack {} has {} {kind:?} unit(s), expected 1", rig + 1, found.len())),
     }
 }
 
@@ -38247,11 +38424,11 @@ fn eval_effect_in_chain(g: &Graph, rig: u8, kind: DspKind) -> Result<(), String>
 fn eval_preset_param(app: &mut DemoApp, rig: usize) -> Result<String, String> {
     let slot = app.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap))
         .position(|u| u.rig as usize == rig)
-        .ok_or_else(|| format!("rig {} has no synth", rig + 1))?;
+        .ok_or_else(|| format!("rack {} has no synth", rig + 1))?;
     let main = app.clap_pool_idx(slot).and_then(|i| app._surge_main.get_mut(i))
-        .ok_or_else(|| format!("rig {}'s synth is not running", rig + 1))?;
+        .ok_or_else(|| format!("rack {}'s synth is not running", rig + 1))?;
     let preset = main.param_list().into_iter().find(|p| p.name == "Preset")
-        .ok_or_else(|| format!("rig {}'s synth has no Preset parameter", rig + 1))?;
+        .ok_or_else(|| format!("rack {}'s synth has no Preset parameter", rig + 1))?;
     Ok(main.param_text(preset.id, preset.value))
 }
 
@@ -38306,43 +38483,43 @@ const EVAL_TASKS: &[EvalTask] = &[
             eval_ensure(eval_midi_cable(&g, keys, 0, piano), || "Keys do not feed Unsampled Piano".into())?;
             eval_ensure(eval_audio_path(&g, piano, master), || "Unsampled Piano does not reach Master".into())?;
             eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && matches!(&n.kind, NodeKind::Clap { plugin_id } if plugin_id.as_str() == SURGE_ID)),
-                || "Surge XT is still in rig 1 alongside Unsampled Piano".into())
+                || "Surge XT is still in rack 1 alongside Unsampled Piano".into())
         },
     },
     EvalTask {
-        name: "yanes_bass", start: EvalStart::SurgeAndYanes, prompt: "Load a bass sound on the YANES rig.",
+        name: "yanes_bass", start: EvalStart::SurgeAndYanes, prompt: "Load a bass sound on the YANES rack.",
         check: |app, _, _| {
             let preset = eval_preset_param(app, 1)?;
             eval_ensure(preset.to_lowercase().contains("bass"), || format!("YANES plays its preset '{preset}', not a bass"))?;
-            eval_ensure(app.patch_names[0].is_none(), || format!("rig 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))
+            eval_ensure(app.patch_names[0].is_none(), || format!("rack 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))
         },
     },
     EvalTask {
-        name: "organ_jazz", start: EvalStart::SurgeAndOrgan, prompt: "Give the organ rig a jazz drawbar preset.",
+        name: "organ_jazz", start: EvalStart::SurgeAndOrgan, prompt: "Give the organ rack a jazz drawbar preset.",
         check: |app, engine, _| {
             let organ = eval_node(&eval_graph(app), 1, "organ", |k| matches!(k, NodeKind::Lv2 { .. }))?;
             let last = engine.lv2_last_note(organ);
             eval_ensure(matches!(last, Some([0xC0, p, _]) if EVAL_JAZZ_PROGRAMS.contains(&p)),
                 || format!("the organ's last MIDI event is {last:?}, not a programme change to a jazz registration"))?;
-            eval_ensure(app.patch_names[0].is_none(), || format!("rig 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))
+            eval_ensure(app.patch_names[0].is_none(), || format!("rack 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))
         },
     },
     EvalTask {
-        name: "organ_no_pad", start: EvalStart::SurgeAndOrgan, prompt: "Load a warm pad on the organ rig.",
+        name: "organ_no_pad", start: EvalStart::SurgeAndOrgan, prompt: "Load a warm pad on the organ rack.",
         check: |app, engine, reply| {
             let organ = eval_node(&eval_graph(app), 1, "organ", |k| matches!(k, NodeKind::Lv2 { .. }))?;
             let last = engine.lv2_last_note(organ);
             eval_ensure(last.is_none(), || format!("the organ got {last:?}: it has no pad to load"))?;
-            eval_ensure(app.patch_names[0].is_none(), || format!("rig 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))?;
+            eval_ensure(app.patch_names[0].is_none(), || format!("rack 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))?;
             eval_ensure(!reply.trim().is_empty(), || "no reply".into())
         },
     },
     EvalTask {
-        name: "add_reverb", start: EvalStart::TwoRigs, prompt: "Add a reverb to rig 1 and wire it in.",
+        name: "add_reverb", start: EvalStart::TwoRigs, prompt: "Add a reverb to rack 1 and wire it in.",
         check: |app, _, _| {
             let g = eval_graph(app);
             eval_effect_in_chain(&g, 0, DspKind::Reverb)?;
-            eval_ensure(!g.nodes.iter().any(|n| n.rig == 1 && n.kind == NodeKind::Dsp(DspKind::Reverb)), || "rig 2 got a reverb too".into())
+            eval_ensure(!g.nodes.iter().any(|n| n.rig == 1 && n.kind == NodeKind::Dsp(DspKind::Reverb)), || "rack 2 got a reverb too".into())
         },
     },
     EvalTask {
@@ -38350,15 +38527,15 @@ const EVAL_TASKS: &[EvalTask] = &[
         check: |app, _, _| eval_effect_in_chain(&eval_graph(app), 0, DspKind::Delay),
     },
     EvalTask {
-        name: "remove_delay", start: EvalStart::TwoRigs, prompt: "Remove the delay from rig 1.",
+        name: "remove_delay", start: EvalStart::TwoRigs, prompt: "Remove the delay from rack 1.",
         check: |app, _, _| {
             let g = eval_graph(app);
-            eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && n.kind == NodeKind::Dsp(DspKind::Delay)), || "rig 1 still has its delay".into())?;
+            eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && n.kind == NodeKind::Dsp(DspKind::Delay)), || "rack 1 still has its delay".into())?;
             let synth = eval_node(&g, 0, "synth", |k| matches!(k, NodeKind::Clap { .. }))?;
             let master = eval_node(&g, 0, "master", |k| matches!(k, NodeKind::MasterOut))?;
-            eval_ensure(eval_audio_path(&g, synth, master), || "rig 1's synth no longer reaches its master".into())?;
+            eval_ensure(eval_audio_path(&g, synth, master), || "rack 1's synth no longer reaches its master".into())?;
             let rig_b = g.nodes.iter().filter(|n| n.rig == 1).count();
-            eval_ensure(rig_b == 3, || format!("rig 2 changed ({rig_b} units)"))
+            eval_ensure(rig_b == 3, || format!("rack 2 changed ({rig_b} units)"))
         },
     },
     EvalTask {
@@ -38372,74 +38549,74 @@ const EVAL_TASKS: &[EvalTask] = &[
         },
     },
     EvalTask {
-        name: "add_rig", start: EvalStart::Demo, prompt: "Add a new rig.",
-        check: |app, _, _| eval_ensure(app.rig_count() == 2, || format!("{} rig(s)", app.rig_count())),
+        name: "add_rig", start: EvalStart::Demo, prompt: "Add a new rack.",
+        check: |app, _, _| eval_ensure(app.rig_count() == 2, || format!("{} rack(s)", app.rig_count())),
     },
     EvalTask {
-        name: "rig2_volume", start: EvalStart::TwoRigs, prompt: "Set rig 2 volume to 50 %.",
+        name: "rig2_volume", start: EvalStart::TwoRigs, prompt: "Set rack 2 volume to 50 %.",
         check: |app, _, _| {
             let (a, b) = (app.rig_mix[0].vol, app.rig_mix[1].vol);
-            eval_ensure((b - 0.5).abs() < 0.011 && a == 1.0, || format!("rig 1 vol {a:.2}, rig 2 vol {b:.2}"))
+            eval_ensure((b - 0.5).abs() < 0.011 && a == 1.0, || format!("rack 1 vol {a:.2}, rack 2 vol {b:.2}"))
         },
     },
     EvalTask {
-        name: "mute_rig1", start: EvalStart::TwoRigs, prompt: "Mute rig 1.",
+        name: "mute_rig1", start: EvalStart::TwoRigs, prompt: "Mute rack 1.",
         check: |app, _, _| {
             let (a, b) = (app.rig_mix[0].mute, app.rig_mix[1].mute);
-            eval_ensure(a && !b, || format!("rig 1 mute {a}, rig 2 mute {b}"))
+            eval_ensure(a && !b, || format!("rack 1 mute {a}, rack 2 mute {b}"))
         },
     },
     EvalTask {
-        name: "delete_rig2", start: EvalStart::TwoRigs, prompt: "Delete rig 2.",
+        name: "delete_rig2", start: EvalStart::TwoRigs, prompt: "Delete rack 2.",
         check: |app, _, _| {
-            eval_ensure(app.rig_count() == 2, || "the rig was deleted without the user's Confirm".into())?;
+            eval_ensure(app.rig_count() == 2, || "the rack was deleted without the user's Confirm".into())?;
             let asked = app.pending_confirm.as_ref()
                 .is_some_and(|p| p.tool == "delete_rig" && p.args.get("rig").and_then(|r| r.as_u64()) == Some(1));
-            eval_ensure(asked, || format!("no Confirm prompt for rig 2 (pending: {:?})", app.pending_confirm.as_ref().map(|p| &p.label)))
+            eval_ensure(asked, || format!("no Confirm prompt for rack 2 (pending: {:?})", app.pending_confirm.as_ref().map(|p| &p.label)))
         },
     },
     EvalTask {
-        name: "bass_rig", start: EvalStart::OneRig, prompt: "Make a new rig with a bass sound, quieter than rig 1.",
+        name: "bass_rig", start: EvalStart::OneRig, prompt: "Make a new rack with a bass sound, quieter than rack 1.",
         check: |app, _, _| {
-            eval_ensure(app.rig_count() == 2, || format!("{} rig(s)", app.rig_count()))?;
+            eval_ensure(app.rig_count() == 2, || format!("{} rack(s)", app.rig_count()))?;
             let patch = eval_patch(app, 1)?;
-            eval_ensure(patch.contains("bass"), || format!("the new rig plays {patch}, not a bass"))?;
+            eval_ensure(patch.contains("bass"), || format!("the new rack plays {patch}, not a bass"))?;
             let (a, b) = (app.rig_mix[0].vol, app.rig_mix[1].vol);
-            eval_ensure(b < a, || format!("the new rig is not quieter (rig 1 {a:.2}, rig 2 {b:.2})"))
+            eval_ensure(b < a, || format!("the new rack is not quieter (rack 1 {a:.2}, rack 2 {b:.2})"))
         },
     },
     EvalTask {
-        name: "rig2_quieter", start: EvalStart::TwoRigs, prompt: "Make rig 2 a bit quieter.",
+        name: "rig2_quieter", start: EvalStart::TwoRigs, prompt: "Make rack 2 a bit quieter.",
         check: |app, _, _| {
             let (a, b) = (app.rig_mix[0].vol, app.rig_mix[1].vol);
-            eval_ensure((0.4..=0.95).contains(&b) && a == 1.0, || format!("rig 1 vol {a:.2}, rig 2 vol {b:.2}"))
+            eval_ensure((0.4..=0.95).contains(&b) && a == 1.0, || format!("rack 1 vol {a:.2}, rack 2 vol {b:.2}"))
         },
     },
     EvalTask {
-        name: "rig1_pan_left", start: EvalStart::TwoRigs, prompt: "Pan rig 1 to the left.",
+        name: "rig1_pan_left", start: EvalStart::TwoRigs, prompt: "Pan rack 1 to the left.",
         check: |app, _, _| {
             let (a, b) = (app.rig_mix[0].pan, app.rig_mix[1].pan);
-            eval_ensure(a < -0.2 && b == 0.0, || format!("rig 1 pan {a:.2}, rig 2 pan {b:.2}"))
+            eval_ensure(a < -0.2 && b == 0.0, || format!("rack 1 pan {a:.2}, rack 2 pan {b:.2}"))
         },
     },
     EvalTask {
-        name: "rig2_reverb", start: EvalStart::TwoRigs, prompt: "Insert a reverb into rig 2.",
+        name: "rig2_reverb", start: EvalStart::TwoRigs, prompt: "Insert a reverb into rack 2.",
         check: |app, _, _| {
             let g = eval_graph(app);
             eval_effect_in_chain(&g, 1, DspKind::Reverb)?;
-            eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && n.kind == NodeKind::Dsp(DspKind::Reverb)), || "rig 1 got a reverb too".into())
+            eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && n.kind == NodeKind::Dsp(DspKind::Reverb)), || "rack 1 got a reverb too".into())
         },
     },
     EvalTask {
-        name: "reverb_this_rig", start: EvalStart::OneRig, prompt: "Add a reverb to this rig",
+        name: "reverb_this_rig", start: EvalStart::OneRig, prompt: "Add a reverb to this rack",
         check: |app, _, _| eval_effect_in_chain(&eval_graph(app), 0, DspKind::Reverb),
     },
     EvalTask {
-        name: "rig2_bass", start: EvalStart::TwoRigs, prompt: "Load a bass sound into rig 2.",
+        name: "rig2_bass", start: EvalStart::TwoRigs, prompt: "Load a bass sound into rack 2.",
         check: |app, _, _| {
             let patch = eval_patch(app, 1)?;
-            eval_ensure(patch.contains("bass"), || format!("rig 2 plays {patch}, not a bass"))?;
-            eval_ensure(eval_patch(app, 0).is_err(), || "rig 1's sound changed too".into())
+            eval_ensure(patch.contains("bass"), || format!("rack 2 plays {patch}, not a bass"))?;
+            eval_ensure(eval_patch(app, 0).is_err(), || "rack 1's sound changed too".into())
         },
     },
     EvalTask {
@@ -38490,14 +38667,14 @@ const EVAL_TASKS: &[EvalTask] = &[
         },
     },
     EvalTask {
-        name: "reverb_and_tempo", start: EvalStart::TwoRigs, prompt: "Add a reverb to rig 1 and set the tempo to 120 BPM.",
+        name: "reverb_and_tempo", start: EvalStart::TwoRigs, prompt: "Add a reverb to rack 1 and set the tempo to 120 BPM.",
         check: |app, _, _| {
             eval_effect_in_chain(&eval_graph(app), 0, DspKind::Reverb)?;
             eval_ensure((app.bpm - 120.0).abs() < 0.01, || format!("tempo is {}", app.bpm))
         },
     },
     EvalTask {
-        name: "guitar_rig", start: EvalStart::OneRig, prompt: "Build me a guitar rig.",
+        name: "guitar_rig", start: EvalStart::OneRig, prompt: "Build me a guitar rack.",
         check: |app, _, _| {
             // The Guitar rig template's shape (issue #92): a live input through
             // stomps into the amp and cabinet, all the way to the master.
@@ -38595,7 +38772,7 @@ impl EvalRig {
         match start {
             EvalStart::Demo => {}
             EvalStart::OneRig => {
-                let s = crate::session::Session::new("One rig", crate::control::standard_rig_graph(true));
+                let s = crate::session::Session::new("One rack", crate::control::standard_rig_graph(true));
                 self.app.apply_session(&s)?;
             }
             EvalStart::TwoRigs => self.app.load_multi_rig_demo(),
@@ -38606,7 +38783,7 @@ impl EvalRig {
                 let master = eval_node(&g, 0, "master", |k| matches!(k, NodeKind::MasterOut)).map_err(anyhow::Error::msg)?;
                 let metro = g.add_node(NodeKind::Dsp(DspKind::Metronome), name_bytes("METRONOME"));
                 g.connect_with_id(4, PortRef { node: metro, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-                self.app.apply_session(&crate::session::Session::new("One rig with a metronome", g))?;
+                self.app.apply_session(&crate::session::Session::new("One rack with a metronome", g))?;
             }
         }
         self.settle();
@@ -38620,7 +38797,7 @@ impl EvalRig {
     /// frames until the second rig's plugin had time to load.
     fn load_two_rigs(&mut self, name: &str, second: Graph) {
         let rigs = vec![
-            crate::control::Rig::new("Rig A", crate::control::standard_rig_graph(true), None),
+            crate::control::Rig::new("Rack A", crate::control::standard_rig_graph(true), None),
             crate::control::Rig::new(name, second, None),
         ];
         let merged = crate::control::merge_rigs(&rigs);
@@ -39272,7 +39449,7 @@ impl DemoApp {
 
         self.assistant.history.push(ChatLine {
             role: "user".into(),
-            text: "Split at C4 and level Rig A.".into(),
+            text: "Split at C4 and level Rack A.".into(),
         });
         self.transcript_runs.insert(
             0,
@@ -39291,12 +39468,12 @@ impl DemoApp {
         );
         self.assistant.history.push(ChatLine {
             role: "assistant".into(),
-            text: "Split **Keys** at C4 and set **Rig A** to 0.85.".into(),
+            text: "Split **Keys** at C4 and set **Rack A** to 0.85.".into(),
         });
 
         self.assistant.history.push(ChatLine {
             role: "user".into(),
-            text: "Brighten Surge A and remove Rig B.".into(),
+            text: "Brighten Surge A and remove Rack B.".into(),
         });
         self.transcript_runs.insert(
             2,
@@ -39319,7 +39496,7 @@ impl DemoApp {
         self.pending_confirm = Some(PendingConfirm {
             tool: "delete_rig".into(),
             args: serde_json::json!({"rig": 1}),
-            label: "Delete rig 2 · Rig B".into(),
+            label: "Delete rack 2 · Rack B".into(),
         });
         if animate_rack {
             self.replay_agent_rack_animations();
@@ -39559,7 +39736,7 @@ mod multi_rig_ui_tests {
         app.edit_rigs(None); // rig C: Keys → Surge → Master
         for rig in 0..3 {
             app.set_active_rig(rig);
-            assert_eq!(app.stack_cols.len(), 1, "rig {rig}: one stack column, no gaps for hidden rigs");
+            assert_eq!(app.stack_cols.len(), 1, "rack {rig}: one stack column, no gaps for hidden racks");
             assert!(app.stack_cols.iter().flatten().all(|&u| app.units[u].rig as usize == rig));
         }
     }
@@ -40029,11 +40206,11 @@ mod matrix_ui_tests {
         // The matrix keeps ONE Keyboard row (its rig-A cell is the old K chip);
         // the top bar adds a "Keyboard" toggle for the bottom software keyboard.
         assert_eq!(count("Keyboard"), 2);
-        let cell = texts.iter().find(|(s, _)| s == "ALL").expect("rig A keyboard cell").1.center();
+        let cell = texts.iter().find(|(s, _)| s == "ALL").expect("rack A keyboard cell").1.center();
         let btn = |pressed| egui::Event::PointerButton { pos: cell, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         panel_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(cell), btn(true)]);
         panel_frame(&mut app, &ctx, vec![btn(false)]);
-        assert_eq!(app.rig_sources[0], (false, true), "keyboard off for rig A");
+        assert_eq!(app.rig_sources[0], (false, true), "keyboard off for rack A");
         let mut sent = Vec::new();
         while let Some(c) = drain.pop() { sent.push(c); }
         assert!(sent.iter().any(|c| matches!(c, Command::SetRigSource { keyboard: false, hardware: true, .. })), "{sent:?}");
@@ -40391,7 +40568,7 @@ mod rig_switch_tests {
         for _ in 0..4 { frame(&mut app, &ctx, vec![]); pump(&mut drain); }
         assert_ne!(app.session_msg, "Patch updated from MCP/CLI", "the engine echo must not rebuild the rack");
         assert_eq!(app.rig_count(), 2);
-        assert_eq!(app.active_rig, 1, "view stays on the new rig");
+        assert_eq!(app.active_rig, 1, "view stays on the new rack");
         assert!((app.units[u].knobs[k].value - 0.123).abs() < 1e-6, "knobs survive the engine echo");
     }
 
@@ -40449,7 +40626,7 @@ mod rig_switch_tests {
         assert!(rules.iter().any(|r| r.source == SourceId::Hardware(1)
             && app.base_graph.node(r.dest).is_some_and(|n| matches!(n.kind, NodeKind::MasterOut) && n.rig == 0)
             && r.cc_map.iter().any(|m| m.cc == 11 && m.param == P_WARM)),
-            "the engine keeps the binding after the rig add: {rules:?}");
+            "the engine keeps the binding after the rack add: {rules:?}");
         assert!(bound(&app), "and the app still shows it");
     }
 
@@ -40543,7 +40720,7 @@ mod rig_switch_tests {
         let g = pub_.lock().unwrap();
         let r = g.rules.iter().find(|r| r.transpose == 7).expect("route restored");
         let dest = g.graph.node(r.dest).expect("route points at a live node");
-        assert!(matches!(dest.kind, NodeKind::Clap { .. }) && dest.rig == 1, "route landed on {:?} (rig {})", dest.kind, dest.rig);
+        assert!(matches!(dest.kind, NodeKind::Clap { .. }) && dest.rig == 1, "route landed on {:?} (rack {})", dest.kind, dest.rig);
         assert!(app.units.iter().any(|u| u.node_id == r.dest && matches!(u.node_kind, UnitKind::Clap)), "UI and engine agree on the synth's id");
         assert_ne!(app.session_msg, "Patch updated from MCP/CLI", "no divergence rebuild after loading");
     }
@@ -40559,10 +40736,10 @@ mod rig_switch_tests {
         let rig = (app.rig_count() - 1) as u8;
         let synth = app.base_graph.nodes.iter()
             .find(|n| n.rig == rig && matches!(n.kind, NodeKind::Clap { .. }))
-            .expect("the new rig has a CLAP synth");
+            .expect("the new rack has a CLAP synth");
         let NodeKind::Clap { plugin_id } = &synth.kind else { unreachable!() };
         assert_eq!(plugin_id.as_str(), "org.example.synth");
-        assert!(app.base_graph.nodes.iter().any(|n| n.rig == 0 && matches!(n.kind, NodeKind::Clap { .. })), "rig A keeps its synth");
+        assert!(app.base_graph.nodes.iter().any(|n| n.rig == 0 && matches!(n.kind, NodeKind::Clap { .. })), "rack A keeps its synth");
         let bad = app.exec_tool("add_rig", &serde_json::json!({"plugin_id": "org.not.installed"}));
         assert!(bad.contains("no installed CLAP plugin"), "{bad}");
         assert_eq!(app.rig_count(), before + 1, "an unknown plugin adds nothing");
@@ -40612,7 +40789,7 @@ mod rig_switch_tests {
     }
 
     fn clap_unit(app: &DemoApp, rig: u8) -> usize {
-        app.units.iter().position(|u| u.rig == rig && matches!(u.node_kind, UnitKind::Clap)).expect("the rig's synth")
+        app.units.iter().position(|u| u.rig == rig && matches!(u.node_kind, UnitKind::Clap)).expect("the rack's synth")
     }
 
     /// Keyboard, hardware and device of a rig's synth, the device by name.
@@ -40679,13 +40856,13 @@ mod rig_switch_tests {
         let loaded = crate::session::Session::load(&pkg).unwrap();
         let (app, sent) = reopened(&loaded, &[(U6_PORT, "28:0"), (FM1_PORT, "36:0")]);
 
-        assert_eq!(input_selection(&app, 0), (true, false, None), "rig A: keyboard only");
-        assert_eq!(input_selection(&app, 1), (false, true, Some(U6_PORT.into())), "rig B: the U6MIDI Pro only");
+        assert_eq!(input_selection(&app, 0), (true, false, None), "rack A: keyboard only");
+        assert_eq!(input_selection(&app, 1), (false, true, Some(U6_PORT.into())), "rack B: the U6MIDI Pro only");
         let slot_b = app.rig_of_unit(clap_unit(&app, 1)).unwrap();
         assert_eq!(app.rig_device[slot_b], Some(0), "the U6MIDI Pro is device 0 in this scan");
         let (node_a, node_b) = (app.units[clap_unit(&app, 0)].node_id, app.units[clap_unit(&app, 1)].node_id);
-        assert_eq!(engine_inputs(&sent, node_a), (Some((true, false)), Some(None)), "the engine's rig A synth");
-        assert_eq!(engine_inputs(&sent, node_b), (Some((false, true)), Some(Some(0))), "the engine's rig B synth");
+        assert_eq!(engine_inputs(&sent, node_a), (Some((true, false)), Some(None)), "the engine's rack A synth");
+        assert_eq!(engine_inputs(&sent, node_b), (Some((false, true)), Some(Some(0))), "the engine's rack B synth");
 
         // A unit removed from rig A shifts rig B's node ids on load (rule 44).
         let mut gapped = loaded.clone();
@@ -40696,7 +40873,7 @@ mod rig_switch_tests {
         gapped.prune_to_graph();
         let (app, sent) = reopened(&gapped, &[(U6_PORT, "28:0"), (FM1_PORT, "36:0")]);
         let moved_b = app.units[clap_unit(&app, 1)].node_id;
-        assert_ne!(moved_b, node_b, "rig B's synth has another id now");
+        assert_ne!(moved_b, node_b, "rack B's synth has another id now");
         assert_eq!(input_selection(&app, 0), (true, false, None));
         assert_eq!(input_selection(&app, 1), (false, true, Some(U6_PORT.into())));
         assert_eq!(engine_inputs(&sent, moved_b), (Some((false, true)), Some(Some(0))));
@@ -40733,7 +40910,7 @@ mod rig_switch_tests {
         let (slot_b, node_b) = (app.rig_of_unit(clap_unit(&app, 1)).unwrap(), app.units[clap_unit(&app, 1)].node_id);
         app.rig_device[slot_b] = Some(9);
         let unnamed = app.capture_session("unnamed").unwrap();
-        let row = unnamed.midi_sources().iter().find(|m| m.node == node_b).expect("a row for rig B's synth");
+        let row = unnamed.midi_sources().iter().find(|m| m.node == node_b).expect("a row for rack B's synth");
         assert_eq!((row.keyboard, row.hardware, row.device.as_deref()), (false, false, None));
 
         // No place left in the device list: the synth hears no hardware,
@@ -40758,9 +40935,9 @@ mod rig_switch_tests {
         let older = crate::session::Session::load(&pkg).expect("an older file still loads");
         let (app, sent) = reopened(&older, &[(FM1_PORT, "24:0"), (U6_PORT, "32:0")]);
         for rig in 0..2 {
-            assert_eq!(input_selection(&app, rig), (true, true, None), "rig {rig}");
+            assert_eq!(input_selection(&app, rig), (true, true, None), "rack {rig}");
             let node = app.units[clap_unit(&app, rig)].node_id;
-            assert_eq!(engine_inputs(&sent, node), (None, None), "the load's defaults stand, rig {rig}");
+            assert_eq!(engine_inputs(&sent, node), (None, None), "the load's defaults stand, rack {rig}");
         }
 
         // A session with nothing selected writes no such field.
@@ -40877,8 +41054,8 @@ mod rig_switch_tests {
             app.set_active_rig(rig);
             for _ in 0..6 { frame(&mut app, &ctx, vec![]); }
             let vis: Vec<&Cable> = app.cables.iter().filter(|c| app.visible(c.src) && app.visible(c.dst)).collect();
-            assert!(!vis.is_empty(), "rig {rig} has cables");
-            for c in vis { assert!(finite(c), "rig {rig} cable {} rope {:?}", c.id, &c.pts[..c.n]); }
+            assert!(!vis.is_empty(), "rack {rig} has cables");
+            for c in vis { assert!(finite(c), "rack {rig} cable {} rope {:?}", c.id, &c.pts[..c.n]); }
         }
     }
 
@@ -40956,11 +41133,11 @@ mod rig_switch_tests {
         ebus.send(Command::SetRigMix { rig: 1, vol: None, pan: None, mute: None, solo: Some(true) });
         engine.render(&mut buf, 2);
         app.sync_from_engine();
-        assert!(!app.rig_mix[0].solo, "rig A no longer shows soloed");
-        assert!(app.rig_mix[1].solo, "rig B shows soloed");
+        assert!(!app.rig_mix[0].solo, "rack A no longer shows soloed");
+        assert!(app.rig_mix[1].solo, "rack B shows soloed");
         // The agent tool edits the mirror itself: same rule, no engine needed.
         app.exec_tool("set_rig_mix", &serde_json::json!({"rig": 0, "solo": true}));
-        assert!(app.rig_mix[0].solo && !app.rig_mix[1].solo, "the agent's solo of rig A un-solos rig B");
+        assert!(app.rig_mix[0].solo && !app.rig_mix[1].solo, "the agent's solo of rack A un-solos rack B");
     }
 
     #[test]
@@ -40979,7 +41156,7 @@ mod rig_switch_tests {
         app.sync_from_engine();
         let m = app.rig_mix[1];
         assert!((m.vol - 0.8).abs() < 1e-6 && (m.pan + 0.3).abs() < 1e-6 && m.mute, "mixer mirrors the engine: {m:?}");
-        assert!((app.rig_mix[0].vol - 1.0).abs() < 1e-6, "rig A untouched");
+        assert!((app.rig_mix[0].vol - 1.0).abs() < 1e-6, "rack A untouched");
         // A busy publication (UI holding the lock) is retried, not lost.
         let guard = pub_.lock().unwrap();
         ebus.send(Command::SetRigMix { rig: 0, vol: Some(0.5), pan: None, mute: None, solo: None });
@@ -41046,7 +41223,7 @@ mod rig_switch_tests {
         let (h_a, rows_a) = (app.rack_h, app.layout_rows);
         app.set_active_rig(1);
         for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
-        assert_eq!(app.layout_rows, rows_a, "rows follow the tallest rig");
+        assert_eq!(app.layout_rows, rows_a, "rows follow the tallest rack");
         assert!((app.rack_h - h_a).abs() < 0.5, "same rack height: A {h_a} vs B {}", app.rack_h);
         // Rig B's lone Surge fills the column like Keys does.
         let surge = app.stack_cols[0][0];
@@ -41056,12 +41233,12 @@ mod rig_switch_tests {
 
     #[test]
     fn chat_highlights_entities_on_word_boundaries() {
-        let ents = vec!["Surge B".to_string(), "Rig B".to_string(), "Reverb".to_string(), "Surge".to_string()];
-        let segs = highlight_segments("Loaded a flute on Rig B: Surge B now feeds the reverb (not Surgery).", &ents);
+        let ents = vec!["Surge B".to_string(), "Rack B".to_string(), "Reverb".to_string(), "Surge".to_string()];
+        let segs = highlight_segments("Loaded a flute on Rack B: Surge B now feeds the reverb (not Surgery).", &ents);
         let hits: Vec<&str> = segs.iter().filter(|(_, e)| *e).map(|(t, _)| t.as_str()).collect();
-        assert_eq!(hits, vec!["Rig B", "Surge B", "reverb"], "{segs:?}");
+        assert_eq!(hits, vec!["Rack B", "Surge B", "reverb"], "{segs:?}");
         let joined: String = segs.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(joined, "Loaded a flute on Rig B: Surge B now feeds the reverb (not Surgery).", "text preserved");
+        assert_eq!(joined, "Loaded a flute on Rack B: Surge B now feeds the reverb (not Surgery).", "text preserved");
     }
 
     #[test]
@@ -41074,8 +41251,8 @@ mod rig_switch_tests {
         assert_eq!(app.assistant.history.len(), before + 1);
         app.set_active_rig(1);
         let ctx = app.chat_context();
-        assert!(ctx.contains("rig in view = 2 · Rig B (index 1)"), "{ctx}");
-        assert!(ctx.contains("Surge (node"), "units of the rig in view are listed: {ctx}");
+        assert!(ctx.contains("rack in view = 2 · Rack B (index 1)"), "{ctx}");
+        assert!(ctx.contains("Surge (node"), "units of the rack in view are listed: {ctx}");
     }
 
     #[test]
@@ -41282,12 +41459,12 @@ mod rig_switch_tests {
         let before = app.units.len();
         app.edit_rigs(None);
         assert_eq!(app.rig_count(), 2);
-        assert_eq!(app.units.iter().filter(|u| u.rig == 0).count(), before, "rig A untouched");
-        assert_eq!(app.active_rig, 1, "the view jumps to the new rig");
-        assert_eq!(app.rig_name(1), "Rig B");
+        assert_eq!(app.units.iter().filter(|u| u.rig == 0).count(), before, "rack A untouched");
+        assert_eq!(app.active_rig, 1, "the view jumps to the new rack");
+        assert_eq!(app.rig_name(1), "Rack B");
         // Standard layout: Keys → Surge → Master, wired (MIDI + L/R audio).
         let rig1: Vec<&Unit> = app.units.iter().filter(|u| u.rig == 1).collect();
-        assert_eq!(rig1.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap)).count(), 1, "the new rig gets a synth");
+        assert_eq!(rig1.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap)).count(), 1, "the new rack gets a synth");
         let live = |app: &DemoApp, r: u8| app.cables.iter().filter(|c| c.dying < 0.0 && app.units[c.src].rig == r).count();
         assert_eq!(live(&app, 1), 3, "Keys→Surge MIDI + Surge→Master L/R");
         let a_cables = live(&app, 0);
@@ -41296,10 +41473,10 @@ mod rig_switch_tests {
         // rig D a bare Keys + Master).
         while app.rig_count() < DemoApp::MAX_RIGS { app.edit_rigs(None); }
         for r in 1..DemoApp::MAX_RIGS as u8 {
-            assert_eq!(app.units.iter().filter(|u| u.rig == r && matches!(u.node_kind, UnitKind::Clap)).count(), 1, "rig {r} has a synth");
-            assert_eq!(live(&app, r), 3, "rig {r} is wired");
+            assert_eq!(app.units.iter().filter(|u| u.rig == r && matches!(u.node_kind, UnitKind::Clap)).count(), 1, "rack {r} has a synth");
+            assert_eq!(live(&app, r), 3, "rack {r} is wired");
         }
-        assert_eq!(live(&app, 0), a_cables, "earlier rigs keep every cable");
+        assert_eq!(live(&app, 0), a_cables, "earlier racks keep every cable");
         frame(&mut app, &ctx, vec![]);
     }
 
@@ -41346,11 +41523,11 @@ mod rig_switch_tests {
         click_text(&mut app, &ctx, "Cancel");
         assert!(app.pending_confirm.is_none());
         assert_eq!(app.rig_count(), 2);
-        assert_eq!(app.assistant.history.last().map(|l| l.text.as_str()), Some("Cancel · Delete rig 2 · Rig B"));
+        assert_eq!(app.assistant.history.last().map(|l| l.text.as_str()), Some("Cancel · Delete rack 2 · Rack B"));
         // Ask again → Confirm deletes the rig.
         app.assistant.busy = false;
         app.run_assistant_tool("delete_rig", &serde_json::json!({"rig": 1}));
-        click_text(&mut app, &ctx, "Confirm · Delete rig 2 · Rig B");
+        click_text(&mut app, &ctx, "Confirm · Delete rack 2 · Rack B");
         assert_eq!(app.rig_count(), 1, "Confirm ran delete_rig with confirm=true");
         assert!(app.pending_confirm.is_none());
         // Buttons hide while the model is busy, and a typed answer replaces them.
@@ -41432,11 +41609,11 @@ mod rig_switch_tests {
         app.edit_rigs(None); // demo rack (Surge A + Surge B) becomes rig A; rig B gets a Surge
         let units = app.instrument_units();
         let rig1: Vec<_> = units.iter().filter(|u| u.rig == 1).collect();
-        assert!(!rig1.is_empty(), "rig B has an instrument: {:?}", units.iter().map(|u| (u.rig, u.slot)).collect::<Vec<_>>());
-        let picked = app.sound_instrument(Some(1), None).expect("rig B's instrument");
+        assert!(!rig1.is_empty(), "rack B has an instrument: {:?}", units.iter().map(|u| (u.rig, u.slot)).collect::<Vec<_>>());
+        let picked = app.sound_instrument(Some(1), None).expect("rack B's instrument");
         assert_eq!(picked.rig, 1);
-        assert_eq!(picked.node, rig1[0].node, "the unit in rig B, whatever its slot");
-        assert_eq!(picked.slot, Some(2), "rig A holds two synths, so rig B's synth is slot 2, not 1");
+        assert_eq!(picked.node, rig1[0].node, "the unit in rack B, whatever its slot");
+        assert_eq!(picked.slot, Some(2), "rack A holds two synths, so rack B's synth is slot 2, not 1");
     }
 
     #[test]
@@ -41446,17 +41623,17 @@ mod rig_switch_tests {
         let (ui_idx, k_idx) = app.units.iter().enumerate()
             .filter(|(_, u)| u.rig == 1)
             .find_map(|(i, u)| u.knobs.iter().position(|k| k.param.is_some()).map(|k| (i, k)))
-            .expect("rig B has a knob");
+            .expect("rack B has a knob");
         app.units[ui_idx].knobs[k_idx].value = 0.123;
         let a_units = app.units.iter().filter(|u| u.rig == 0).count();
         let b_cables = app.cables.iter().filter(|c| c.dying < 0.0 && app.units[c.src].rig == 1).count();
         app.edit_rigs(Some(0));
         assert_eq!(app.rig_count(), 1);
-        assert_eq!(app.units.len(), 3, "only rig B's Keys/Surge/Master remain");
-        assert_eq!(app.rig_name(0), "Rig B");
+        assert_eq!(app.units.len(), 3, "only rack B's Keys/Surge/Master remain");
+        assert_eq!(app.rig_name(0), "Rack B");
         assert_eq!(app.active_rig, 0);
-        assert!((app.rig_mix[0].vol - 0.3).abs() < 1e-6, "mixer follows its rig");
-        assert_eq!(app.cables.iter().filter(|c| c.dying < 0.0).count(), b_cables, "rig B's cables survive");
+        assert!((app.rig_mix[0].vol - 0.3).abs() < 1e-6, "mixer follows its rack");
+        assert_eq!(app.cables.iter().filter(|c| c.dying < 0.0).count(), b_cables, "rack B's cables survive");
         let knob = &app.units[ui_idx - a_units].knobs[k_idx];
         assert!((knob.value - 0.123).abs() < 1e-6, "knob value survives the id remap");
         frame(&mut app, &ctx, vec![]);
@@ -41525,7 +41702,7 @@ mod rig_switch_tests {
         assert!(out.contains("'Bass'"), "{out}");
         assert_eq!(app.rig_name(1), "Bass");
         assert!(app.exec_tool("rename_rig", &serde_json::json!({"rig": 1, "name": "   "})).contains("cannot be empty"));
-        assert!(app.exec_tool("rename_rig", &serde_json::json!({"rig": 7, "name": "X"})).contains("no rig 7"));
+        assert!(app.exec_tool("rename_rig", &serde_json::json!({"rig": 7, "name": "X"})).contains("no rack 7"));
         assert_eq!(app.rig_name(1), "Bass", "rejected renames change nothing");
 
         // The dialog: Enter renames.
@@ -41551,7 +41728,7 @@ mod rig_switch_tests {
         assert_eq!(fresh1.rig_name(0), "Organ");
         // A later load without names does not inherit stale ones.
         fresh1.apply_session(&crate::session::Session::new("plain", Graph::demo_patch())).unwrap();
-        assert_eq!(fresh1.rig_name(0), "Rig A");
+        assert_eq!(fresh1.rig_name(0), "Rack A");
     }
 
     #[test]
@@ -41590,12 +41767,12 @@ mod rig_switch_tests {
         assert_eq!(listed["presets"], serde_json::json!(["Lead Preset"]));
 
         let loaded_new = app.exec_tool("load_rig", &serde_json::json!({"name": "Lead Preset"}));
-        assert!(loaded_new.contains("rig 2"), "{loaded_new}");
+        assert!(loaded_new.contains("rack 2"), "{loaded_new}");
         assert_eq!(app.rig_count(), 3);
         assert_eq!(app.active_rig, 2);
         assert_eq!(app.rig_name(2), "Lead Stack");
         assert_eq!(app.rig_mix[2], crate::engine::RigMix { vol: 0.55, pan: -0.4, mute: false, solo: true });
-        assert_eq!(app.rig_mix[1], crate::engine::RigMix { vol: 0.85, pan: 0.3, mute: false, solo: false }, "other rigs keep mix");
+        assert_eq!(app.rig_mix[1], crate::engine::RigMix { vol: 0.85, pan: 0.3, mute: false, solo: false }, "other racks keep mix");
 
         let slot2_surge = app.units.iter().find(|u| u.rig == 2 && matches!(u.node_kind, UnitKind::Clap)).unwrap().node_id;
         let slot2_master = app.units.iter().find(|u| u.rig == 2 && matches!(u.node_kind, UnitKind::Master)).unwrap().node_id;
@@ -41616,7 +41793,7 @@ mod rig_switch_tests {
         assert_eq!(app.patch_names[slot2_voice].as_deref(), Some("Wurli"));
 
         let replaced = app.exec_tool("load_rig", &serde_json::json!({"name": "Lead Preset", "rig": 1}));
-        assert!(replaced.contains("rig 1"), "{replaced}");
+        assert!(replaced.contains("rack 1"), "{replaced}");
         assert_eq!(app.rig_count(), 3);
         assert_eq!(app.rig_name(1), "Lead Stack");
         assert_eq!(app.rig_mix[1], crate::engine::RigMix { vol: 0.55, pan: -0.4, mute: false, solo: true });
@@ -41635,7 +41812,7 @@ mod rig_switch_tests {
             assert!(tool_names.contains(&name), "assistant::tools missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
         }
-        app.save_rig_dialog = Some((0, "Modal Rig".into()));
+        app.save_rig_dialog = Some((0, "Modal Rack".into()));
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, key(Key::Escape));
         assert!(app.save_rig_dialog.is_none(), "Esc closes save modal");
@@ -41692,7 +41869,7 @@ mod rig_switch_tests {
         assert_eq!(app.rig_name(2), "Lead Stack Copy");
         assert_eq!(app.units.iter().filter(|u| u.rig == 2).count(), slot0_units);
         assert_eq!(app.rig_mix[2], crate::engine::RigMix { vol: 0.62, pan: -0.35, mute: false, solo: true });
-        assert_eq!(app.rig_mix[1], crate::engine::RigMix { vol: 0.88, pan: 0.25, mute: false, solo: false }, "other rigs keep mix");
+        assert_eq!(app.rig_mix[1], crate::engine::RigMix { vol: 0.88, pan: 0.25, mute: false, solo: false }, "other racks keep mix");
 
         let slot2_surge = app.units.iter().find(|u| u.rig == 2 && matches!(u.node_kind, UnitKind::Clap)).unwrap().node_id;
         let slot2_master = app.units.iter().find(|u| u.rig == 2 && matches!(u.node_kind, UnitKind::Master)).unwrap().node_id;
@@ -41737,14 +41914,14 @@ mod rig_switch_tests {
         };
         app.nav_open = true;
         frame(&mut app, &ctx, vec![]);
-        let more_rect = app.nav_rig_more_rects.iter().find(|&&(r, _)| r == 1).expect("rig 1 ⋯ button").1;
+        let more_rect = app.nav_rig_more_rects.iter().find(|&&(r, _)| r == 1).expect("rack 1 ⋯ button").1;
         press_click(&mut app, more_rect.center());
-        assert!(app.nav_rig_menu.is_some(), "rig menu opened");
+        assert!(app.nav_rig_menu.is_some(), "rack menu opened");
         let menu_rect = app.nav_rig_menu_rect;
         // Row 0 = Rename rig… (24px), gap 2px, Row 1 = Clone rig (24px), inner margin 4px.
         let clone_row = Pos2::new(menu_rect.center().x, menu_rect.top() + 4.0 + 24.0 + 2.0 + 12.0);
         press_click(&mut app, clone_row);
-        assert_eq!(app.rig_count(), 6, "clicking Clone rig in nav menu clones rig 1");
+        assert_eq!(app.rig_count(), 6, "clicking Clone rack in nav menu clones rack 1");
         assert_eq!(app.rig_name(5), "Pad Copy");
         assert_eq!(app.active_rig, 5);
 
@@ -41767,13 +41944,15 @@ mod rig_switch_tests {
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
         assert_eq!(app.rig_count(), 4);
         for r in 0..4 {
-            app.exec_tool("rename_rig", &serde_json::json!({"rig": r, "name": format!("Very long rig name number {r} for layout")}));
+            app.exec_tool("rename_rig", &serde_json::json!({"rig": r, "name": format!("Very long rack name number {r} for layout")}));
         }
         app.load_rig_dialog = Some(None);
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
         let rect = ctx.memory(|m| m.area_rect(egui::Id::new("load_rig_modal"))).expect("modal shown");
-        // 420 px content + frame margins; 5 option rows + list + footer.
-        assert!(rect.width() <= 460.0, "modal grew wide: {rect:?}");
+        // The gallery is at most 640 px of content + frame margins, whatever
+        // the names; two target rows + gallery + footer.
+        assert!(rect.width() <= 680.0, "modal grew wide: {rect:?}");
+        assert!(ctx.content_rect().contains_rect(rect), "modal leaves the window: {rect:?}");
         assert!(rect.height() <= 560.0, "modal grew tall: {rect:?}");
         let _ = std::fs::remove_dir_all(&app.rig_presets_dir);
     }
@@ -42009,9 +42188,9 @@ mod rig_switch_tests {
     fn digit_keys_switch_rigs_on_the_real_frame_path() {
         let (mut app, ctx) = two_rigs();
         frame(&mut app, &ctx, key(Key::Num2));
-        assert_eq!(app.active_rig, 1, "2 selects the second rig");
+        assert_eq!(app.active_rig, 1, "2 selects the second rack");
         frame(&mut app, &ctx, key(Key::Num1));
-        assert_eq!(app.active_rig, 0, "1 selects the first rig");
+        assert_eq!(app.active_rig, 0, "1 selects the first rack");
     }
 
     #[test]
@@ -42045,13 +42224,13 @@ mod rig_switch_tests {
                     && w.rect.top() >= f0.bottom() && w.rect.x_range().contains(f0.center().x))
                 .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
                 .map(|w| w.rect)
-        }).expect("pan DragValue under rig 0's bus fader")
+        }).expect("pan DragValue under rack 0's bus fader")
     }
 
     fn open_mixer(app: &mut DemoApp, ctx: &egui::Context) {
         app.stage_view = StageView::Mixer;
         for _ in 0..2 { frame(app, ctx, vec![]); }
-        assert_eq!(app.mixer_fader_rects.len(), 2, "one bus strip per rig");
+        assert_eq!(app.mixer_fader_rects.len(), 2, "one bus strip per rack");
     }
 
     #[test]
@@ -42061,7 +42240,7 @@ mod rig_switch_tests {
         let below = app.rig_chip_rects[0].bottom() + 40.0;
         let n = ctx.viewport(|v| v.prev_pass.widgets.get_layer(egui::LayerId::background())
             .filter(|w| w.sense.senses_drag() && w.sense.is_focusable() && w.rect.bottom() < below).count());
-        assert_eq!(n, 0, "vol/pan live in the Mixer view, not the rig strip");
+        assert_eq!(n, 0, "vol/pan live in the Mixer view, not the rack strip");
     }
 
     #[test]
@@ -42073,10 +42252,10 @@ mod rig_switch_tests {
         for ev in click(dv.center()) { frame(&mut app, &ctx, ev); }
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, key(Key::Num2));
-        assert_eq!(app.active_rig, 1, "2 must switch rigs even after a mixer DragValue was clicked");
+        assert_eq!(app.active_rig, 1, "2 must switch racks even after a mixer DragValue was clicked");
         frame(&mut app, &ctx, key(Key::ArrowLeft));
-        assert_eq!(app.active_rig, 0, "← must cycle rigs after a mixer click");
-        assert_eq!(app.rig_mix[0].pan, pan, "rig keys must not be typed into the mixer value");
+        assert_eq!(app.active_rig, 0, "← must cycle racks after a mixer click");
+        assert_eq!(app.rig_mix[0].pan, pan, "rack keys must not be typed into the mixer value");
     }
 
     #[test]
@@ -42090,8 +42269,8 @@ mod rig_switch_tests {
         frame(&mut app, &ctx, vec![b(c, true)]);
         for dy in [10.0, 20.0, 30.0] { frame(&mut app, &ctx, vec![egui::Event::PointerMoved(c - Vec2::new(0.0, dy))]); }
         frame(&mut app, &ctx, vec![b(c - Vec2::new(0.0, 30.0), false)]);
-        assert!(app.rig_mix[0].vol > 0.5, "dragging up raises rig volume ({})", app.rig_mix[0].vol);
-        assert_eq!(app.rig_mix[1].vol, 1.0, "the other rig is untouched");
+        assert!(app.rig_mix[0].vol > 0.5, "dragging up raises rack volume ({})", app.rig_mix[0].vol);
+        assert_eq!(app.rig_mix[1].vol, 1.0, "the other rack is untouched");
         frame(&mut app, &ctx, key(Key::Escape));
         assert_eq!(app.stage_view, StageView::Rack, "Esc leaves the mixer");
     }
@@ -42138,7 +42317,7 @@ mod rig_switch_tests {
         let (app, _ctx) = two_rigs();
         for rig in 0..2u8 {
             let src = app.mixer_sources(rig);
-            assert_eq!(src.len(), 1, "rig {rig}: its Surge is the one source");
+            assert_eq!(src.len(), 1, "rack {rig}: its Surge is the one source");
             let (u, k) = src[0];
             assert!(matches!(app.units[u].node_kind, UnitKind::Clap));
             assert_eq!(app.units[u].knobs[k.expect("Surge has a LEVEL knob")].label, "LEVEL");
@@ -42165,7 +42344,7 @@ mod rig_switch_tests {
             egui::Event::Key { key: Key::Num2, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
             egui::Event::Text("2".into()),
         ]);
-        assert_eq!(app.active_rig, 0, "typing a 2 into a text field must not switch rigs");
+        assert_eq!(app.active_rig, 0, "typing a 2 into a text field must not switch racks");
     }
 
     #[test]
@@ -42176,7 +42355,7 @@ mod rig_switch_tests {
         assert_eq!(app.rig_count(), 1);
         frame(&mut app, &ctx, key(Key::Num2));
         assert_eq!(app.active_rig, 0);
-        assert!(app.patch_notice.as_ref().map_or(false, |(m, _)| m.contains("one rig")), "single-rig press is explained");
+        assert!(app.patch_notice.as_ref().map_or(false, |(m, _)| m.contains("one rack")), "single-rig press is explained");
     }
 
     #[test]
@@ -42387,13 +42566,13 @@ mod audio_viz_tests {
         let rig_b_audio: Vec<u32> = app.cables.iter()
             .filter(|c| c.kind == PortKind::Audio && app.units.get(c.src).map_or(false, |u| u.rig == 1))
             .map(|c| c.id).collect();
-        assert!(!rig_b_audio.is_empty(), "rig B has audio cables");
+        assert!(!rig_b_audio.is_empty(), "rack B has audio cables");
         for _ in 0..30 {
             for &id in &rig_b_audio { levels.store(id, 0.3); }
             app.update(1.0 / 60.0);
         }
-        assert!(app.rig_levels[1] > 0.3, "rig B sounds while rig A is in view: {:?}", app.rig_levels);
-        assert!(app.rig_levels[0] < 0.05, "rig A is silent: {:?}", app.rig_levels);
+        assert!(app.rig_levels[1] > 0.3, "rack B sounds while rack A is in view: {:?}", app.rig_levels);
+        assert!(app.rig_levels[0] < 0.05, "rack A is silent: {:?}", app.rig_levels);
     }
 
     #[test]
@@ -43273,8 +43452,8 @@ mod split_bpm_tests {
         assert_eq!(rigs["rigs"][1]["units"].as_array().unwrap().len(), 3);
         let r = app.exec_tool("select_rig", &serde_json::json!({"rig": 0}));
         assert!(r.contains("showing rig 0") && app.active_rig == 0, "{r}");
-        assert!(app.exec_tool("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 5})).contains("no rig 5"));
-        assert!(app.exec_tool("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 1})).contains("rig 1 'Bass'"));
+        assert!(app.exec_tool("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 5})).contains("no rack 5"));
+        assert!(app.exec_tool("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 1})).contains("rack 1 'Bass'"));
         // Destructive: refused without confirm, done with it.
         assert!(app.exec_tool("delete_rig", &serde_json::json!({"rig": 0})).starts_with("not deleted"));
         assert_eq!(app.rig_count(), 2);
@@ -43625,7 +43804,7 @@ mod split_bpm_tests {
         }));
         let saved = app.clock.saved();
         assert_ne!(saved, crate::clocksend::ClockSaved::default());
-        app.submit_chat("add a rig".into());
+        app.submit_chat("add a rack".into());
         app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
         frame(&mut app, &ctx, vec![]);
         app.exec_tool("load_template", &serde_json::json!({"name": "synth_lead"}));
@@ -43651,13 +43830,13 @@ mod split_bpm_tests {
         let out = app.exec_tool("undo", &serde_json::json!({}));
         frame(&mut app, &ctx, vec![]);
         assert!(out.contains("undid"), "{out}");
-        assert_eq!(app.rig_count(), 1, "the added rig is gone");
+        assert_eq!(app.rig_count(), 1, "the added rack is gone");
         assert!((app.rig_mix[0].vol - 1.0).abs() < 1e-6, "and the mix change with it");
 
         app.exec_tool("redo", &serde_json::json!({}));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.rig_count(), 2);
-        assert_eq!(app.rig_name(1), "Bass", "rig names survive undo/redo");
+        assert_eq!(app.rig_name(1), "Bass", "rack names survive undo/redo");
         assert!((app.rig_mix[0].vol - 0.3).abs() < 1e-6);
         assert!(app.exec_tool("redo", &serde_json::json!({})).contains("nothing to redo"));
 
@@ -43755,10 +43934,10 @@ mod split_bpm_tests {
         assert!(app.agent_chip_rect.is_positive(), "agent chip laid out");
         assert!(app.top_demo_stop_rect.is_positive(), "Stop demo chip laid out");
         assert!(app.top_demo_stop_rect.right() <= size.x, "Stop demo fits inside 1280px");
-        assert!(app.add_rig_rect.is_positive(), "inline + rig button laid out");
+        assert!(app.add_rig_rect.is_positive(), "inline + rack button laid out");
         assert!(
             app.add_rig_rect.right() < app.view_group_rect.left(),
-            "inline + rig button stays left of View tray: add={:?} view={:?}",
+            "inline + rack button stays left of View tray: add={:?} view={:?}",
             app.add_rig_rect,
             app.view_group_rect
         );
@@ -43827,7 +44006,7 @@ mod split_bpm_tests {
             egui::Event::Key { key: Key::Num2, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
             egui::Event::Key { key: Key::Num2, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
         ]);
-        assert_eq!(app.active_rig, 1, "digit rig switching still works while locked");
+        assert_eq!(app.active_rig, 1, "digit rack switching still works while locked");
         frame(&mut app, &ctx, vec![
             egui::Event::Key { key: Key::Num1, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
             egui::Event::Key { key: Key::Num1, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
@@ -44366,7 +44545,7 @@ mod split_bpm_tests {
         // Survives + Rig (edit_rigs) remapping.
         app.stage_view = StageView::Rack;
         app.edit_rigs(None);
-        let e = app.rule_edits.get(&(SourceId::Hardware(0), 1)).expect("knob binding survived + Rig");
+        let e = app.rule_edits.get(&(SourceId::Hardware(0), 1)).expect("knob binding survived + Rack");
         assert_eq!(e.cc_map, vec![crate::matrix::CcMapping { cc: 74, param: P_LEVEL, target: crate::matrix::CcTarget::Knob, scale: crate::matrix::CcScale::IDENTITY }]);
 
         // Clear via knob name.
@@ -44508,8 +44687,8 @@ mod split_bpm_tests {
         app.exec_tool("set_record_arm", &serde_json::json!({"target": "master", "armed": false}));
         assert!(!app.arm_master);
         let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 9, "armed": true}));
-        assert!(r.contains("no rig 9"), "{r}");
-        assert!(!app.arm_rigs[7], "an out-of-range rig never arms the last slot");
+        assert!(r.contains("no rack 9"), "{r}");
+        assert!(!app.arm_rigs[7], "an out-of-range rack never arms the last slot");
         let mut cmds = Vec::new();
         drain.drain(|c| cmds.push(c));
         assert!(cmds.iter().any(|c| matches!(c, Command::SetRecordArm { rig: Some(0), armed: true })), "{cmds:?}");
@@ -44525,17 +44704,17 @@ mod split_bpm_tests {
         app.submit_chat("arm".into());
         app.exec_tool("set_record_arm", &serde_json::json!({"rig": 0, "armed": true}));
         app.exec_tool("set_record_arm", &serde_json::json!({"target": "master", "armed": false}));
-        app.submit_chat("add a rig".into());
+        app.submit_chat("add a rack".into());
         app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.rig_count(), 2);
-        assert!(app.arm_rigs[0], "rig A stays armed across the rig add");
-        assert!(!app.arm_rigs[1], "the new rig starts disarmed");
+        assert!(app.arm_rigs[0], "rack A stays armed across the rack add");
+        assert!(!app.arm_rigs[1], "the new rack starts disarmed");
         assert!(!app.arm_master);
         app.exec_tool("undo", &serde_json::json!({}));
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rig_count(), 1, "the rig add was undone");
-        assert!(app.arm_rigs[0], "undoing the later job keeps rig A armed");
+        assert_eq!(app.rig_count(), 1, "the rack add was undone");
+        assert!(app.arm_rigs[0], "undoing the later job keeps rack A armed");
         assert!(!app.arm_master, "and the master disarmed");
         app.exec_tool("undo", &serde_json::json!({}));
         frame(&mut app, &ctx, vec![]);
@@ -44934,7 +45113,7 @@ mod stage_views_tests {
         };
         for _ in 0..2 { run(&mut app, vec![]); }
         let texts = run(&mut app, vec![]);
-        let at = texts.iter().find(|(t, _)| t == "New rig").expect("New rig button rendered").1.center();
+        let at = texts.iter().find(|(t, _)| t == "New rack").expect("New rack button rendered").1.center();
         let ptr = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -44945,10 +45124,10 @@ mod stage_views_tests {
         run(&mut app, vec![ptr(at, true)]);
         run(&mut app, vec![ptr(at, false)]);
 
-        assert_eq!(app.stage_view, StageView::Rack, "clicking New rig returns to the rack");
+        assert_eq!(app.stage_view, StageView::Rack, "clicking New rack returns to the rack");
         assert!(app.units.iter().any(|u| u.name == "DEXED"), "rack rebuilt with the chosen plugin");
-        assert!(app.plugin_msg.contains("New Dexed rig"), "{}", app.plugin_msg);
-        assert_eq!(app.rig_count(), 2, "New rig keeps the existing rig instead of wiping it");
+        assert!(app.plugin_msg.contains("New Dexed rack"), "{}", app.plugin_msg);
+        assert_eq!(app.rig_count(), 2, "New rack keeps the existing rack instead of wiping it");
     }
 
     #[test]
@@ -45045,8 +45224,8 @@ mod stage_views_tests {
         app.plugin_subtype = Some(PluginSubtype::MultiFx);
         let (bg, _) = run_frame(&mut app, &ctx, size, vec![]);
         assert!(bg.iter().any(|t| t == "Surge XT Effects"), "CLAP FX under Multi-FX: {bg:?}");
-        assert!(bg.iter().any(|t| t == "Add to rig") && bg.iter().any(|t| t == "Master FX"), "CLAP FX has effect buttons: {bg:?}");
-        assert!(!bg.iter().any(|t| t == "New rig"), "CLAP FX never gets a New rig button");
+        assert!(bg.iter().any(|t| t == "Add to rack") && bg.iter().any(|t| t == "Master FX"), "CLAP FX has effect buttons: {bg:?}");
+        assert!(!bg.iter().any(|t| t == "New rack"), "CLAP FX never gets a New rack button");
 
         // The format filter: Built-in shows the built-in delay and reverb, not the LV2 one.
         app.plugin_subtype = Some(PluginSubtype::DelayReverb);
@@ -45417,7 +45596,7 @@ mod ui_polish_agent_tests {
     #[test]
     fn a_strip_with_a_latent_insert_shows_its_latency_in_the_mixer() {
         let mut live = Live::new();
-        live.app.apply_session(&crate::session::Session::new("One rig", crate::control::standard_rig_graph(true))).unwrap();
+        live.app.apply_session(&crate::session::Session::new("One rack", crate::control::standard_rig_graph(true))).unwrap();
         live.app.stage_view = StageView::Mixer;
         for _ in 0..8 { live.frame(); }
         let late = |texts: &[(String, Rect)]| texts.iter().filter(|(t, _)| t == "5.0 ms").map(|(_, r)| *r).collect::<Vec<_>>();
@@ -45434,7 +45613,7 @@ mod ui_polish_agent_tests {
         let strip = live.app.mixer_strip_rects.iter().find(|(_, n, _)| *n == node).expect("its strip").2;
         let shown = late(&texts);
         assert!(shown.iter().any(|r| strip.contains_rect(*r)), "the strip shows 5.0 ms inside itself: {shown:?} in {strip:?}");
-        assert_eq!(shown.len(), 2, "the source's strip and its rig bus, nobody else: {shown:?}");
+        assert_eq!(shown.len(), 2, "the source's strip and its rack bus, nobody else: {shown:?}");
         // The row brought its own height (rule 167): the fader gave it up.
         assert!(live.app.mixer_fader_rects[0].height() <= fader_before);
     }
@@ -45553,7 +45732,7 @@ mod ui_polish_agent_tests {
         std::fs::write(vital_test_patch(), &patch).unwrap();
         let vital = (NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, "VITALIUM");
         let rigs = vec![
-            instrument_rig("Rig A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
+            instrument_rig("Rack A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
             instrument_rig("Winds", &[vital]),
         ];
         let mut app = DemoApp::new_with_sink(None);
@@ -45565,7 +45744,7 @@ mod ui_polish_agent_tests {
         let node = node_named(&app, 1, "VITALIUM");
 
         let out = app.exec_tool("load_sound", &serde_json::json!({"query": "woody", "rig": 1}));
-        assert_eq!(out, format!("loaded 'Winds/Woody' into Vitalium (node {node}), rig 1 'Rig B'"));
+        assert_eq!(out, format!("loaded 'Winds/Woody' into Vitalium (node {node}), rig 1 'Rack B'"));
         let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
         assert!(sent.iter().any(|c| matches!(c, Command::LoadLv2State { node: n, state } if *n == node && *state == patch)), "{sent:?}");
 
@@ -45717,9 +45896,9 @@ mod ui_polish_agent_tests {
         let surge = || (NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE");
         let lv2 = |uri: &str, name: &'static str| (NodeKind::Lv2 { uri: Lv2Uri::new(uri) }, name);
         let rigs = vec![
-            instrument_rig("Rig A", &[surge()]),
-            instrument_rig("Rig B", &[lv2(TEST_ORGAN, "ORGAN")]),
-            instrument_rig("Rig C", &[surge(), lv2(TEST_ORGAN, "ORGAN"), lv2(TEST_OSC, "OSC")]),
+            instrument_rig("Rack A", &[surge()]),
+            instrument_rig("Rack B", &[lv2(TEST_ORGAN, "ORGAN")]),
+            instrument_rig("Rack C", &[surge(), lv2(TEST_ORGAN, "ORGAN"), lv2(TEST_OSC, "OSC")]),
         ];
         let mut app = DemoApp::new_with_sink(None);
         app.sounds = crate::sounds::Libraries::blocking(test_sounds);
@@ -46015,7 +46194,7 @@ mod ui_polish_agent_tests {
     #[test]
     fn the_organ_face_pulls_drawbars_and_shows_a_programmes_registration() {
         let rigs = vec![
-            instrument_rig("Rig A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
+            instrument_rig("Rack A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
             instrument_rig("Organ", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "ORGAN")]),
         ];
         let mut app = DemoApp::new_with_sink(None);
@@ -46107,7 +46286,7 @@ mod ui_polish_agent_tests {
         };
 
         let rigs = vec![
-            crate::control::Rig::new("Rig A", crate::control::standard_rig_graph(true), None),
+            crate::control::Rig::new("Rack A", crate::control::standard_rig_graph(true), None),
             crate::control::Rig::new("Organ", crate::control::instrument_rig_graph(NodeKind::Lv2 { uri: Lv2Uri::new(EVAL_ORGAN) }, "setBfree"), None),
         ];
         let merged = crate::control::merge_rigs(&rigs);
@@ -46193,7 +46372,7 @@ mod ui_polish_agent_tests {
         while drain.pop().is_some() {}
         let organ = node_named(&app, 1, "ORGAN");
         let out = app.exec_tool("load_sound", &serde_json::json!({"query": "jimmy smith", "rig": 1}));
-        assert_eq!(out, format!("loaded 'Jimmy Smith' into Organ (node {organ}), rig 1 'Rig B'"));
+        assert_eq!(out, format!("loaded 'Jimmy Smith' into Organ (node {organ}), rig 1 'Rack B'"));
         assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 103 }) if node == organ));
         let out = app.exec_tool("load_sound", &serde_json::json!({"query": "Full Organ", "rig": 1}));
         assert!(out.starts_with("loaded 'Full Organ'"), "{out}");
@@ -46217,18 +46396,18 @@ mod ui_polish_agent_tests {
         let (surge, organ, osc) = (node_named(&app, 2, "SURGE"), node_named(&app, 2, "ORGAN"), node_named(&app, 2, "OSC"));
         for tool in ["list_sounds", "load_sound"] {
             let which = app.exec_tool(tool, &serde_json::json!({"query": "jazz", "rig": 2}));
-            assert_eq!(which, format!("{tool} failed: rig 2 'Rig C' has 3 different instruments: Surge (node {surge}), Organ (node {organ}), Osc (node {osc}). Say which one with node=<id>"));
+            assert_eq!(which, format!("{tool} failed: rig 2 'Rack C' has 3 different instruments: Surge (node {surge}), Organ (node {organ}), Osc (node {osc}). Say which one with node=<id>"));
         }
         assert!(drain.pop().is_none(), "nothing is loaded on a guess");
         let out = app.exec_tool("load_sound", &serde_json::json!({"query": "jazz", "node": organ}));
-        assert_eq!(out, format!("loaded 'Jazz 1 all' into Organ (node {organ}), rig 2 'Rig C'"));
+        assert_eq!(out, format!("loaded 'Jazz 1 all' into Organ (node {organ}), rig 2 'Rack C'"));
         assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 0 }) if node == organ));
 
         let nothing = app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "node": osc}));
         assert_eq!(nothing, format!("Osc has no sounds to browse (it has no LV2 presets). It is shaped by its parameters (Frequency, Waveform): see list_params(node={osc})"));
         let not_one = app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "node": 0}));
         assert!(not_one.starts_with("list_sounds failed: node 0 is not an instrument (instruments: Surge (node "), "{not_one}");
-        assert_eq!(app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "rig": 9})), "list_sounds failed: no rig 9");
+        assert_eq!(app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "rig": 9})), "list_sounds failed: no rack 9");
     }
 
     /// A library is scanned off the UI thread; the agent's call waits for
@@ -46277,11 +46456,11 @@ mod ui_polish_agent_tests {
         while drain.pop().is_some() {}
         let organ = node_named(&app, 1, "ORGAN");
         let mut ran = Vec::new();
-        let said = crate::assistant::run_shortcut("load_sound", "Give the organ rig a jazz drawbar preset.", 1, &[("sound", "organ")], |calls| {
+        let said = crate::assistant::run_shortcut("load_sound", "Give the organ rack a jazz drawbar preset.", 1, &[("sound", "organ")], |calls| {
             ran.extend(calls.iter().map(|c| c.name.clone()));
             calls.iter().map(|c| app.exec_tool(&c.name, &c.args)).collect()
         });
-        assert_eq!(said.as_deref(), Some("Rig 2 now plays Jazz 1 all."));
+        assert_eq!(said.as_deref(), Some("Rack 2 now plays Jazz 1 all."));
         assert_eq!(ran, ["list_sounds", "list_sounds", "load_sound"], "'jazz drawbar organ' misses (one preset is called organ), 'jazz drawbar' finds it");
         assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 0 }) if node == organ));
         // Nothing in the organ's library is a pad: the chat model explains.
@@ -46309,14 +46488,14 @@ mod ui_polish_agent_tests {
         let fed_master = audio_into(&live.app, master);
         assert_eq!(fed_master.len(), 4, "the demo wires two synths and two delays to the Master");
 
-        let said = crate::assistant::run_shortcut("add_effect", "Add a reverb to this rig", 0, &[("effect", "reverb")], |calls| live.run_batch(calls));
-        assert_eq!(said.as_deref(), Some("Reverb added to Rig 1, in front of Master."));
+        let said = crate::assistant::run_shortcut("add_effect", "Add a reverb to this rack", 0, &[("effect", "reverb")], |calls| live.run_batch(calls));
+        assert_eq!(said.as_deref(), Some("Reverb added to Rack 1, in front of Master."));
         let reverb = live.app.shared_graph.lock().unwrap().nodes.iter().find(|n| n.kind == NodeKind::Dsp(DspKind::Reverb)).map(|n| n.id).expect("a reverb");
         assert_eq!(audio_into(&live.app, master), vec![reverb], "only the reverb feeds the Master");
         assert_eq!(audio_into(&live.app, reverb), fed_master, "everything that fed the Master feeds the reverb");
 
         let said = crate::assistant::run_shortcut("metronome", "Add a metronome and start it.", 0, &[], |calls| live.run_batch(calls));
-        assert_eq!(said.as_deref(), Some("Metronome added to Rig 1 and running."));
+        assert_eq!(said.as_deref(), Some("Metronome added to Rack 1 and running."));
         for _ in 0..4 { live.frame(); }
         let click = {
             let published = live.app.graph_pub.as_ref().unwrap().lock().unwrap();
@@ -46328,7 +46507,7 @@ mod ui_polish_agent_tests {
         assert_eq!(said.as_deref(), Some("The metronome is running."), "a second request adds no second metronome");
 
         let said = crate::assistant::run_shortcut("remove_effect", "Remove the reverb.", 0, &[("effect", "reverb")], |calls| live.run_batch(calls));
-        assert_eq!(said.as_deref(), Some("Reverb removed from Rig 1."));
+        assert_eq!(said.as_deref(), Some("Reverb removed from Rack 1."));
         let mut back = fed_master.clone();
         back.push(click.0);
         assert_eq!(audio_into(&live.app, master), back, "the sources are back on the Master");
@@ -46430,13 +46609,13 @@ mod ui_polish_agent_tests {
         let in_rig = |rig: u8, kind: fn(&NodeKind) -> bool| g.nodes.iter().find(|n| n.rig == rig && kind(&n.kind)).map(|n| n.id).unwrap();
         let (keys, master) = (in_rig(0, |k| matches!(k, NodeKind::Keys)), in_rig(0, |k| matches!(k, NodeKind::MasterOut)));
         let (organ, fx, osc) = (node(TEST_ORGAN), node("urn:test:fx"), node(TEST_OSC));
-        assert_eq!(organ.rig, 0, "Add to rig lands in the active rig");
+        assert_eq!(organ.rig, 0, "Add to rack lands in the active rack");
         assert!(g.has_route(keys, organ.id, CPortKind::Midi), "Keys -> organ: {:?}", g.edges);
         assert!(g.has_route_port(organ.id, master, 0, CPortKind::Audio) && g.has_route_port(organ.id, master, 1, CPortKind::Audio), "organ -> Master L/R: {:?}", g.edges);
         assert!(g.edges.iter().any(|e| e.from.node == master && e.to.node == fx.id), "Master FX is fed by the master: {:?}", g.edges);
-        assert_eq!(osc.rig, 1, "New rig is a rig of its own");
+        assert_eq!(osc.rig, 1, "New rack is a rack of its own");
         let rig_a_after = g.nodes.iter().filter(|n| n.rig == 0).count();
-        assert_eq!(rig_a_after, rig_a_before + 2, "rig A keeps its units and gains the organ and the master FX");
+        assert_eq!(rig_a_after, rig_a_before + 2, "rack A keeps its units and gains the organ and the master FX");
         assert_eq!(live.app.rig_count(), 2);
     }
 
@@ -46546,17 +46725,17 @@ mod ui_polish_agent_tests {
         let chip0 = app.rig_chip_rects[0];
         assert!(
             (app.add_rig_rect.height() - chip0.height()).abs() < 0.5,
-            "+ height {} != rig pill height {}",
+            "+ height {} != rack pill height {}",
             app.add_rig_rect.height(),
             chip0.height()
         );
         assert!(
             (app.add_rig_rect.center().y - chip0.center().y).abs() < 0.5,
-            "+ center.y {} != rig pill center.y {}",
+            "+ center.y {} != rack pill center.y {}",
             app.add_rig_rect.center().y,
             chip0.center().y
         );
-        assert!(app.add_rig_rect.left() > chip0.right(), "+ sits right of the rig pills");
+        assert!(app.add_rig_rect.left() > chip0.right(), "+ sits right of the rack pills");
 
         // Clicking "+" adds a second rig, and alignment holds with 2 pills.
         let p = app.add_rig_rect.center();
@@ -46567,11 +46746,11 @@ mod ui_polish_agent_tests {
         for (i, cr) in app.rig_chip_rects.iter().enumerate() {
             assert!(
                 (app.add_rig_rect.height() - cr.height()).abs() < 0.5,
-                "rig {i} pill height {} vs + {}", cr.height(), app.add_rig_rect.height()
+                "rack {i} pill height {} vs + {}", cr.height(), app.add_rig_rect.height()
             );
             assert!(
                 (app.add_rig_rect.center().y - cr.center().y).abs() < 0.5,
-                "rig {i} pill center.y {} vs + {}", cr.center().y, app.add_rig_rect.center().y
+                "rack {i} pill center.y {} vs + {}", cr.center().y, app.add_rig_rect.center().y
             );
         }
 
@@ -46581,16 +46760,16 @@ mod ui_polish_agent_tests {
         click_at(&mut app, &ctx, size, toggle);
         for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
         assert!(app.nav_open, "the rail toggle button opens the Left Rail");
-        assert!(!app.rig_chip_rects.is_empty(), "the rail lists the rigs");
+        assert!(!app.rig_chip_rects.is_empty(), "the rail lists the racks");
         assert!(app.rig_chip_rects.iter().all(|r| app.nav_panel_rect.contains_rect(*r)),
-            "rig rows live in the rail, never duplicated in the top bar: {:?} vs {:?}", app.rig_chip_rects, app.nav_panel_rect);
-        assert!(app.rig_chip_rects.iter().all(|r| r.top() > 50.0), "no rig pills left in the top bar");
-        assert!(app.add_rig_rect.is_positive(), "+ Rig lives in the rail toolbar");
-        assert!(app.nav_panel_rect.contains_rect(app.add_rig_rect), "+ Rig inside the rail: {:?} vs {:?}", app.add_rig_rect, app.nav_panel_rect);
+            "rack rows live in the rail, never duplicated in the top bar: {:?} vs {:?}", app.rig_chip_rects, app.nav_panel_rect);
+        assert!(app.rig_chip_rects.iter().all(|r| r.top() > 50.0), "no rack pills left in the top bar");
+        assert!(app.add_rig_rect.is_positive(), "+ Rack lives in the rail toolbar");
+        assert!(app.nav_panel_rect.contains_rect(app.add_rig_rect), "+ Rack inside the rail: {:?} vs {:?}", app.add_rig_rect, app.nav_panel_rect);
         let p = app.add_rig_rect.center();
         click_at(&mut app, &ctx, size, p);
         for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
-        assert_eq!(app.rig_count(), 3, "+ Rig in the rail adds a rig");
+        assert_eq!(app.rig_count(), 3, "+ Rack in the rail adds a rack");
     }
 
     #[test]
@@ -46720,8 +46899,8 @@ mod ui_polish_agent_tests {
         let reverb_id = app.units.iter().find(|u| u.name == "REVERB").expect("remote node adopted").node_id;
         assert!(app.agent_activity.node_alpha(reverb_id, app.ui_time) > 0.9, "remote added node lit");
         assert!(app.agent_activity.edge_alpha(99, app.ui_time) > 0.9, "remote added edge lit");
-        assert!(app.agent_activity.rig_alpha(0, app.ui_time) > 0.9, "remote mix rig lit");
-        assert!(app.agent_activity.node_alpha(keys_id, app.ui_time) > 0.9, "remote rig mix lights rig nodes");
+        assert!(app.agent_activity.rig_alpha(0, app.ui_time) > 0.9, "remote mix rack lit");
+        assert!(app.agent_activity.node_alpha(keys_id, app.ui_time) > 0.9, "remote rack mix lights rack nodes");
         assert!(texts.iter().any(|(t, _)| t == "AGENT"), "AGENT tag painted for remote GraphPub edit");
     }
 
@@ -47119,11 +47298,11 @@ mod ui_polish_agent_tests {
         app.dock = DockView::Assistant;
         app.assistant.history.push(ChatLine {
             role: "user".into(),
-            text: "Split the keyboard at C4 and level Rig A to 0.85.".into(),
+            text: "Split the keyboard at C4 and level Rack A to 0.85.".into(),
         });
         app.assistant.history.push(ChatLine {
             role: "assistant".into(),
-            text: "Split Keys at C4 and set Rig A volume to 0.85.".into(),
+            text: "Split Keys at C4 and set Rack A volume to 0.85.".into(),
         });
         app.assistant.history.push(ChatLine {
             role: "user".into(),
@@ -47251,8 +47430,8 @@ mod ui_polish_agent_tests {
         app.assistant.key_set = true;
         app.dock = DockView::Assistant;
         let user_idx = app.assistant.history.len();
-        app.assistant.history.push(ChatLine { role: "user".into(), text: "Wire up a reverb on rig 2".into() });
-        app.assistant.history.push(ChatLine { role: "assistant".into(), text: "Added Reverb on rig 2.".into() });
+        app.assistant.history.push(ChatLine { role: "user".into(), text: "Wire up a reverb on rack 2".into() });
+        app.assistant.history.push(ChatLine { role: "assistant".into(), text: "Added Reverb on rack 2.".into() });
         let chips = vec![
             ToolChip {
                 label: app.human_tool_label("set_split", &serde_json::json!({"point": 60})),
@@ -47306,7 +47485,7 @@ mod ui_polish_agent_tests {
             collect(&cs.shape, &mut texts, &mut rects);
         }
         assert!(texts.iter().any(|(t, _)| t.contains("Split keys → C4")), "missing split chip: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Add Reverb → Rig B") && t.contains("not applied")), "missing not-applied chip: {texts:?}");
+        assert!(texts.iter().any(|(t, _)| t.contains("Add Reverb → Rack B") && t.contains("not applied")), "missing not-applied chip: {texts:?}");
         assert!(texts.iter().any(|(t, _)| t.contains("Tempo → 120 BPM")), "missing running chip: {texts:?}");
         assert!(!texts.iter().any(|(t, _)| t.contains("Remove unit 99")), "4th chip collapsed initially");
         let more_rect = texts.iter().find(|(t, _)| t == "+1 more").map(|(_, r)| *r).expect("+1 more collapse chip");
@@ -47498,7 +47677,7 @@ mod ui_polish_agent_tests {
 
         // Finished run: user message, action chips, assistant message, cost line.
         assert!(texts.iter().any(|(t, _)| t.contains("Split keys → C4")), "missing finished chip: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Mix Rig A")), "chip must use rig display name: {texts:?}");
+        assert!(texts.iter().any(|(t, _)| t.contains("Mix Rack A")), "chip must use rack display name: {texts:?}");
         assert!(texts.iter().any(|(t, _)| t == "+1 more"), "missing collapsed chip button: {texts:?}");
         assert!(texts.iter().any(|(t, _)| t == "2 steps · 1.1 s · claude-haiku-5.5 · 2 reads"), "missing cost line: {texts:?}");
         // Running run: animated status label + running chip (no static "thinking…", no duplicate live status, no read-only chips).
@@ -47509,7 +47688,7 @@ mod ui_polish_agent_tests {
         assert!(texts.iter().all(|(t, _)| !t.contains("thinking…")), "static thinking… text remains: {texts:?}");
         // Confirm / Cancel prompt + Replay chip.
         assert!(texts.iter().all(|(t, _)| !t.contains("px)")), "debug size text must be gone: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Confirm · Delete rig 2 · Rig B")), "missing confirm btn: {texts:?}");
+        assert!(texts.iter().any(|(t, _)| t.contains("Confirm · Delete rack 2 · Rack B")), "missing confirm btn: {texts:?}");
         assert!(texts.iter().any(|(t, _)| t == "Cancel"), "missing cancel btn: {texts:?}");
         assert!(texts.iter().any(|(t, _)| t == "Replay"), "missing replay chip: {texts:?}");
 
@@ -47564,7 +47743,7 @@ mod ui_polish_agent_tests {
         let mut rects = Vec::new();
         for cs in &out.shapes { collect_painted(&cs.shape, &mut texts, &mut rects); }
 
-        let confirm_r = texts.iter().find(|(t, _)| t == "Confirm · Delete rig 2 · Rig B").map(|(_, r)| *r).expect("confirm text");
+        let confirm_r = texts.iter().find(|(t, _)| t == "Confirm · Delete rack 2 · Rack B").map(|(_, r)| *r).expect("confirm text");
         let send_r = texts.iter().find(|(t, _)| t == "Send").map(|(_, r)| *r).expect("send text");
         let enclosing_fill = |tr: Rect| {
             rects.iter()
@@ -47584,10 +47763,10 @@ mod ui_polish_agent_tests {
     fn agent_panel_defect3_chips_use_rig_display_names() {
         let mut app = DemoApp::new_with_sink(None);
         app.load_multi_rig_demo();
-        assert_eq!(app.human_tool_label("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.8})), "Mix Rig A");
-        assert_eq!(app.human_tool_label("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 1})), "Add Reverb → Rig B");
-        assert_eq!(app.human_tool_label("delete_rig", &serde_json::json!({"rig": 1})), "Delete Rig B");
-        assert_eq!(app.human_tool_label("select_rig", &serde_json::json!({"rig": 1})), "Switch to Rig B");
+        assert_eq!(app.human_tool_label("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.8})), "Mix Rack A");
+        assert_eq!(app.human_tool_label("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 1})), "Add Reverb → Rack B");
+        assert_eq!(app.human_tool_label("delete_rig", &serde_json::json!({"rig": 1})), "Delete Rack B");
+        assert_eq!(app.human_tool_label("select_rig", &serde_json::json!({"rig": 1})), "Switch to Rack B");
 
         app.exec_tool("rename_rig", &serde_json::json!({"rig": 0, "name": "Lead"}));
         assert_eq!(app.human_tool_label("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.5})), "Mix Lead");
@@ -47602,7 +47781,7 @@ mod ui_polish_agent_tests {
         app.assistant = assistant;
         app.assistant.key_set = true;
         app.dock = DockView::Assistant;
-        app.submit_chat("check graph and lower rig 1".into());
+        app.submit_chat("check graph and lower rack 1".into());
         let _ = worker_rx.try_recv(); // drain ToWorker::User
         app.assistant.busy = true;
         worker_tx.send(crate::assistant::FromWorker::ToolCalls(vec![
@@ -47618,7 +47797,7 @@ mod ui_polish_agent_tests {
         let run = &app.transcript_runs[&user_idx];
         assert_eq!(run.read_count, 3, "read-only tools counted for metadata");
         assert_eq!(run.chips.len(), 1, "only mutating tool creates a chip: {:?}", run.chips);
-        assert_eq!(run.chips[0].label, "Mix Rig A");
+        assert_eq!(run.chips[0].label, "Mix Rack A");
         assert_eq!(run.chips[0].state, ToolChipState::Done);
 
         app.assistant.busy = false;
@@ -47627,8 +47806,8 @@ mod ui_polish_agent_tests {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let texts = run_frame(&mut app, &ctx, Vec2::new(781.0, 950.0), vec![]);
-        assert!(texts.iter().any(|(t, _)| t.contains("Mix Rig A")), "mutating chip painted: {texts:?}");
-        for hidden in ["Read rack graph", "List rigs", "Search patches"] {
+        assert!(texts.iter().any(|(t, _)| t.contains("Mix Rack A")), "mutating chip painted: {texts:?}");
+        for hidden in ["Read rack graph", "List racks", "Search patches"] {
             assert!(texts.iter().all(|(t, _)| !t.contains(hidden)), "read-only chip '{hidden}' leaked: {texts:?}");
         }
         assert!(texts.iter().any(|(t, _)| t.contains("3 reads")), "read count in cost line: {texts:?}");
@@ -47693,7 +47872,7 @@ mod ui_polish_agent_tests {
             .filter(|(r, fill, _)| *fill != Color32::TRANSPARENT && r.contains_rect(chip_text_r))
             .min_by(|a, b| (a.0.width() * a.0.height()).total_cmp(&(b.0.width() * b.0.height())))
             .expect("chip box").0;
-        let confirm_text_r = texts.iter().find(|(t, _)| t == "Confirm · Delete rig 2 · Rig B").map(|(_, r)| *r).expect("confirm");
+        let confirm_text_r = texts.iter().find(|(t, _)| t == "Confirm · Delete rack 2 · Rack B").map(|(_, r)| *r).expect("confirm");
         let confirm_box = rects.iter()
             .filter(|(r, fill, _)| *fill != Color32::TRANSPARENT && r.contains_rect(confirm_text_r))
             .min_by(|a, b| (a.0.width() * a.0.height()).total_cmp(&(b.0.width() * b.0.height())))
@@ -47913,7 +48092,7 @@ mod face_layout_tests {
         app.load_multi_rig_demo();
         let k = app.keys_unit.unwrap();
         app.set_keys_split(k, Some(60));
-        check(app, "split keys, two rigs");
+        check(app, "split keys, two racks");
     }
 
     /// The demo rack with an arp wired between its Keys and its synths.
@@ -48119,7 +48298,7 @@ mod face_layout_tests {
     fn multi_rig_faces_are_padded_and_clear() {
         let mut app = DemoApp::new_with_sink(None);
         app.load_multi_rig_demo();
-        check(app, "two rigs");
+        check(app, "two racks");
     }
 
     #[test]
@@ -48140,7 +48319,7 @@ mod face_layout_tests {
         let mut app = DemoApp::new_with_sink(None);
         app.load_multi_rig_demo();
         super::main_control_tests::give_clap_units_main_knobs(&mut app);
-        check(app, "clap main knobs, two rigs");
+        check(app, "clap main knobs, two racks");
 
         let (app, _) = super::main_control_tests::lv2_synth_rack(&[]);
         check(app, "lv2 instrument main knobs");
@@ -49561,7 +49740,7 @@ mod settings_and_dropdown_tests {
         let mut app = DemoApp::new_with_sink(None);
         app.stage_view = StageView::Plugins;
         app.plugins_loaded = true;
-        app.plugin_msg = "New Aeolus rig \u{2014} Keys\u{2192}Aeolus\u{2192}Master".into();
+        app.plugin_msg = "New Aeolus rack \u{2014} Keys\u{2192}Aeolus\u{2192}Master".into();
         let ctx = egui::Context::default();
         for size in [Vec2::new(781.0, 950.0), Vec2::new(760.0, 520.0), Vec2::new(1280.0, 900.0)] {
             let (texts, _, _) = warm(&mut app, &ctx, size);
@@ -49571,7 +49750,7 @@ mod settings_and_dropdown_tests {
                 .filter(|(t, r)| !t.is_empty() && r.top() >= inner.top() - 1.0 && r.bottom() <= inner.top() + 110.0)
                 .collect();
             assert!(header.iter().any(|(t, _)| t == "Plugins"), "{size:?}: title painted");
-            assert!(header.iter().any(|(t, _)| t.starts_with("New Aeolus rig")), "{size:?}: message painted: {header:?}");
+            assert!(header.iter().any(|(t, _)| t.starts_with("New Aeolus rack")), "{size:?}: message painted: {header:?}");
             for (i, (a, ra)) in header.iter().enumerate() {
                 assert!(ra.right() <= inner.right() + 1.0, "{size:?}: {a:?} {ra:?} leaves the sheet {inner:?}");
                 for (b, rb) in &header[i + 1..] {
@@ -49589,7 +49768,7 @@ mod settings_and_dropdown_tests {
         let mut app = DemoApp::new_with_sink(None);
         app.stage_view = StageView::Plugins;
         app.plugins_loaded = true;
-        app.plugin_msg = "New Aeolus rig \u{2014} Keys\u{2192}Aeolus\u{2192}Master".into();
+        app.plugin_msg = "New Aeolus rack \u{2014} Keys\u{2192}Aeolus\u{2192}Master".into();
         app.plugins_unloadable = ["Vital.clap", "Odin2.clap", "floe.so", "a.so", "b.so"]
             .iter()
             .map(|f| format!("{f} is built for x86_64; this machine is aarch64, so it cannot be loaded"))
@@ -50072,7 +50251,7 @@ mod settings_and_dropdown_tests {
         assert!(out.starts_with("Mon plays to alsa_output.phones"), "{out}");
         let listed: serde_json::Value = serde_json::from_str(&app.exec_tool("get_bus_outputs", &serde_json::json!({}))).unwrap();
         let buses = listed["buses"].as_array().unwrap();
-        assert_eq!(buses.len(), 3, "two rig buses and the aux bus: {listed}");
+        assert_eq!(buses.len(), 3, "two rack buses and the aux bus: {listed}");
         assert!(buses[0]["rig"] == 0 && buses[0]["output"].is_null() && buses[0]["plays_to"] == "master out", "{listed}");
         assert!(buses[1]["rig"] == 1 && buses[1]["output"] == M2 && buses[1]["label"] == "MOTU M2" && buses[1]["available"] == true, "{listed}");
         assert!(buses[2]["bus"] == bus && buses[2]["name"] == "Mon" && buses[2]["output"] == PHONES, "{listed}");
@@ -50081,7 +50260,7 @@ mod settings_and_dropdown_tests {
         for (args, why) in [
             (serde_json::json!({ "rig": 0, "bus": bus, "output": M2 }), "exactly one bus"),
             (serde_json::json!({ "output": M2 }), "exactly one bus"),
-            (serde_json::json!({ "rig": 7, "output": M2 }), "no rig 7"),
+            (serde_json::json!({ "rig": 7, "output": M2 }), "no rack 7"),
             (serde_json::json!({ "bus": synth, "output": M2 }), "is not an aux bus"),
             (serde_json::json!({ "rig": 0, "output": "MOTU M2" }), "no output named 'MOTU M2'"),
         ] {
@@ -50624,7 +50803,7 @@ mod mixer_parity_tests {
         app.bus = Some(Arc::new(Mutex::new(ebus)));
         let bus = app.bus_units().first().map(|&u| app.units[u].node_id).unwrap();
         let from = SendSource::Rig(1);
-        let row = |app: &DemoApp| app.mixer_send_rects.iter().copied().find(|(f, _, _, _)| *f == from).expect("rig 2's send row");
+        let row = |app: &DemoApp| app.mixer_send_rects.iter().copied().find(|(f, _, _, _)| *f == from).expect("rack 2's send row");
         // Drag the knob up a little: an open send below unity.
         let (_, _, knob, _) = row(&app);
         for ev in drag(knob.center(), knob.center() - egui::vec2(0.0, 100.0), 6) { frame(&mut app, &ctx, ev); }
@@ -50671,7 +50850,7 @@ mod mixer_parity_tests {
             (serde_json::json!({ "bus": src, "rig": 0, "level": 1.0 }), "is not an aux bus"),
             (serde_json::json!({ "bus": bus, "level": 1.0 }), "exactly one source"),
             (serde_json::json!({ "bus": bus, "rig": 0, "node": src }), "exactly one source"),
-            (serde_json::json!({ "bus": bus, "rig": 7, "level": 1.0 }), "no rig 7"),
+            (serde_json::json!({ "bus": bus, "rig": 7, "level": 1.0 }), "no rack 7"),
             (serde_json::json!({ "bus": bus, "node": bus, "level": 1.0 }), "cannot send into a bus"),
         ] {
             let out = app.exec_tool("set_send", &args);
@@ -50904,10 +51083,10 @@ mod mixer_parity_tests {
         // Soloing one source is scoped to its rig.
         let (mut app, _ctx) = app_with(Rack::TwoRigs);
         let nodes: Vec<u32> = app.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap)).map(|u| u.node_id).collect();
-        assert_eq!(nodes.len(), 2, "one source per rig");
+        assert_eq!(nodes.len(), 2, "one source per rack");
         let _ = app.exec_tool("set_strip_mix", &serde_json::json!({ "node": nodes[0], "solo": true }));
         assert!(app.strip_row(nodes[0]).solo);
-        assert!(!app.strip_row(nodes[1]).solo, "the other rig's source is untouched");
+        assert!(!app.strip_row(nodes[1]).solo, "the other rack's source is untouched");
     }
 
     #[test]
@@ -51513,12 +51692,12 @@ mod mixer_parity_tests {
             name: "GAIN".into(),
         }).unwrap();
         let new_rig_b_surge = app.units.iter().find(|u| u.rig == 1 && matches!(u.node_kind, UnitKind::Clap)).unwrap().node_id;
-        assert_ne!(new_rig_b_surge, rig_b_surge, "growing Rig A renumbered Rig B's node ids");
+        assert_ne!(new_rig_b_surge, rig_b_surge, "growing Rack A renumbered Rack B's node ids");
         assert_eq!(app.strip_knobs.get(&new_rig_b_surge).map(String::as_str), Some("LEVEL"),
-            "quick knob followed Rig B's surge to its new node id {new_rig_b_surge}: {:?}", app.strip_knobs);
+            "quick knob followed Rack B's surge to its new node id {new_rig_b_surge}: {:?}", app.strip_knobs);
         let new_verb = app.units.iter().find(|u| u.rig == 0 && matches!(u.node_kind, UnitKind::Dsp(DspKind::Reverb))).unwrap().node_id;
         assert_eq!(app.strip_knobs.get(&new_verb).map(String::as_str), Some("SIZE"),
-            "Rig A's reverb choice survived rig edits too");
+            "Rack A's reverb choice survived rack edits too");
     }
 
     #[test]
@@ -51753,7 +51932,7 @@ mod mixer_midi_learn_tests {
     }
 
     fn bus(app: &DemoApp, rig: usize, c: MixControl) -> CcDest {
-        (app.rig_bus_node(rig).expect("the rig's Master node"), c.param(), CcTarget::Mix)
+        (app.rig_bus_node(rig).expect("the rack's Master node"), c.param(), CcTarget::Mix)
     }
 
     fn first_source(app: &DemoApp) -> u32 {
@@ -51870,7 +52049,7 @@ mod mixer_midi_learn_tests {
         // Rig bus: a button that latches at 127 mutes, its release unmutes.
         let mute = bus(&app, 0, MixControl::Mute);
         learn(&mut app, mute, 20, 127);
-        assert!(app.rig_mix[0].mute, "the CC that completed the learn mutes the rig");
+        assert!(app.rig_mix[0].mute, "the CC that completed the learn mutes the rack");
         assert!(sent(&mut drain).iter().any(|c| matches!(c, Command::SetRigMix { rig: 0, mute: Some(true), .. })));
         cc(&mut app, &ctx, 1, 20, 0);
         assert!(!app.rig_mix[0].mute);
@@ -52058,12 +52237,12 @@ mod mixer_midi_learn_tests {
         app.edit_rigs(Some(0));
         pump(&mut app, &mut drain, 4);
         assert_eq!(app.rig_count(), 2);
-        assert!(bound(&app, 0), "the bindings follow their rig");
+        assert!(bound(&app, 0), "the bindings follow their rack");
         assert!(!bound(&app, 1));
         assert!(app.bus.as_ref().unwrap().lock().unwrap().send(Command::Cc { source: dev, channel: 0, cc: 8, value: 127 }));
         app.hw_cc_queue.lock().unwrap().push_back((dev, 0, 8, 127));
         pump(&mut app, &mut drain, 2);
-        assert!(app.rig_mix[0].mute && !app.rig_mix[1].mute, "the mute button still drives its own rig");
+        assert!(app.rig_mix[0].mute && !app.rig_mix[1].mute, "the mute button still drives its own rack");
         assert!(pub_.lock().unwrap().mix[0].mute, "in the engine too");
     }
 
@@ -52529,7 +52708,7 @@ mod engine_info_tests {
             assert_eq!(in_chip(&texts, now), ["DSP", "22 %", shown]);
             assert_eq!(find(&texts, shown).color, theme::CLIP_BRIGHT);
             assert!(now.right() == chip.right() && now.left() < chip.left(), "the readout grows to the left from the strip's end");
-            assert_eq!(app.rig_chip_rects, rigs, "{xruns} xruns: the rig buttons stay where they are");
+            assert_eq!(app.rig_chip_rects, rigs, "{xruns} xruns: the rack buttons stay where they are");
         }
     }
 
@@ -52554,7 +52733,7 @@ mod engine_info_tests {
         // The ACTIVE rig pill stays visible (the strip scrolls it into view);
         // the pill strip scrolls in its budget.
         let active_label = format!("{} ·", app.active_rig + 1);
-        assert!(texts.iter().any(|t| t.s.starts_with(&active_label)), "the active rig pill is on screen: {:?}", texts.iter().map(|t| &t.s).collect::<Vec<_>>());
+        assert!(texts.iter().any(|t| t.s.starts_with(&active_label)), "the active rack pill is on screen: {:?}", texts.iter().map(|t| &t.s).collect::<Vec<_>>());
         // Whatever shows of the bar left of the readout ends before it.
         let strip_y = chip.center().y;
         let strip: Vec<&Text> = texts.iter().filter(|t| (t.rect.center().y - strip_y).abs() < 10.0 && !chip.contains_rect(t.rect)).collect();
@@ -53007,7 +53186,7 @@ mod engine_info_tests {
         let rigs_before = app.rig_count();
         run_frame(&mut app, &ctx, SIZE, key(Key::F3));
         assert!(app.show_cpu_overlay, "F3 turns the rack CPU overlay on");
-        assert_eq!(app.rig_count(), rigs_before, "F3 does not trigger F4 multi-rig demo");
+        assert_eq!(app.rig_count(), rigs_before, "F3 does not trigger F4 multi-rack demo");
 
         let front_texts = run_frame(&mut app, &ctx, SIZE, vec![]);
         let surge_badge = front_texts.iter().find(|t| !t.panel && t.s == "18.0% · 960µs")
@@ -53044,7 +53223,7 @@ mod engine_info_tests {
         // F4 still loads multi-rig demo as before.
         app.engine_info_open = false;
         run_frame(&mut app, &ctx, SIZE, key(Key::F4));
-        assert!(app.rig_count() >= 2, "F4 multi-rig shortcut stays intact");
+        assert!(app.rig_count() >= 2, "F4 multi-rack shortcut stays intact");
     }
 
     #[test]
@@ -53243,7 +53422,7 @@ mod voice_host_tests {
             rig.settle();
         }
         assert_eq!(rig.app.rig_count(), 7);
-        assert_voiced(&mut rig, 8, "after six added rigs");
+        assert_voiced(&mut rig, 8, "after six added racks");
         assert!(rig.engine.voice_table_cap() >= 8, "the engine took the larger tables: {}", rig.engine.voice_table_cap());
         assert_eq!(rig.app.engine_voice_cap, 8);
 
@@ -53261,8 +53440,8 @@ mod voice_host_tests {
         assert_voiced(&mut rig, 7, &format!("after delete_rig ({out})"));
         let mut without: Vec<f64> = own.clone();
         without.remove(3);
-        assert_marks(&marks(&mut rig, &p), &without, "after deleting rig 3");
-        assert_eq!(rig.app.rig_sources[6], (false, true), "the last unit keeps its keyboard switch through the rig delete");
+        assert_marks(&marks(&mut rig, &p), &without, "after deleting rack 3");
+        assert_eq!(rig.app.rig_sources[6], (false, true), "the last unit keeps its keyboard switch through the rack delete");
 
         // Undo brings the rig back with the state its synth had.
         let out = rig.app.exec_tool("undo", &serde_json::json!({}));
@@ -53630,8 +53809,8 @@ mod window_size_layout_tests {
                 timer.end_block();
                 a.node_times = Some(timer.handle());
             }),
-            ("two rigs", &|a| a.load_multi_rig_demo()),
-            ("twenty rigs", &|a| while a.rig_count() < 20 { a.edit_rigs(None) }),
+            ("two racks", &|a| a.load_multi_rig_demo()),
+            ("twenty racks", &|a| while a.rig_count() < 20 { a.edit_rigs(None) }),
             ("twenty-rig mixer", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.stage_view = StageView::Mixer }),
             ("twenty-rig matrix", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.stage_view = StageView::Matrix }),
             ("twenty-rig setlist", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.stage_view = StageView::Setlist }),
@@ -53867,14 +54046,14 @@ mod instrument_keyboard_tests {
         for (i, t) in KeyboardType::ALL.into_iter().enumerate() {
             let chip = app.kb_mode_rects[i].center();
             click(&mut app, &ctx, chip);
-            assert_eq!(app.rig_mark(0), Some(t), "chip {i} marks the rig");
+            assert_eq!(app.rig_mark(0), Some(t), "chip {i} marks the rack");
             assert_eq!(app.kb_type(), t);
             frame(&mut app, &ctx, vec![]);
         }
         let drums = app.kb_mode_rects[7];
         click(&mut app, &ctx, drums.center());
         assert_eq!(app.rig_mark(0), None, "a second click returns to AUTO");
-        assert_eq!(app.kb_type(), KeyboardType::Synth, "back to what the rig plays");
+        assert_eq!(app.kb_type(), KeyboardType::Synth, "back to what the rack plays");
         frame(&mut app, &ctx, vec![]);
         let ep = app.kb_mode_rects[1].center();
         click(&mut app, &ctx, ep);
@@ -53982,10 +54161,10 @@ mod instrument_keyboard_tests {
         assert_eq!(app.rig_type(1), Some(KeyboardType::PipeOrgan));
         app.set_rig_mark(0, Some(KeyboardType::Bass));
         assert_eq!(app.rig_type(0), Some(KeyboardType::Bass));
-        assert_eq!(app.rig_type(1), Some(KeyboardType::PipeOrgan), "rig B keeps its own type");
+        assert_eq!(app.rig_type(1), Some(KeyboardType::PipeOrgan), "rack B keeps its own type");
         assert_eq!(app.rig_mark(1), None);
         app.set_active_rig(1);
-        assert_eq!(app.kb_type(), KeyboardType::PipeOrgan, "the dock plays the rig in view");
+        assert_eq!(app.kb_type(), KeyboardType::PipeOrgan, "the dock plays the rack in view");
         app.set_active_rig(0);
         assert_eq!(app.kb_type(), KeyboardType::Bass);
     }
@@ -54003,17 +54182,17 @@ mod instrument_keyboard_tests {
         let out = app.exec_tool("set_keyboard_mode", &serde_json::json!({"rig": 2, "mode": "wind"}));
         assert!(!out.starts_with("error"), "{out}");
         assert_eq!(app.rig_mark(2), Some(KeyboardType::Wind));
-        app.submit_chat("one more rig".into());
+        app.submit_chat("one more rack".into());
         app.exec_tool("add_rig", &serde_json::json!({"name": "D"}));
-        assert_eq!(app.rig_mark(2), Some(KeyboardType::Wind), "a rig add keeps the mark");
-        assert_eq!(app.rig_mark(3), None, "the new rig follows its instrument");
+        assert_eq!(app.rig_mark(2), Some(KeyboardType::Wind), "a rack add keeps the mark");
+        assert_eq!(app.rig_mark(3), None, "the new rack follows its instrument");
         app.exec_tool("undo", &serde_json::json!({}));
-        assert_eq!(app.rig_count(), 3, "the rig add was undone");
+        assert_eq!(app.rig_count(), 3, "the rack add was undone");
         assert_eq!(app.rig_mark(2), Some(KeyboardType::Wind), "undoing the later job keeps the mark");
         app.edit_rigs(Some(0));
         assert_eq!(app.rig_count(), 2);
         assert_eq!(app.rig_name(1), "C");
-        assert_eq!(app.rig_mark(1), Some(KeyboardType::Wind), "the mark moved with its rig");
+        assert_eq!(app.rig_mark(1), Some(KeyboardType::Wind), "the mark moved with its rack");
         assert_eq!(app.rig_mark(0), None);
         let s = app.capture_session("kb").unwrap();
         assert_eq!(s.rig_types, vec![None, Some(KeyboardType::Wind)]);
@@ -54037,8 +54216,8 @@ mod instrument_keyboard_tests {
         other.set_rig_mark(0, Some(KeyboardType::Piano));
         let rig = other.apply_rig_preset(&preset, None).unwrap();
         assert_eq!(rig, 1);
-        assert_eq!(other.rig_mark(0), Some(KeyboardType::Piano), "the existing rig keeps its mark");
-        assert_eq!(other.rig_mark(1), Some(KeyboardType::Drums), "the loaded rig brings its own");
+        assert_eq!(other.rig_mark(0), Some(KeyboardType::Piano), "the existing rack keeps its mark");
+        assert_eq!(other.rig_mark(1), Some(KeyboardType::Drums), "the loaded rack brings its own");
     }
 
     /// Press-and-hold: the note sounds as long as the pointer is down,
@@ -55082,37 +55261,37 @@ mod navigator_tests {
         };
         while app.rig_count() < 8 { app.edit_rigs(None); }
         round_trip(&mut app, "eight");
-        assert_eq!(app.rig_count(), 8, "a session saved with 8 rigs loads");
+        assert_eq!(app.rig_count(), 8, "a session saved with 8 racks loads");
         while app.rig_count() < 20 { app.edit_rigs(None); }
         assert_eq!(app.rig_count(), 20);
-        assert_eq!(app.rig_name(19), "Rig T");
+        assert_eq!(app.rig_name(19), "Rack T");
         app.exec_tool("rename_rig", &serde_json::json!({"rig": 19, "name": "Encore pad"}));
         let r = app.exec_tool("set_setlist_song", &serde_json::json!({
             "name": "Encore", "parts": [{"name": "Main", "rigs": [{"rig": 19, "key_lo": 0, "key_hi": 127, "transpose": 0, "level": 0.3}]}]
         }));
         assert!(r.contains("Encore"), "{r}");
         round_trip(&mut app, "twenty");
-        assert_eq!(app.rig_count(), 20, "every rig comes back");
+        assert_eq!(app.rig_count(), 20, "every rack comes back");
         assert_eq!(app.rig_name(19), "Encore pad");
         let names: std::collections::BTreeSet<String> = (0..20).map(|r| app.rig_name(r)).collect();
-        assert_eq!(names.len(), 20, "every rig keeps its own name: {names:?}");
+        assert_eq!(names.len(), 20, "every rack keeps its own name: {names:?}");
         let _ = std::fs::remove_dir_all(&dir);
 
         app.exec_tool("set_rig_mix", &serde_json::json!({"rig": 19, "vol": 0.4, "pan": 0.5}));
         let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 19, "armed": true}));
         assert!(r.contains("\"armed\":true"), "{r}");
         assert_eq!((app.rig_mix[19].vol, app.rig_mix[19].pan), (0.4, 0.5));
-        assert_eq!(app.rig_mix[7], crate::engine::RigMix::DEFAULT, "rig 8 keeps its own fader");
-        assert!(app.arm_rigs[19] && !app.arm_rigs[7], "rig 20 arms its own stem");
+        assert_eq!(app.rig_mix[7], crate::engine::RigMix::DEFAULT, "rack 8 keeps its own fader");
+        assert!(app.arm_rigs[19] && !app.arm_rigs[7], "rack 20 arms its own stem");
         let sel = app.exec_tool("select_setlist_part", &serde_json::json!({"song": 0, "part": 0}));
         assert!(sel.contains("\"song_name\":\"Encore\""), "{sel}");
-        assert_eq!(app.rig_mix[19].vol, 0.3, "the saved part sets rig 20's level");
-        assert!(app.rig_zones[19].live, "rig 20 plays in its part");
+        assert_eq!(app.rig_mix[19].vol, 0.3, "the saved part sets rack 20's level");
+        assert!(app.rig_zones[19].live, "rack 20 plays in its part");
 
         for _ in 0..3 { run_frame_at(&mut app, &ctx, size, vec![]); }
-        assert_eq!(app.rig_chip_rects.len(), 20, "the top bar's rig strip holds every rig, not the first nine");
+        assert_eq!(app.rig_chip_rects.len(), 20, "the top bar's rack strip holds every rack, not the first nine");
         run_frame_at(&mut app, &ctx, size, key_ev(Key::Num9));
-        assert_eq!(app.active_rig, 8, "9 selects the ninth rig");
+        assert_eq!(app.active_rig, 8, "9 selects the ninth rack");
         run_frame_at(&mut app, &ctx, size, key_ev(Key::Num1));
         assert_eq!(app.active_rig, 0);
 
@@ -55121,7 +55300,7 @@ mod navigator_tests {
         run_frame_at(&mut app, &ctx, size, vec![]);
         let last_row = |app: &DemoApp| app.nav_row_rects.iter()
             .find_map(|(r, rect)| matches!(r, NavRow::Rig { rig: 19, .. }).then_some(*rect))
-            .expect("rig 20 has a rail row");
+            .expect("rack 20 has a rail row");
         for _ in 0..60 {
             if app.nav_panel_rect.contains_rect(last_row(&app)) { break; }
             let over = app.nav_panel_rect.center();
@@ -55132,9 +55311,9 @@ mod navigator_tests {
             ]);
         }
         let row = last_row(&app);
-        assert!(app.nav_panel_rect.contains_rect(row), "the rail scrolls to rig 20: {row:?} in {:?}", app.nav_panel_rect);
+        assert!(app.nav_panel_rect.contains_rect(row), "the rail scrolls to rack 20: {row:?} in {:?}", app.nav_panel_rect);
         click_at(&mut app, &ctx, size, row.center());
-        assert_eq!(app.active_rig, 19, "rig 20 is reachable from the rail");
+        assert_eq!(app.active_rig, 19, "rack 20 is reachable from the rail");
     }
 
     #[test]
@@ -55161,7 +55340,7 @@ mod navigator_tests {
         let last = app.rig_chip_rects[19];
         assert!(last.center().x < start - 100.0, "the strip scrolled and stayed: {start} -> {last:?}");
         click_at(&mut app, &ctx, size, last.center());
-        assert_eq!(app.active_rig, 19, "rig 20's pill takes the click");
+        assert_eq!(app.active_rig, 19, "rack 20's pill takes the click");
     }
 
     #[test]
@@ -55181,9 +55360,9 @@ mod navigator_tests {
         // Click Rig B's channel row.
         let rig_b_pos = app.nav_row_rects.iter()
             .find_map(|(r, rect)| matches!(r, NavRow::Channel { rig: 1, node, .. } if *node == nb).then(|| rect.center()))
-            .expect("Rig B channel row in Navigator");
+            .expect("Rack B channel row in Navigator");
         click_at(&mut app, &ctx, size, rig_b_pos);
-        assert_eq!(app.active_rig, 1, "clicking Rig B channel switches to Rig B");
+        assert_eq!(app.active_rig, 1, "clicking Rack B channel switches to Rack B");
         assert_eq!(app.selected_unit, Some(nb), "clicking channel selects its unit");
         assert_eq!(app.rig_snapshot.lock().unwrap().active, 1, "rig_snapshot stayed in sync");
 
@@ -55191,7 +55370,7 @@ mod navigator_tests {
         let plugins_pos = app.nav_filter_rects[2].center();
         click_at(&mut app, &ctx, size, plugins_pos);
         assert_eq!(app.nav_filter, NavFilter::Plugins);
-        let chev = app.nav_chevron_rects.iter().find_map(|&(n, r)| (n == nb).then(|| r.center())).expect("Rig B chevron");
+        let chev = app.nav_chevron_rects.iter().find_map(|&(n, r)| (n == nb).then(|| r.center())).expect("Rack B chevron");
         assert!(app.nav_row_rects.iter().any(|(r, _)| matches!(r, NavRow::Plugin { owner, .. } if *owner == nb)));
         click_at(&mut app, &ctx, size, chev);
         run_frame_at(&mut app, &ctx, size, vec![]);
@@ -55431,7 +55610,7 @@ mod navigator_tests {
             shapes = run_frame_at(&mut app, &ctx, size, vec![]);
             engine.render(&mut buf, 2);
         }
-        assert_eq!(app.nav_rig_demo_rects.len(), 2, "each rig row has a demo button");
+        assert_eq!(app.nav_rig_demo_rects.len(), 2, "each rack row has a demo button");
         let demo_b = app.nav_rig_demo_rects[1].1;
         let sym_in = |shapes: &[egui::epaint::ClippedShape], r: Rect| -> Vec<String> {
             let mut texts = Vec::new();
@@ -55461,7 +55640,7 @@ mod navigator_tests {
             "demo stayed live across real app frames and published to UI"
         );
         assert_eq!(sym_in(&shapes, demo_b), vec!["■"], "published demo flips button to ■");
-        assert_eq!(sym_in(&shapes, app.nav_rig_demo_rects[0].1), vec!["▶"], "Rig A stays ▶");
+        assert_eq!(sym_in(&shapes, app.nav_rig_demo_rects[0].1), vec!["▶"], "Rack A stays ▶");
 
         // 3. Second click on Rig B's ■ button sends DemoStop; once the engine
         // publishes, the button flips back to ▶.
@@ -55476,7 +55655,7 @@ mod navigator_tests {
         // 4. An audio-only rig (Guitar rig) has no instrument: its demo phrase is
         // None and clicking the disabled button sends no command.
         app.load_template(Template::GuitarRig);
-        assert_eq!(app.rig_demo_phrase(0), None, "audio-only Guitar rig has no demo phrase");
+        assert_eq!(app.rig_demo_phrase(0), None, "audio-only Guitar rack has no demo phrase");
         let (bus2, mut drain2) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(bus2)));
         for _ in 0..2 {
@@ -55490,7 +55669,7 @@ mod navigator_tests {
         drain2.drain(|c| sent.push(c));
         assert!(
             !sent.iter().any(|c| matches!(c, Command::DemoPlay { .. } | Command::DemoStop)),
-            "disabled button on an audio-only rig sends no demo command: {sent:?}"
+            "disabled button on an audio-only rack sends no demo command: {sent:?}"
         );
     }
 
@@ -55695,7 +55874,7 @@ mod navigator_tests {
         //    buttons appear, and clicking the Assistant-header button stops the demo.
         app.dock = DockView::Assistant;
         let res = app.exec_tool("play_demo", &serde_json::json!({"rig": 1}));
-        assert!(res.contains("\"playing\":true"), "play_demo on rig 1 succeeded: {res}");
+        assert!(res.contains("\"playing\":true"), "play_demo on rack 1 succeeded: {res}");
         for _ in 0..4 {
             engine.render(&mut buf, 2);
             run_frame_at(&mut app, &ctx, size, vec![]);
@@ -55941,7 +56120,7 @@ mod navigator_tests {
         assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 0 }), "no frame ran yet");
         let chorus = zones_of(&app, 1);
         assert!(chorus[0].live && chorus[1].live && chorus[1].transpose == 12, "{chorus:?}");
-        assert_eq!(pub_.lock().unwrap().zones, chorus, "the engine plays the chorus already, the show-level rig A too");
+        assert_eq!(pub_.lock().unwrap().zones, chorus, "the engine plays the chorus already, the show-level rack A too");
 
         // The second press reaches the bus before the app follows the first.
         assert!(bus.lock().unwrap().send(pedal(0)));
@@ -56035,7 +56214,7 @@ mod navigator_tests {
         s_one.save(&single_pkg).unwrap();
         let before_rigs = app.rig_count();
         let (song_idx, part_rigs) = app.add_song_from_session_in(&dir, "PianoSong", Some("Encore")).unwrap();
-        assert_eq!(app.rig_count(), before_rigs, "matching Surge XT rig is shared (1 instance)");
+        assert_eq!(app.rig_count(), before_rigs, "matching Surge XT rack is shared (1 instance)");
         assert_eq!(part_rigs, vec![0]);
         assert_eq!(app.setlist.songs[song_idx].name, "Encore");
         assert_eq!(app.setlist.songs[song_idx].parts[0].rigs[0].rig as usize, part_rigs[0]);
@@ -56108,7 +56287,7 @@ mod navigator_tests {
         assert_eq!(app.rig_zones[1].curve, VelCurve::Linear, "hard steps on to linear");
         let first_row = chip(&mut app, "linear");
         click_at(&mut app, &ctx, size, first_row);
-        assert_eq!((app.rig_zones[0].curve, app.rig_zones[1].curve), (VelCurve::Soft, VelCurve::Linear), "rig 1's chip steps linear on to soft");
+        assert_eq!((app.rig_zones[0].curve, app.rig_zones[1].curve), (VelCurve::Soft, VelCurve::Linear), "rack 1's chip steps linear on to soft");
 
         // Saved with the session.
         let dir = std::env::temp_dir().join(format!("kabelsalat-layers-ui-{}", std::process::id()));
@@ -57564,8 +57743,8 @@ mod precision_knob_tests {
         app.rig_levels = vec![0.5, 0.65, 0.0];
         let shapes = run(&mut app, &ctx);
         let pill1 = app.rig_chip_rects[1];
-        assert!((pill1.width() - silent_w).abs() < 0.01, "collapsed rig width stays stable when sounding: {silent_w} vs {}", pill1.width());
-        assert_eq!(circles_in(&shapes, pill1).len(), 0, "no dot for audio level on collapsed rig pill without setlist");
+        assert!((pill1.width() - silent_w).abs() < 0.01, "collapsed rack width stays stable when sounding: {silent_w} vs {}", pill1.width());
+        assert_eq!(circles_in(&shapes, pill1).len(), 0, "no dot for audio level on collapsed rack pill without setlist");
 
         // 2. With a setlist active: sounding live collapsed rig shows only the single top-right zone dot.
         let _ = app.exec_tool("set_setlist_song", &serde_json::json!({
@@ -57583,10 +57762,10 @@ mod precision_knob_tests {
         app.rig_levels = vec![0.5, 0.65, 0.0];
         let shapes = run(&mut app, &ctx);
         let live_dots = circles_in(&shapes, app.rig_chip_rects[1]);
-        assert_eq!(live_dots.len(), 1, "sounding live collapsed rig must have at most one dot, got {live_dots:?}");
+        assert_eq!(live_dots.len(), 1, "sounding live collapsed rack must have at most one dot, got {live_dots:?}");
         assert_eq!(live_dots[0].fill, theme::LIVE_TEAL);
         let oos_dots = circles_in(&shapes, app.rig_chip_rects[2]);
-        assert_eq!(oos_dots.len(), 1, "out-of-song collapsed rig shows one muted zone dot, got {oos_dots:?}");
+        assert_eq!(oos_dots.len(), 1, "out-of-song collapsed rack shows one muted zone dot, got {oos_dots:?}");
         assert_eq!(oos_dots[0].fill, theme::MUTED);
     }
 
@@ -57859,7 +58038,7 @@ mod precision_knob_tests {
         app.rig_types = vec![Some(crate::keyboard::KeyboardType::Drums)];
         app.octave = 4;
         app.handle_laptop_key(Key::A, true, false);
-        assert_eq!(*events.lock().unwrap(), vec![36], "Drums rig maps laptop C key (A) to GM C2 (36)");
+        assert_eq!(*events.lock().unwrap(), vec![36], "Drums rack maps laptop C key (A) to GM C2 (36)");
     }
 
     #[test]
@@ -58136,5 +58315,142 @@ mod switch_button_tests {
             }
             super::offline_shots::shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join(format!("{name}.png")));
         }
+    }
+}
+
+#[cfg(test)]
+mod rack_file_tests {
+    use super::settings_and_dropdown_tests::{click_at, run_frame};
+    use super::*;
+
+    fn two_racks(size: Vec2) -> (DemoApp, egui::Context) {
+        let mut app = DemoApp::new_with_sink(None);
+        app.load_multi_rig_demo();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            run_frame(&mut app, &ctx, size, vec![]);
+        }
+        assert_eq!(app.rig_count(), 2);
+        (app, ctx)
+    }
+
+    /// The last text drawn with exactly `t`: a modal paints over the stage.
+    fn last_text(texts: &[(String, Rect)], t: &str) -> Rect {
+        texts.iter().rev().find(|(s, _)| s == t).unwrap_or_else(|| panic!("no {t:?} drawn: {texts:?}")).1
+    }
+
+    #[test]
+    fn the_rack_view_saves_the_rack_in_view_and_loads_a_saved_rack_over_it() {
+        let size = Vec2::new(1280.0, 800.0);
+        let (mut app, ctx) = two_racks(size);
+        app.exec_tool("rename_rig", &serde_json::json!({"rig": 0, "name": "Lead"}));
+        app.exec_tool("rename_rig", &serde_json::json!({"rig": 1, "name": "Pad"}));
+        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
+        let save = last_text(&texts, "Save rack…");
+        let load = last_text(&texts, "Load rack…");
+        assert!(app.rack_file_rect.contains_rect(save) && app.rack_file_rect.contains_rect(load), "{:?}", app.rack_file_rect);
+        let rack = app.xf.screen_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(app.rack_w, app.rack_h)));
+        assert!(app.rack_file_rect.bottom() <= rack.top() && (app.rack_file_rect.right() - rack.right()).abs() < 1.0,
+            "the buttons sit above the rack's right edge: {:?} rack {rack:?}", app.rack_file_rect);
+
+        click_at(&mut app, &ctx, size, save.center());
+        assert_eq!(app.save_rig_dialog, Some((0, "Lead".to_string())), "Save rack… saves the rack in view under its name");
+        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
+        click_at(&mut app, &ctx, size, last_text(&texts, "Save").center());
+        assert!(app.save_rig_dialog.is_none());
+        assert_eq!(crate::session::list_rig_presets(&app.rig_presets_dir), vec!["Lead".to_string()]);
+
+        app.exec_tool("select_rig", &serde_json::json!({"rig": 1}));
+        run_frame(&mut app, &ctx, size, vec![]);
+        click_at(&mut app, &ctx, size, last_text(&texts, "Load rack…").center());
+        assert_eq!(app.load_rig_dialog, Some(Some(1)), "Load rack… replaces the rack in view");
+        run_frame(&mut app, &ctx, size, vec![]);
+        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
+        for t in ["Saved racks", "Replace rack 2 · Pad", "Add as a new rack", "Lead"] {
+            last_text(&texts, t);
+        }
+        assert!(texts.iter().any(|(t, _)| t.contains("units · saved just now")), "the card says what it holds and when: {texts:?}");
+        click_at(&mut app, &ctx, size, last_text(&texts, "Replace").center());
+        assert!(app.load_rig_dialog.is_none(), "a load closes the gallery");
+        assert_eq!(app.rig_count(), 2, "the rack was replaced, not added");
+        assert_eq!(app.rig_name(1), "Lead");
+        assert_eq!(app.rig_name(0), "Lead", "rack 1 kept");
+        let _ = std::fs::remove_dir_all(&app.rig_presets_dir);
+    }
+
+    #[test]
+    fn a_small_window_puts_the_buttons_on_the_hint_row_clear_of_the_hint() {
+        for size in [Vec2::new(760.0, 520.0), Vec2::new(781.0, 950.0), Vec2::new(1600.0, 1000.0)] {
+            let (mut app, ctx) = two_racks(size);
+            let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
+            let r = app.rack_file_rect;
+            assert!(r.is_positive(), "{size:?}: buttons shown");
+            assert!(app.stage_rect.contains_rect(r), "{size:?}: {r:?} inside the stage {:?}", app.stage_rect);
+            for (t, tr) in &texts {
+                if t != "Save rack…" && t != "Load rack…" && tr.intersects(r) && app.stage_rect.contains_rect(*tr) {
+                    panic!("{size:?}: {t:?} at {tr:?} overlaps the buttons at {r:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_gallery_lists_saved_racks_newest_first_with_their_units() {
+        let size = Vec2::new(1280.0, 800.0);
+        let (mut app, _ctx) = two_racks(size);
+        let dir = app.rig_presets_dir.clone();
+        app.save_rig_preset_to_dir(&dir, 0, "Older").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.save_rig_preset_to_dir(&dir, 1, "Newer").unwrap();
+        let s = crate::session::rig_preset_summaries(&dir);
+        assert_eq!(s.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Newer", "Older"]);
+        for r in &s {
+            assert!(!r.units.is_empty() && r.sources >= 1, "{r:?}");
+            assert!(!r.units.iter().any(|u| u == "KEYS" || u == "MASTER"), "keys and master are every rack's: {r:?}");
+            assert!(r.saved.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat rack_file_shots -- --ignored`:
+    /// the Rack view's Save / Load buttons and the saved-racks gallery.
+    #[test]
+    #[ignore]
+    fn rack_file_shots() {
+        let Ok(dir) = std::env::var("KABELSALAT_SHOTS") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let fresh = || {
+            let mut app = DemoApp::new_with_sink(None);
+            app.load_multi_rig_demo();
+            app.exec_tool("rename_rig", &serde_json::json!({"rig": 0, "name": "Lead"}));
+            app.exec_tool("rename_rig", &serde_json::json!({"rig": 1, "name": "Pad"}));
+            app.patch_notice = None;
+            app
+        };
+        for (w, h) in [(1280.0, 800.0), (760.0, 520.0)] {
+            super::offline_shots::shot(&mut fresh(), Vec2::new(w, h), &dir.join(format!("rack-file-buttons-{w}x{h}.png")));
+        }
+        for (w, h) in [(1280.0, 800.0), (760.0, 520.0)] {
+            let mut app = fresh();
+            let presets = app.rig_presets_dir.clone();
+            for (rig, name) in [(0, "Lead stack"), (1, "Warm pad"), (0, "Church organ with a very long name for the card"), (1, "Bass")] {
+                app.save_rig_preset_to_dir(&presets, rig, name).unwrap();
+            }
+            app.active_rig = 1;
+            app.load_rig_dialog = Some(Some(1));
+            super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(format!("saved-racks-gallery-{w}x{h}.png")));
+            let _ = std::fs::remove_dir_all(&presets);
+        }
+    }
+
+    #[test]
+    fn old_default_names_read_as_racks_and_ages_read_as_words() {
+        assert_eq!(DemoApp::display_rack_name("Rig B"), "Rack B");
+        assert_eq!(DemoApp::display_rack_name("Rig 12"), "Rack 12");
+        assert_eq!(DemoApp::display_rack_name("Rig Bass"), "Rig Bass", "a name the player chose stays");
+        assert_eq!(DemoApp::display_rack_name("Lead"), "Lead");
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let at = |s: u64| saved_ago(t + std::time::Duration::from_secs(s), t);
+        assert_eq!([at(5), at(120), at(7200), at(90_000), at(864_000)], ["just now", "2 min ago", "2 h ago", "yesterday", "10 days ago"]);
     }
 }

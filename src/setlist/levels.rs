@@ -647,10 +647,10 @@ impl Setlist {
         if let Some(r) = args.get("rig").and_then(Value::as_u64) {
             let rigs = graph.nodes.iter().map(|n| n.rig as u64 + 1).max().unwrap_or(0);
             if r >= rigs || r as usize >= MAX_RIGS {
-                return Err(format!("no rig {r} (rigs are 0..{})", rigs.saturating_sub(1)));
+                return Err(format!("no rack {r} (racks are 0..{})", rigs.saturating_sub(1)));
             }
             self.pin_rig(r as u8, level);
-            return Ok(format!("rig {r} is at {label} level"));
+            return Ok(format!("rack {r} is at {label} level"));
         }
         if let Some(b) = args.get("bus").and_then(Value::as_u64) {
             if !graph.is_bus(b as NodeId) {
@@ -670,7 +670,7 @@ impl Setlist {
             self.pin_binding(b, level);
             return Ok(format!("CC {cc} on node {dest} is at {label} level"));
         }
-        Err("give rig, bus, or a binding's node and cc (and source, default keys)".into())
+        Err("give rack, bus, or a binding's node and cc (and source, default keys)".into())
     }
 
     /// `set_setlist_set`: make, rename, fill, skip, move or remove a set.
@@ -841,12 +841,12 @@ mod tests {
         let mut sl: Setlist = serde_json::from_str(V0_2_SETLIST).unwrap();
         sl.normalize();
         assert!(sl.levels.is_empty() && sl.sets.is_empty(), "nothing is pinned, no set exists");
-        assert_eq!(sl.rig_level(0), Level::Show, "a rig no part names is at show level");
-        assert_eq!((sl.rig_level(1), sl.rig_level(2)), (Level::Song, Level::Song), "the rigs the parts name stay song by song");
+        assert_eq!(sl.rig_level(0), Level::Show, "a rack no part names is at show level");
+        assert_eq!((sl.rig_level(1), sl.rig_level(2)), (Level::Song, Level::Song), "the racks the parts name stay song by song");
         assert_eq!(sl.bus_level(bus), Level::Show);
         let pedal = Binding { source: SourceId::Hardware(0), dest: 0, cc: 7 };
         assert_eq!(sl.binding_level(pedal, CcTarget::Mix, &g), Level::Show);
-        assert_eq!(sl.binding_level(pedal, CcTarget::Knob, &g), Level::Show, "a binding on a show-level rig is at show level");
+        assert_eq!(sl.binding_level(pedal, CcTarget::Knob, &g), Level::Show, "a binding on a show-level rack is at show level");
         // The parts gate exactly as v0.2.0 did, and rig 0 now plays in both.
         let z = at(&mut sl, 0).active_zones();
         assert_eq!((z[0], z[1], z[2]), (RigZone::OPEN, RigZone::OPEN, OFF));
@@ -955,15 +955,15 @@ mod tests {
     #[test]
     fn a_new_part_never_pulls_a_show_level_rig_into_a_song() {
         let mut sl = Setlist::default();
-        assert_eq!(sl.default_part_rig(0, 3), Some(0), "a new setlist starts with the rig in view");
+        assert_eq!(sl.default_part_rig(0, 3), Some(0), "a new setlist starts with the rack in view");
         sl.pin_rig(0, Level::Show);
-        assert_eq!(sl.default_part_rig(0, 3), Some(1), "a pinned show rig is skipped");
+        assert_eq!(sl.default_part_rig(0, 3), Some(1), "a pinned show rack is skipped");
         sl.levels.rigs.clear();
         sl.songs.push(song("A", &[1]));
-        assert_eq!(sl.default_part_rig(0, 3), Some(1), "rig 0, at show level, stays out; a song-level rig is taken");
+        assert_eq!(sl.default_part_rig(0, 3), Some(1), "rack 0, at show level, stays out; a song-level rack is taken");
         let mut all_show = Setlist::default();
         (0..3).for_each(|r| all_show.pin_rig(r, Level::Show));
-        assert_eq!(all_show.default_part_rig(0, 3), None, "every rig at show level: the part starts empty");
+        assert_eq!(all_show.default_part_rig(0, 3), None, "every rack at show level: the part starts empty");
     }
 
     #[test]
@@ -992,12 +992,12 @@ mod tests {
         let mut sl = Setlist { songs: vec![song("A", &[1]), song("B", &[2])], ..Setlist::default() };
         at(&mut sl, 0);
         let b = |dest| Binding { source: SourceId::Hardware(0), dest, cc: 7 };
-        assert_eq!(sl.binding_level(b(master2), CcTarget::Knob, &g), Level::Show, "the master volume is no rig's");
-        assert!(sl.binding_works(b(master2), CcTarget::Knob, &g), "it works while rig 2 is out of the song");
-        assert!(!sl.binding_works(b(keys2), CcTarget::Knob, &g), "a knob of rig 2 waits");
+        assert_eq!(sl.binding_level(b(master2), CcTarget::Knob, &g), Level::Show, "the master volume is no rack's");
+        assert!(sl.binding_works(b(master2), CcTarget::Knob, &g), "it works while rack 2 is out of the song");
+        assert!(!sl.binding_works(b(keys2), CcTarget::Knob, &g), "a knob of rack 2 waits");
         sl.pin_bus(bus, Level::Song);
         sl.pin_binding(b(bus), Level::Song);
-        assert!(!sl.binding_works(b(bus), CcTarget::Knob, &g), "a song-level bus binding follows the bus, not the bus's rig");
+        assert!(!sl.binding_works(b(bus), CcTarget::Knob, &g), "a song-level bus binding follows the bus, not the bus's rack");
         sl.songs[0].parts[0].buses.push(bus);
         assert!(sl.binding_works(b(bus), CcTarget::Knob, &g));
     }
@@ -1061,7 +1061,7 @@ mod tests {
         sl.apply_set_level(&g, &bindings, &json!({"node": 1, "cc": 11, "source": "hw:0", "level": "show"})).unwrap();
         assert_eq!(sl.binding_level(pedal, CcTarget::Knob, &g), Level::Show);
         let err = |args: Value| sl.clone().apply_set_level(&g, &bindings, &args).unwrap_err();
-        assert!(err(json!({"rig": 7, "level": "show"})).contains("no rig 7"));
+        assert!(err(json!({"rig": 7, "level": "show"})).contains("no rack 7"));
         assert!(err(json!({"bus": 0, "level": "show"})).contains("not an aux bus"));
         assert!(err(json!({"node": 1, "cc": 12, "level": "show"})).contains("no binding"));
         assert!(err(json!({"rig": 0, "level": "set", "set": "Encore"})).contains("no set"));

@@ -500,13 +500,14 @@ mod tests {
     /// over the UI bridge, and do what the page does.
     #[test]
     fn the_folder_tools_are_offered_served_and_rescan() {
-        for tool in plugin_dirs::EDIT_TOOLS.into_iter().chain([plugin_dirs::LIST_TOOL]) {
+        for tool in ["inspect", "audio_settings"] {
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS misses {tool}");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{tool}\"")), "MCP misses {tool}");
         }
-        assert!(tool_is_read_only(plugin_dirs::LIST_TOOL));
-        for tool in plugin_dirs::EDIT_TOOLS {
-            assert!(!tool_is_read_only(tool) && tool_changes_only_system(tool), "{tool} changes the machine, not the patch");
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "plugin_folders"})));
+        for act in plugin_dirs::EDIT_TOOLS {
+            let args = serde_json::json!({"action": act});
+            assert!(!tool_action_is_read_only("audio_settings", &args) && tool_action_changes_only_system("audio_settings", &args), "{act} changes the machine, not the patch");
         }
 
         let root = scratch("tools");

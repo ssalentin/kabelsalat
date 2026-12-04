@@ -21,7 +21,6 @@ pub(super) struct ActiveXrunRun {
     peak_dsp: f64,
     worst_render_us: u32,
     heaviest: Option<(String, f64)>,
-    started_demo: bool,
     buffer_frames: u32,
     sample_rate: u32,
 }
@@ -216,22 +215,6 @@ impl DemoApp {
         }
         self.audio_doctor.xrun_result = None;
         let c = self.engine_counters();
-        let mut started_demo = false;
-        if let Some(bus) = &self.bus {
-            let demo = self
-                .rig_demo_phrase(self.active_rig)
-                .map(|k| (self.active_rig, k))
-                .or_else(|| {
-                    (0..self.rig_count())
-                        .find_map(|r| self.rig_demo_phrase(r).map(|k| (r, k)))
-                });
-            if let Some((rig, phrase)) = demo {
-                if let Ok(mut b) = bus.lock() {
-                    b.send(Command::DemoPlay { rig: rig as u8, phrase });
-                    started_demo = true;
-                }
-            }
-        }
         let sample_rate = if c.sample_rate > 0 {
             c.sample_rate
         } else {
@@ -250,7 +233,6 @@ impl DemoApp {
             peak_dsp: self.engine_stats.dsp_percent,
             worst_render_us: c.render_max_us,
             heaviest: self.engine_stats.nodes.first().map(|n| (n.name.clone(), n.percent)),
-            started_demo,
             buffer_frames,
             sample_rate,
         });
@@ -258,13 +240,6 @@ impl DemoApp {
 
     pub(super) fn finish_xrun_test(&mut self, stopped_early: bool) {
         let Some(run) = self.audio_doctor.xrun_run.take() else { return };
-        if run.started_demo {
-            if let Some(bus) = &self.bus {
-                if let Ok(mut b) = bus.lock() {
-                    b.send(Command::DemoStop);
-                }
-            }
-        }
         let c = self.engine_counters();
         let summary = XrunRunSummary {
             elapsed_secs: run.started_at.elapsed().as_secs_f32().min(run.target_secs),
@@ -568,7 +543,7 @@ impl DemoApp {
                                 stop_xrun = true;
                             }
                         } else if theme::chip_button(ui, "Run 60 s test", false)
-                            .on_hover_text("Play a test rack for 60 seconds, count dropouts, and explain any cause")
+                            .on_hover_text("Monitor audio for 60 seconds, count dropouts, and explain any cause")
                             .clicked()
                         {
                             start_xrun = true;
@@ -625,7 +600,7 @@ impl DemoApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                "Plays a test rack for up to 60 s, counts xruns and late buffers, and names the likely cause.",
+                                "Measures xruns and late buffers for up to 60 s while audio runs, and names the likely cause.",
                             )
                             .size(11.5)
                             .color(theme::INK_2),
@@ -790,46 +765,6 @@ pub(super) mod tests {
             assert!(v["facts"]["governor"].is_object(), "{v}");
             assert!(v["facts"]["usb_audio"].is_array(), "{v}");
         }
-    }
-
-    #[test]
-    fn preshow_audio_warning_links_directly_to_settings_audio_doctor() {
-        let mut app = DemoApp::new_with_sink(None);
-        let ctx = egui::Context::default();
-        let mut report = super::super::preshow::tests::a_report();
-        if let Some(row) = report.rows.iter_mut().find(|r| r.id == "render") {
-            row.status = crate::preshow::Status::Warning;
-            row.text = "256 frames at 48 kHz (5.3 ms): rendering takes 82 % of a buffer.".into();
-        }
-        app.stage_view = StageView::Setlist;
-        app.preshow.open = true;
-        app.preshow.report = Some(report);
-
-        let texts = frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
-        let btn_pos = texts
-            .iter()
-            .find(|(t, _)| t == "Open Audio Doctor")
-            .expect("Open Audio Doctor button on buffer warning")
-            .1
-            .center();
-        let evs = vec![
-            egui::Event::PointerMoved(btn_pos),
-            egui::Event::PointerButton {
-                pos: btn_pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos: btn_pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            },
-        ];
-        frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), evs);
-        assert_eq!(app.stage_view, StageView::Settings);
-        assert_eq!(app.settings_page, SettingsPage::Audio);
     }
 
     #[test]

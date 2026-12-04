@@ -807,9 +807,6 @@ impl ClapVoice {
             _entry: entry,
         });
         main.as_clap_mut().unwrap().refresh_main_controls();
-        if let Some(state) = crate::aeolus::initial_state(&main_id) {
-            main.load_state(&state).with_context(|| format!("starting {main_id} with a registration"))?;
-        }
         Ok((voice, main))
     }
 
@@ -3340,20 +3337,6 @@ fn discover_plugin(target_id: &str) -> Result<(PluginEntry, CString)> {
     load_bundle(&path, target_id)
 }
 
-/// Names of the CLAP preset-discovery providers the bundle of `plugin_id`
-/// offers (`clap.preset-discovery-factory`); empty when it has no such
-/// factory. Loads the bundle: `sound-library-test` reports it per plugin.
-pub fn clap_preset_providers(plugin_id: &str) -> Result<Vec<String>> {
-    use clack_extensions::preset_discovery::factory::PresetDiscoveryFactory;
-    let (path, _) = bundle_with(|p| p.id == plugin_id)
-        .ok_or_else(|| anyhow!("CLAP plugin '{plugin_id}' not found in CLAP search paths"))?;
-    let entry = open_bundle(&path)?;
-    let Some(factory) = entry.get_factory::<PresetDiscoveryFactory>() else { return Ok(Vec::new()) };
-    Ok(factory.provider_descriptors()
-        .map(|d| d.name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-        .collect())
-}
-
 /// Whether Surge XT can be found on the CLAP search paths.
 pub fn surge_available() -> bool {
     discover_surge().is_ok()
@@ -3457,10 +3440,13 @@ pub fn fxp_to_state(bytes: &[u8]) -> Result<Vec<u8>> {
 /// (a) the state took (the saved state names the patch) and (b) the sound
 /// changed (same note, different spectrum than the init patch).
 pub fn run_preset_test() -> Result<()> {
-    let library = crate::sounds::scan(&crate::sounds::Instrument::Clap(crate::sounds::SURGE_ID.into()));
-    anyhow::ensure!(!library.sounds.is_empty(), "no Surge patches installed");
-    let flute = crate::sounds::find(&library.sounds, "flute").ok_or_else(|| anyhow!("no flute patch found"))?;
-    let crate::sounds::Load::SurgePatch(path) = &flute.load else { anyhow::bail!("a Surge sound is a patch file") };
+    let patches = list_surge_patches();
+    anyhow::ensure!(!patches.is_empty(), "no Surge patches installed");
+    let flute = patches
+        .iter()
+        .find(|p| p.name.to_ascii_lowercase().contains("flute"))
+        .ok_or_else(|| anyhow!("no flute patch found"))?;
+    let path = &flute.path;
     let sr = 48_000.0;
     let (mut voice, mut main) = ClapVoice::new(sr)?;
     let ctl = voice.controller();
@@ -3492,7 +3478,7 @@ pub fn run_preset_test() -> Result<()> {
     // The plugin now reports a different patch than the init one.
     let named = saved != init_state;
     let (zc_b, rms_b) = measure(&mut voice);
-    println!("patches: {} · picked '{}' · plugin state changed: {named}", library.sounds.len(), flute.label());
+    println!("patches: {} · picked '{}' · plugin state changed: {named}", patches.len(), flute.name);
     println!("init: ~{zc_a:.0} Hz zero-cross, rms {rms_a:.4} · flute: ~{zc_b:.0} Hz, rms {rms_b:.4}");
     anyhow::ensure!(named, "plugin state unchanged after loading the patch");
     anyhow::ensure!(rms_b > 1e-4, "flute patch is silent");

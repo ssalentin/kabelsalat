@@ -49,7 +49,6 @@ struct Board {
     next: Option<String>,
     tempo: String,
     notes: Option<String>,
-    loading: bool,
     indicators: Vec<(&'static str, Color32)>,
     /// Live rigs: name and level (`rig_levels`, −48…0 dBFS).
     rigs: Vec<(String, f32)>,
@@ -93,10 +92,19 @@ fn regions(screen: Rect, meter_rows: usize) -> Regions {
     Regions { top, hero, next, meters, bottom }
 }
 
+/// Seconds east of UTC for `secs` in the system time zone (0 if unknown).
+fn local_utc_offset(secs: i64) -> i64 {
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r writes only into `tm`; both pointers are valid.
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok { tm.tm_gmtoff as i64 } else { 0 }
+}
+
 /// The local wall-clock time: `"21:47"` in 24-hour mode or `"9:47 PM"` in 12-hour mode (rule 54).
 fn clock_now(clock_24h: bool) -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let day = (secs + crate::record::local_utc_offset(secs)).rem_euclid(86_400);
+    let day = (secs + local_utc_offset(secs)).rem_euclid(86_400);
     let hour = day / 3600;
     let min = day % 3600 / 60;
     if clock_24h {
@@ -255,7 +263,6 @@ impl DemoApp {
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 1.0 / 20.0);
         self.sync_main_knobs();
         self.sync_midi_knobs();
-        self.sync_aeolus_faces();
         // Shift variants are checked before NONE (rule 143), and plain/command
         // controls reject extra Alt/Shift modifiers so stray chords stay locked.
         let (step, toggle_play, tap_tempo, toggle_tuner, scroll_delta) = ctx.input_mut(|i| {
@@ -342,18 +349,12 @@ impl DemoApp {
 
     fn board(&self) -> Board {
         let sl = &self.setlist;
-        let loading = self.active_song_loading_notice().is_some();
         let (caption, song, part) = match sl.current() {
-            Some((s, p, pos)) => {
-                let mut caption = format!("Song {} of {} · part {} of {}", pos.song + 1, sl.songs.len(), pos.part + 1, s.parts.len());
-                if let Some(set) = sl.set_of(pos.song) {
-                    caption = format!("{caption} · {}", set.name);
-                }
-                if loading {
-                    caption = format!("Loading… · {caption}");
-                }
-                (caption, s.name.clone(), Some(p.name.clone()))
-            }
+            Some((s, p, pos)) => (
+                format!("Song {} of {} · part {} of {}", pos.song + 1, sl.songs.len(), pos.part + 1, s.parts.len()),
+                s.name.clone(),
+                Some(p.name.clone()),
+            ),
             None if sl.songs.is_empty() => ("No setlist".into(), "Every rack plays".into(), None),
             None => ("Setlist not started · → or PageDown starts".into(), "Every rack plays".into(), None),
         };
@@ -367,17 +368,11 @@ impl DemoApp {
         };
         let next_part = sl.current().and_then(|(s, _, pos)| s.parts.get(pos.part + 1).map(|p| p.name.clone()));
         let mut indicators = Vec::new();
-        if self.recorder.as_ref().is_some_and(|r| r.is_recording()) {
-            indicators.push(("● REC", theme::CLIP_BRIGHT));
-        }
         if self.player.playing || self.player.pending {
             indicators.push(("♫ TRACK", theme::LIVE_TEAL));
         }
         if self.playing {
             indicators.push(("CLICK", theme::CREAM_META));
-        }
-        if self.recovery.has_notice() {
-            indicators.push(("Restarted after crash", theme::ACCENT_BRIGHT));
         }
         indicators.extend(self.hotplug_indicators());
         let (song_idx, notes) = sl.current().map_or((None, None), |(s, _, pos)| {
@@ -397,7 +392,6 @@ impl DemoApp {
             next: sl.upcoming_song().map(|i| sl.songs[i].name.clone()),
             tempo: format!("{} BPM · {}", self.bpm.round() as u32, self.time_sig),
             notes,
-            loading,
             indicators,
             rigs,
             master: meter_db_pos(self.meter),
@@ -418,14 +412,6 @@ impl DemoApp {
             .take(cols * fit_rows)
             .collect();
         let mut reg = regions(screen, meters.len().div_ceil(cols));
-        // The backing track's waveform with its markers (#291): a strip
-        // under the hero while the song's track plays.
-        let track = self.track_view().filter(|_| reg.hero.height() > 260.0);
-        let track_strip = track.as_ref().map(|_| {
-            let strip = Rect::from_min_max(Pos2::new(reg.hero.left(), reg.hero.bottom() - 64.0), reg.hero.max);
-            reg.hero.max.y -= 64.0 + 12.0;
-            strip
-        });
 
         // Top: what this screen is, live status indicators, and the clock.
         let top_cap = caption(&p, reg.top.left_center() - Vec2::new(0.0, 9.0), "Show mode · editing locked", 18.0, theme::INK_2);
@@ -445,24 +431,6 @@ impl DemoApp {
                 p.galley(pill.center() - g.size() / 2.0, g, col);
                 ix = pill.right() + 8.0;
             }
-        }
-
-        if let (Some(view), Some(strip)) = (&track, track_strip) {
-            let markers = self.setlist.current().map(|(s, _, _)| s.markers.clone()).unwrap_or_default();
-            super::markers_ui::paint_waveform(&p, strip, view, &markers, true);
-            let (name, mode) = {
-                let sec = view.section.checked_sub(1).and_then(|i| markers.get(i)).map(|m| m.name.clone());
-                (sec.unwrap_or_else(|| "Start".into()), view.at_end)
-            };
-            let tag = match mode {
-                crate::markers::AtEnd::Loop => format!("{name} · LOOP"),
-                crate::markers::AtEnd::Stop => format!("{name} · STOPS AT END"),
-                crate::markers::AtEnd::Continue => name,
-            };
-            let g = p.layout_no_wrap(tag, theme::medium_font(14.0), theme::CREAM);
-            let r = Rect::from_min_size(Pos2::new(strip.right() - g.size().x - 14.0, strip.bottom() - g.size().y - 8.0), g.size() + Vec2::new(10.0, 4.0));
-            p.rect_filled(r, 4.0, theme::DARK_PANEL);
-            p.galley(r.min + Vec2::new(5.0, 2.0), g, theme::CREAM);
         }
 
         // The hero: song, part and tempo, as large as the panel allows,
@@ -497,8 +465,7 @@ impl DemoApp {
         }
         let HeroBlock { inner, height, gap, caption: cap, song, part, tempo, stacked } = block;
         let top = (hero.center().y - height / 2.0).max(inner.top());
-        let cap_col = if board.loading { theme::CABLE_AMBER } else { theme::CREAM_DIM };
-        theme::paint_tracked(&p, Pos2::new(inner.left(), top), &cap, cap_col);
+        theme::paint_tracked(&p, Pos2::new(inner.left(), top), &cap, theme::CREAM_DIM);
         let song_top = top + cap.size.y + gap;
         let line_top = song_top + song.size().y + gap;
         p.galley(Pos2::new(inner.left(), song_top), song, theme::CREAM);
@@ -712,7 +679,6 @@ impl DemoApp {
             "next_song": b.next,
             "tempo": b.tempo,
             "notes": b.notes,
-            "loading": b.loading,
             "live_rigs": b.rigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         })
     }
@@ -838,7 +804,7 @@ pub(super) mod tests {
         frame(&mut app, &ctx, WIDE, vec![]);
         let (before, order, mix, active) = (protected(&mut app), song_order(&app), format!("{:?}", app.rig_mix), app.setlist.active);
         let (playing, tuner, bpm) = (app.playing, app.tuner_on, app.bpm);
-        let screen = (app.stage_view, app.dock, app.kb_expanded, app.nav_open, app.show_help);
+        let screen = (app.stage_view, app.dock, app.nav_open, app.show_help);
 
         let own = |k: Key, m: Modifiers| {
             let plain_or_shift = m == Modifiers::NONE || m == Modifiers::SHIFT;
@@ -899,7 +865,7 @@ pub(super) mod tests {
         assert_eq!(app.tuner_on, tuner, "no key other than Ctrl+T toggles tuner");
         assert!((app.bpm - bpm).abs() < 1e-6, "no key other than Shift+T changes tempo");
         assert!(protected(&mut app) == before, "the patch, mix and setlist are as they were");
-        assert_eq!((app.stage_view, app.dock, app.kb_expanded, app.nav_open, app.show_help), screen, "nothing opened behind the screen");
+        assert_eq!((app.stage_view, app.dock, app.nav_open, app.show_help), screen, "nothing opened behind the screen");
 
         // The same harness reaches the editing frame: F4 loads the
         // multi-rig demo there.
@@ -1223,12 +1189,14 @@ pub(super) mod tests {
 
     #[test]
     fn the_show_tools_are_in_every_table() {
-        for name in ["set_show_mode", "panic"] {
+        for name in ["manage_setlist", "play_notes"] {
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS miss {name}");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP misses {name}");
         }
+        assert!(tool_action_changes_only_system("manage_setlist", &serde_json::json!({"action": "set_show_mode"})));
+        assert!(tool_action_changes_only_system("play_notes", &serde_json::json!({"action": "panic"})));
         let mut app = gig();
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_mode", &serde_json::json!({"on": true}))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("manage_setlist", &serde_json::json!({"action": "set_show_mode", "on": true}))).unwrap();
         assert_eq!((v["show_mode"].as_bool(), v["song"].as_str(), v["part"].as_str(), v["next_song"].as_str()), (Some(true), Some("Moonlight Drive"), Some("Verse"), Some("Riders on the Storm")), "{v}");
         let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_mode", &serde_json::json!({"on": false}))).unwrap();
         assert_eq!(v["show_mode"], false);

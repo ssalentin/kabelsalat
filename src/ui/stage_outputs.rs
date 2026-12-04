@@ -73,10 +73,6 @@ impl DemoApp {
             (Some(t), None) => self.stage_out.routes.push(OutRoute { source, to: t }),
             (None, _) => self.stage_out.routes.retain(|r| r.source != source),
         }
-        if let (Some(_), OutSource::Bus(bus)) = (to, source) {
-            // One place per bus, as in the engine.
-            self.bus_outs.retain(|o| o.bus != bus);
-        }
         self.ui_send_grace = self.ui_time + 0.6;
         if let Some(b) = &self.bus {
             let _ = b.lock().unwrap().send(Command::SetOutRoute { source, to });
@@ -109,19 +105,11 @@ impl DemoApp {
         let mut sources = vec![one(OutSource::Master), one(OutSource::Click), one(OutSource::Player)];
         for r in 0..self.rig_count() {
             let bus = SendSource::Rig(r as u8);
-            let mut v = one(OutSource::Bus(bus));
-            if let Some(sink) = self.bus_output_of(bus) {
-                v["plays_on"] = serde_json::json!(format!("its own sound card, {} (set_bus_output)", sink.as_str()));
-            }
-            sources.push(v);
+            sources.push(one(OutSource::Bus(bus)));
         }
         for &u in &self.bus_units() {
             let bus = SendSource::Node(self.units[u].node_id);
-            let mut v = one(OutSource::Bus(bus));
-            if let Some(sink) = self.bus_output_of(bus) {
-                v["plays_on"] = serde_json::json!(format!("its own sound card, {} (set_bus_output)", sink.as_str()));
-            }
-            sources.push(v);
+            sources.push(one(OutSource::Bus(bus)));
         }
         serde_json::json!({
             "output_channels": ch,
@@ -298,8 +286,8 @@ impl DemoApp {
         match host.set_buffer_frames(frames) {
             Ok(_) => {
                 eprintln!("audio out: reopened the stream for the {sink_ch} channels of {sink}");
-                if let Some(tx) = &self.stream_cmds {
-                    let _ = tx.send(crate::audio_out::StreamCmd::Resync);
+                if let Some(tx) = &self.audio_out_resync {
+                    let _ = tx.send(());
                 }
             }
             Err(e) => self.audio_backend_err = Some(e),
@@ -358,22 +346,16 @@ mod tests {
         let out = tool(&mut app, "set_output_route", serde_json::json!({ "source": "click", "output": null }));
         assert!(out.contains("plays on the master mix"), "{out}");
         assert_eq!(app.out_route_of(OutSource::Click), None);
-        for t in ["set_output_route", "get_output_routes"] {
+        for t in ["inspect", "mix"] {
             assert!(UI_BRIDGE_TOOLS.contains(&t), "{t} is served to attached agents (rule 66)");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP misses {t}");
         }
-        assert!(tool_is_read_only("get_output_routes") && !tool_is_read_only("set_output_route"));
-    }
-
-    #[test]
-    fn a_bus_plays_on_channels_or_on_a_sound_card_never_both() {
-        let mut app = app();
-        app.stage_out.channels = 4;
-        app.bus_outs.push(BusOut { bus: SendSource::Rig(1), sink: SinkName::new("phones") });
-        app.set_out_route(OutSource::Bus(SendSource::Rig(1)), Some(OutChannels::pair(2))).unwrap();
-        assert_eq!(app.bus_output_of(SendSource::Rig(1)), None, "channels of the interface take the bus off its sound card");
-        app.set_bus_output(SendSource::Rig(1), Some("phones")).unwrap();
-        assert_eq!(app.out_route_of(OutSource::Bus(SendSource::Rig(1))), None, "and a sound card takes it off the channels");
+        assert!(
+            tool_action_is_read_only("inspect", &serde_json::json!({ "what": "output_routes" }))
+                && !tool_action_is_read_only("mix", &serde_json::json!({ "action": "set_output_route" }))
+        );
+        let coarse: serde_json::Value = serde_json::from_str(&tool(&mut app, "inspect", serde_json::json!({ "what": "output_routes" }))).unwrap();
+        assert!(coarse["sources"].is_array(), "{coarse}");
     }
 
     #[test]

@@ -112,15 +112,11 @@ pub fn now_ms() -> u64 {
 }
 
 /// While paused: commands and changing UI tools are refused; queries and
-/// read-only UI tools (get_/list_/search_) still answer.
+/// read-only UI tools (`inspect`, `audio_doctor`) still answer.
 pub(crate) fn refused_while_paused(req: &Value) -> bool {
     let op = req.get("op").and_then(Value::as_str);
     let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
-    let reads = tool.starts_with("get_")
-        || tool.starts_with("list_")
-        || tool.starts_with("search_")
-        || tool.starts_with("inspect_")
-        || matches!(tool, "preshow_check" | "audio_doctor" | "record_status" | "soundcheck_status");
+    let reads = matches!(tool, "inspect" | "audio_doctor");
     op == Some("cmd") || (op == Some("ui") && !reads)
 }
 
@@ -440,17 +436,6 @@ fn handle_line_with_pub(
                 Ok(c) => c,
                 Err(e) => return err_reply(format!("invalid Command: {e}")),
             };
-            if let Some(rec) = crate::record::LIVE_RECORDER.get() {
-                match cmd {
-                    Command::SetRecordArm { rig: Some(r), armed: true } => rec.ensure_stem(r),
-                    Command::RecordStart => {
-                        if let Ok(s) = rigs.lock() {
-                            rec.set_rig_names(s.rigs.iter().map(|m| m.name.clone()).collect());
-                        }
-                    }
-                    _ => {}
-                }
-            }
             // Agent undo: let the app snapshot BEFORE the engine applies the
             // edit (best effort — an idle/absent UI must not block the bus).
             // Never while holding the bus lock: the UI frame may need it.
@@ -497,10 +482,8 @@ fn handle_line_with_pub(
         Some("ui") => {
             let tool = req.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
             let args = req.get("args").cloned().unwrap_or(json!({}));
-            // The pre-show check probes every rig: seconds, not a frame.
-            let wait = Duration::from_secs(if tool == "preshow_check" {
-                60
-            } else if tool == "audio_doctor" {
+            // Audio doctor probes devices/engine: allow more than one frame.
+            let wait = Duration::from_secs(if tool == "audio_doctor" {
                 15
             } else {
                 5
@@ -559,10 +542,6 @@ fn handle_line_with_pub(
                     .and_then(|p| p.lock().ok())
                     .map(|g| g.transport)
                     .unwrap_or_default();
-                let meter = graph_pub
-                    .and_then(|p| p.lock().ok())
-                    .map(|g| serde_json::to_value(g.meter).unwrap_or(serde_json::Value::Null))
-                    .unwrap_or(serde_json::Value::Null);
                 let c = crate::engine_info::EngineCounters::load();
                 json!({"ok": true, "data": {
                     "nodes": g.nodes.len(),
@@ -576,7 +555,6 @@ fn handle_line_with_pub(
                     "count_in_enabled": tp.count_in_enabled,
                     "count_in_bars": tp.count_in_bars,
                     "time_signature": tp.time_sig.to_json(),
-                    "record_sync": tp.record_sync,
                     "bpm": tp.bpm,
                     "buffer_frames": c.buffer_frames(),
                     "buffer_latency_ms": c.buffer_frames() as f64 / sample_rate * 1000.0,
@@ -589,21 +567,10 @@ fn handle_line_with_pub(
                     "midi_latency_ms": c.midi_latency_us as f64 / 1000.0,
                     "rigs": rig_count,
                     "active_rig": active_rig,
-                    "meter": meter,
                 }})
             }
-            Some("get_record") => {
-                let rec = match crate::record::LIVE_RECORDER.get() {
-                    Some(r) => r.snapshot(),
-                    None => crate::record::RecordStatus::default(),
-                };
-                match serde_json::to_value(rec) {
-                    Ok(data) => json!({"ok": true, "data": data}),
-                    Err(e) => err_reply(format!("serializing record status: {e}")),
-                }
-            }
             other => err_reply(format!(
-                "unknown query '{}' (use get_graph|get_status|get_rigs|get_record)",
+                "unknown query '{}' (use get_graph|get_status|get_rigs)",
                 other.unwrap_or("<missing>")
             )),
         },
@@ -876,7 +843,6 @@ mod tests {
                 count_in_bars: 2,
                 bpm: 124.0,
                 time_sig: crate::transport::TimeSig { num: 6, den: 8 },
-                record_sync: false,
             },
             ..Default::default()
         }));
@@ -901,8 +867,11 @@ mod tests {
     #[test]
     fn pausing_external_agents_blocks_changes_not_reads() {
         assert!(refused_while_paused(&json!({"op": "cmd", "cmd": {"SetBpm": {"bpm": 90.0}}})));
-        assert!(refused_while_paused(&json!({"op": "ui", "tool": "add_rig", "args": {}})));
-        assert!(!refused_while_paused(&json!({"op": "ui", "tool": "list_sounds"})));
+        assert!(refused_while_paused(&json!({"op": "ui", "tool": "manage_racks", "args": {"action": "add"}})));
+        assert!(refused_while_paused(&json!({"op": "ui", "tool": "patch", "args": {"action": "add_node"}})));
+        assert!(refused_while_paused(&json!({"op": "ui", "tool": "get_graph", "args": {}})));
+        assert!(!refused_while_paused(&json!({"op": "ui", "tool": "inspect", "args": {"what": "graph"}})));
+        assert!(!refused_while_paused(&json!({"op": "ui", "tool": "audio_doctor", "args": {}})));
         assert!(!refused_while_paused(&json!({"op": "query", "name": "get_graph"})));
     }
 

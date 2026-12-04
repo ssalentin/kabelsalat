@@ -4,7 +4,7 @@
 //! holds a view (`PartRig`, `Part::fx`, `Part::params`, `Part::plugin_params`)
 //! onto those hosted rigs. Sharing one piano across twenty songs therefore needs
 //! no second alias layer: all twenty songs point at the same rig, each with its
-//! own level, pan, split, velocity layer, effect-chain bypasses and knob values,
+//! own level, pan, split, effect-chain bypasses and knob values,
 //! while hosting one plugin instance.
 //!
 //! Per-song sound differences follow one clear rule:
@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{Level, PartRig, Setlist, MAX_RIGS};
+use super::{Setlist, MAX_RIGS};
 use crate::control::{DspKind, Graph, Node, NodeId, NodeKind, PortKind, PortRef};
 use crate::session::PluginState;
 
@@ -73,7 +73,6 @@ pub struct RigInstances {
     pub rig: u8,
     pub nodes: Vec<NodeId>,
     pub plugins: Vec<String>,
-    pub level: Level,
     pub songs: Vec<usize>,
     pub sharing: SharingKind,
     pub sound_change: SoundChange,
@@ -138,9 +137,6 @@ pub fn is_instrument_node(graph: &Graph, node: &Node) -> bool {
     match &node.kind {
         NodeKind::Clap { .. } | NodeKind::Vst3 { .. } => !has_audio_in,
         NodeKind::Lv2 { .. } => {
-            if crate::organ::is_organ(&node.kind) {
-                return true;
-            }
             let has_midi_in = graph.edges.iter().any(|e| e.kind == PortKind::Midi && e.to.node == node.id);
             let has_audio_out = graph.edges.iter().any(|e| e.kind == PortKind::Audio && e.from.node == node.id);
             !has_audio_in && (has_midi_in || has_audio_out)
@@ -205,13 +201,10 @@ pub enum MatchResult {
 }
 
 /// Check whether `imp_rig` of `imp_graph` can share an existing rig in `cur_graph`.
-///
-/// Rigs explicitly pinned to Show or Set level are left untouched so song
-/// switches never override a pinned show-level rig (#273).
 pub fn find_matching_rig(
     cur_graph: &Graph,
     cur_states: &[PluginState],
-    setlist: &Setlist,
+    _setlist: &Setlist,
     imp_graph: &Graph,
     imp_rig: u8,
     imp_states: &[PluginState],
@@ -229,9 +222,6 @@ pub fn find_matching_rig(
         .min(MAX_RIGS);
     let mut preset_diff: Option<u8> = None;
     for r in 0..cur_rigs as u8 {
-        if matches!(setlist.rig_pinned(r), Some(Level::Show | Level::Set(_))) {
-            continue;
-        }
         let cur_sig = rig_instrument_signature(cur_graph, r, cur_states);
         if cur_sig.len() != imp_sig.len() {
             continue;
@@ -395,29 +385,17 @@ pub fn merge_rig_effects_into(
 }
 
 impl Setlist {
-    /// Which songs (0-based indices) use `rig` under the show's levels.
+    /// Which songs (0-based indices) play `rig` in at least one part.
     pub fn songs_using_rig(&self, rig: u8) -> Vec<usize> {
-        match self.rig_level(rig) {
-            Level::Show => (0..self.songs.len()).collect(),
-            Level::Set(id) => self
-                .songs
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.set == Some(id))
-                .map(|(i, _)| i)
-                .collect(),
-            Level::Song => self
-                .songs
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.parts.iter().any(|p| p.rigs.iter().any(|r| r.rig == rig)))
-                .map(|(i, _)| i)
-                .collect(),
-        }
+        self.songs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.parts.iter().any(|p| p.rigs.iter().any(|r| r.rig == rig)))
+            .map(|(i, _)| i)
+            .collect()
     }
 
-    /// Every rig index that `song` needs loaded (#207): show-level rigs +
-    /// set-level rigs of `song.set` + song-level rigs named by any part of `song`.
+    /// Every rig index that `song` plays in at least one part.
     pub fn rigs_needed_by_song(&self, song: usize, graph: &Graph) -> Vec<u8> {
         let Some(s) = self.songs.get(song) else { return Vec::new() };
         let rig_count = graph
@@ -428,15 +406,11 @@ impl Setlist {
             .unwrap_or(0)
             .min(MAX_RIGS);
         (0..rig_count as u8)
-            .filter(|&r| match self.rig_level(r) {
-                Level::Show => true,
-                Level::Set(id) => s.set == Some(id),
-                Level::Song => s.parts.iter().any(|p| p.rigs.iter().any(|pr| pr.rig == r)),
-            })
+            .filter(|&r| s.parts.iter().any(|p| p.rigs.iter().any(|pr| pr.rig == r)))
             .collect()
     }
 
-    /// Hosted instrument node ids that `song` needs loaded (#207).
+    /// Hosted instrument node ids that `song` uses.
     pub fn instances_needed_by_song(&self, song: usize, graph: &Graph) -> Vec<NodeId> {
         let rigs = self.rigs_needed_by_song(song, graph);
         let mut nodes: Vec<NodeId> = graph
@@ -480,7 +454,6 @@ impl Setlist {
         let mut rigs = Vec::with_capacity(per_rig.len());
 
         for (i, (r, nodes, plugins)) in per_rig.iter().enumerate() {
-            let level = self.rig_level(*r);
             let songs = self.songs_using_rig(*r);
             let rig_nodes: Vec<NodeId> = graph
                 .nodes
@@ -501,7 +474,7 @@ impl Setlist {
                 .iter()
                 .enumerate()
                 .any(|(j, (_, _, other_p))| j != i && other_p.iter().any(|k| plugins.contains(k)));
-            let is_shared = songs.len() > 1 || (!self.songs.is_empty() && !matches!(level, Level::Song));
+            let is_shared = songs.len() > 1;
             let sharing = if is_shared {
                 SharingKind::Shared
             } else if other_has_same_plugin {
@@ -530,7 +503,6 @@ impl Setlist {
                 rig: *r,
                 nodes: nodes.clone(),
                 plugins: plugins.clone(),
-                level,
                 songs,
                 sharing,
                 sound_change,
@@ -540,36 +512,6 @@ impl Setlist {
         }
 
         ShowInstances { hosted, shared, separate_presets, rigs }
-    }
-
-    /// Move a Show- or Set-level rig to Song level while keeping it in every
-    /// song where it already played, so individual songs can give that one
-    /// hosted instance their own level, pan, split and effect chain (#275).
-    pub fn share_rig_across_songs(&mut self, rig: u8, default_level: f32, default_pan: Option<f32>) {
-        let level = self.rig_level(rig);
-        let default_level = if default_level.is_finite() { default_level.clamp(0.0, 1.0) } else { 1.0 };
-        let default_pan = default_pan.filter(|p| p.is_finite()).map(|p| p.clamp(-1.0, 1.0));
-        for song in &mut self.songs {
-            let played = match level {
-                Level::Show => true,
-                Level::Set(id) => song.set == Some(id),
-                Level::Song => false,
-            };
-            if !played {
-                continue;
-            }
-            for part in &mut song.parts {
-                if !part.rigs.iter().any(|r| r.rig == rig) {
-                    part.set_rig(PartRig {
-                        rig,
-                        level: default_level,
-                        pan: default_pan,
-                        ..PartRig::default()
-                    });
-                }
-            }
-        }
-        self.pin_rig(rig, Level::Song);
     }
 }
 
@@ -670,26 +612,6 @@ mod tests {
         let master = g.nodes.iter().find(|n| matches!(n.kind, NodeKind::MasterOut)).unwrap().id;
         assert!(g.has_route(added[1], master, PortKind::Audio), "last added effect feeds MasterOut");
         assert!(g.has_route(unused[0], added[0], PortKind::Audio), "existing Reverb feeds first added effect");
-    }
-
-    #[test]
-    fn share_rig_across_songs_keeps_a_show_level_instrument_in_every_song() {
-        let g = piano_rig(&[]);
-        let mut sl = Setlist {
-            songs: vec![
-                Song::new("One", vec![Part::new("Main", vec![])]),
-                Song::new("Two", vec![Part::new("Verse", vec![]), Part::new("Chorus", vec![])]),
-            ],
-            ..Setlist::default()
-        };
-        sl.pin_rig(0, Level::Show);
-        assert_eq!(sl.rig_level(0), Level::Show);
-        sl.share_rig_across_songs(0, 0.8, Some(-0.2));
-        assert_eq!(sl.rig_level(0), Level::Song);
-        assert_eq!(sl.songs_using_rig(0), vec![0, 1]);
-        assert_eq!(sl.songs[0].parts[0].rigs[0].pan, Some(-0.2));
-        assert_eq!(sl.songs[1].parts[1].rigs[0].level, 0.8);
-        assert_eq!(sl.show_instances(&g).hosted, 1);
     }
 
     #[test]

@@ -10,7 +10,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::layer::{Hands, VelCurve};
 use crate::matrix::SourceId;
 
 pub type NodeId = u32;
@@ -181,45 +180,6 @@ impl AuxSend {
     pub fn is_default(&self) -> bool {
         self.level <= 0.0 && !self.pre
     }
-}
-
-/// A PipeWire sink's node name (`alsa_output.usb-…HiFi__Line__sink`), held
-/// in fixed bytes so the engine can keep and publish it without the heap.
-/// Saved as a string.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SinkName(ClapId);
-
-impl SinkName {
-    /// Longest name the type holds; a longer one would be cut and never
-    /// match its sink again.
-    pub const MAX_LEN: usize = 127;
-    pub const NONE: Self = Self(ClapId([0; 128]));
-    pub fn new(s: &str) -> Self {
-        Self(ClapId::new(s))
-    }
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-    pub fn is_none(&self) -> bool {
-        self.as_str().is_empty()
-    }
-}
-
-impl std::fmt::Debug for SinkName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SinkName({})", self.as_str())
-    }
-}
-
-/// One bus that leaves the main mix (#147): the rig bus or aux bus `bus`
-/// (an aux bus is `SendSource::Node` of its node) plays to `sink` and is no
-/// longer part of what the master plays. A bus without an entry plays into
-/// the master.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BusOut {
-    pub bus: SendSource,
-    pub sink: SinkName,
 }
 
 /// What the stage output matrix can place on the interface's channels
@@ -948,7 +908,7 @@ impl Rig {
 }
 
 /// Most rigs one session holds (#205). Every per-rig table (the engine's mix
-/// and zones, the recorder's stems and take mask, the UI mirrors) is a fixed
+/// and zones, the UI mirrors) is a fixed
 /// array of this size, so the audio thread never allocates for a rig.
 pub const MAX_RIGS: usize = 32;
 const _: () = assert!(MAX_RIGS <= 64, "per-rig bit masks are u64");
@@ -1188,13 +1148,6 @@ pub struct RigZone {
     pub key_hi: u8,
     /// Semitones added to what the rig plays, last of every transform.
     pub transpose: i8,
-    /// Struck velocity range (inclusive) that starts notes: a velocity layer (#276).
-    pub vel_lo: u8,
-    pub vel_hi: u8,
-    /// What the rig makes of the struck velocity.
-    pub curve: VelCurve,
-    /// Keys each edge of the key range follows the hands (#276, `crate::layer`).
-    pub float: u8,
 }
 
 impl RigZone {
@@ -1203,16 +1156,11 @@ impl RigZone {
         key_lo: 0,
         key_hi: 127,
         transpose: 0,
-        vel_lo: 0,
-        vel_hi: 127,
-        curve: VelCurve::Linear,
-        float: 0,
     };
 
-    /// Does a note-on of `played`, struck at `velocity`, start a note in
-    /// this rig, with the hands where `hands` last saw them?
-    pub fn starts(&self, played: u8, velocity: u8, hands: &Hands) -> bool {
-        self.live && (self.vel_lo..=self.vel_hi).contains(&velocity) && hands.inside(self, played)
+    /// Does a note-on of `played` start a note in this rig?
+    pub fn starts(&self, played: u8) -> bool {
+        self.live && (self.key_lo..=self.key_hi).contains(&played)
     }
 }
 
@@ -1299,17 +1247,6 @@ pub enum Command {
     /// Applied over the zones, which keep what `SetRigZones` asked for, and
     /// kept across graph loads.
     SetFocusRig { rig: Option<u8> },
-    /// Show levels (#273): every aux bus takes its sends again and every
-    /// binding goes back to its default. Sent before the gates of a part.
-    ClearShowGates,
-    /// An aux bus that is not live takes no new signal (its input fades out
-    /// over one block); what its chain holds rings out.
-    SetBusLive { bus: NodeId, live: bool },
-    /// The binding of `cc` from `source` on `dest`: `live` = it works also
-    /// while its rig is not live; not live = it moves nothing (except a
-    /// control back to rest). Without an entry a mixer binding always works
-    /// and any other works while its rig is live. Cleared on graph loads.
-    SetBindingLive { source: SourceId, dest: NodeId, cc: u8, live: bool },
     /// The show controls (#261): hardware messages the engine takes for a
     /// show action before the matrix, so no instrument sees them. Replaces
     /// the whole table; kept across graph loads.
@@ -1320,15 +1257,6 @@ pub enum Command {
     SetShowParts { parts: crate::show::ShowParts },
     /// The active part as an index into `SetShowParts` (`None`: no part).
     SetShowPart { part: Option<usize> },
-    /// Per-setlist load window (#207): which rigs are currently hosted as a
-    /// 64-bit bitmask (`None` = host every rig). When `for_next_load` is true,
-    /// the mask applies to the immediately following `LoadGraph` / `LoadRigs`
-    /// so opening a windowed setlist never instantiates out-of-window plugins.
-    SetHostedRigs {
-        mask: Option<u64>,
-        #[serde(default)]
-        for_next_load: bool,
-    },
     /// Per-SOURCE strip mix (#73): pan and mute/solo on one instrument /
     /// audio-in / generator node, applied to the node's own output (post its
     /// LEVEL knob — the strip fader) before anything downstream hears it, so
@@ -1353,15 +1281,9 @@ pub enum Command {
         level: Option<f32>,
         pre: Option<bool>,
     },
-    /// Play one rig bus or aux bus (`SendSource::Node` of the bus node) to
-    /// its own output (#147): a PipeWire sink by node name, or `None` for the
-    /// master's. The engine serves `engine::MAX_OUTS` such outputs at once;
-    /// one more distinct sink is refused. Resets on graph loads.
-    SetBusOutput { bus: SendSource, sink: Option<SinkName> },
     /// Play `source` on channels of the audio interface (#399), or where
     /// it plays by default for `None` (the master on outputs 1-2; click,
-    /// player and buses in the master mix). A bus takes either this or
-    /// `SetBusOutput`: the later one wins. Resets on graph loads.
+    /// player and buses in the master mix). Resets on graph loads.
     SetOutRoute { source: OutSource, to: Option<OutChannels> },
     /// Bypass one effect node (#74): a bypassed FX passes its input through
     /// unchanged (its knob values are kept). Resets on graph loads.
@@ -1499,14 +1421,6 @@ pub enum Command {
     /// master transport rolling (or counting in), sounding starts at the
     /// next bar boundary; otherwise it starts now. `on: false` stops.
     SetPlayerEnable { on: bool },
-    /// The markers of the file load `file` (`PlayerControl::play`'s id;
-    /// #291): the engine follows them only while that load plays, so a
-    /// song's markers never apply to the track before it.
-    SetPlayerMarkers { file: u64, markers: crate::markers::MarkerTable },
-    /// Jump to a marker, or loop or stop at the end of the section playing.
-    /// A jump of a synced track under a rolling transport lands on the next
-    /// bar line; a stopped player takes it as where its next start begins.
-    PlayerMarker { action: crate::markers::MarkerAction },
     /// Master transport: start EVERY transport-capable node (sets
     /// `Node::playing` on all of them) and run the song clock hosted CLAP
     /// plugins follow, from beat 0. Per-node SetNodePlaying overrides
@@ -1541,57 +1455,12 @@ pub enum Command {
     /// Send a MIDI programme change (0..=127) to ONE instrument node: how an
     /// instrument with built-in programmes (setBfree) changes its sound.
     ProgramChange { node: NodeId, program: u8 },
-    /// Start recording the final master output to a new timestamped WAV under
-    /// ~/Music/kabelsalat/. Idempotent — a second start while recording is a
-    /// no-op. The writer thread generates the path, so no path crosses the
-    /// fixed-size bus.
-    RecordStart,
-    /// Stop recording: the writer drains the ring and finalizes the WAV header.
-    /// Idempotent — a stop while idle is a no-op.
-    RecordStop,
-    /// "Sync to transport": while on, master TransportPlay starts a recording
-    /// and TransportStop stops it (recording follows the master transport).
-    SetRecordSync { on: bool },
-    /// Arm or disarm a recording target (`rig: None` = master mix, `Some(r)` =
-    /// rig `r`'s post-fader stem). Armed targets are captured together in the
-    /// next take.
-    SetRecordArm { rig: Option<u8>, armed: bool },
-    /// Reset the master-bus loudness meter (Bravo 1 "measure loop"): clears
-    /// the integrated-loudness gate, windows, true-peak hold and band/LFE
-    /// accumulators so a fresh integrated measurement starts now.
-    ResetMeter,
-    /// Aim the master at an integrated loudness (#12): the engine moves the
-    /// trim in front of the limiter by what its meter says is missing and
-    /// starts a fresh measurement for the "after" reading. `None` = off.
-    SetMasterTarget { lufs: Option<f32> },
-    /// Put a saved loudness target back as it was (session load, undo): no
-    /// measuring, and a no-op when the engine already holds it.
-    RestoreMasterTarget { target: crate::meter::MasterTarget },
     /// Mute or unmute everything coming from kabelsalat to Master out.
     SetMasterMute { muted: bool },
-    /// Play a demo phrase (#200) through rig `rig` as if it were played on
-    /// that rig's Keys, looping on the engine's clock until `DemoStop` or a
-    /// routing edit ends it (`Command::demo_effect`). One demo at a time: a
-    /// second `DemoPlay` releases the first one's notes, then starts.
-    DemoPlay { rig: u8, phrase: crate::demo::PhraseKind },
-    DemoStop,
-    /// Silence every rig (#210): a demo phrase stops, and every instrument,
-    /// arp and MIDI-FX unit lets go of its pedals and releases every note.
-    /// Routing, the mix and the setlist stay as they are.
+    /// Silence every rig (#210): every instrument, arp and MIDI-FX unit lets go
+    /// of its pedals and releases every note. Routing, the mix and the setlist
+    /// stay as they are.
     Panic,
-}
-
-/// What a command does to a running demo phrase. A demo note's note-off
-/// takes the routes its note-on took (rule 41), so every command that can
-/// move one ends the demo first, releasing its notes while those routes
-/// still exist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DemoEffect {
-    Keeps,
-    Ends,
-    /// Ends it when this cable is a MIDI cable that exists: an audio cable,
-    /// or the UI's re-send of a cable already gone, moves no note.
-    EndsIfMidiCable(EdgeId),
 }
 
 /// Lock-free UI/frontend → engine command bus (rtrb SPSC ring).
@@ -1617,109 +1486,16 @@ impl Command {
             Command::AddNode { .. } | Command::RemoveNode { .. } | Command::Connect { .. }
             | Command::Disconnect { .. } | Command::SetParam { .. } | Command::SetRigSource { .. }
             | Command::SetRigDevice { .. } | Command::RenameRig { .. } | Command::SetRigMix { .. } | Command::LoadGraph { .. }
-            | Command::SetStripMix { .. } | Command::SetStripBypass { .. } | Command::SetBusOutput { .. } | Command::SetOutRoute { .. } | Command::RenameNode { .. }
+            | Command::SetStripMix { .. } | Command::SetStripBypass { .. } | Command::SetOutRoute { .. } | Command::RenameNode { .. }
             | Command::SetAudioIn { .. } | Command::LoadRigs { .. } | Command::SetNodeSplit { .. } | Command::SetZoneOctave { .. } | Command::MatrixRule { .. }
             | Command::MatrixCcMap { .. } | Command::LoadLv2Preset { .. } | Command::LoadLv2State { .. } | Command::ProgramChange { .. }
             | Command::SetKeysScale { .. } | Command::SetMasterMute { .. })
     }
 }
 
-impl Command {
-    /// Rule 41 for the demo phrase, decided per command (no wildcard: a new
-    /// command must be classified). Connect only ever adds a route — a
-    /// demo note's off then also reaches a dest that never sounded, like a
-    /// key's (`held_notes`) — and so does an instrument added to a rig. The
-    /// source switches and the matrix gate the keys, not the demo, but they
-    /// end it as any routing edit does.
-    pub fn demo_effect(&self) -> DemoEffect {
-        use DemoEffect::{Ends, Keeps};
-        match self {
-            Command::AddNode { kind, .. } => match kind {
-                NodeKind::Arp | NodeKind::MidiFx { .. } => Ends,
-                NodeKind::Keys
-                | NodeKind::Clap { .. }
-                | NodeKind::Vst3 { .. }
-                | NodeKind::Lv2 { .. }
-                | NodeKind::Dsp(_)
-                | NodeKind::MasterOut
-                | NodeKind::SystemAudio
-                | NodeKind::AudioIn { .. } => Keeps,
-            },
-            Command::Disconnect(id) => DemoEffect::EndsIfMidiCable(*id),
-            Command::RemoveNode(_)
-            | Command::LoadGraph { .. }
-            | Command::LoadRigs { .. }
-            | Command::SetRigSource { .. }
-            | Command::SetRigDevice { .. }
-            | Command::SetNodeSplit { .. }
-            | Command::SetKeysScale { .. }
-            | Command::SetZoneOctave { .. }
-            | Command::MatrixRule { .. }
-            | Command::Panic => Ends,
-            Command::Connect { .. }
-            | Command::SetParam { .. }
-            | Command::NoteOn { .. }
-            | Command::NoteOff { .. }
-            | Command::RenameRig { .. }
-            | Command::SetRigMix { .. }
-            // Zones gate live input; the demo plays past them.
-            | Command::SetRigZones { .. }
-            | Command::SetFocusRig { .. }
-            | Command::ClearShowGates
-            | Command::SetBusLive { .. }
-            | Command::SetBindingLive { .. }
-            | Command::SetShowControls { .. }
-            | Command::SetShowParts { .. }
-            | Command::SetShowPart { .. }
-            | Command::SetHostedRigs { .. }
-            | Command::SetStripMix { .. }
-            | Command::SetSend { .. }
-            | Command::SetBusOutput { .. }
-            | Command::SetOutRoute { .. }
-            | Command::SetStripBypass { .. }
-            | Command::RenameNode { .. }
-            | Command::Cc { .. }
-            | Command::PitchBend { .. }
-            | Command::Pressure { .. }
-            | Command::Program { .. }
-            | Command::MatrixCcMap { .. }
-            | Command::SetMacros { .. }
-            | Command::SetMacro { .. }
-            | Command::SetSystemAudio { .. }
-            | Command::SetAudioIn { .. }
-            | Command::SetPlayer { .. }
-            | Command::SetPlayerCfg { .. }
-            | Command::SetPlayerEnable { .. }
-            | Command::SetPlayerMarkers { .. }
-            | Command::PlayerMarker { .. }
-            | Command::TransportPlay
-            | Command::TransportStop
-            | Command::SetNodePlaying { .. }
-            | Command::SetBpm { .. }
-            | Command::NudgeBeats { .. }
-            | Command::SetCountIn { .. }
-            | Command::SetTimeSignature { .. }
-            | Command::LoadLv2Preset { .. }
-            | Command::LoadLv2State { .. }
-            | Command::ProgramChange { .. }
-            | Command::RecordStart
-            | Command::RecordStop
-            | Command::SetRecordSync { .. }
-            | Command::SetRecordArm { .. }
-            | Command::ResetMeter
-            | Command::SetMasterTarget { .. }
-            | Command::RestoreMasterTarget { .. }
-            | Command::SetMasterMute { .. }
-            | Command::DemoPlay { .. }
-            | Command::DemoStop => Keeps,
-        }
-    }
-}
-
 impl CommandBus {
     /// Non-blocking; returns false if the ring is full (command dropped).
     pub fn send(&mut self, cmd: Command) -> bool {
-        crate::crash::note_command(&cmd);
         self.tx.push(cmd).is_ok()
     }
 }
@@ -1864,9 +1640,6 @@ mod tests {
             Command::SetNodeSplit { node: 0, point: Some(60) },
             Command::SetNodeSplit { node: 0, point: None },
             Command::SetSystemAudio { gain: 0.5 },
-            Command::SetPlayerMarkers { file: 3, markers: crate::markers::MarkerTable::new(&[crate::markers::Marker { name: "Chorus".into(), at: 12.5, part: Some(1) }]) },
-            Command::PlayerMarker { action: crate::markers::MarkerAction::Jump(2) },
-            Command::PlayerMarker { action: crate::markers::MarkerAction::Loop(None) },
             Command::TransportPlay,
             Command::TransportStop,
             Command::SetNodePlaying { node: 7, playing: true },
@@ -1877,7 +1650,7 @@ mod tests {
             Command::SetTimeSignature { num: 6, den: 8 },
             Command::SetRigZones { zones: {
                 let mut z = [RigZone::OPEN; MAX_RIGS];
-                z[0] = RigZone { live: false, key_lo: 36, key_hi: 59, transpose: -2, vel_lo: 40, vel_hi: 110, curve: VelCurve::Soft, float: 3 };
+                z[0] = RigZone { live: false, key_lo: 36, key_hi: 59, transpose: -2 };
                 z[MAX_RIGS - 1].live = false;
                 z
             } },
@@ -1890,29 +1663,17 @@ mod tests {
                 t
             } },
             Command::SetShowParts { parts: crate::show::ShowParts::new(vec![
-                crate::show::ShowPart { song: 0, skip: false, zones: [RigZone::OPEN; MAX_RIGS] },
-                crate::show::ShowPart { song: 2, skip: true, zones: [RigZone { live: false, key_hi: 59, transpose: 12, ..RigZone::OPEN }; MAX_RIGS] },
+                crate::show::ShowPart { song: 0, zones: [RigZone::OPEN; MAX_RIGS] },
+                crate::show::ShowPart { song: 2, zones: [RigZone { live: false, key_hi: 59, transpose: 12, ..RigZone::OPEN }; MAX_RIGS] },
             ]) },
             Command::SetShowPart { part: Some(1) },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 7, param: Some(0), target: crate::matrix::CcTarget::Knob, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: None, target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
-            Command::RecordStart,
-            Command::RecordStop,
-            Command::SetRecordSync { on: true },
-            Command::SetRecordArm { rig: None, armed: true },
-            Command::SetRecordArm { rig: Some(1), armed: true },
-            Command::ResetMeter,
-            Command::SetMasterTarget { lufs: Some(-14.0) },
-            Command::SetMasterTarget { lufs: None },
-            Command::RestoreMasterTarget { target: crate::meter::MasterTarget { lufs: Some(-16.0), gain_db: 4.5, before_lufs: Some(-20.5), guard_db: -0.4, last_point: None, limited: false } },
-            Command::RestoreMasterTarget { target: crate::meter::MasterTarget::OFF },
             Command::SetMasterMute { muted: true },
             Command::SetMasterMute { muted: false },
             Command::SetAudioIn { node: 9, device: None, channels: Some(AudioInChannel::MonoR) },
             Command::SetAudioIn { node: 9, device: Some("USB Audio".into()), channels: None },
-            Command::DemoPlay { rig: 1, phrase: crate::demo::PhraseKind::Bass },
-            Command::DemoStop,
             Command::Panic,
         ];
         for cmd in cmds {
@@ -1934,30 +1695,6 @@ mod tests {
         assert!(matches!(c, Command::SetNodeSplit { node: 0, point: None }));
         let c: Command = serde_json::from_str(r#"{"MatrixCcMap":{"source":{"Hardware":1},"dest":1,"cc":74,"param":42}}"#).unwrap();
         assert!(matches!(c, Command::MatrixCcMap { dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, .. }));
-    }
-
-    #[test]
-    fn demo_effect_classifies_routing_vs_non_routing_commands() {
-        use crate::demo::PhraseKind;
-        assert_eq!(Command::DemoPlay { rig: 0, phrase: PhraseKind::Keys }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::DemoStop.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(
-            Command::Connect { id: 1, from: PortRef { node: 0, port: 0 }, to: PortRef { node: 1, port: 0 }, kind: PortKind::Midi }.demo_effect(),
-            DemoEffect::Keeps,
-            "the UI's per-frame Connect mirror must never stop a running demo"
-        );
-        assert_eq!(Command::SetParam { node: 1, param: 0, value: 0.5 }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::SetBpm { bpm: 120.0 }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::AddNode { kind: NodeKind::Dsp(DspKind::Delay), name: name_bytes("DELAY"), rig: 0, wire: false }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::AddNode { kind: NodeKind::Arp, name: name_bytes("ARP"), rig: 0, wire: true }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::Disconnect(4).demo_effect(), DemoEffect::EndsIfMidiCable(4));
-        assert_eq!(Command::RemoveNode(1).demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::LoadGraph { graph: Graph::default() }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetNodeSplit { node: 0, point: Some(60) }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetKeysScale { node: 0, scale: None }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetZoneOctave { node: 0, zone: 0, octave: 1 }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetRigSource { node: 1, keyboard: false, hardware: true }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetRigDevice { node: 1, device: None }.demo_effect(), DemoEffect::Ends);
     }
 
     #[test]

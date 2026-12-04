@@ -121,12 +121,6 @@ impl DemoApp {
     /// that went through makes it the newest recent.
     pub(super) fn run_browser_action(&mut self, act: BrowserAction, key: Option<String>) {
         match act {
-            BrowserAction::Install(id) => {
-                if let Err(e) = self.start_install(&id) {
-                    self.plugin_msg = format!("Install: {e}");
-                }
-                return;
-            }
             BrowserAction::ShowType(ty) => {
                 self.plugin_category = PluginCategory::of_type(ty);
                 self.plugin_subtype = None;
@@ -155,7 +149,7 @@ impl DemoApp {
             BrowserAction::AddArp => self.add_arp_to_active_rig(),
             BrowserAction::AddMetronome => self.add_metronome_to_active_rig(),
             BrowserAction::AddMidiFx(uri, name) => self.add_midi_fx_to_active_rig(uri.as_deref(), &name),
-            BrowserAction::Install(_) | BrowserAction::ShowType(_) | BrowserAction::ToggleFavorite(_) => {}
+            BrowserAction::ShowType(_) | BrowserAction::ToggleFavorite(_) => {}
         }
         let failed = self.plugin_msg.starts_with("Add failed") || self.plugin_msg.starts_with("At most");
         if let (Some(key), false) = (key, failed) {
@@ -270,7 +264,7 @@ impl DemoApp {
     /// The quick-add picker, drawn over the rack while it is open.
     pub(super) fn quick_add_ui(&mut self, ctx: &egui::Context) {
         let Some(mut qa) = self.quick_add.take() else { return };
-        if self.stage_view != StageView::Rack || (self.dock == DockView::Keyboard && self.kb_expanded) {
+        if self.stage_view != StageView::Rack {
             self.close_quick_add(ctx);
             return;
         }

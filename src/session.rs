@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::control::{
-    name_bytes, AudioInChannel, DspKind, EdgeId, Graph, Lv2Uri, NodeId, NodeKind,
+    name_bytes, AudioInChannel, DspKind, EdgeId, Graph, NodeId, NodeKind,
     ParamId, PortKind, PortRef, Rig,
 };
 // Param ids are per-node; these mirror the engine's current knob table
@@ -66,16 +66,6 @@ pub const RIG_PRESET_EXT: &str = "ksalat-rig";
 pub const FX_CHAIN_EXT: &str = "ksalat-fxchain";
 /// On-disk format version for single-rig preset manifests.
 pub const RIG_PRESET_FORMAT_VERSION: u32 = 1;
-/// The manifest inside a saved setlist package.
-pub const SETLIST_FILE: &str = "setlist.json";
-/// Package directory extension for saved setlists.
-pub const SETLIST_EXT: &str = "ksalat-setlist";
-/// On-disk format version for saved setlist manifests.
-pub const SETLIST_FORMAT_VERSION: u32 = 1;
-/// Field in `~/.config/kabelsalat/config.json` storing the user's setlist folder.
-pub const SETLISTS_DIR_CONFIG_FIELD: &str = "setlists_dir";
-/// Optional environment override for the saved setlist folder.
-pub const SETLISTS_DIR_ENV: &str = "KABELSALAT_SETLISTS_DIR";
 
 /// The Surge XT CLAP id — the reference plugin (docs/ARCHITECTURE.md §1), native on ARM.
 const SURGE_ID: &str = "org.surge-synth-team.surge-xt";
@@ -127,17 +117,10 @@ pub struct Session {
     /// Sends into aux buses (issue #5), keyed by node and rig like the
     /// engine's table; `remap_session` carries them across reloads.
     sends: Vec<crate::control::AuxSend>,
-    /// Buses that play to their own output (#147), keyed by rig and node
-    /// like the sends. The sink is kept by name, also while it is unplugged.
-    bus_outs: Vec<crate::control::BusOut>,
     /// The stage output matrix (#399): who plays on which channels of the
     /// audio interface. Kept whatever interface is plugged in; one with
     /// fewer channels plays the assignment where it plays without one.
     out_routes: Vec<crate::control::OutRoute>,
-    /// The master's loudness target with its trim (#12). `None` = this
-    /// session says nothing about it (older files, templates, rig edits
-    /// built from parts): a load then leaves the engine's target alone.
-    pub master_target: Option<crate::meter::MasterTarget>,
     /// Whether Kabelsalat's master mix to Master out is muted.
     pub master_mute: bool,
     /// Whether the rack is locked against editing (patching, unit/rig edits, rack knobs).
@@ -319,9 +302,7 @@ impl Session {
             strip_order: Vec::new(),
             strip_knobs: BTreeMap::new(),
             sends: Vec::new(),
-            bus_outs: Vec::new(),
             out_routes: Vec::new(),
-            master_target: None,
             master_mute: false,
             rack_locked: false,
             rig_types: Vec::new(),
@@ -347,9 +328,7 @@ impl Session {
             && self.strip_order == other.strip_order
             && self.strip_knobs == other.strip_knobs
             && self.sends == other.sends
-            && self.bus_outs == other.bus_outs
             && self.out_routes == other.out_routes
-            && self.master_target == other.master_target
             && self.master_mute == other.master_mute
             && self.rack_locked == other.rack_locked
             && self.rig_types == other.rig_types
@@ -524,30 +503,12 @@ impl Session {
         self.prune_sends();
     }
 
-    /// Buses that play to their own output (#147).
-    pub fn bus_outs(&self) -> &[crate::control::BusOut] {
-        &self.bus_outs
-    }
-
-    /// Replace the bus outputs. One entry per bus; entries for a rig or an
-    /// aux bus the patch lacks are dropped.
-    pub fn set_bus_outs(&mut self, outs: Vec<crate::control::BusOut>) {
-        self.bus_outs.clear();
-        for o in outs {
-            if !o.sink.is_none() && !self.bus_outs.iter().any(|x| x.bus == o.bus) {
-                self.bus_outs.push(o);
-            }
-        }
-        self.prune_bus_outs();
-    }
-
-    fn prune_bus_outs(&mut self) {
+    fn prune_out_routes(&mut self) {
         let g = &self.graph;
         let has = |bus: crate::control::SendSource| match bus {
             crate::control::SendSource::Rig(r) => g.nodes.iter().any(|n| n.rig == r),
             crate::control::SendSource::Node(n) => g.is_bus(n),
         };
-        self.bus_outs.retain(|o| has(o.bus));
         self.out_routes.retain(|r| match r.source {
             crate::control::OutSource::Bus(b) => has(b),
             _ => true,
@@ -560,17 +521,15 @@ impl Session {
     }
 
     /// Replace the stage output matrix. One assignment per source; those of
-    /// a rig or an aux bus the patch lacks are dropped, and a bus that plays
-    /// to a sound card of its own (`bus_outs`) keeps that.
+    /// a rig or an aux bus the patch lacks are dropped.
     pub fn set_out_routes(&mut self, routes: Vec<crate::control::OutRoute>) {
         self.out_routes.clear();
         for r in routes {
-            let on_sink = matches!(r.source, crate::control::OutSource::Bus(b) if self.bus_outs.iter().any(|o| o.bus == b));
-            if !on_sink && !self.out_routes.iter().any(|x| x.source == r.source) {
+            if !self.out_routes.iter().any(|x| x.source == r.source) {
                 self.out_routes.push(crate::control::OutRoute { to: r.to.clamped(), ..r });
             }
         }
-        self.prune_bus_outs();
+        self.prune_out_routes();
     }
 
     fn prune_sends(&mut self) {
@@ -631,7 +590,7 @@ impl Session {
         self.places.retain(|p| self.graph.node(p.node).is_some());
         self.macros = crate::macros::remap(&self.macros, |n| self.graph.node(n).map(|_| n));
         self.prune_sends();
-        self.prune_bus_outs();
+        self.prune_out_routes();
         self.setlist.prune_to_graph(&self.graph);
     }
 
@@ -802,9 +761,7 @@ impl Session {
             strip_order: self.strip_order.clone(),
             strip_knobs: self.strip_knobs.clone(),
             sends: self.sends.clone(),
-            bus_outs: self.bus_outs.clone(),
             out_routes: self.out_routes.clone(),
-            master_target: self.master_target,
             master_mute: self.master_mute,
             rack_locked: self.rack_locked,
             rig_types: self.rig_types.clone(),
@@ -868,9 +825,7 @@ impl Session {
             strip_order: manifest.strip_order,
             strip_knobs: manifest.strip_knobs,
             sends: manifest.sends,
-            bus_outs: manifest.bus_outs,
             out_routes: manifest.out_routes,
-            master_target: manifest.master_target,
             master_mute: manifest.master_mute,
             rack_locked: manifest.rack_locked,
             rig_types,
@@ -997,15 +952,9 @@ struct SessionFile {
     /// Sends into aux buses (issue #5); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sends: Vec<crate::control::AuxSend>,
-    /// Buses on their own output (#147); older sessions have none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    bus_outs: Vec<crate::control::BusOut>,
     /// The stage output matrix (#399); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     out_routes: Vec<crate::control::OutRoute>,
-    /// The master's loudness target (#12); older sessions have none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    master_target: Option<crate::meter::MasterTarget>,
     /// Whether Kabelsalat's master mix is muted; older sessions default to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     master_mute: bool,
@@ -1628,179 +1577,6 @@ pub fn delete_rig_preset(dir: &Path, name: &str) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Standalone saved setlists (<name>.ksalat-setlist) in a configurable folder
-// ---------------------------------------------------------------------------
-
-/// A saved setlist package: the complete setlist (songs, parts, sets, levels,
-/// show controls, load-ahead window) together with the rigs, plugin state
-/// blobs, knobs, mixer strips, sends, and MIDI routes it plays.
-#[derive(Clone, Debug)]
-pub struct SavedSetlist {
-    pub name: String,
-    pub session: Session,
-}
-
-impl SavedSetlist {
-    /// Wrap `session` as a named saved setlist, normalizing `name` on both.
-    pub fn new(name: impl Into<String>, mut session: Session) -> Self {
-        let trimmed = name.into().trim().to_string();
-        session.name = trimmed.clone();
-        Self { name: trimmed, session }
-    }
-
-    /// `parent/name.ksalat-setlist` with a plain-language check on the name.
-    pub fn package_path(parent: &Path, name: &str) -> Result<PathBuf> {
-        validate_package_path(parent, name, SETLIST_EXT, "setlist")
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
-            bail!("The setlist needs a name before it can be saved.");
-        }
-        self.session.validate()
-    }
-
-    /// Atomically save this setlist package (staged in a hidden sibling, then
-    /// swapped into place; an existing package stays untouched on error).
-    pub fn save(&self, package: &Path) -> Result<()> {
-        self.validate()?;
-        let mut normalized = self.session.clone();
-        normalized.name = self.name.trim().to_string();
-        stage_package(package, "setlist", |staging| {
-            normalized.write_to_dir(staging, SETLIST_FILE, SETLIST_FORMAT_VERSION)
-        })
-    }
-
-    /// Load a saved setlist package.
-    pub fn load(package: &Path) -> Result<SavedSetlist> {
-        let session = Session::load_from_dir(package, SETLIST_FILE, SETLIST_FORMAT_VERSION, "setlist")?;
-        Ok(SavedSetlist { name: session.name.clone(), session })
-    }
-}
-
-/// Default folder where saved setlists are stored (`~/kabelsalat-setlists`).
-pub fn default_setlists_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("kabelsalat-setlists")
-}
-
-/// Clean and validate a user-entered folder path (`~` expansion, quotes
-/// stripped, absolute path required, existing non-directory files refused).
-pub fn normalize_folder_path(raw: &str) -> std::result::Result<PathBuf, String> {
-    let mut s = raw.trim();
-    for q in ['"', '\''] {
-        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            s = s[1..s.len() - 1].trim();
-        }
-    }
-    if s.is_empty() {
-        return Err("enter a folder path".into());
-    }
-    if s.contains('\0') || s.contains('\n') {
-        return Err("that is not a folder path".into());
-    }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-    let expanded = if s == "~" {
-        home.ok_or("no home folder to expand ~")?
-    } else if let Some(rest) = s.strip_prefix("~/") {
-        home.ok_or("no home folder to expand ~")?.join(rest)
-    } else {
-        PathBuf::from(s)
-    };
-    if !expanded.is_absolute() {
-        return Err("use a full path that starts with / or ~".into());
-    }
-    let clean: PathBuf = expanded.components().collect();
-    if clean.exists() && !clean.is_dir() {
-        return Err("that path is a file, not a folder".into());
-    }
-    Ok(clean)
-}
-
-/// Read the configured setlists folder from `config_path`, if any.
-pub fn load_setlists_dir_from(config_path: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(config_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get(SETLISTS_DIR_CONFIG_FIELD).and_then(Value::as_str).map(str::to_string))?;
-    normalize_folder_path(&raw).ok()
-}
-
-/// Persist or clear the configured setlists folder in `config_path`.
-pub fn save_setlists_dir_to(config_path: &Path, dir: Option<&Path>) -> std::io::Result<()> {
-    match dir {
-        Some(path) => crate::config::save_config_values_to(
-            config_path,
-            &[(SETLISTS_DIR_CONFIG_FIELD, serde_json::json!(path.to_string_lossy()))],
-        ),
-        None => crate::config::remove_config_field_from(config_path, SETLISTS_DIR_CONFIG_FIELD),
-    }
-}
-
-/// Configured setlist folder override (`KABELSALAT_SETLISTS_DIR`, else
-/// `config.json` `setlists_dir`). Always `None` under `cfg(test)` (rule 37).
-pub fn setlists_dir_configured() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
-    if let Ok(env_val) = std::env::var(SETLISTS_DIR_ENV) {
-        if let Ok(path) = normalize_folder_path(&env_val) {
-            return Some(path);
-        }
-    }
-    load_setlists_dir_from(&crate::config::config_path())
-}
-
-/// Active directory for saved setlists (isolated under `cfg(test)`).
-pub fn setlists_dir() -> PathBuf {
-    #[cfg(test)]
-    let dir = std::env::temp_dir().join(format!("kabelsalat-test-setlists-{}", std::process::id()));
-    #[cfg(not(test))]
-    let dir = setlists_dir_configured().unwrap_or_else(default_setlists_dir);
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
-
-/// Persist (or reset with `None`) the user's setlists folder in `config.json`
-/// (no-op under `cfg(test)`, rule 37).
-pub fn save_setlists_dir(dir: Option<&Path>) -> std::io::Result<()> {
-    if cfg!(test) {
-        return Ok(());
-    }
-    save_setlists_dir_to(&crate::config::config_path(), dir)
-}
-
-/// Sorted list of saved setlist names in `dir`.
-pub fn list_setlists(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.extension().is_some_and(|x| x == SETLIST_EXT) && p.is_dir() {
-                        p.file_stem().map(|s| s.to_string_lossy().into_owned())
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    names
-}
-
-/// Delete a saved setlist package by name from `dir`.
-pub fn delete_setlist(dir: &Path, name: &str) -> Result<()> {
-    let path = SavedSetlist::package_path(dir, name)?;
-    if !path.exists() {
-        bail!("setlist '{name}' does not exist");
-    }
-    fs::remove_dir_all(&path)?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Undo / redo (snapshot-based)
 // ---------------------------------------------------------------------------
 
@@ -1915,62 +1691,44 @@ impl History {
 // ---------------------------------------------------------------------------
 
 /// One-click starting points. Each builds a pre-wired, playable [`Graph`]
-/// from a small hand-picked set of plugins ([`Template::plugins`], catalog
-/// ids) plus the built-in DSP units, with sensible default knob values and
-/// plugin states.
+/// from built-in factory instruments, DSP units, or Surge XT, with sensible
+/// default knob values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Template {
-    /// Aeolus with the full organ drawn, in a cathedral-sized reverb.
-    CathedralOrgan,
-    /// setBfree with the classic jazz registration (88 8000 000), percussion
-    /// and a slow Leslie, in a small club room.
-    JazzOrgan,
-    /// setBfree with every drawbar out, driven through the Guitarix amp and
-    /// cabinet: the rock organ sound.
-    RockOrgan,
+    /// Built-in acoustic piano through hall reverb.
+    FactoryPiano,
+    /// Built-in electric piano through delay and hall reverb.
+    FactoryEpiano,
     /// Slow Surge pad into long delay and big reverb — instant atmosphere.
     AmbientPad,
     /// Singing Surge lead through a slap delay and reverb, dry path kept.
     SynthLead,
-    /// GarageBand's guitar story (issue #92): a live input through stomps
-    /// into an amp and cabinet. Audio In picks the input device on its face
-    /// (default = PipeWire's default source) and carries the tuner.
-    GuitarRig,
-    /// The singer's and guitarist's stage rig (#415): a live input through
-    /// its own tone chain at show level, a hall and an echo on aux buses, and
-    /// a song whose parts each recall a send scene (dry verse, hall on the
-    /// chorus, hall and echo on the solo). Built-in units only.
-    StageSends,
+    /// Live audio input through EQ, delay, reverb, and a safety limiter.
+    AudioInput,
 }
 
 impl Template {
-    pub const ALL: [Template; 7] = [
-        Template::CathedralOrgan,
-        Template::JazzOrgan,
-        Template::RockOrgan,
+    pub const ALL: [Template; 5] = [
+        Template::FactoryPiano,
+        Template::FactoryEpiano,
         Template::AmbientPad,
         Template::SynthLead,
-        Template::GuitarRig,
-        Template::StageSends,
+        Template::AudioInput,
     ];
 
-    /// A template whose instrument is a live input, not the keyboard: the
-    /// validity test asks for Audio In → effects → Master instead of
-    /// Keys → synth → Master.
-    pub fn is_guitar(self) -> bool {
-        matches!(self, Template::GuitarRig | Template::StageSends)
+    /// Whether the template starts from an Audio In unit instead of Keys → synth.
+    pub fn is_audio_input(self) -> bool {
+        matches!(self, Template::AudioInput)
     }
 
     /// The name the agent tools take (`load_template`).
     pub fn id(self) -> &'static str {
         match self {
-            Template::CathedralOrgan => "cathedral_organ",
-            Template::JazzOrgan => "jazz_organ",
-            Template::RockOrgan => "rock_organ",
+            Template::FactoryPiano => "factory_piano",
+            Template::FactoryEpiano => "factory_epiano",
             Template::AmbientPad => "ambient_pad",
             Template::SynthLead => "synth_lead",
-            Template::GuitarRig => "guitar_rig",
-            Template::StageSends => "stage_sends",
+            Template::AudioInput => "audio_input",
         }
     }
 
@@ -1978,13 +1736,11 @@ impl Template {
     pub fn from_name(name: &str) -> Option<Template> {
         let name = name.trim().to_lowercase();
         let alias = match name.as_str() {
-            "cathedral" | "church" | "church_organ" | "pipe_organ" => Template::CathedralOrgan,
-            "jazz" | "jazz_rig" => Template::JazzOrgan,
-            "rock" => Template::RockOrgan,
+            "piano" | "acoustic_piano" | "upright" => Template::FactoryPiano,
+            "epiano" | "e_piano" | "electric_piano" | "rhodes" | "ep" => Template::FactoryEpiano,
             "ambient" | "pad" => Template::AmbientPad,
             "lead" | "lead_reverb" => Template::SynthLead,
-            "guitar" => Template::GuitarRig,
-            "vocal" | "vocals" | "singer" | "vocal_rig" | "send_scenes" => Template::StageSends,
+            "input" | "audio_in" | "mic" | "guitar" | "vocal" | "vocals" | "singer" => Template::AudioInput,
             _ => return Template::ALL.into_iter().find(|t| t.id() == name),
         };
         Some(alias)
@@ -1992,38 +1748,22 @@ impl Template {
 
     pub fn title(self) -> &'static str {
         match self {
-            Template::CathedralOrgan => "Cathedral Organ",
-            Template::JazzOrgan => "Jazz Organ",
-            Template::RockOrgan => "Rock Organ",
+            Template::FactoryPiano => "Factory Piano",
+            Template::FactoryEpiano => "Factory E-Piano",
             Template::AmbientPad => "Ambient Pad",
             Template::SynthLead => "Synth Lead",
-            Template::GuitarRig => "Guitar Rack",
-            Template::StageSends => "Stage Sends",
+            Template::AudioInput => "Audio Input",
         }
     }
 
     /// One line for the template list: the signal chain.
     pub fn blurb(self) -> &'static str {
         match self {
-            Template::CathedralOrgan => "Pipe organ, full stops, cathedral reverb",
-            Template::JazzOrgan => "Tonewheel 88 8000 000, percussion, slow Leslie",
-            Template::RockOrgan => "Tonewheel, all drawbars, through a cranked amp",
+            Template::FactoryPiano => "Built-in piano, hall reverb",
+            Template::FactoryEpiano => "Built-in electric piano, delay, reverb",
             Template::AmbientPad => "Surge pad, long delay, big reverb",
             Template::SynthLead => "Surge lead, slap delay, reverb",
-            Template::GuitarRig => "Live input, stomps, amp, cabinet",
-            Template::StageSends => "Voice or guitar, hall and echo sends per song part",
-        }
-    }
-
-    /// Catalog ids (`catalog::find`) of the plugins the template needs.
-    pub fn plugins(self) -> &'static [&'static str] {
-        match self {
-            Template::CathedralOrgan => &["aeolus"],
-            Template::JazzOrgan => &["setbfree"],
-            Template::RockOrgan => &["setbfree", "guitarix"],
-            Template::AmbientPad | Template::SynthLead => &["surge-xt"],
-            Template::GuitarRig => &["guitarix"],
-            Template::StageSends => &[],
+            Template::AudioInput => "Live input, EQ, delay, reverb, limiter",
         }
     }
 
@@ -2032,28 +1772,20 @@ impl Template {
         self.build().0
     }
 
-    /// A ready-to-play session: patch + default knob values + plugin states.
+    /// A ready-to-play session: patch + default knob values.
     pub fn session(self) -> Session {
-        let (graph, defaults, states) = self.build();
+        let (graph, defaults) = self.build();
         let mut s = Session::new(self.title(), graph);
         for (node, param, value) in defaults {
             s.set_param(node, param, value);
         }
-        for (node, plugin_id, data) in states {
-            s.set_plugin_state(node, plugin_id, data);
-        }
-        if self == Template::StageSends {
-            stage_sends_show(&mut s);
-        }
         s
     }
 
-    #[allow(clippy::type_complexity)]
-    fn build(self) -> (Graph, Vec<(NodeId, ParamId, f64)>, Vec<(NodeId, &'static str, Vec<u8>)>) {
+    fn build(self) -> (Graph, Vec<(NodeId, ParamId, f64)>) {
         let mut g = Graph::default();
         g.reserve(64, 256);
         let mut defaults = Vec::new();
-        let mut states = Vec::new();
         // Templates pick their own edge ids (Graph's counter is private to
         // the control plane); sequential ids are unique by construction.
         let mut eid: EdgeId = 1;
@@ -2072,74 +1804,45 @@ impl Template {
         };
 
         match self {
-            Template::CathedralOrgan => {
+            Template::FactoryPiano => {
                 let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-                let organ = g.add_node(
-                    NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) },
-                    name_bytes("PIPE ORGAN"),
+                let piano = g.add_node(
+                    NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::factory::PIANO_ID) },
+                    name_bytes("PIANO"),
                 );
-                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("CATHEDRAL"));
+                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("REVERB"));
                 let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                link(&mut g, keys, organ, 0, PortKind::Midi);
-                link(&mut g, organ, verb, 0, PortKind::Audio);
+                link(&mut g, keys, piano, 0, PortKind::Midi);
+                link(&mut g, piano, verb, 0, PortKind::Audio);
                 link(&mut g, verb, master, 0, PortKind::Audio);
-                let full = crate::aeolus::REGISTRATIONS
-                    .iter()
-                    .find(|r| r.name == "Full Organ")
-                    .expect("Aeolus has a Full Organ registration");
-                states.push((organ, crate::aeolus::AEOLUS_ID, crate::aeolus::state(full)));
                 defaults.extend([
-                    (organ, P_LEVEL, 0.8),
-                    (verb, 0, 0.7), // reverb mix (param table: task-7)
+                    (piano, P_LEVEL, 0.85),
+                    (verb, 0, 0.25),
                     (master, P_VOL, 0.75),
-                    (master, P_WARM, 0.0),
+                    (master, P_WARM, 0.05),
                 ]);
             }
-            Template::JazzOrgan | Template::RockOrgan => {
-                let rock = self == Template::RockOrgan;
+            Template::FactoryEpiano => {
                 let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-                let organ = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) },
-                    name_bytes("TONEWHEEL"),
+                let epiano = g.add_node(
+                    NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::factory::EPIANO_ID) },
+                    name_bytes("E-PIANO"),
                 );
+                let delay = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
+                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("REVERB"));
                 let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                link(&mut g, keys, organ, 0, PortKind::Midi);
-                // Jazz: 88 8000 000 with third-harmonic percussion and the
-                // Leslie on its slow chorale. Rock: every drawbar out, the
-                // Leslie fast, the organ's own overdrive up.
-                let bars: [u8; crate::organ::DRAWBARS] =
-                    if rock { [8; crate::organ::DRAWBARS] } else { crate::organ::DEFAULT_DRAWBARS };
-                for (i, &pos) in bars.iter().enumerate() {
-                    defaults.push((organ, crate::organ::drawbar_param(i), f64::from(crate::organ::drawbar_value(pos))));
-                }
-                let (leslie, perc, drive, room) = if rock { (1.0, 0.0, 0.6, 0.15) } else { (0.5, 0.5, 0.0, 0.25) };
+                link(&mut g, keys, epiano, 0, PortKind::Midi);
+                link(&mut g, epiano, delay, 0, PortKind::Audio);
+                link(&mut g, delay, verb, 0, PortKind::Audio);
+                link(&mut g, verb, master, 0, PortKind::Audio);
                 defaults.extend([
-                    (organ, crate::organ::P_LESLIE, leslie),
-                    (organ, crate::organ::P_PERC, perc),
-                    (organ, crate::organ::P_DRIVE, drive),
-                    (organ, crate::organ::P_REVERB, room),
+                    (epiano, P_LEVEL, 0.85),
+                    (delay, P_TIME, 0.35),
+                    (delay, P_MIX, 0.2),
+                    (verb, 0, 0.3),
                     (master, P_VOL, 0.75),
-                    (master, P_WARM, if rock { 0.2 } else { 0.1 }),
+                    (master, P_WARM, 0.1),
                 ]);
-                if rock {
-                    let amp = g.add_node(
-                        NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::AMP) },
-                        name_bytes("AMP"),
-                    );
-                    let cab = g.add_node(
-                        NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::CABINET) },
-                        name_bytes("CABINET"),
-                    );
-                    link(&mut g, organ, amp, 0, PortKind::Audio);
-                    link(&mut g, amp, cab, 0, PortKind::Audio);
-                    link(&mut g, cab, master, 0, PortKind::Audio);
-                    defaults.extend([
-                        (amp, crate::guitar::AMP_DRIVE_CTRL as ParamId, 0.7),
-                        (amp, crate::guitar::AMP_PREGAIN_CTRL as ParamId, 0.5),
-                    ]);
-                } else {
-                    link(&mut g, organ, master, 0, PortKind::Audio);
-                }
             }
             Template::SynthLead => {
                 let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
@@ -2181,115 +1884,32 @@ impl Template {
                     (master, P_WARM, 0.05),
                 ]);
             }
-            // Audio In → screamer → delay → reverb (stomps) → amp → cabinet →
-            // Master. The guitarix LV2s come with the catalog's Guitarix card;
-            // until it is installed the three units say so on their faces and
-            // the rest of the rig (Audio In, Delay, Reverb) already works.
-            Template::GuitarRig => {
+            Template::AudioInput => {
                 let ain = g.add_node(
                     NodeKind::AudioIn { device: None, channels: AudioInChannel::MonoL },
                     name_bytes("AUDIO IN"),
                 );
-                let scream = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::SCREAM) },
-                    name_bytes("SCREAM"),
-                );
+                let eq = g.add_node(NodeKind::Dsp(DspKind::Eq3), name_bytes("EQ 3"));
                 let delay = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
                 let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("REVERB"));
-                let amp = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::AMP) },
-                    name_bytes("AMP"),
-                );
-                let cab = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::CABINET) },
-                    name_bytes("CABINET"),
-                );
-                let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                link(&mut g, ain, scream, 0, PortKind::Audio);
-                link(&mut g, scream, delay, 0, PortKind::Audio);
-                link(&mut g, delay, verb, 0, PortKind::Audio);
-                link(&mut g, verb, amp, 0, PortKind::Audio);
-                link(&mut g, amp, cab, 0, PortKind::Audio);
-                link(&mut g, cab, master, 0, PortKind::Audio);
-                defaults.extend([
-                    // The amp's tube stage driven to its crunch (guitar.rs:
-                    // Drive is the one control that turns the modelled clean
-                    // channel into an amp — the plugin's default 0.25 is
-                    // nearly clean).
-                    (amp, crate::guitar::AMP_DRIVE_CTRL as ParamId, 1.0),
-                    (amp, crate::guitar::AMP_PREGAIN_CTRL as ParamId, 0.8),
-                    // The screamer at full drive pushes the amp into its
-                    // crunch (its one control, port 0).
-                    (scream, 0, 1.0),
-                    (delay, P_TIME, 0.5), // ~1/8th at 96 BPM (316 ms)
-                    (delay, P_MIX, 0.35),
-                    (verb, 0, 0.3), // reverb mix (param table: task-7)
-                    (master, P_VOL, 0.75),
-                    (master, P_WARM, 0.1),
-                ]);
-            }
-            // Audio In → EQ → Limiter → Master is the input rig: no part
-            // names it, so it lives at show level and nothing switches it.
-            // HALL and ECHO are aux buses with one effect each, fully wet;
-            // the parts' send scenes decide what reaches them
-            // (`stage_sends_show`).
-            Template::StageSends => {
-                let ain = g.add_node(
-                    NodeKind::AudioIn { device: None, channels: AudioInChannel::MonoL },
-                    name_bytes("AUDIO IN"),
-                );
-                let eq = g.add_node(NodeKind::Dsp(DspKind::Eq3), name_bytes("TONE"));
                 let limiter = g.add_node(NodeKind::Dsp(DspKind::Limiter), name_bytes("LIMITER"));
                 let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                let hall = g.add_node(NodeKind::Dsp(DspKind::Bus), name_bytes(STAGE_HALL));
-                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("HALL REVERB"));
-                let echo = g.add_node(NodeKind::Dsp(DspKind::Bus), name_bytes(STAGE_ECHO));
-                let delay = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("ECHO DELAY"));
                 link(&mut g, ain, eq, 0, PortKind::Audio);
-                link(&mut g, eq, limiter, 0, PortKind::Audio);
+                link(&mut g, eq, delay, 0, PortKind::Audio);
+                link(&mut g, delay, verb, 0, PortKind::Audio);
+                link(&mut g, verb, limiter, 0, PortKind::Audio);
                 link(&mut g, limiter, master, 0, PortKind::Audio);
-                link(&mut g, hall, verb, 0, PortKind::Audio);
-                link(&mut g, verb, master, 0, PortKind::Audio);
-                link(&mut g, echo, delay, 0, PortKind::Audio);
-                link(&mut g, delay, master, 0, PortKind::Audio);
                 defaults.extend([
-                    (verb, 0, 1.0), // a send effect is all wet
-                    (delay, P_TIME, 0.5),
-                    (delay, P_MIX, 1.0),
+                    (delay, P_TIME, 0.4),
+                    (delay, P_MIX, 0.25),
+                    (verb, 0, 0.3),
                     (master, P_VOL, 0.75),
                     (master, P_WARM, 0.1),
                 ]);
             }
         }
-        (g, defaults, states)
+        (g, defaults)
     }
-}
-
-/// The Stage Sends template's aux buses, by name.
-pub const STAGE_HALL: &str = "HALL";
-pub const STAGE_ECHO: &str = "ECHO";
-
-/// The Stage Sends template's song (#415): three parts, each with a send
-/// scene for the whole input rig, starting on the verse.
-fn stage_sends_show(s: &mut Session) {
-    use crate::control::{AuxSend, SendSource};
-    use crate::setlist::{Part, SendScene, SetlistPos, Song};
-    let bus = |name: &str| s.graph.nodes.iter().find(|n| crate::control::name_str(&n.name) == name).map(|n| n.id);
-    let (Some(hall), Some(echo)) = (bus(STAGE_HALL), bus(STAGE_ECHO)) else { return };
-    let rig = SendSource::Rig(0);
-    let part = |name: &str, hall_level: f32, echo_level: f32| {
-        let mut scene = SendScene::default();
-        scene.set_send(rig, hall, hall_level);
-        scene.set_send(rig, echo, echo_level);
-        let mut p = Part::new(name, Vec::new());
-        p.scene = Some(scene);
-        p
-    };
-    let parts = vec![part("Verse", 0.15, 0.0), part("Chorus", 0.5, 0.0), part("Solo", 0.3, 0.45)];
-    s.setlist.songs.push(Song::new("Song 1", parts));
-    s.setlist.active = Some(SetlistPos { song: 0, part: 0 });
-    // The patch opens on the verse's scene.
-    s.set_sends(vec![AuxSend { from: rig, bus: hall, level: 0.15, pre: false }]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2482,30 +2102,6 @@ mod tests {
         let json = std::fs::read_to_string(pkg2.join(SESSION_FILE)).unwrap();
         assert!(!json.contains("time_signature"), "absent when unset: old readers stay happy");
         assert_eq!(Session::load(&pkg2).unwrap().time_sig, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_master_target_round_trips_and_old_sessions_have_none() {
-        use crate::meter::MasterTarget;
-        let dir = std::env::temp_dir().join(format!("ksalat-mastertarget-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let pkg = dir.join("t.ksalat");
-        let mut s = Session::new("t", Graph::demo_patch());
-        let target = MasterTarget { lufs: Some(-14.0), gain_db: 6.5, before_lufs: Some(-20.5), guard_db: -0.3, last_point: None, limited: false };
-        s.master_target = Some(target);
-        s.save(&pkg).unwrap();
-        assert_eq!(Session::load(&pkg).unwrap().master_target, Some(target));
-        // "Off" is a statement too: a load turns a target off again.
-        s.master_target = Some(MasterTarget::OFF);
-        s.save(&pkg).unwrap();
-        assert_eq!(Session::load(&pkg).unwrap().master_target, Some(MasterTarget::OFF));
-        s.master_target = None;
-        let pkg2 = dir.join("plain.ksalat");
-        s.save(&pkg2).unwrap();
-        let json = std::fs::read_to_string(pkg2.join(SESSION_FILE)).unwrap();
-        assert!(!json.contains("master_target"), "absent when unset: old readers stay happy");
-        assert_eq!(Session::load(&pkg2).unwrap().master_target, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2859,18 +2455,18 @@ mod tests {
 
             // Playable shape: every template makes sound into a master —
             // keyboard templates Keys → Clap synth → master (MIDI + audio),
-            // the guitar rig Audio In → effects → master (audio only).
+            // the audio input template Audio In → effects → master (audio only).
             let keys: Vec<NodeId> = g.nodes.iter()
                 .filter(|n| matches!(n.kind, NodeKind::Keys)).map(|n| n.id).collect();
             let inputs: Vec<NodeId> = g.nodes.iter()
                 .filter(|n| matches!(n.kind, NodeKind::AudioIn { .. })).map(|n| n.id).collect();
             let synths: Vec<NodeId> = g.nodes.iter()
-                .filter(|n| matches!(n.kind, NodeKind::Clap { .. }) || crate::organ::is_organ(&n.kind))
+                .filter(|n| matches!(n.kind, NodeKind::Clap { .. }))
                 .map(|n| n.id).collect();
             let masters: Vec<NodeId> = g.nodes.iter()
                 .filter(|n| matches!(n.kind, NodeKind::MasterOut)).map(|n| n.id).collect();
             assert!(!masters.is_empty());
-            if t.is_guitar() {
+            if t.is_audio_input() {
                 assert!(!inputs.is_empty(), "{}: no Audio In", t.title());
             } else {
                 assert!(!keys.is_empty() && !synths.is_empty(), "{}: no keys/synth", t.title());
@@ -2895,7 +2491,7 @@ mod tests {
                 }
                 false
             };
-            let sources: Vec<NodeId> = if t.is_guitar() { inputs } else { synths };
+            let sources: Vec<NodeId> = if t.is_audio_input() { inputs } else { synths };
             assert!(sources.iter().any(|&syn| reaches_master(syn)), "{}: no audio path to master", t.title());
 
             // Default knobs reference real nodes and are finite.
@@ -2914,49 +2510,17 @@ mod tests {
     }
 
     #[test]
-    fn templates_name_their_plugins_and_answer_to_their_ids() {
+    fn templates_answer_to_their_ids_and_aliases() {
         for t in Template::ALL {
-            // Stage Sends is built-in units only (#415); every other
-            // template hosts a plugin.
-            assert_eq!(t.plugins().is_empty(), t == Template::StageSends, "{}", t.title());
-            for id in t.plugins() {
-                assert!(crate::catalog::find(id).is_some(), "{}: '{id}' is not in the catalog", t.title());
-            }
             assert_eq!(Template::from_name(t.id()), Some(t));
             assert_eq!(Template::from_name(&t.id().to_uppercase()), Some(t));
         }
-        assert_eq!(Template::from_name("church"), Some(Template::CathedralOrgan));
-        assert_eq!(Template::from_name("jazz"), Some(Template::JazzOrgan));
+        assert_eq!(Template::from_name("piano"), Some(Template::FactoryPiano));
+        assert_eq!(Template::from_name("rhodes"), Some(Template::FactoryEpiano));
+        assert_eq!(Template::from_name("pad"), Some(Template::AmbientPad));
+        assert_eq!(Template::from_name("lead"), Some(Template::SynthLead));
+        assert_eq!(Template::from_name("guitar"), Some(Template::AudioInput));
         assert_eq!(Template::from_name("drums_bass"), None);
-    }
-
-    #[test]
-    fn the_cathedral_organ_starts_with_the_full_organ_drawn() {
-        let s = Template::CathedralOrgan.session();
-        let organ = s.graph.nodes.iter().find(|n| matches!(&n.kind, NodeKind::Clap { .. })).unwrap();
-        let st = s.plugin_state(organ.id).expect("the organ carries a registration");
-        assert_eq!(st.plugin_id, crate::aeolus::AEOLUS_ID);
-        let full = crate::aeolus::REGISTRATIONS.iter().find(|r| r.name == "Full Organ").unwrap();
-        assert_eq!(crate::aeolus::drawn(&st.data), crate::aeolus::drawn(&crate::aeolus::state(full)));
-        assert_ne!(crate::aeolus::drawn(&st.data), crate::aeolus::drawn(&crate::aeolus::initial_state(crate::aeolus::AEOLUS_ID).unwrap()));
-    }
-
-    #[test]
-    fn the_organ_templates_set_their_registrations() {
-        let bars = |t: Template| -> Vec<u8> {
-            let s = t.session();
-            let organ = s.graph.nodes.iter().find(|n| crate::organ::is_organ(&n.kind)).unwrap().id;
-            (0..crate::organ::DRAWBARS)
-                .map(|i| crate::organ::drawbar_position(s.param(organ, crate::organ::drawbar_param(i)).unwrap() as f32))
-                .collect()
-        };
-        assert_eq!(bars(Template::JazzOrgan), vec![8, 8, 8, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(bars(Template::RockOrgan), vec![8; 9]);
-        // The rock organ runs through the guitar amp and cabinet.
-        let g = Template::RockOrgan.graph();
-        for uri in [crate::guitar::AMP, crate::guitar::CABINET] {
-            assert!(g.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Lv2 { uri: u } if u.as_str() == uri)), "{uri}");
-        }
     }
 
     // --- Multi-rig sessions (task-22) ---------------------------------------
@@ -3257,35 +2821,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// #273: a package written before levels existed. Its manifest is the
-    /// one this code writes for a session without sets or pins, so it is
-    /// edited into the old shape (no `levels`, no `sets`) and checked for it.
-    #[test]
-    fn a_session_saved_before_levels_loads_with_everything_at_show_level() {
-        use crate::setlist::{Level, Part, PartRig, Song};
-        let dir = test_dir("levels-v0.2");
-        let mut s = sample_session();
-        let bus = s.graph.add_node(crate::control::NodeKind::Dsp(crate::control::DspKind::Bus), crate::control::name_bytes("HALL"));
-        let plain = Session::package_path(&dir, "Plain").unwrap();
-        s.save(&plain).unwrap();
-        let loaded = Session::load(&plain).unwrap();
-        assert!(loaded.setlist.levels.is_empty() && loaded.setlist.sets.is_empty());
-        assert_eq!(loaded.setlist.rig_level(0), Level::Show);
-        assert_eq!(loaded.setlist.bus_level(bus), Level::Show);
-
-        s.setlist.songs.push(Song::new("Opener", vec![Part::new("Verse", vec![PartRig::new(0)])]));
-        let gig = Session::package_path(&dir, "Gig").unwrap();
-        s.save(&gig).unwrap();
-        let manifest = fs::read_to_string(gig.join(SESSION_FILE)).unwrap();
-        for key in ["\"levels\"", "\"sets\"", "\"buses\"", "\"set\""] {
-            assert!(!manifest.contains(key), "the setlist is in the old shape ({key} is new)");
-        }
-        let loaded = Session::load(&gig).unwrap();
-        assert_eq!(loaded.setlist.rig_level(0), Level::Song, "the rack its song plays stays song by song, as it played");
-        assert_eq!(loaded.setlist.bus_level(bus), Level::Show);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn rig_preset_midi_sources_round_trip_and_legacy_compat() {
         let dir = test_dir("rig-preset-midi-sources");
@@ -3489,135 +3024,6 @@ mod tests {
         assert_eq!(state_of(v2), b"KSV3-SONG2-STRINGS");
         assert_eq!(state_of(l1), b"LV2-SONG1-PLUCK");
         assert_eq!(state_of(l2), b"LV2-SONG2-BASS");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn saved_setlist_round_trips_all_gig_state_and_survives_failed_overwrite() {
-        use crate::control::{merge_rigs, ClapId, Rig};
-        use crate::setlist::{Part, PartRig, Setlist, SetlistPos, Song};
-        use crate::show::{ShowAction, ShowMsg};
-        use crate::transport::TimeSig;
-
-        let dir = test_dir("saved-setlist");
-        let make_rig = |label: &str| -> Rig {
-            let mut g = Graph::default();
-            g.reserve(8, 8);
-            let k = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-            let inst = g.add_node(NodeKind::Clap { plugin_id: ClapId::new(SURGE_ID) }, name_bytes(label));
-            let fx = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
-            let m = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-            g.connect_with_id(1, PortRef { node: k, port: 0 }, PortRef { node: inst, port: 0 }, PortKind::Midi);
-            g.connect_with_id(2, PortRef { node: inst, port: 0 }, PortRef { node: fx, port: 0 }, PortKind::Audio);
-            g.connect_with_id(3, PortRef { node: fx, port: 0 }, PortRef { node: m, port: 0 }, PortKind::Audio);
-            Rig::new(label, g, Some(0))
-        };
-        let rigs = vec![make_rig("PIANO"), make_rig("PAD")];
-        let g = merge_rigs(&rigs);
-        let inst_0 = g.nodes.iter().find(|n| n.rig == 0 && n.kind.is_hosted_voice()).unwrap().id;
-        let fx_0 = g.nodes.iter().find(|n| n.rig == 0 && matches!(n.kind, NodeKind::Dsp(DspKind::Delay))).unwrap().id;
-        let inst_1 = g.nodes.iter().find(|n| n.rig == 1 && n.kind.is_hosted_voice()).unwrap().id;
-
-        let mut s = Session::new("Scratch", g);
-        s.rig_names = vec!["Piano".into(), "Warm Pad".into()];
-        s.rig_devices = vec![Some(0), None];
-        s.hw_ports.insert(0, "Nord Stage:Nord Stage MIDI 1".into());
-        s.set_midi_sources(MidiSources {
-            node: inst_0,
-            keyboard: true,
-            hardware: true,
-            device: Some("Nord Stage:Nord Stage MIDI 1".into()),
-        });
-        s.set_param(fx_0, P_MIX, 0.42);
-        s.set_plugin_state(inst_0, SURGE_ID, b"PIANO-BLOB".to_vec());
-        s.set_plugin_state(inst_1, SURGE_ID, b"PAD-BLOB".to_vec());
-
-        let mut sl = Setlist::default();
-        let mut p1 = Part::new("Verse", vec![PartRig::new(0)]);
-        p1.set_param(fx_0, P_MIX, 0.25);
-        p1.set_fx(fx_0, true);
-        let mut p2 = Part::new("Chorus", vec![PartRig::new(0), PartRig { rig: 1, key_lo: 48, key_hi: 96, transpose: 12, level: 0.8, ..Default::default() }]);
-        p2.set_fx(fx_0, false);
-        let mut song1 = Song::new("Opener", vec![p1, p2]);
-        song1.bpm = Some(124.0);
-        song1.time_sig = Some(TimeSig::normalized(6, 8));
-        song1.notes = "{c: Verse}\n[Am]Hold on [G]tight".into();
-        song1.backing = Some("/tracks/opener.wav".into());
-        sl.songs = vec![song1, Song::new("Encore", vec![Part::new("Main", vec![PartRig::new(1)])])];
-        let set_id = sl.add_set("Set 1");
-        sl.assign_set(0, Some(set_id));
-        sl.learn(ShowAction::NextPart, Some(0), ShowMsg::Cc(64));
-        sl.active = Some(SetlistPos { song: 0, part: 1 });
-        sl.load_ahead = Some(2);
-        s.setlist = sl;
-
-        let pkg = SavedSetlist::package_path(&dir, "Tour 2026").unwrap();
-        let saved = SavedSetlist::new("  Tour 2026  ", s);
-        saved.save(&pkg).unwrap();
-        assert!(pkg.join(SETLIST_FILE).is_file());
-        assert_eq!(list_setlists(&dir), vec!["Tour 2026".to_string()]);
-
-        let loaded = SavedSetlist::load(&pkg).unwrap();
-        assert_eq!(loaded.name, "Tour 2026");
-        assert_eq!(loaded.session.name, "Tour 2026");
-        assert!(loaded.session.same_content(&saved.session));
-        assert_eq!(loaded.session.setlist.songs.len(), 2);
-        assert_eq!(loaded.session.setlist.sets.len(), 1);
-        assert_eq!(loaded.session.setlist.load_ahead, Some(2));
-        assert_eq!(loaded.session.setlist.songs[0].notes, "{c: Verse}\n[Am]Hold on [G]tight");
-        assert_eq!(loaded.session.setlist.songs[0].backing.as_deref(), Some("/tracks/opener.wav"));
-        assert_eq!(loaded.session.hw_ports().get(&0).map(String::as_str), Some("Nord Stage:Nord Stage MIDI 1"));
-
-        // Failed overwrite leaves the previous saved setlist intact.
-        let mut broken = saved.clone();
-        broken.session.states[0].plugin_id = "wrong.plugin".into();
-        assert!(broken.save(&pkg).is_err());
-        assert!(SavedSetlist::load(&pkg).unwrap().session.same_content(&saved.session));
-
-        // Corrupt manifest or bad name is refused cleanly.
-        assert!(SavedSetlist::package_path(&dir, "../escape").is_err());
-        assert!(SavedSetlist::new("   ", saved.session.clone()).validate().is_err());
-
-        delete_setlist(&dir, "Tour 2026").unwrap();
-        assert!(list_setlists(&dir).is_empty());
-        assert!(delete_setlist(&dir, "Tour 2026").is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn setlists_dir_normalization_and_config_round_trip() {
-        let dir = test_dir("setlists-cfg");
-        let cfg = dir.join("config.json");
-        fs::write(&cfg, r#"{"audio_buffer_frames": 256}"#).unwrap();
-
-        // Normalization accepts absolute paths, ~, quotes, and rejects relative or regular files.
-        let file = dir.join("not-a-folder");
-        fs::write(&file, b"hi").unwrap();
-        assert!(normalize_folder_path("").is_err());
-        assert!(normalize_folder_path("relative/path").is_err());
-        assert!(normalize_folder_path(file.to_str().unwrap()).is_err());
-        let target = dir.join("my setlists");
-        let quoted = format!("  \"{}/\"  ", target.display());
-        assert_eq!(normalize_folder_path(&quoted).unwrap(), target);
-        if let Ok(home) = std::env::var("HOME") {
-            assert_eq!(
-                normalize_folder_path("~/gig-setlists/").unwrap(),
-                PathBuf::from(home).join("gig-setlists")
-            );
-        }
-
-        // Config persistence saves, loads, preserves unrelated fields, and clears cleanly.
-        assert_eq!(load_setlists_dir_from(&cfg), None);
-        save_setlists_dir_to(&cfg, Some(&target)).unwrap();
-        assert_eq!(load_setlists_dir_from(&cfg), Some(target.clone()));
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(raw["audio_buffer_frames"], json!(256));
-
-        save_setlists_dir_to(&cfg, None).unwrap();
-        assert_eq!(load_setlists_dir_from(&cfg), None);
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(raw["audio_buffer_frames"], json!(256));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -144,8 +144,8 @@ impl DemoApp {
         if recovered {
             // The new stream goes to the chosen output at once, not at the
             // scan's next pass.
-            if let Some(tx) = &self.stream_cmds {
-                let _ = tx.send(crate::audio_out::StreamCmd::Resync);
+            if let Some(tx) = &self.audio_out_resync {
+                let _ = tx.send(());
             }
             self.engine_stats_at = f32::NEG_INFINITY;
         }

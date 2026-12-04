@@ -52,7 +52,7 @@ impl Kind {
         }
     }
 
-    /// The one sound of the instrument, as `list_sounds` shows it.
+    /// Display label and patch summary for this instrument.
     pub fn sound(self) -> (&'static str, &'static str) {
         match self {
             Kind::Piano => ("Piano", "Upright Piano"),
@@ -574,18 +574,13 @@ mod tests {
     }
 
     #[test]
-    fn the_sounds_are_a_source_and_the_keyboard_knows_the_type() {
+    fn the_keyboard_knows_every_factory_instrument_type() {
         use crate::control::{ClapId, NodeKind};
-        use crate::keyboard::{catalog_type, KeyboardType, PluginRef};
+        use crate::keyboard::KeyboardType;
         let want = [(Kind::Piano, KeyboardType::Piano), (Kind::Epiano, KeyboardType::ElectricPiano), (Kind::Drums, KeyboardType::Drums)];
         for (kind, ty) in want {
             let node = NodeKind::Clap { plugin_id: ClapId::new(kind.id()) };
-            let inst = crate::sounds::Instrument::of(&node).expect("a factory unit is an instrument");
-            assert_eq!(inst.source(), crate::sounds::Source::FactorySounds);
-            let lib = crate::sounds::scan(&inst);
-            assert_eq!(lib.sounds.len(), 1);
-            assert_eq!(crate::sounds::find(&lib.sounds, "piano drum kit electric").map(|s| s.label()), Some(lib.sounds[0].label()));
-            assert_eq!(catalog_type(PluginRef::Clap(kind.id())), Some(ty));
+            assert_eq!(kind.keyboard_type(), ty);
             assert_eq!(crate::keyboard::classify_instrument(&node, None, None, &[]), ty);
         }
     }

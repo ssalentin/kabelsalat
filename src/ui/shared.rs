@@ -190,7 +190,6 @@ impl DemoApp {
         if self.setlist.active == Some(crate::setlist::SetlistPos { song: song_idx, part: part_idx }) {
             self.apply_setlist_part();
         }
-        self.sync_setlist_window();
         self.session_msg = format!("Separate instance '{}' for '{song_name}' (own preset)", self.rig_name(new_rig));
         Ok(new_rig)
     }
@@ -396,7 +395,6 @@ impl DemoApp {
             self.setlist.songs.push(song);
             let song_idx = self.setlist.songs.len() - 1;
             self.setlist_edit_song = Some(song_idx);
-            self.sync_setlist_window();
             let hosted = self.show_instances().hosted;
             self.session_msg = format!(
                 "Added '{session_name}' sharing existing instrument ({hosted} {} hosted)",
@@ -565,7 +563,6 @@ impl DemoApp {
         let song_idx = ns.setlist.songs.len() - 1;
 
         let saved_mix = self.rig_mix;
-        let saved_arms = self.arm_rigs;
         let active = self.active_rig;
         self.load_as_rigs = Some((list.clone(), active));
         self.apply_session(&ns).map_err(|e| format!("Import failed: {e}"))?;
@@ -584,7 +581,6 @@ impl DemoApp {
         for i in 0..first_new_rig.min(Self::MAX_RIGS) {
             self.rig_mix[i] = saved_mix[i];
             self.send_rig_mix(i);
-            self.set_record_arm(Some(i), saved_arms[i]);
         }
         self.active_rig = usize::MAX;
         self.set_active_rig(active);

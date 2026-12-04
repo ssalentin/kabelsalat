@@ -28,8 +28,8 @@ use eframe::egui::{
 };
 
 use crate::control::{
-    name_bytes, name_str, split_port, AudioInChannel, AuxSend, BusOut, Command, CommandBus, DspKind, Graph, Lv2Uri,
-    OutRoute, OutSource, SendSource, SinkName,
+    name_bytes, name_str, split_port, AudioInChannel, AuxSend, Command, CommandBus, DspKind, Graph, Lv2Uri,
+    OutRoute, OutSource, SendSource,
     Node, NodeKind, PortKind as CPortKind, PortRef, DEFAULT_SPLIT,
 };
 use crate::engine::{
@@ -66,13 +66,6 @@ const YELLOW: Color32 = theme::MIDI_BLUE; // MIDI
 const GREEN: Color32 = theme::LIVE_TEAL; // active / playing / sources
 const ORANGE: Color32 = theme::ACCENT; // cable warming
 
-/// How long a demo phrase an agent started plays before it stops by itself:
-/// two passes of the phrase, at least 8 s and at most 20 s. Agents started
-/// demos and never stopped them, so the rig looped on until the user found a
-/// Stop button.
-fn agent_demo_secs(phrase_secs: f32) -> f32 {
-    (2.0 * phrase_secs).clamp(8.0, 20.0)
-}
 const CHASSIS: Color32 = theme::DARK_PANEL;
 const BORDER: Color32 = theme::HAIRLINE_DARK;
 const RING: Color32 = theme::CREAM_DIM;
@@ -106,9 +99,8 @@ const KNOB_SLOT_HALF: f32 = 26.0;
 const WHITE: Color32 = theme::ON_ACCENT; // #FFFBFA
 const BLACK: Color32 = theme::DARK_PANEL; // true dark for glyphs on teal/lit fills
 
-/// The reference CLAP instrument (docs/ARCHITECTURE.md §1). The engine's two voices are Surge,
-/// so it is the only CLAP plugin that can currently be added from the browser.
-use crate::sounds::{DEXED_ID, SURGE_ID};
+/// The reference CLAP instrument (docs/ARCHITECTURE.md §1).
+pub(super) const SURGE_ID: &str = "org.surge-synth-team.surge-xt";
 /// Ring slots between the voice host (this thread) and the audio thread:
 /// a session swap retires every rig's voice and adds the new ones.
 const VOICE_RING: usize = 4 * crate::control::MAX_RIGS;
@@ -186,27 +178,17 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 // alpha/mix live in the theme module (single source for the Signal palette).
 use crate::theme::{alpha, mix};
 
-mod console;
-mod cue_editor;
-mod levels;
-mod markers_ui;
 mod show_controls;
 mod macros_ui;
 mod show_mode;
-mod preshow;
 mod stage_outputs;
-mod soundcheck_ui;
 mod audio_doctor;
 mod plugin_folders;
-mod setlist_files;
 mod shared;
-mod window_load;
 mod hotplug;
-mod firstrun;
 pub(crate) use hotplug::midi_selftest as hotplug_midi_selftest;
 mod quick_add;
 mod fx_chain;
-use levels::LevelItem;
 
 fn dist_sq_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
@@ -805,33 +787,6 @@ const MAX_PINS: usize = crate::main_controls::FACE_MAIN_CONTROLS;
 const KNOB_LABEL_W: f32 = KNOB_PITCH - 6.0;
 /// How often plugin knobs follow their plugin (values and renamed controls).
 const MAIN_POLL_SECS: f32 = 0.1;
-/// How often an Aeolus face re-reads which stops its plugin has drawn (the
-/// face's own clicks and sound loads update it at once).
-const AEOLUS_POLL_SECS: f32 = 1.0;
-
-/// An Aeolus unit's stop panel: what the plugin has drawn (None until read,
-/// or for an organ other than the default one) and the division shown.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct AeolusFace {
-    drawn: Option<[u32; 4]>,
-    division: usize,
-    tremulant: [bool; 4],
-    couplers: [u8; 4],
-}
-
-impl Default for AeolusFace {
-    /// Manual I, where the registration a fresh Aeolus starts with sits.
-    fn default() -> Self {
-        AeolusFace { drawn: None, division: 2, tremulant: [false; 4], couplers: [0; 4] }
-    }
-}
-
-/// Where an Aeolus face lays out its division tabs and the stops of the
-/// division it shows (rack-local).
-struct AeolusRects {
-    tabs: [Rect; 4],
-    stops: Vec<Rect>,
-}
 /// Readback pause after the UI or a CC moved a plugin knob.
 const READBACK_HOLD_SECS: f32 = 0.3;
 /// The warm shift an instrument's audio cable carries (the former TONE
@@ -1158,30 +1113,15 @@ impl SavedRule {
 
 /// `s` moved onto `graph`, every node id mapped by `remap` (None drops it):
 /// knobs, plugin states, matrix routes and mixer strips follow their node.
-/// Mark every plugin a starter template needs as installed, for tests and
-/// shots: a bundle dir per catalog entry under a private plugin root.
-#[cfg(test)]
-fn template_plugins_installed(app: &mut DemoApp) {
-    let root = std::env::temp_dir().join(format!("ksalat-tpl-plugins-{}", std::process::id()));
-    for t in Template::ALL {
-        for id in t.plugins() {
-            let _ = std::fs::create_dir_all(root.join(crate::catalog::find(id).unwrap().bundles[0]));
-        }
-    }
-    app.catalog_roots = Some(vec![root]);
-}
-
-/// A starter template's hotkey: F5–F7, then the same keys with Shift, then
-/// Shift+F8 (plain F8 is the demo patch).
+/// A starter template's hotkey: F5–F7, then Shift+F5–F6 (plain F8 is the
+/// demo patch).
 fn template_key(t: Template) -> (Key, bool) {
     match t {
-        Template::CathedralOrgan => (Key::F5, false),
-        Template::JazzOrgan => (Key::F6, false),
-        Template::RockOrgan => (Key::F7, false),
-        Template::GuitarRig => (Key::F5, true),
-        Template::AmbientPad => (Key::F6, true),
-        Template::SynthLead => (Key::F7, true),
-        Template::StageSends => (Key::F8, true),
+        Template::FactoryPiano => (Key::F5, false),
+        Template::FactoryEpiano => (Key::F6, false),
+        Template::AmbientPad => (Key::F7, false),
+        Template::SynthLead => (Key::F5, true),
+        Template::AudioInput => (Key::F6, true),
     }
 }
 
@@ -1203,7 +1143,6 @@ fn remap_session(
 ) -> crate::session::Session {
     let mut ns = crate::session::Session::new(s.name.clone(), graph);
     ns.rig_names = s.rig_names.clone(); // names follow their rig (#33)
-    ns.master_target = s.master_target; // session-level, no node ids (#12)
     ns.master_mute = s.master_mute;
     ns.rack_locked = s.rack_locked;
     ns.rig_types = s.rig_types.clone(); // marks follow their rig like names (#198)
@@ -1254,14 +1193,6 @@ fn remap_session(
         };
         Some(AuxSend { from, bus: remap(x.bus)?, ..*x })
     }).collect();
-    // Bus outputs (#147) follow their rig or their aux bus the same way.
-    let outs: Vec<BusOut> = s.bus_outs().iter().filter_map(|o| {
-        let bus = match o.bus {
-            SendSource::Rig(r) => SendSource::Rig(rig_of(r)?),
-            SendSource::Node(n) => SendSource::Node(remap(n)?),
-        };
-        Some(BusOut { bus, ..*o })
-    }).collect();
     // The stage output matrix (#399): bus assignments follow the same way.
     let routes: Vec<OutRoute> = s.out_routes().iter().filter_map(|r| {
         let source = match r.source {
@@ -1273,7 +1204,6 @@ fn remap_session(
     }).collect();
     let setlist = s.setlist.remap(&rig_of, &remap);
     ns.set_sends(sends);
-    ns.set_bus_outs(outs);
     ns.set_out_routes(routes);
     // Setlist (#204): rig indices and stored part knobs follow the remap (rule 44).
     ns.setlist = setlist;
@@ -1295,7 +1225,7 @@ fn hw_indices_in_use(rules: &[SavedRule], rig_devices: &[Option<u32>]) -> std::c
 }
 
 /// `s` with every hardware device index it holds (matrix rule sources, rig
-/// devices, binding levels, program-change devices) moved through `map` (#227). What is left is in this run's
+/// devices, program-change devices) moved through `map` (#227). What is left is in this run's
 /// indices, so its table of port names goes.
 fn map_session_hw(s: &mut crate::session::Session, map: &crate::session::HwIndexMap) {
     let rules: Option<Vec<SavedRule>> = s.matrix().and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -1315,10 +1245,6 @@ fn map_session_hw(s: &mut crate::session::Session, map: &crate::session::HwIndex
         s.set_matrix(serde_json::to_value(&rules).ok());
     }
     for d in s.rig_devices.iter_mut().flatten() { *d = map.get(*d); }
-    // A pinned binding's level (#273) names its controller's device too.
-    for p in &mut s.setlist.levels.bindings {
-        if let SourceId::Hardware(d) = &mut p.of.source { *d = map.get(*d); }
-    }
     for d in s.setlist.controls.iter_mut().filter_map(|c| c.device.as_mut()) { *d = map.get(*d); }
     s.set_hw_ports(Default::default());
 }
@@ -1594,7 +1520,6 @@ impl CcLearn {
 }
 
 /// The tools that read an instrument's sound library.
-const SOUND_TOOLS: &[&str] = &["list_sounds", "load_sound"];
 
 /// The knob context menu, keyed by what the knob drives — never unit/knob
 /// indices, which a rebuild can shift under an open menu (rule 10, #24).
@@ -1606,7 +1531,7 @@ struct KnobMenu {
     pos: Pos2,
     /// The view it was opened in; it closes when the view changes.
     stage: StageView,
-    /// Opened from the keyboard dock or expanded console (stays open as long
+    /// Opened from the keyboard dock (stays open as long
     /// as the keyboard dock is open, regardless of `stage_view` / `side`).
     from_dock: bool,
 }
@@ -1825,45 +1750,6 @@ fn audio_in_sub(device: Option<&str>, ch: AudioInChannel) -> String {
     format!("{dev} · {}", ch.label())
 }
 
-/// An Aeolus stop name ("Open Diapason\n8") on one line within `max_w`
-/// (screen px): the whole name, else organists' short forms ("Op. Diap.
-/// 16"), else letters off the end with "…". The footage always stays.
-fn fit_stop_label(painter: &egui::Painter, name: &str, font: FontId, max_w: f32) -> String {
-    // One line, footages as the drawbars print them (2⅔, not 2 2/3).
-    let full = name.replace('\n', " ").replace(" 2/3", "⅔").replace(" 1/3", "⅓").replace(" 3/5", "⅗");
-    let fits = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x <= max_w;
-    // Organists' own short forms, the gentler ones first; last, a double
-    // diapason loses its "open" ("Dbl. Diap. 16").
-    let shorten = |label: &str, words: &[(&str, &str)]| label.split(' ')
-        .filter_map(|w| match words.iter().find(|(long, _)| *long == w) {
-            Some((_, "")) => None,
-            Some((_, short)) => Some(*short),
-            None => Some(w),
-        })
-        .collect::<Vec<_>>().join(" ");
-    const SOFT: &[(&str, &str)] = &[
-        ("Diapason", "Diap."), ("Principal", "Princ."), ("Double", "Dbl."), ("Harmonic", "Harm."),
-        ("Chimney", "Chim."), ("Sesquialtera", "Sesq."), ("Fourniture", "Fourn."), ("Quintadena", "Quint."),
-        ("Violoncell", "Cello"), ("Cornopean", "Cornop."), ("Fifteenth", "15th"), ("Twelfth", "12th"),
-        ("Bombarde", "Bomb."), ("Trombone", "Tromb."), ("Larigot", "Lar."), ("Mixture", "Mixt."),
-    ];
-    const HARD: &[(&str, &str)] = &[("Open", "Op."), ("Flute", "Fl."), ("Stopt", "St."), ("Spitz", "Sp."),
-        ("Bassoon", "Bsn."), ("Trumpet", "Tpt."), ("Nazard", "Naz."), ("Humana", "Hum."), ("Gemshorn", "Gemsh.")];
-    let soft = shorten(&full, SOFT);
-    let hard = shorten(&soft, HARD);
-    let bare = shorten(&hard, &[("Op.", "")]);
-    for label in [full.as_str(), soft.as_str(), hard.as_str(), bare.as_str()] {
-        if fits(label) { return label.to_string(); }
-    }
-    // Letters off the name, never off the footage (the last word).
-    let (stem, foot) = bare.rsplit_once(' ').unwrap_or(("", bare.as_str()));
-    let chars: Vec<char> = stem.chars().collect();
-    for n in (1..chars.len()).rev() {
-        let t = format!("{}… {foot}", chars[..n].iter().collect::<String>().trim_end().trim_end_matches('.'));
-        if fits(&t) { return t; }
-    }
-    foot.to_string()
-}
 
 /// Sentence case for unit names (§4.3): "SURGE A" → "Surge A", "MASTER OUT"
 /// → "Master out". Single-letter words (rig tags A/B) stay uppercase.
@@ -1915,16 +1801,7 @@ fn view_tooltip(view: StageView) -> &'static str {
         StageView::Plugins => "Plugins · key B",
         StageView::Settings => "Settings · key ,",
         StageView::Sessions => "Sessions",
-        StageView::Soundcheck => "Soundcheck · Ctrl+K",
     }
-}
-
-/// Open a folder in the desktop's file manager (detached; never in tests).
-fn open_folder(dir: &std::path::Path) {
-    if cfg!(test) { return; } // tests never touch the user's folders (rule 37)
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::process::Command::new("xdg-open").arg(dir)
-        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 /// 1px hairline vertical rule between top-bar clusters (§4.14).
@@ -2233,46 +2110,7 @@ fn nav_more_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, active: bool) ->
     resp
 }
 
-/// Per-rig demo phrase ▶ / ■ button in the Left Rail (#200), flat at rest
-/// and raised on hover/playing to match the Hurricane palette.
-fn paint_nav_demo_button(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    hovered: bool,
-    playing: bool,
-    enabled: bool,
-) {
-    if ui.is_rect_visible(rect) {
-        let hov = enabled && hovered;
-        let (fill, stroke, fg) = if !enabled {
-            (Color32::TRANSPARENT, None, theme::MUTED)
-        } else if playing {
-            let f = if hov { theme::mix(theme::CHIP_ON, theme::INK, 0.08) } else { theme::CHIP_ON };
-            (f, None, theme::DARK_PANEL)
-        } else if hov {
-            (theme::DARK_PANEL_HI, Some(theme::HAIRLINE), theme::CREAM)
-        } else {
-            (Color32::TRANSPARENT, None, theme::CREAM_MID)
-        };
-        let p = ui.painter();
-        if fill != Color32::TRANSPARENT {
-            p.rect_filled(rect, theme::RADIUS_CONTROL, fill);
-        }
-        if let Some(sc) = stroke {
-            p.rect_stroke(rect, theme::RADIUS_CONTROL, Stroke::new(1.0, sc), egui::StrokeKind::Inside);
-        }
-        let sym = if playing { "■" } else { "▶" };
-        let g = p.layout_no_wrap(sym.into(), theme::medium_font(9.5), fg);
-        p.galley(rect.center() - g.size() * 0.5, g, fg);
-    }
-    if enabled && hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-}
 
-/// The REC chip: tomato fill + a filled dot only while recording (Hurricane:
-/// tomato is reserved for the active record state); a calm dark chip with a
-/// dim open dot when idle. `secs` shows elapsed time while recording.
 /// Microseconds for Engine Info: a decimal below 10, where it still says something.
 fn fmt_us(us: f64) -> String {
     if us < 10.0 { format!("{us:.1} µs") } else { format!("{us:.0} µs") }
@@ -2472,85 +2310,6 @@ impl DspChip {
     const PAD_X: f32 = 8.0;
 }
 
-/// The REC menu's retrospective item: its label, and whether it can save.
-fn retro_save_item(status: &crate::record::RecordStatus) -> (String, bool) {
-    let retro = &status.retro;
-    if retro.length_seconds == 0 {
-        return ("Save the last minutes: off in Settings → Audio".into(), false);
-    }
-    if !status.armed_master && !status.armed_rigs.contains(&true) {
-        return ("Save the last minutes: nothing is armed".into(), false);
-    }
-    if status.recording {
-        return ("Save the last minutes: stop REC first".into(), false);
-    }
-    if retro.saving {
-        return ("Saving the last minutes…".into(), false);
-    }
-    let s = retro.kept_seconds.floor() as u64;
-    (format!("Save the last {}:{:02}", s / 60, s % 60), retro.kept_seconds > 0.0)
-}
-
-/// Layout helpers for [`rec_chip`]: vector-painted circle/dot prevents OS
-/// fallback tofu while keeping the exact `"REC..."` label test-discoverable.
-fn rec_chip_label(recording: bool, pending: bool, secs: f64) -> String {
-    if recording && pending {
-        format!("REC {}:{:02} · BAR", (secs as u64) / 60, (secs as u64) % 60)
-    } else if recording {
-        format!("REC {}:{:02}", (secs as u64) / 60, (secs as u64) % 60)
-    } else if pending {
-        "REC · BAR".to_string()
-    } else {
-        "REC".to_string()
-    }
-}
-
-fn rec_chip_width(ui: &egui::Ui, label: &str, recording: bool) -> f32 {
-    let font = if recording { FontId::monospace(11.5) } else { theme::medium_font(12.0) };
-    let tw = ui.painter().layout_no_wrap(label.to_owned(), font, theme::CREAM).size().x;
-    (tw + 28.0).ceil()
-}
-
-fn rec_chip(ui: &mut egui::Ui, recording: bool, pending: bool, secs: f64) -> egui::Response {
-    let label = rec_chip_label(recording, pending, secs);
-    let font = if recording { FontId::monospace(11.5) } else { theme::medium_font(12.0) };
-    let w = rec_chip_width(ui, &label, recording);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, theme::CONTROL_H), egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hov = resp.hovered();
-        let (fill, stroke, txt) = if recording {
-            let f = if hov { theme::mix(theme::ACCENT_DEEP, theme::INK, 0.08) } else { theme::ACCENT_DEEP };
-            (f, None, theme::ON_ACCENT)
-        } else if pending {
-            let f = if hov { theme::mix(theme::DARK_PANEL_HI, theme::CREAM, 0.06) } else { theme::DARK_PANEL_HI };
-            (f, Some(theme::ACCENT_DEEP), theme::CREAM)
-        } else if hov {
-            (theme::DARK_PANEL_HI, Some(theme::MUTED), theme::CREAM)
-        } else {
-            (theme::DARK_PANEL, Some(theme::HAIRLINE), theme::CREAM_MID)
-        };
-        let p = ui.painter();
-        p.rect_filled(rect, theme::RADIUS_CONTROL, fill);
-        if let Some(sc) = stroke {
-            p.rect_stroke(rect, theme::RADIUS_CONTROL, Stroke::new(1.0, sc), egui::StrokeKind::Inside);
-        }
-        let dot_c = Pos2::new(rect.left() + 10.5, rect.center().y);
-        if recording {
-            p.circle_filled(dot_c, 3.6, theme::ON_ACCENT);
-        } else if pending {
-            p.circle_stroke(dot_c, 3.6, Stroke::new(1.25, theme::ACCENT_BRIGHT));
-            p.circle_filled(dot_c, 1.8, theme::ACCENT_BRIGHT);
-        } else {
-            let ring_col = if hov { theme::ACCENT_BRIGHT } else { theme::CREAM_DIM };
-            p.circle_stroke(dot_c, 3.5, Stroke::new(1.25, ring_col));
-        }
-        let g = p.layout_no_wrap(label, font, txt);
-        p.galley(Pos2::new(rect.left() + 19.0, rect.center().y - g.size().y * 0.5), g, txt);
-    }
-    if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-    resp
-}
-
 /// Build a rack unit from a control-plane node. The face (jacks + knobs) is
 /// chosen by node kind; known kinds keep their bespoke faces, other DSP kinds
 /// get a generic labeled box with 1–2 knobs bound to engine params 0/1.
@@ -2565,7 +2324,7 @@ fn make_unit(node: &Node) -> Unit {
             if k.steps > 1 && !k.hidden {
                 k2 = stepped_knob(k.label, k.default, k.param, k.steps);
             } else if k.steps > 1 {
-                // A hidden stepped knob (organ drawbars): snaps without a face.
+                // A hidden stepped knob: snaps without a face.
                 k2.steps = k.steps;
                 k2.set_immediate(k.default);
             }
@@ -2979,8 +2738,6 @@ enum StageView {
     Sessions,
     Plugins,
     Settings,
-    /// Virtual Soundcheck (#450): takes, transport, markers, export.
-    Soundcheck,
 }
 
 /// A page of the Settings view. The App pages change how kabelsalat plays
@@ -3041,7 +2798,6 @@ enum SettingsAction {
     SetCableTension(f32),
     ToggleAutosave,
     ToggleReopenLastSession,
-    ToggleRecordSync,
     SetUiScale(Option<f32>),
     ToggleCpuOverlay,
     ToggleSystemIme,
@@ -3058,8 +2814,6 @@ enum SettingsAction {
     SetAudioBackend(crate::audio_backend::AudioBackendChoice),
     SetAudioOutput(Option<String>),
     SetBufferSize(u32),
-    SetRetroMinutes(u32),
-    SetSetlistsDir(Option<std::path::PathBuf>),
     Plugins(plugin_folders::FolderAction),
 }
 
@@ -3082,7 +2836,6 @@ enum RailTab {
 enum LibraryTab {
     #[default]
     Sessions,
-    Setlists,
     Rigs,
     Templates,
 }
@@ -3137,8 +2890,6 @@ enum PluginCategory {
     Effects,
     MidiFx,
     Utilities,
-    /// The curated installable plugin catalog (issue #10).
-    Install,
 }
 
 impl PluginCategory {
@@ -3157,7 +2908,7 @@ impl PluginCategory {
             PluginCategory::Effects => Some(PluginType::Effect),
             PluginCategory::MidiFx => Some(PluginType::MidiFx),
             PluginCategory::Utilities => Some(PluginType::Utility),
-            PluginCategory::All | PluginCategory::Install => None,
+            PluginCategory::All => None,
         }
     }
 }
@@ -3176,7 +2927,6 @@ enum BrowserAction {
     AddArp,
     AddMetronome,
     AddMidiFx(Option<String>, String),
-    Install(String),
     ShowType(PluginType),
     /// Star or unstar the plugin with this shelf key (#307).
     ToggleFavorite(String),
@@ -3275,21 +3025,6 @@ impl BrowserCard {
     }
 }
 
-/// One progress event from an install worker thread.
-enum InstallEvent {
-    Log(String),
-    Done(Result<(), String>),
-}
-
-/// State of the running (or last-finished) instrument install.
-struct InstallState {
-    id: String,
-    rx: Option<std::sync::mpsc::Receiver<InstallEvent>>,
-    log: Vec<String>,
-    running: bool,
-    error: Option<String>,
-}
-
 enum Drag {
     None,
     /// Incremental knob drag: `accum` tracks continuous travel (so stepped knobs
@@ -3307,8 +3042,6 @@ enum Drag {
     Split { unit: usize, start: u8, press: Pos2, cur: u8 },
     /// Dragging a metronome face's BPM readout (the one global tempo).
     Bpm { start: f32, press: Pos2 },
-    /// Pulling one of an organ face's drawbars (`bar` 0 = 16').
-    Drawbar { unit: usize, bar: usize },
 }
 
 /// Rack-local → screen transform for the flip (squash around the horizontal
@@ -3495,8 +3228,6 @@ struct UndoSnap {
     session: crate::session::Session,
     rigs: Vec<crate::control::RigMeta>,
     mix: [crate::engine::RigMix; crate::control::MAX_RIGS],
-    arm_master: bool,
-    arm_rigs: [bool; crate::control::MAX_RIGS],
     active: usize,
     /// Per-voice source switches, device and patch name (not in the session).
     voices: Vec<VoiceRow>,
@@ -3515,13 +3246,6 @@ struct VoiceRow {
     patch_name: Option<String>,
 }
 
-/// A dB/LU value with a real minus sign and an explicit plus: "\u{2212}14", "+7.1".
-fn signed_db(v: f32, decimals: usize) -> String {
-    let body = format!("{:.*}", decimals, v.abs());
-    if v < 0.0 && body.trim_matches(|c| c == '0' || c == '.') != "" { format!("\u{2212}{body}") }
-    else if v > 0.0 { format!("+{body}") }
-    else { body }
-}
 
 /// The text with its first letter in upper case (a status line as a message).
 fn sentence_first(s: &str) -> String {
@@ -3533,39 +3257,18 @@ fn sentence_first(s: &str) -> String {
 /// bridge (they need the app's UI-thread state). Every MCP tool that calls
 /// `ui_bridge_tool("…")` must be listed — `ui_bridge_tools_cover_mcp` checks.
 const UI_BRIDGE_TOOLS: &[&str] = &[
-    "load_sound", "list_sounds", "list_params", "set_param", "list_cc_maps", "set_cc_map", "clear_cc_map",
-    "list_macros", "set_macro", "delete_macro", "set_morph",
-    "learn_cc", "get_matrix", "set_matrix_cell", "undo", "redo", "rename_rig", "select_rig", "flip_rack", "set_octave", "play_note",
-    "save_session", "load_session", "list_sessions",
-    "list_audio_outputs",
-    "set_audio_output", "set_audio_backend", "list_app_streams", "set_app_stream", "add_rig", "clone_rig", "delete_rig",
-    "save_rig", "load_rig", "list_rig_presets", "load_template",
-    "save_fx_chain", "insert_fx_chain", "list_fx_chains",
-    "list_instruments", "install_instrument", "play_file", "stop_file", "backing_markers",
-    "set_scale", "set_arp",
-    "set_strip_mix", "set_node_bypass", "duplicate_node", "reset_node_params", "randomize_node_params",
-    "add_insert", "remove_insert",
-    "rename_strip", "set_strip_color", "move_strip", "collapse_strip",
-    "get_engine_info", "reset_engine_peaks", "set_buffer_size",
-    "get_strip_knobs", "set_strip_knob",
-    "add_bus", "remove_bus", "set_send", "get_sends", "set_bus_output", "get_bus_outputs",
-    "set_output_route", "get_output_routes",
-    "list_channels",
-    "get_midi_clock", "set_midi_clock",
-    "get_master_target", "set_master_target",
-    "get_keyboard_state", "set_keyboard_mode",
-    "set_time_signature",
-    "list_instrument_profiles", "set_device_instrument",
-    "play_demo", "stop_demo", "set_show_mode", "set_rack_locked", "panic", "set_plugin_favorite",
-    "get_setlist", "set_setlist_song", "set_part_sends", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control", "preshow_check", "audio_doctor",
-    "get_cues", "set_cues",
-    "save_setlist", "load_setlist", "list_setlists", "set_setlist_folder",
-    "set_level", "set_setlist_set", "set_setlist_window",
-    "inspect_plugin", "reset_params",
-    "record_save_last", "set_record_sync",
-    "list_plugin_folders", "add_plugin_folder", "remove_plugin_folder",
-    "list_takes", "soundcheck_start", "soundcheck_seek", "soundcheck_loop", "soundcheck_stop", "soundcheck_status", "export_take",
-    "get_config", "set_config",
+    "inspect",
+    "patch",
+    "manage_racks",
+    "manage_session",
+    "mix",
+    "route_midi",
+    "manage_setlist",
+    "transport",
+    "play_notes",
+    "macros",
+    "audio_settings",
+    "audio_doctor",
 ];
 
 /// Agent undo depth (snapshots hold plugin states — keep it bounded).
@@ -3573,32 +3276,84 @@ const UNDO_LIMIT: usize = 32;
 /// Remote (MCP) calls closer than this belong to one job / one undo step.
 const REMOTE_JOB_GAP: f32 = 3.0;
 
-/// Tools that only read: they never open an undo step.
-fn tool_is_read_only(name: &str) -> bool {
-    name.starts_with("get_") || name.starts_with("list_") || name.starts_with("search_") || name.starts_with("inspect_")
-        || matches!(name, "record_status" | "measure_mix" | "preshow_check" | "audio_doctor" | "undo" | "redo")
-        || crate::soundcheck::is_read_only(name)
+/// Action-aware read-only check: read-only calls (and undo/redo) never open a new undo step.
+fn tool_action_is_read_only(name: &str, args: &serde_json::Value) -> bool {
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "inspect" | "audio_doctor" => true,
+        "manage_session" => matches!(act, "undo" | "redo"),
+        _ => tool_is_read_only(name),
+    }
 }
 
-/// Tools that change the machine, not the patch: no agent undo snapshot (an
-/// install never touches the graph/session), but still a mutation for the
-/// agent-paused gate (the bridge treats them as changing, not read-only).
+/// Tools that only read: they never open an undo step.
+fn tool_is_read_only(name: &str) -> bool {
+    matches!(name, "inspect" | "audio_doctor" | "undo" | "redo")
+        || name.starts_with("get_")
+        || name.starts_with("list_")
+        || name.starts_with("search_")
+        || name.starts_with("inspect_")
+}
+
+/// Action-aware system-only check: changes the machine/view rather than the
+/// patch, so no agent undo snapshot is recorded.
+fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool {
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "audio_settings" => true,
+        "patch" => matches!(act, "flip_rack" | "set_plugin_favorite" | "save_fx_chain"),
+        "manage_racks" => matches!(act, "select" | "save_preset"),
+        "manage_session" => matches!(act, "save" | "set_rack_locked"),
+        "route_midi" => act == "set_device_instrument",
+        "manage_setlist" => match act {
+            "set_show_mode" => true,
+            "set_show_control" => {
+                args.get("scope")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().eq_ignore_ascii_case("session"))
+                    != Some(true)
+            }
+            _ => false,
+        },
+        "set_show_control" => {
+            args.get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().eq_ignore_ascii_case("session"))
+                != Some(true)
+        }
+        "transport" => matches!(
+            act,
+            "play"
+                | "stop"
+                | "set_node_playing"
+                | "set_bpm"
+                | "set_count_in"
+                | "play_file"
+                | "stop_file"
+                | "set_player"
+                | "tap_tempo"
+        ),
+        "play_notes" => matches!(act, "play_note" | "note_on" | "note_off" | "panic" | "set_octave"),
+        _ => tool_changes_only_system(name),
+    }
+}
+
+/// Tools that change the machine, not the patch: no agent undo snapshot,
+/// but still a mutation for the agent-paused gate (the bridge treats them
+/// as changing, not read-only).
 fn tool_changes_only_system(name: &str) -> bool {
     matches!(
         name,
-        "install_instrument"
+        "audio_settings"
             | "save_session"
             | "save_rig"
             | "save_fx_chain"
-            | "save_setlist"
-            | "set_setlist_folder"
             | "reset_engine_peaks"
             | "set_buffer_size"
             | "set_audio_backend"
+            | "set_audio_output"
             | "set_midi_clock"
             | "set_device_instrument"
-            | "play_demo"
-            | "stop_demo"
             | "play_note"
             | "flip_rack"
             | "select_rig"
@@ -3607,17 +3362,55 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_rack_locked"
             | "set_plugin_favorite"
             | "panic"
-            | "record_save_last"
-            | "set_record_sync"
             | "add_plugin_folder"
             | "remove_plugin_folder"
-            | "soundcheck_start"
-            | "soundcheck_seek"
-            | "soundcheck_loop"
-            | "soundcheck_stop"
-            | "export_take"
             | "set_config"
+            | "transport_play"
+            | "transport_stop"
+            | "set_node_playing"
+            | "set_bpm"
+            | "set_count_in"
+            | "play_file"
+            | "stop_file"
+            | "set_player"
+            | "tap_tempo"
     )
+}
+
+fn tool_action_allowed_when_locked(name: &str, args: &serde_json::Value) -> bool {
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "patch" => act == "flip_rack",
+        "manage_racks" => act == "select",
+        "manage_session" => act == "set_rack_locked",
+        "manage_setlist" => act == "select_part",
+        "transport" => matches!(act, "play" | "stop" | "tap_tempo"),
+        "play_notes" => matches!(
+            act,
+            "play_note" | "note_on" | "note_off" | "panic" | "set_octave" | "set_keyboard_mode"
+        ),
+        _ => matches!(
+            name,
+            "flip_rack"
+                | "select_rig"
+                | "set_octave"
+                | "set_keyboard_mode"
+                | "select_setlist_part"
+                | "play_note"
+                | "play"
+                | "stop"
+                | "tap_tempo"
+                | "transport_play"
+                | "transport_stop"
+                | "set_rack_locked"
+        ),
+    }
+}
+
+fn is_undo_or_redo_action(name: &str, args: &serde_json::Value) -> bool {
+    matches!(name, "undo" | "redo")
+        || (name == "manage_session"
+            && matches!(args.get("action").and_then(|v| v.as_str()), Some("undo" | "redo")))
 }
 
 /// File-player settings carried by play_file/set_player args (AUM
@@ -3861,11 +3654,8 @@ struct DemoApp {
     /// writes there (`AUTOSAVE_NAME` while None).
     open_session: Option<String>,
     autosave: Autosave,
-    /// The watchdog's marker and the note after a crash (#279).
-    recovery: recovery::Recovery,
     /// Device loss and return (#402): notices, Show-mode flags, input retries.
     hotplug: hotplug::Hotplug,
-    first_run: firstrun::FirstRun,
     session_msg: String,
     confirm_session: Option<SessionConfirm>,
     /// Short on-stage patch notice (refused cable, …) + expiry in `ui_time`.
@@ -3883,8 +3673,6 @@ struct DemoApp {
     undo_past: Vec<UndoSnap>,
     undo_future: Vec<UndoSnap>,
     undo_job: Option<(AgentOrigin, f32)>,
-    /// UI time until which the last take is playing (Play/Stop chip state).
-    take_play_until: f32,
     /// Top-bar groups (tests): the View segment and the Bottom panel toggles.
     view_group_rect: Rect,
     dock_group_rect: Rect,
@@ -3917,18 +3705,7 @@ struct DemoApp {
     pending_chain_pick: Option<(u32, String)>,
     /// The quick-add picker over the rack (#307); None = closed.
     quick_add: Option<quick_add::QuickAdd>,
-    /// The Install view's instrument / effect filter.
-    plugin_catalog_type: Option<PluginType>,
     plugin_msg: String,
-    /// Instrument-browser install (issue #10): the running/last worker.
-    install: Option<InstallState>,
-    /// Test-only override of the bundle-probe roots (None = real home + system
-    /// dirs), so catalog "installed" assertions never depend on this machine.
-    catalog_roots: Option<Vec<std::path::PathBuf>>,
-    /// GitHub stars per catalog repo, fetched once per run on a background
-    /// thread when the Install tab first shows; empty offline.
-    catalog_stars: std::collections::HashMap<&'static str, u32>,
-    catalog_stars_rx: Option<std::sync::mpsc::Receiver<(&'static str, u32)>>,
     fps: f32,
     stats_timer: f32,
     stats_line: String,
@@ -4050,10 +3827,7 @@ struct DemoApp {
     /// Rack-local x and width of the middle (stacks and joint row).
     mid_span: (f32, f32),
     stack_tall_h: f32,
-    /// Every instrument's sound library, scanned off this thread (rule 46).
-    sounds: crate::sounds::Libraries,
-    /// Bridge/MCP sound-tool calls waiting for a background library scan to
-    /// finish (with a deadline inside the bridge's 5 s timeout).
+    /// Bridge/MCP UI-tool requests queued across frames.
     pending_ui_requests: Vec<(crate::bridge::UiRequest, std::time::Instant)>,
     /// True when `eframe::App::logic` already drained `frame_feeds` for this
     /// frame (so `frame_ui` / `show_frame` does not double-run it on visible
@@ -4062,8 +3836,8 @@ struct DemoApp {
     /// Current patch per synth voice slot (None = Surge's init patch).
     /// A slot table like `rig_sources`.
     patch_names: Vec<Option<String>>,
-    /// Sound browser search text (synth editor).
-    sound_filter: String,
+    /// LV2 preset search text (native editor).
+    preset_filter: String,
     /// Last frame's MIDI-matrix block width (table + legend), for centering.
     matrix_block_w: f32,
     matrix_block_h: f32,
@@ -4128,10 +3902,6 @@ struct DemoApp {
     /// Each rig's instrument-type mark by rig index (#198): `None` = the
     /// rig follows its instrument. Saved as `Session::rig_types`.
     rig_types: Vec<Option<crate::keyboard::KeyboardType>>,
-    kb_expanded: bool,
-    /// The expanded Jazz Organ's Leslie rotor: (angle, angular speed), so
-    /// it spins up and down like the real one.
-    kb_rotor: (f32, f32),
     kb_soft: bool,
     kb_y_touch: bool,
     kb_sustained: [bool; 128],
@@ -4142,17 +3912,8 @@ struct DemoApp {
     kb_y_breath: bool,
     kb_pad_vel: bool,
     kb_fret_drag: Option<usize>,
-    kb_dual_manual: bool,
     kb_scale_fold: bool,
     kb_synth_drag: crate::keyboard::SynthDragMode,
-    /// Preview state when viewing Jazz/Pipe Organ without a hosted setBfree/Aeolus unit.
-    kb_preview_drawbars: [u8; crate::organ::DRAWBARS],
-    kb_preview_leslie: usize,
-    kb_preview_perc: usize,
-    kb_preview_pipe_div: usize,
-    kb_preview_pipe_drawn: [u32; 4],
-    kb_preview_pipe_trem: [bool; 4],
-    kb_preview_pipe_couplers: [u8; 4],
     /// Currently held pointer note on the virtual keybed (press-and-hold / gliss).
     kb_drag_note: Option<usize>,
     kb_drag_start_x: f32,
@@ -4160,14 +3921,12 @@ struct DemoApp {
     kb_drag_ch: u8,
     kb_drag_since: std::time::Instant,
     /// Last frame's type chip rects, one per `KeyboardType::ALL` entry
-    /// (NOTHING while the header shows the compact type menu), and the
-    /// expand toggle rect (tests).
+    /// (NOTHING while the header shows the compact type menu).
     kb_mode_rects: [Rect; crate::keyboard::KeyboardType::ALL.len()],
     /// The compact header's type menu button (narrow windows).
     kb_type_menu_rect: Rect,
-    /// The bass neck the keyboard drew last (dock or console), for hit tests.
+    /// The bass neck the keyboard drew last, for hit tests.
     kb_fret_rect: Rect,
-    kb_expand_rect: Rect,
     kb_deck_rect: Rect,
     /// Per-hardware-device activity LEDs for the matrix row headers.
     hw_leds: Vec<f32>,
@@ -4190,7 +3949,7 @@ struct DemoApp {
     knob_menu_seed: Option<CcDest>,
     knob_menu_text: String,
     knob_menu_error: bool,
-    /// Learnable controls rendered in the keyboard dock / expanded console this frame.
+    /// Learnable controls rendered in the keyboard dock this frame.
     kb_learn_rects: Vec<(CcDest, Rect)>,
     /// The Keys-face scale picker (issue #90), open on a SCALE readout.
     scale_menu: Option<ScaleMenu>,
@@ -4224,8 +3983,6 @@ struct DemoApp {
     /// Macros and rig morphs (#289, #214), and what the engine has of them.
     macros: Vec<crate::macros::Macro>,
     macros_sent: crate::macros::MacrosSent,
-    /// Show cues (#401): the real app swaps in `cues::global()`.
-    cues: Arc<crate::cues::CueControl>,
     /// `GraphPub::show_steps` last followed.
     show_steps_seen: u64,
     /// `GraphPub::show_presses` last followed.
@@ -4253,8 +4010,6 @@ struct DemoApp {
     setlist_new_part_name: String,
     /// Whether the "Add song from session" picker is expanded in the Setlist view.
     setlist_import_open: bool,
-    /// The Setlist view shows Sets & levels (#273) instead of the song editor.
-    setlist_levels_open: bool,
     /// The locked stage screen (#210), open over every view.
     show_mode: Option<show_mode::ShowMode>,
     /// Rack edit lock (#363): when true, playing and inspecting work while
@@ -4269,8 +4024,6 @@ struct DemoApp {
     only_shown_rig_rect: Rect,
     /// Top-bar rack lock button rect (for hit-testing & tests).
     rack_lock_btn_rect: Rect,
-    /// The pre-show check (#278): its panel, last report and running check.
-    preshow: preshow::PreshowState,
     /// Audio Doctor (#211): diagnostics, fixes, latency probe and xrun test.
     audio_doctor: audio_doctor::AudioDoctorState,
     /// Settings → Plugins: the open folder editor and which folders exist (#414).
@@ -4291,37 +4044,21 @@ struct DemoApp {
     midi_through_pref: bool,
     /// The song and backing track the player was started with last (#278).
     setlist_backing_song: Option<(usize, String)>,
-    /// The file-load id of that track (`PlayerControl::play`), the load the
-    /// markers were last imported for and the table the engine was last sent
-    /// (#291).
-    track_load_id: u64,
-    markers_imported: Option<u64>,
-    markers_sent: Option<(u64, crate::markers::MarkerTable)>,
-    /// A track view the tests give instead of a playing file.
-    #[cfg(test)]
-    track_fixture: Option<markers_ui::TrackView>,
     /// Per-node strip mirror (#72–77): a source's pan/mute/solo, an FX node's
     /// bypass, plus the UI-local strip colour and collapse flag. Keyed by
     /// node id like the session's strips (`remap_session` carries them).
     strips: Vec<StripUiRow>,
     /// Sends into aux buses (issue #5): the mirror of the engine's table.
     sends: Vec<AuxSend>,
-    /// Buses that play to their own output (#147): the mirror of the
-    /// engine's table (shares the sends' grace).
-    bus_outs: Vec<BusOut>,
     /// The stage output matrix (#399): who plays on which channels of the
     /// audio interface (`ui/stage_outputs.rs`).
     stage_out: stage_outputs::StageOutputs,
-    /// The Soundcheck view (`ui/soundcheck_ui.rs`, #450).
-    soundcheck: soundcheck_ui::SoundcheckPanel,
     /// A local send edit is on its way: the engine's older table waits.
     ui_send_grace: f32,
     /// A send knob being dragged: its send and the fader position so far.
     send_drag: Option<((SendSource, u32), f32)>,
     /// This frame's send rows: (source, bus, level knob, PRE tag).
     mixer_send_rects: Vec<(SendSource, u32, Rect, Rect)>,
-    /// The output menus of the bus strips drawn this frame (#147).
-    mixer_bus_out_rects: Vec<(SendSource, Rect)>,
     /// A bus edit asked for during a mixer frame, applied after its layout
     /// (rule 32).
     pending_bus_edit: Option<BusEdit>,
@@ -4380,12 +4117,6 @@ struct DemoApp {
     nav_row_rects: Vec<(NavRow, Rect)>,
     nav_chevron_rects: Vec<(u32, Rect)>,
     nav_rig_more_rects: Vec<(usize, Rect)>,
-    nav_rig_demo_rects: Vec<(usize, Rect)>,
-    /// Currently running rig demo phrase mirrored from `GraphPub::demo` (#200).
-    demo_playing: Option<crate::engine::DemoPub>,
-    last_demo_rev: u64,
-    /// Top-bar `■ Stop demo` button rect (hit target for tests).
-    top_demo_stop_rect: Rect,
     nav_filter_rects: [Rect; 3],
     rail_tab_rects: [Rect; 2],
     /// Open per-rig `⋯` menu in the Left Rail: `(rig_index, anchor_pos)`.
@@ -4406,18 +4137,8 @@ struct DemoApp {
     /// (`GraphPub::latency`, #76); strips on time have no entry.
     strip_latency: Vec<(u32, u32)>,
     last_latency_rev: u64,
-    /// Last adopted `GraphPub::meter_rev` (engine master-meter publication,
-    /// Bravo 1) — updated every block by `sync_from_engine`.
-    last_meter_rev: u64,
-    /// Mirrored master-bus meter snapshot (read by `measure_mix`, `get_status`).
-    master_meter: crate::meter::MeterSnapshot,
-    /// Mirrored loudness target of the master (#12), published with the meter.
-    master_target: crate::meter::MasterTarget,
     /// Whether Kabelsalat's master mix to Master out is muted.
     master_mute: bool,
-    /// The Mixer's loudness buttons as drawn this frame: 1 LU down, 1 LU up,
-    /// Match (hit targets for tests and `scripts/click.sh`).
-    master_target_rects: [Rect; 3],
     /// Rig awaiting "Delete rig?" confirmation (overview strip × button).
     confirm_delete_rig: Option<usize>,
     /// Rename dialog: (rig, the name being edited). Double-click a rig chip.
@@ -4431,20 +4152,6 @@ struct DemoApp {
     /// What the saved-racks gallery lists, read once when it opens (and again
     /// after a save or delete), never per frame.
     saved_racks: Option<Vec<crate::session::RigPresetSummary>>,
-    /// Name of the currently open saved setlist (`<name>.ksalat-setlist`), if any.
-    open_setlist: Option<String>,
-    /// Default setlists storage dir (isolated per test under `cfg(test)`).
-    setlists_dir_default: std::path::PathBuf,
-    /// Custom user-configured setlists folder (`None` uses `setlists_dir_default`).
-    setlists_dir_custom: Option<std::path::PathBuf>,
-    /// Save-setlist modal state.
-    save_setlist_dialog: Option<setlist_files::SaveSetlistDialog>,
-    /// Load-setlist modal state.
-    load_setlist_dialog: Option<setlist_files::LoadSetlistDialog>,
-    /// Inline setlists-folder editor state in Settings → Session.
-    setlist_folder_edit: Option<setlist_files::FolderPrompt>,
-    /// Pending confirm action for a saved setlist row (Delete / Overwrite).
-    confirm_setlist: Option<setlist_files::SetlistConfirm>,
     /// Rig names of the session being applied (load path names its rigs).
     session_rig_names: Vec<String>,
     /// Rig devices of the session being applied, in this run's indices (#227).
@@ -4466,10 +4173,6 @@ struct DemoApp {
     octave: u8,
     held_keys: Vec<(Key, usize)>,
     note_offs: Vec<(std::time::Instant, usize, u8)>,
-    /// When a demo phrase an agent started stops on its own (`play_demo`).
-    /// A demo the user starts (rail ▶, rig menu) has none and loops until
-    /// stopped; an agent's never plays on after it was heard.
-    agent_demo_until: Option<std::time::Instant>,
     /// Hardware notes for the UI (key LEDs, cable pulses). `true` = the MIDI
     /// thread already sent it to the engine (`hw_direct`), so the frame only
     /// animates it.
@@ -4541,8 +4244,6 @@ struct DemoApp {
     alsa_outputs: Arc<Mutex<Vec<crate::audio_out::OutputDevice>>>,
     buffer_frames: u32,
     buffer_size_err: Option<String>,
-    /// How many minutes retrospective recording keeps (0 = off, #215).
-    retro_minutes: u32,
     voice_tx: Option<rtrb::Producer<VoiceMsg>>,
     voice_retire_rx: Option<rtrb::Consumer<VoiceBack>>,
     audio_host: Option<AudioStreamHost>,
@@ -4582,17 +4283,12 @@ struct DemoApp {
     audio_in_tuners: std::collections::HashMap<u32, (rtrb::Consumer<f32>, crate::audio_in::Tuner, Option<crate::audio_in::Pitch>)>,
     /// Discovered input devices (name, channels, default), rescanned off-frame.
     input_devices: std::sync::Arc<Mutex<Vec<crate::audio_in::InputDevice>>>,
-    /// Outputs, our current sink and other apps' streams (scan thread).
+    /// Audio outputs and our current sink (scan thread).
     audio_out: std::sync::Arc<Mutex<crate::audio_out::OutputState>>,
-    /// Live levels of other apps' streams (mixer "System audio" meters).
-    stream_levels: crate::audio_out::StreamLevels,
     /// The output the user chose (None = follow PipeWire's default).
     wanted_output: std::sync::Arc<Mutex<Option<String>>>,
-    /// Volume/mute changes for other apps' streams → scan thread.
-    stream_cmds: Option<std::sync::mpsc::Sender<crate::audio_out::StreamCmd>>,
-    /// Fader values the user is moving (stream index → (value, until)), so
-    /// a fader does not jump back before the next scan sees the change.
-    stream_grace: Vec<(u64, f32, f32)>,
+    /// Pokes the audio-out scan thread to resync immediately (backend/buffer/hot-plug).
+    audio_out_resync: Option<std::sync::mpsc::Sender<()>>,
     /// Time accumulator for the periodic capture re-sync (hot-plug, rule 48).
     audio_in_sync_timer: f32,
     /// Per-node "stream is alive" flag (false after cpal's error callback).
@@ -4626,17 +4322,6 @@ struct DemoApp {
     /// engine, never guessed locally). Read by get_status.
     player: crate::engine::PlayerPub,
     last_player_rev: u64,
-    /// Master recorder status (engine writes `recording`/`dropped`; the writer
-    /// thread owns the path/seconds). Read-only here — the REC button sends
-    /// RecordStart/Stop through the command bus, the engine stays authoritative.
-    recorder: Option<std::sync::Arc<crate::record::RecorderShared>>,
-    /// "Sync to transport" toggle mirror (the engine is authoritative via
-    /// Command::SetRecordSync; this only drives the chip's display).
-    record_sync: bool,
-    /// Record-arm mirror: master + per-rig stem arms (authoritative on engine).
-    arm_master: bool,
-    arm_rigs: [bool; crate::control::MAX_RIGS],
-    ui_arm_grace: f32,
     /// Signature of the living cable set behind `shared_graph` (change detect).
     graph_sig: Vec<(u32, u32, u8, u32, u8, CPortKind)>,
 
@@ -4655,11 +4340,6 @@ struct DemoApp {
     /// Latest outbound 7-bit CC feedback value per `(source, channel, cc)` for
     /// learned `PluginParam` bindings (#418; consumed by #218 hardware feedback).
     plugin_param_feedback: HashMap<(SourceId, u8, u8), u8>,
-    /// Aeolus faces by node id: the stops its plugin has drawn and the
-    /// division the face shows (aeolus.rs).
-    aeolus_faces: HashMap<u32, AeolusFace>,
-    /// `ui_time` of the last read of the Aeolus plugins' stops.
-    aeolus_poll_at: f32,
     /// LV2 main-control values waiting for their knobs, which appear only
     /// once the plugin's controls are resolved: a loaded session's values
     /// (sent to the engine) and the values carried over a rack rebuild (the
@@ -4684,12 +4364,12 @@ struct DemoApp {
     lv2_notice_dismissed: HashMap<u32, String>,
     last_lv2_notice_rev: u64,
     last_lv2_crash_rev: u64,
+    last_lv2_rev: u64,
+    lv2_loaded: Vec<u32>,
     /// Plugin state the app restored into an LV2 node (a Vital patch), by
     /// node id. The engine builds new LV2 instances on every graph load, so
     /// sessions, rig edits and undo carry it and restore it.
     lv2_states: HashMap<u32, Vec<u8>>,
-    /// Per-setlist windowed plugin loading state (#207).
-    setlist_window: window_load::SetlistWindowState,
     lv2_editor_request: Option<(u32, String, String)>,
     /// Open native LV2 plugin GUI windows hosted in-process (`KABELSALAT_SANDBOX=0`).
     lv2_guis: Vec<(u32, crate::lv2::ui::Lv2UiHandle)>,
@@ -4753,9 +4433,7 @@ impl DemoApp {
                 due: AUTOSAVE_SETTLE,
                 saved: None,
             },
-            recovery: Default::default(),
             hotplug: Default::default(),
-            first_run: Default::default(),
             session_msg: String::new(),
             confirm_session: None,
             patch_notice: None,
@@ -4766,7 +4444,6 @@ impl DemoApp {
             undo_past: Vec::new(),
             undo_future: Vec::new(),
             undo_job: None,
-            take_play_until: 0.0,
             view_group_rect: Rect::NOTHING,
             dock_group_rect: Rect::NOTHING,
             plugins_loaded: false,
@@ -4787,12 +4464,7 @@ impl DemoApp {
             fx_chain_delete_armed: None,
             pending_chain_pick: None,
             quick_add: None,
-            plugin_catalog_type: None,
             plugin_msg: String::new(),
-            install: None,
-            catalog_roots: None,
-            catalog_stars: std::collections::HashMap::new(),
-            catalog_stars_rx: None,
             fps: 60.0,
             stats_timer: 0.0,
             stats_line: String::new(),
@@ -4856,12 +4528,10 @@ impl DemoApp {
             joint_top: None,
             mid_span: (0.0, 0.0),
             stack_tall_h: 0.0,
-            // Tests never scan the machine's patch folders.
-            sounds: if cfg!(test) { crate::sounds::Libraries::blocking(|_| Default::default()) } else { crate::sounds::Libraries::installed() },
             pending_ui_requests: Vec::new(),
             logic_ran: false,
             patch_names: Default::default(),
-            sound_filter: String::new(),
+            preset_filter: String::new(),
             matrix_block_w: 0.0,
             matrix_block_h: 0.0,
             stage_rect: Rect::NOTHING,
@@ -4895,8 +4565,6 @@ impl DemoApp {
             kb_sustain: false,
             kb_strip: [Rect::NOTHING; 4],
             rig_types: Vec::new(),
-            kb_expanded: false,
-            kb_rotor: (0.0, 0.0),
             kb_soft: false,
             kb_y_touch: true,
             kb_sustained: [false; 128],
@@ -4907,16 +4575,8 @@ impl DemoApp {
             kb_y_breath: true,
             kb_pad_vel: true,
             kb_fret_drag: None,
-            kb_dual_manual: false,
             kb_scale_fold: false,
             kb_synth_drag: crate::keyboard::SynthDragMode::Gliss,
-            kb_preview_drawbars: crate::organ::DEFAULT_DRAWBARS,
-            kb_preview_leslie: 1,
-            kb_preview_perc: 1,
-            kb_preview_pipe_div: 2,
-            kb_preview_pipe_drawn: [0, 0, 0b100_1010, 0],
-            kb_preview_pipe_trem: [false; 4],
-            kb_preview_pipe_couplers: [0; 4],
             kb_drag_note: None,
             kb_drag_start_x: 0.0,
             kb_drag_ch: 0,
@@ -4924,7 +4584,6 @@ impl DemoApp {
             kb_mode_rects: [Rect::NOTHING; crate::keyboard::KeyboardType::ALL.len()],
             kb_type_menu_rect: Rect::NOTHING,
             kb_fret_rect: Rect::NOTHING,
-            kb_expand_rect: Rect::NOTHING,
             kb_deck_rect: Rect::NOTHING,
             hw_leds: Vec::new(),
             load_fade: 1.0,
@@ -4958,7 +4617,6 @@ impl DemoApp {
             show_sent: crate::show::ShowSent::default(),
             macros: Vec::new(),
             macros_sent: crate::macros::MacrosSent::default(),
-            cues: crate::cues::CueControl::new(),
             show_steps_seen: 0,
             show_presses_seen: [0; crate::show::ShowAction::ALL.len()],
             tuner_on: false,
@@ -4974,14 +4632,12 @@ impl DemoApp {
             setlist_new_song_name: String::new(),
             setlist_new_part_name: String::new(),
             setlist_import_open: false,
-            setlist_levels_open: false,
             show_mode: None,
             rack_locked: false,
             only_shown_rig: crate::config::load_config_str("only_shown_rig_plays").as_deref() == Some("1"),
             focus_sent: None,
             only_shown_rig_rect: Rect::NOTHING,
             rack_lock_btn_rect: Rect::NOTHING,
-            preshow: Default::default(),
             audio_doctor: Default::default(),
             plugin_folders: Default::default(),
             show_mode_cfg: crate::config::load_show_mode(),
@@ -4992,20 +4648,12 @@ impl DemoApp {
             plugin_sandbox_pref: crate::config::plugin_sandbox(),
             midi_through_pref: crate::config::midi_through(),
             setlist_backing_song: None,
-            track_load_id: 0,
-            markers_imported: None,
-            markers_sent: None,
-            #[cfg(test)]
-            track_fixture: None,
             strips: Vec::new(),
             sends: Vec::new(),
-            bus_outs: Vec::new(),
             stage_out: Default::default(),
-            soundcheck: Default::default(),
             ui_send_grace: -1.0,
             send_drag: None,
             mixer_send_rects: Vec::new(),
-            mixer_bus_out_rects: Vec::new(),
             pending_bus_edit: None,
             strip_order: Vec::new(),
             strip_knobs: std::collections::BTreeMap::new(),
@@ -5036,10 +4684,6 @@ impl DemoApp {
             nav_row_rects: Vec::new(),
             nav_chevron_rects: Vec::new(),
             nav_rig_more_rects: Vec::new(),
-            nav_rig_demo_rects: Vec::new(),
-            demo_playing: None,
-            last_demo_rev: 0,
-            top_demo_stop_rect: Rect::NOTHING,
             nav_filter_rects: [Rect::NOTHING; 3],
             rail_tab_rects: [Rect::NOTHING; 2],
             nav_rig_menu: None,
@@ -5054,28 +4698,13 @@ impl DemoApp {
             last_mix_rev: 0,
             strip_latency: Vec::new(),
             last_latency_rev: 0,
-            last_meter_rev: 0,
-            master_meter: crate::meter::MeterSnapshot::default(),
-            master_target: crate::meter::MasterTarget::OFF,
             master_mute: false,
-            master_target_rects: [Rect::NOTHING; 3],
             confirm_delete_rig: None,
             rename_rig_dialog: None,
             save_rig_dialog: None,
             load_rig_dialog: None,
             saved_racks: None,
             rig_presets_dir: Self::default_rig_presets_dir(),
-            open_setlist: None,
-            setlists_dir_default: Self::default_setlists_dir_for_app(),
-            setlists_dir_custom: if cfg!(test) {
-                None
-            } else {
-                crate::session::setlists_dir_configured()
-            },
-            save_setlist_dialog: None,
-            load_setlist_dialog: None,
-            setlist_folder_edit: None,
-            confirm_setlist: None,
             session_rig_names: Vec::new(),
             session_rig_devices: Vec::new(),
             load_as_rigs: None,
@@ -5084,7 +4713,6 @@ impl DemoApp {
             octave: 4,
             held_keys: Vec::new(),
             note_offs: Vec::new(),
-            agent_demo_until: None,
             hw_queue: Arc::new(Mutex::new(VecDeque::new())),
             hw_cc_queue: Arc::new(Mutex::new(VecDeque::new())),
             hw_program_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -5137,7 +4765,6 @@ impl DemoApp {
             alsa_outputs: Arc::new(Mutex::new(Vec::new())),
             buffer_frames: crate::config::load_buffer_frames(),
             buffer_size_err: None,
-            retro_minutes: crate::record::retro_minutes_setting(),
             voice_tx: None,
             voice_retire_rx: None,
             audio_host: None,
@@ -5162,10 +4789,8 @@ impl DemoApp {
             audio_in_tuners: std::collections::HashMap::new(),
             input_devices: std::sync::Arc::new(Mutex::new(Vec::new())),
             audio_out: std::sync::Arc::new(Mutex::new(Default::default())),
-            stream_levels: Default::default(),
             wanted_output: std::sync::Arc::new(Mutex::new(crate::config::load_config_str("audio_output"))),
-            stream_cmds: None,
-            stream_grace: Vec::new(),
+            audio_out_resync: None,
             audio_in_sync_timer: 0.0,
             audio_in_live: std::collections::HashMap::new(),
             shared_graph: Arc::new(Mutex::new(Graph::demo_patch())),
@@ -5179,11 +4804,6 @@ impl DemoApp {
             player_retire_rx: None,
             player: crate::engine::PlayerPub::default(),
             last_player_rev: 0,
-            recorder: None,
-            record_sync: crate::config::load_record_sync(),
-            arm_master: true,
-            arm_rigs: [false; crate::control::MAX_RIGS],
-            ui_arm_grace: 0.0,
             graph_sig: Vec::new(),
             editor_open: false,
             editor_rig: 0,
@@ -5191,8 +4811,6 @@ impl DemoApp {
             main_poll_at: 0.0,
             param_edit_poll_at: 0.0,
             plugin_param_feedback: HashMap::new(),
-            aeolus_faces: HashMap::new(),
-            aeolus_poll_at: f32::NEG_INFINITY,
             lv2_main_restore: Vec::new(),
             editor_filter: String::new(),
             editor_request: None,
@@ -5205,8 +4823,9 @@ impl DemoApp {
             lv2_notice_dismissed: HashMap::new(),
             last_lv2_notice_rev: 0,
             last_lv2_crash_rev: 0,
+            last_lv2_rev: 0,
+            lv2_loaded: Vec::new(),
             lv2_states: HashMap::new(),
-            setlist_window: window_load::SetlistWindowState::default(),
             lv2_editor_request: None,
             lv2_guis: Vec::new(),
             lv2_sandbox_guis: Vec::new(),
@@ -5312,7 +4931,6 @@ impl DemoApp {
         let live_nodes: std::collections::HashSet<u32> = self.units.iter().map(|u| u.node_id).collect();
         self.nav_folded.retain(|id| live_nodes.contains(id));
         self.graph_sig.clear(); // force shared-graph re-mirror
-        self.prewarm_sound_libraries();
         // No load_fade reset here: build_rack also serves sync adoptions
         // (agent/MCP add_node/connect), which must appear without a flash.
         // Explicit loads call begin_load_fade().
@@ -5888,7 +5506,7 @@ impl DemoApp {
                 (&["F2"], "Show mode (locked stage screen)"),
                 (&["←", "→", "Shift"], "Show mode: part (Shift: song) · PgUp/Dn · ↑/↓ notes"),
                 (&["F4"], "multi-rack demo"),
-                (&["F5–F7", "Shift"], "starter templates (Shift: the second three)"),
+                (&["F5–F7", "Shift"], "starter templates (Shift: the second two)"),
                 (&["F8"], "demo patch"),
             ]),
             col("Patch & views", &[
@@ -5904,7 +5522,7 @@ impl DemoApp {
                 (&["M", "F10"], "mixer view (sources → rack bus → master)"),
                 (&["N", "F11"], "MIDI matrix view"),
                 (&["F12"], "setlist view"),
-                (&["V", "Shift", "V"], "keyboard dock (Shift+V expands)"),
+                (&["V"], "keyboard dock"),
                 (&["Q"], "left rail (racks, channels & session library)"),
                 (&["Ctrl", "O"], "quick session switcher & templates"),
                 (&["Ctrl", "S"], "save current session"),
@@ -6521,9 +6139,6 @@ impl DemoApp {
                 bars: self.count_in_bars,
             });
         }
-        if self.record_sync {
-            let _ = bus.lock().unwrap().send(Command::SetRecordSync { on: true });
-        }
         self.attach_engine(mains, controllers, voice_ids, sample_rate, voice_tx, voice_retire_rx, bus);
         self.out_level = Some(level);
         self.start_input_device_scan();
@@ -6558,23 +6173,21 @@ impl DemoApp {
         self.surge_status = "Surge loaded — play!".into();
     }
 
-    /// Output selection + other apps' streams: scan every second (sooner when
-    /// a command arrives), move our stream to the chosen output, apply
-    /// volume/mute changes. All pactl / ALSA device I/O lives here (rule 48).
+    /// Output selection + System Audio capture feed: scan every second (sooner
+    /// when a resync arrives) and move our stream to the chosen output.
+    /// All pactl / ALSA device I/O lives here (rule 48).
     fn start_audio_out_thread(&mut self) {
-        let (tx, rx) = std::sync::mpsc::channel::<crate::audio_out::StreamCmd>();
-        self.stream_cmds = Some(tx);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        self.audio_out_resync = Some(tx);
         let state = self.audio_out.clone();
         let alsa_outputs = self.alsa_outputs.clone();
         let wanted = self.wanted_output.clone();
-        let mut meters = crate::audio_out::StreamMeters::new(self.stream_levels.clone());
         let mut capture = crate::capture::take_feed();
         std::thread::Builder::new()
             .name("kabelsalat-audio-out".into())
             .spawn(move || { let mut previous: Option<String> = None; let mut alsa_tick = 0u32; loop {
-                let mut cmds = Vec::new();
                 match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-                    Ok(c) => { cmds.push(c); while let Ok(c) = rx.try_recv() { cmds.push(c); } }
+                    Ok(()) => { while rx.try_recv().is_ok() {} }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -6585,7 +6198,6 @@ impl DemoApp {
                     if let Ok(mut a) = alsa_outputs.lock() { *a = devs; }
                 }
                 alsa_tick = alsa_tick.wrapping_add(1);
-                crate::audio_out::apply_stream_cmds(cmds);
                 let w = wanted.lock().ok().and_then(|w| w.clone());
                 let target = if active_backend == Some(crate::audio_backend::ActiveBackend::Alsa)
                     || active_backend == Some(crate::audio_backend::ActiveBackend::Jack)
@@ -6600,7 +6212,6 @@ impl DemoApp {
                 {
                     previous = crate::audio_out::remember(w, previous, &st);
                 }
-                meters.sync(&st.streams);
                 if let Some(c) = &mut capture { c.sync(&st.capturable); }
                 if let Ok(mut s) = state.lock() { *s = st; }
             }})
@@ -6661,8 +6272,8 @@ impl DemoApp {
                     if let Some(t) = &self.node_times {
                         t.reset_peaks();
                     }
-                    if let Some(tx) = &self.stream_cmds {
-                        let _ = tx.send(crate::audio_out::StreamCmd::Resync);
+                    if let Some(tx) = &self.audio_out_resync {
+                        let _ = tx.send(());
                     }
                     let _ = crate::config::save_audio_backend(choice);
                     self.engine_stats_at = f32::NEG_INFINITY;
@@ -6703,8 +6314,8 @@ impl DemoApp {
             if let Some(t) = &self.node_times {
                 t.reset_peaks();
             }
-            if let Some(tx) = &self.stream_cmds {
-                let _ = tx.send(crate::audio_out::StreamCmd::Resync);
+            if let Some(tx) = &self.audio_out_resync {
+                let _ = tx.send(());
             }
         } else {
             #[cfg(test)]
@@ -6733,34 +6344,6 @@ impl DemoApp {
         }
     }
 
-    /// Set another app's stream volume/mute (applied by the scan thread).
-    fn set_app_stream(&mut self, index: u64, volume: Option<f32>, muted: Option<bool>) {
-        let until = self.ui_time + 2.5;
-        if let Some(v) = volume {
-            let v = v.clamp(0.0, 1.5);
-            self.stream_grace.retain(|(i, _, _)| *i != index);
-            self.stream_grace.push((index, v, until));
-            if let Some(tx) = &self.stream_cmds { let _ = tx.send(crate::audio_out::StreamCmd::Volume(index, v)); }
-        }
-        if let Some(m) = muted {
-            if let Some(tx) = &self.stream_cmds { let _ = tx.send(crate::audio_out::StreamCmd::Mute(index, m)); }
-            if let Ok(mut st) = self.audio_out.lock() {
-                if let Some(s) = st.streams.iter_mut().find(|s| s.index == index) { s.muted = m; }
-            }
-        }
-    }
-
-    /// Other apps' streams as shown: the scan's values, with faders the user
-    /// is moving held at their new value until the scan catches up.
-    fn app_streams_shown(&mut self) -> Vec<crate::audio_out::AppStream> {
-        let now = self.ui_time;
-        self.stream_grace.retain(|(_, _, until)| *until > now);
-        let mut v = self.audio_out.lock().map(|s| s.streams.clone()).unwrap_or_default();
-        for s in &mut v {
-            if let Some((_, val, _)) = self.stream_grace.iter().find(|(i, _, _)| *i == s.index) { s.volume = *val; }
-        }
-        v
-    }
 
     fn laptop_key_offset(key: Key) -> Option<usize> {
         Some(match key {
@@ -6907,7 +6490,6 @@ impl DemoApp {
             // once a local edit's echo is back.
             if now >= self.ui_send_grace {
                 self.sends = g.sends.iter().copied().filter(|x| x.bus != u32::MAX).collect();
-                self.bus_outs = g.bus_outs.iter().copied().filter(|o| !o.sink.is_none()).collect();
                 self.stage_out.routes = g.out_routes.iter().flatten().copied().collect();
             }
             self.stage_out.channels = (g.out_channels as usize).max(1);
@@ -6971,13 +6553,6 @@ impl DemoApp {
                 }
             }
         }
-        // Master meter mirror (Bravo 1): the engine publishes a fresh snapshot
-        // every block.
-        if g.meter_rev != self.last_meter_rev {
-            self.last_meter_rev = g.meter_rev;
-            self.master_meter = g.meter;
-            self.master_target = g.master_target;
-        }
         let mut transport_changed = false;
         if g.transport_rev != self.last_transport_rev {
             self.last_transport_rev = g.transport_rev;
@@ -6989,8 +6564,7 @@ impl DemoApp {
                     || bpm_diff
                     || g.transport.count_in_enabled != self.count_in_enabled
                     || g.transport.count_in_bars.clamp(1, crate::transport::MAX_COUNT_IN_BARS) != self.count_in_bars
-                    || g.transport.time_sig != self.time_sig
-                    || g.transport.record_sync != self.record_sync)
+                    || g.transport.time_sig != self.time_sig)
             {
                 transport_changed = true;
             }
@@ -6999,7 +6573,6 @@ impl DemoApp {
             self.count_in_enabled = g.transport.count_in_enabled;
             self.count_in_bars = g.transport.count_in_bars.clamp(1, crate::transport::MAX_COUNT_IN_BARS);
             self.time_sig = g.transport.time_sig;
-            self.record_sync = g.transport.record_sync;
             if !matches!(self.drag, Drag::Bpm { .. }) {
                 self.bpm = g.transport.bpm;
             }
@@ -7008,41 +6581,21 @@ impl DemoApp {
             }
             self.playing = now_playing;
         }
-        if now >= self.ui_arm_grace {
-            if let Some(rec) = &self.recorder {
-                if rec.is_live() {
-                    let s = rec.snapshot();
-                    self.arm_master = s.armed_master;
-                    for (i, a) in s.armed_rigs.iter().enumerate().take(Self::MAX_RIGS) {
-                        self.arm_rigs[i] = *a;
-                    }
-                }
-            }
-        }
         // File-player mirror (rule 33): settings can come from any frontend
         // (chat, MCP, CLI send) — the engine's publication is the truth.
         if g.player_rev != self.last_player_rev {
             self.last_player_rev = g.player_rev;
             self.player = g.player;
         }
-        // Per-rig demo phrase mirror (#200, rule 33): the button shows ■ only
-        // for what the engine published, and reverts to ▶ when an edit stops it.
-        if g.demo_rev != self.last_demo_rev {
-            self.last_demo_rev = g.demo_rev;
-            self.demo_playing = g.demo;
-        }
-        self.setlist_window.rig_busy_mask = g.rig_busy_mask;
-        self.setlist_window.rig_held_mask = g.rig_held_mask;
         let mut newly_attached_lv2: Vec<u32> = Vec::new();
-        if g.lv2_rev != self.setlist_window.last_lv2_rev {
-            self.setlist_window.last_lv2_rev = g.lv2_rev;
+        if g.lv2_rev != self.last_lv2_rev {
+            self.last_lv2_rev = g.lv2_rev;
             for &node in &g.lv2_loaded {
-                if !self.setlist_window.lv2_loaded.contains(&node) {
+                if !self.lv2_loaded.contains(&node) {
                     newly_attached_lv2.push(node);
                 }
             }
-            self.setlist_window.lv2_loaded.clone_from(&g.lv2_loaded);
-            self.setlist_window.lv2_loading.clone_from(&g.lv2_loading);
+            self.lv2_loaded.clone_from(&g.lv2_loaded);
         }
         if g.lv2_notice_rev != self.last_lv2_notice_rev {
             self.last_lv2_notice_rev = g.lv2_notice_rev;
@@ -7513,8 +7066,6 @@ impl DemoApp {
             session,
             rigs,
             mix: self.rig_mix,
-            arm_master: self.arm_master,
-            arm_rigs: self.arm_rigs,
             active: self.active_rig,
             voices: self.voice_rows(),
             is_agent: false,
@@ -7884,8 +7435,6 @@ impl DemoApp {
         let voice_rows = self.voice_rows();
         let keep_mix = self.rig_mix;
         let keep_active = self.active_rig;
-        let keep_arms = self.arm_rigs;
-        let keep_arm_master = self.arm_master;
 
         let (ns, new_id, new_voice_rows) = if n_rigs <= 1 {
             let mut ns = s.clone();
@@ -7953,9 +7502,7 @@ impl DemoApp {
         self.apply_session(&ns).map_err(|e| e.to_string())?;
         self.restore_voice_rows(&new_voice_rows);
         self.rig_mix = keep_mix;
-        self.set_record_arm(None, keep_arm_master);
         for i in 0..self.rig_count().min(Self::MAX_RIGS) {
-            self.set_record_arm(Some(i), keep_arms[i]);
             self.send_rig_mix(i);
         }
         self.active_rig = usize::MAX;
@@ -8060,7 +7607,7 @@ impl DemoApp {
         let mut eligible: Vec<(usize, f32, f32)> = Vec::new();
         for ki in 0..n_knobs {
             let k = &self.units[ui].knobs[ki];
-            if k.hidden && !crate::organ::is_organ(&node_kind) {
+            if k.hidden {
                 continue;
             }
             if let Some((lo, hi)) = crate::engine::knob_random_bounds(&node_kind, &k.label, k.param, has_other) {
@@ -8123,9 +7670,6 @@ impl DemoApp {
                     }
                 }
             }
-            if plugin_state.is_none() {
-                plugin_state = self.setlist_window.clap_states.get(&node_id).cloned();
-            }
         } else if let Some(blob) = self.lv2_states.get(&node_id) {
             if let Some(NodeKind::Lv2 { uri }) = self.base_graph.node(node_id).map(|n| &n.kind) {
                 plugin_state = Some((uri.as_str().to_string(), blob.clone()));
@@ -8170,9 +7714,6 @@ impl DemoApp {
         }
         if let Some((pid, blob)) = &clip.plugin_state {
             if matches!(self.units[ui].node_kind, UnitKind::Clap) {
-                self.setlist_window
-                    .clap_states
-                    .insert(node_id, (pid.clone(), blob.clone()));
                 if let Some(rig) = self.rig_of_unit(ui) {
                     if let Some(idx) = self.clap_pool_idx(rig) {
                         if let Some(m) = self._surge_main.get_mut(idx) {
@@ -8539,11 +8080,6 @@ impl DemoApp {
         self.adopt_rig_devices();
         self.restore_voice_rows(&snap.voices);
         self.rig_mix = snap.mix;
-        self.set_record_arm(None, snap.arm_master);
-        for i in 0..list.len().min(Self::MAX_RIGS) {
-            self.set_record_arm(Some(i), snap.arm_rigs[i]);
-        }
-        self.sync_recorder_rig_names();
         self.active_rig = usize::MAX; // force set_active_rig to regroup
         self.set_active_rig(active);
         for i in 0..list.len() { self.send_rig_mix(i); }
@@ -8576,35 +8112,12 @@ impl DemoApp {
         match self.undo_agent(undo) { Ok(s) | Err(s) => s }
     }
 
-    /// Play (or stop) the last recorded take through the file player.
-    fn toggle_take_playback(&mut self, path: &str, secs: f64) {
-        let playing = self.take_play_until > self.ui_time;
-        let gain = if playing { 0.0 } else { 0.8 };
-        if let Some(pc) = &self.player_ctrl {
-            if !playing {
-                pc.play(path);
-            }
-        }
-        if let Some(bus) = &self.bus {
-            // The play-enable is the engine's (AUM circular toggle): stopping
-            // disables it; the load from pc.play() enables and starts.
-            if playing {
-                let _ = bus.lock().unwrap().send(Command::SetPlayerEnable { on: false });
-            }
-            let _ = bus.lock().unwrap().send(Command::SetPlayer { gain });
-        }
-        self.take_play_until = if playing { 0.0 } else { self.ui_time + secs as f32 + 0.2 };
-    }
-
     fn keyboard_open(&self) -> bool { self.dock == DockView::Keyboard }
 
     /// Toggle a dock occupant.
     fn toggle_dock(&mut self, d: DockView) {
         self.release_kb_drag_note();
         self.dock = if self.dock == d { DockView::None } else { d };
-        if self.dock != DockView::Keyboard {
-            self.kb_expanded = false;
-        }
     }
 
     fn stage_sheet_rects(&self, rect: Rect, min_h: f32) -> (Rect, Rect) {
@@ -8661,21 +8174,13 @@ impl DemoApp {
         let mut rig = 0;
         for u in &self.units {
             if matches!(u.node_kind, UnitKind::Clap) {
-                let mut saved = false;
                 if let Some(idx) = self.clap_pool_idx(rig) {
                     let pid = self.clap_plugin_ids.get(idx).cloned().unwrap_or_else(|| SURGE_ID.to_string());
                     let pid = crate::vst3::strip_vst3_key(&pid).unwrap_or(&pid).to_string();
                     if let Some(m) = self._surge_main.get_mut(idx) {
                         if let Ok(blob) = m.save_state() {
-                            self.setlist_window.clap_states.insert(u.node_id, (pid.clone(), blob.clone()));
                             s.set_plugin_state(u.node_id, &pid, blob);
-                            saved = true;
                         }
-                    }
-                }
-                if !saved {
-                    if let Some((pid, blob)) = self.setlist_window.clap_states.get(&u.node_id) {
-                        s.set_plugin_state(u.node_id, pid, blob.clone());
                     }
                 }
                 rig += 1;
@@ -8713,7 +8218,6 @@ impl DemoApp {
             s.set_midi_sources(crate::session::MidiSources { node: row.node, keyboard, hardware, device });
         }
         s.rig_names = (0..self.rig_count()).map(|r| self.rig_name(r)).collect();
-        s.master_target = Some(self.master_target);
         s.master_mute = self.master_mute;
         s.rack_locked = self.rack_locked;
         s.rig_types = self.saved_rig_types();
@@ -8735,12 +8239,9 @@ impl DemoApp {
             }
         }
         s.set_sends(self.sends.clone());
-        s.set_bus_outs(self.bus_outs.clone());
         s.set_out_routes(self.stage_out.routes.clone());
         s.setlist = self.setlist.clone();
         s.setlist.prune_to_graph(&s.graph);
-        let bindings = self.show_bindings();
-        s.setlist.levels.bindings.retain(|p| bindings.iter().any(|(b, _)| *b == p.of));
         Ok(s)
     }
 
@@ -8786,27 +8287,19 @@ impl DemoApp {
             if let Some(pos) = self.clap_voice_ids.iter().position(|&v| v == id) {
                 let main = self._surge_main.remove(pos);
                 self.surge_controllers.remove(pos);
-                let pid = self.clap_plugin_ids.remove(pos);
+                self.clap_plugin_ids.remove(pos);
                 self.clap_voice_ids.remove(pos);
-                let node = self.setlist_window.clap_loaded_nodes.remove(&id).unwrap_or(u32::MAX);
-                if main.is_bg() {
-                    if let Some(loader) = &self.setlist_window.loader {
-                        let save = node != u32::MAX;
-                        if save && !self.setlist_window.clap_retiring_save.contains(&node) {
-                            self.setlist_window.clap_retiring_save.push(node);
-                        }
-                        loader.retire(id, node, pid, slot, save);
-                    } else {
-                        main.retire(slot.into_voice());
+                main.retire(slot.into_voice());
+                for slot in &mut self.clap_slot_map {
+                    match *slot {
+                        Some(i) if i == pos => *slot = None,
+                        Some(i) if i > pos => *slot = Some(i - 1),
+                        _ => {}
                     }
-                } else {
-                    main.retire(slot.into_voice());
                 }
+                self.rule_param_cache = None;
                 freed = true;
             }
-        }
-        if freed {
-            self.rebuild_clap_slot_map();
         }
         // Retired file-player buffers: dropping them here is the whole
         // point (the audio thread only moves the Arc into the ring).
@@ -8865,10 +8358,6 @@ impl DemoApp {
     /// binding of a graph this frame loads into the engine: known before the
     /// engine answers, because it binds by `control::bind_voices` too.
     fn sync_clap_slots(&mut self, graph: &Graph, published: Option<&[(u64, u32)]>) {
-        if self.setlist.window_enabled() {
-            self.sync_clap_slots_windowed(graph, published);
-            return;
-        }
         self.free_returned_voices();
         let nodes: Vec<(u32, String)> = graph.nodes.iter()
             .filter_map(|n| n.kind.voice_plugin_key().map(|k| (n.id, k)))
@@ -8895,12 +8384,9 @@ impl DemoApp {
             }
         }
         if self.voice_tx.is_some() {
-            for (node, pid) in missing {
-                if self.setlist_window.clap_loading.contains(&node) {
-                    continue;
-                }
+            for (_, pid) in missing {
                 match self.host_voice(&pid) {
-                    Ok(_) => plays.push(Some(node)),
+                    Ok(_) => plays.push(None),
                     Err(e) => self.plugin_msg = e,
                 }
             }
@@ -8910,11 +8396,6 @@ impl DemoApp {
                 if let Some(tx) = self.voice_tx.as_mut() {
                     if tx.push(VoiceMsg::Retire(id)).is_ok() { self.clap_leaving.push(id); }
                 }
-            }
-        }
-        for (i, node) in plays.iter().enumerate() {
-            if let (Some(&vid), Some(n)) = (self.clap_voice_ids.get(i), *node) {
-                self.setlist_window.clap_loaded_nodes.insert(vid, n);
             }
         }
         self.clap_slot_map = self.clap_rigs().into_iter()
@@ -8937,12 +8418,8 @@ impl DemoApp {
         self.macros = s.macros.clone();
         self.sync_macro_knobs();
         self.begin_load_fade();
-        // Restore the setlist and prime any per-setlist load window BEFORE
-        // hosting plugins or loading the graph so opening a long windowed gig
-        // never instantiates out-of-window plugins (#207).
         self.setlist = s.setlist.clone();
         self.setlist.prune_to_graph(&s.graph);
-        self.prepare_setlist_window_for_session(s);
         self.sync_clap_slots(&s.graph, None);
         // Restore plugin state into the remapped voices (rig order).
         let clap_nodes: Vec<u32> = self.units.iter()
@@ -9009,20 +8486,7 @@ impl DemoApp {
             NodeKind::Lv2 { uri } => s.plugin_state(n.id).filter(|st| st.plugin_id == uri.as_str()).map(|st| (n.id, st.data.clone())),
             _ => None,
         }).collect();
-        let hosted_mask = self.setlist.window_rigs_mask(&s.graph);
         for (node, state) in restored {
-            let in_window = hosted_mask.map_or(true, |mask| {
-                s.graph.node(node).is_some_and(|n| {
-                    ((n.rig as usize) < Self::MAX_RIGS && (mask & (1u64 << n.rig)) != 0)
-                        || s.graph.after_bus(node)
-                        || crate::setlist::is_master_insert(&s.graph, node)
-                })
-            });
-            if !in_window {
-                // Keep cached; restored automatically when this rig enters the window.
-                self.lv2_states.insert(node, state);
-                continue;
-            }
             if let Err(e) = self.restore_lv2_state(node, state.clone()) {
                 // Kept anyway: the next save or rig edit restores it.
                 self.lv2_states.insert(node, state);
@@ -9039,15 +8503,9 @@ impl DemoApp {
         self.unit_places = s.places().to_vec();
         self.compute_groups();
         self.sends = s.sends().to_vec();
-        self.bus_outs = s.bus_outs().to_vec();
         self.stage_out.routes = s.out_routes().to_vec();
         self.mixer_knob_drag = None;
         self.send_all_strip_state();
-        // The loudness target the session was saved with (#12). A session
-        // that says nothing (template, older file) leaves it as it is.
-        if let Some(target) = s.master_target {
-            self.restore_master_target(target);
-        }
         self.set_master_mute(s.master_mute);
         self.set_rack_locked(s.rack_locked);
         // A rack's rigs bring their own marks; one that states none follows
@@ -9059,47 +8517,16 @@ impl DemoApp {
             self.set_time_sig(sig);
         }
         // Setlist (#204): already restored above; finish UI state and send active zones.
-        self.preshow.report = None;
         self.show_learn = None;
         self.setlist_edit_song = self.setlist.active.map(|p| p.song)
             .or_else(|| (!self.setlist.songs.is_empty()).then_some(0));
         self.rig_zones = self.setlist.active_zones();
         if self.setlist.active.is_some() {
-            self.send_show_gates();
+            self.send_rig_zones();
         }
         Ok(())
     }
 
-    /// Aim the master at `lufs` integrated loudness (`None` = off), from the
-    /// Mixer or a tool: the engine moves its trim by what its meter says is
-    /// missing. Returns the readout; the mirror is set to what the engine
-    /// will publish (the same `matched` on the same measurement), so the
-    /// answer does not wait for a frame.
-    fn set_master_target(&mut self, lufs: Option<f32>) -> serde_json::Value {
-        use crate::meter::{MasterTarget, MeterSnapshot};
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::SetMasterTarget { lufs });
-        }
-        let measured = self.master_meter.integrated_lufs;
-        self.master_target = match lufs {
-            Some(l) => self.master_target.matched(l, measured.is_finite().then_some(measured)),
-            None => MasterTarget::OFF,
-        };
-        // The engine starts its measurement over: nothing is "after" yet.
-        self.master_meter = MeterSnapshot::default();
-        self.master_target.readout(&self.master_meter)
-    }
-
-    /// Put a saved target back (session load, undo): no measuring.
-    fn restore_master_target(&mut self, target: crate::meter::MasterTarget) {
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::RestoreMasterTarget { target });
-        }
-        if self.master_target != target {
-            self.master_target = target;
-            self.master_meter = crate::meter::MeterSnapshot::default();
-        }
-    }
 
     fn set_master_mute(&mut self, muted: bool) {
         self.master_mute = muted;
@@ -9111,11 +8538,19 @@ impl DemoApp {
 
     // -- setlist (#204) ------------------------------------------------------
 
+    fn send_rig_zones(&mut self) {
+        self.rig_zones = self.setlist.active_zones();
+        self.ui_zone_grace = self.ui_time + 0.6;
+        if let Some(bus) = &self.bus {
+            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::SetRigZones { zones: self.rig_zones });
+        }
+    }
+
     /// Recall the currently active setlist part (or open every rig when none is
-    /// active): sends the part's gates (`send_show_gates`, never routing)
-    /// and the engine's active part, then `recall_setlist_part`.
+    /// active): sends the part's rig zones (`SetRigZones`) and the engine's
+    /// active part, then `recall_setlist_part`.
     fn apply_setlist_part(&mut self) {
-        self.send_show_gates();
+        self.send_rig_zones();
         self.publish_show();
         self.recall_setlist_part();
     }
@@ -9158,7 +8593,6 @@ impl DemoApp {
         }
         self.recall_part_fx_and_plugin_params(&graph);
         self.recall_knob_params(&part_params);
-        self.recall_send_scene(&graph);
         if !part_rigs.is_empty() && !part_rigs.iter().any(|r| r.rig as usize == self.active_rig) {
             let target = part_rigs[0].rig as usize;
             if target < n_rigs {
@@ -9178,7 +8612,7 @@ impl DemoApp {
         let cmds: Vec<Command> = match track {
             Some(t) if self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
-                self.track_load_id = pc.play(&t.1);
+                let _ = pc.play(&t.1);
                 self.setlist_backing_song = Some(t);
                 self.player.loop_on = false;
                 vec![
@@ -9225,61 +8659,7 @@ impl DemoApp {
         }
     }
 
-    /// Recall the active part's send scene (#415), whatever level its rigs
-    /// live at: send levels (the engine ramps them, so nothing clicks and
-    /// the bus's tail rings on), and the bypass and knobs of the buses'
-    /// chains. Nothing without a scene.
-    fn recall_send_scene(&mut self, graph: &Graph) {
-        let scene = self.setlist.recalled_scene(graph);
-        for s in &scene.sends {
-            if self.send_of(s.from, s.bus).level != s.level {
-                let _ = self.set_send(s.from, s.bus, Some(s.level), None);
-            }
-        }
-        for f in &scene.fx {
-            if self.strip_row(f.node).bypass != f.bypass {
-                self.with_strip_row(f.node, |row| row.bypass = f.bypass);
-                self.send_strip_bypass(f.node);
-            }
-        }
-        self.recall_knob_params(&scene.params);
-    }
 
-    /// The send scene the mixer shows right now (#415): every open send,
-    /// and the bypass and knobs of the aux buses and their chains.
-    pub(super) fn capture_send_scene(&self) -> crate::setlist::SendScene {
-        let graph = self.mirror_graph();
-        let mut fx = Vec::new();
-        let mut params = Vec::new();
-        for u in self.units.iter().filter(|u| crate::setlist::is_send_fx(&graph, u.node_id)) {
-            if graph.node(u.node_id).is_some_and(|n| crate::setlist::is_audio_effect(&graph, n)) {
-                fx.push(crate::setlist::FxBypass { node: u.node_id, bypass: self.strip_row(u.node_id).bypass });
-            }
-            for k in &u.knobs {
-                if let Some(p) = k.param {
-                    params.push(crate::session::ParamValue { node: u.node_id, param: p, value: k.value as f64 });
-                }
-            }
-        }
-        crate::setlist::SendScene::capture(&graph, &self.sends, &fx, &params)
-    }
-
-    /// The `set_part_sends` tool (#415): set, capture or clear one part's
-    /// send scene; a change to the active part is heard at once.
-    fn exec_part_sends(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let graph = self.mirror_graph();
-        let now = self.capture_send_scene();
-        let mut setlist = self.setlist.clone();
-        let done = setlist.apply_part_sends(&graph, args, || now)?;
-        if setlist != self.setlist {
-            self.push_user_undo();
-            self.setlist = setlist;
-            self.recall_send_scene(&graph);
-        }
-        let mut v = self.setlist_json();
-        v["changed"] = serde_json::json!(done);
-        Ok(v)
-    }
 
     /// Snapshot current knob values for every unit belonging to any rig in `rigs`.
     fn capture_part_knobs(&self, rigs: &[crate::setlist::PartRig]) -> Vec<crate::session::ParamValue> {
@@ -9317,10 +8697,6 @@ impl DemoApp {
 
     /// Step or clear the setlist and recall the new part.
     fn step_setlist(&mut self, action: &str) -> Result<Option<crate::setlist::SetlistPos>, String> {
-        let was_ready_before = self
-            .peek_step_song(action)
-            .map(|s| self.song_load_state(s) == crate::setlist::SongLoadState::Ready)
-            .unwrap_or(true);
         let moved = match action {
             "next_part" => self.setlist.next_part(),
             "prev_part" => self.setlist.prev_part(),
@@ -9329,7 +8705,6 @@ impl DemoApp {
             "clear" => {
                 self.setlist.active = None;
                 self.apply_setlist_part();
-                self.sync_setlist_window();
                 return Ok(None);
             }
             other => return Err(format!("unknown action '{other}' (use next_part, prev_part, next_song, prev_song or clear)")),
@@ -9337,28 +8712,31 @@ impl DemoApp {
         if let Some(pos) = moved {
             self.setlist_edit_song = Some(pos.song);
             self.apply_setlist_part();
-            if let Some(i) = self.setlist.active_index() {
-                self.cues.enter(i);
-            }
-            self.sync_setlist_window();
-            self.announce_if_unloaded_jump(pos.song, was_ready_before);
         }
         Ok(self.setlist.active)
     }
 
     /// Jump directly to `(song, part)` and recall it.
     fn select_setlist(&mut self, song: usize, part: usize) -> Result<crate::setlist::SetlistPos, String> {
-        let was_ready = self.song_load_state(song) == crate::setlist::SongLoadState::Ready;
         let pos = self.setlist.select(song, part)
             .ok_or_else(|| format!("song {song} part {part} is out of range"))?;
         self.setlist_edit_song = Some(pos.song);
         self.apply_setlist_part();
-        if let Some(i) = self.setlist.active_index() {
-            self.cues.enter(i);
-        }
-        self.sync_setlist_window();
-        self.announce_if_unloaded_jump(pos.song, was_ready);
         Ok(pos)
+    }
+
+    fn default_part_rigs(&self) -> Vec<crate::setlist::PartRig> {
+        let n = self.rig_count();
+        let preferred = self.active_rig.min(n.saturating_sub(1)) as u8;
+        self.setlist
+            .default_part_rig(preferred, n)
+            .map(|rig| crate::setlist::PartRig {
+                rig,
+                level: self.rig_mix[(rig as usize).min(Self::MAX_RIGS - 1)].vol,
+                ..Default::default()
+            })
+            .into_iter()
+            .collect()
     }
 
     /// JSON view of the setlist for `get_setlist` and mutating tools.
@@ -9373,10 +8751,6 @@ impl DemoApp {
                     "transpose": r.transpose,
                     "level": r.level,
                     "pan": r.pan,
-                    "vel_lo": r.vel_lo,
-                    "vel_hi": r.vel_hi,
-                    "vel_curve": r.curve.as_str(),
-                    "float": r.float,
                 })).collect();
                 let fx: Vec<serde_json::Value> = p.fx.iter().map(|f| {
                     let name = self.units.iter().find(|u| u.node_id == f.node)
@@ -9392,8 +8766,6 @@ impl DemoApp {
                     "name": p.name,
                     "rigs": rigs,
                     "fx": fx,
-                    "buses": p.buses,
-                    "scene": p.scene.as_ref().map(|sc| sc.to_json(&|n| self.unit_display_name(n))),
                     "params_count": p.params.len(),
                     "plugin_params_count": p.plugin_params.len(),
                 })
@@ -9403,10 +8775,8 @@ impl DemoApp {
                 "name": s.name,
                 "bpm": s.bpm,
                 "time_signature": s.time_sig.map(|t| t.to_json()),
-                "set": self.setlist.set_of(si).map(|x| x.name.as_str()),
                 "backing": s.backing,
                 "notes": s.notes,
-                "load_state": self.song_load_state(si).as_str(),
                 "parts": parts,
             })
         }).collect();
@@ -9416,29 +8786,18 @@ impl DemoApp {
             "song_name": s.name,
             "part_name": p.name,
         }));
-        let show = self.show_json();
         let instances = self.show_instances().to_json(|r| self.rig_name(r));
         serde_json::json!({
             "songs": songs,
             "active": active,
-            "load_ahead": self.setlist.load_ahead,
-            "window_songs": self.setlist.window_songs(),
-            "hosted_instances": self.hosted_instrument_count(),
             "show_controls": self.show_controls_json(),
-            "sets": show["sets"],
-            "levels": show["levels"],
             "instances": instances,
         })
     }
 
     /// Execute `set_setlist_song` from the assistant or MCP.
     fn exec_setlist_song(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let gates_before = self.show_gates_now();
-        let out = self.exec_setlist_song_edit(args);
-        if self.show_gates_now() != gates_before {
-            self.send_show_gates();
-        }
-        out
+        self.exec_setlist_song_edit(args)
     }
 
     fn exec_setlist_song_edit(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -9491,8 +8850,7 @@ impl DemoApp {
                                 Some(p)
                             }
                         };
-                        let mut pr = PartRig { rig: rig as u8, key_lo: key_lo.min(key_hi), key_hi: key_lo.max(key_hi), transpose, level, pan, ..PartRig::default() };
-                        pr.set_layer_json(r)?;
+                        let pr = PartRig { rig: rig as u8, key_lo: key_lo.min(key_hi), key_hi: key_lo.max(key_hi), transpose, level, pan };
                         part.set_rig(pr);
                     }
                 }
@@ -9505,11 +8863,6 @@ impl DemoApp {
                         }
                         part.set_fx(node, bypass);
                     }
-                }
-                part.buses = crate::setlist::part_buses(item, &graph)?;
-                part.scene = crate::setlist::part_scene(item, &graph)?;
-                if let Some(c) = item.get("cues") {
-                    part.cues = crate::setlist::cue_lines_of(c)?;
                 }
                 if item.get("capture_knobs").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let (params, plugin_params, fx) = self.capture_part_state(&part.rigs);
@@ -9645,7 +8998,6 @@ impl DemoApp {
     /// Send the engine what changed of the setlist's show controls, parts
     /// and active part (#261, #437).
     fn publish_show(&mut self) {
-        self.cues.publish(&self.setlist);
         let controls = self.effective_show_controls();
         let Some(bus) = &self.bus else { return };
         let mut b = bus.lock().unwrap_or_else(|e| e.into_inner());
@@ -9667,13 +9019,35 @@ impl DemoApp {
         self.show_sent.part = part;
         let Some(pos) = part.and_then(|i| self.setlist.pos_at(i)) else { return };
         if self.setlist.active != Some(pos) {
-            let was_ready = self.song_load_state(pos.song) == crate::setlist::SongLoadState::Ready;
             self.setlist.active = Some(pos);
             self.setlist_edit_song = Some(pos.song);
-            self.send_show_gates_after_engine_step();
+            self.rig_zones = self.setlist.active_zones();
             self.recall_setlist_part();
-            self.sync_setlist_window();
-            self.announce_if_unloaded_jump(pos.song, was_ready);
+        }
+    }
+
+    /// Re-apply stored knobs and recalled setlist plugin parameters when an
+    /// LV2 node finishes loading asynchronously.
+    fn reapply_attached_lv2_node(&mut self, node: u32) {
+        if let Some(bus) = &self.bus {
+            let mut b = bus.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(u) = self.units.iter().find(|u| u.node_id == node) {
+                for k in &u.knobs {
+                    if let Some(p) = k.param {
+                        let _ = b.send(Command::SetParam { node, param: p, value: k.value as f64 });
+                    }
+                }
+            }
+            for (&(n, pid), &val) in &self.node_params {
+                if n == node {
+                    let _ = b.send(Command::SetParam { node, param: pid, value: val as f64 });
+                }
+            }
+        }
+        let graph = self.mirror_graph();
+        let pparams = self.setlist.recalled_plugin_params(&graph);
+        if pparams.iter().any(|p| p.node == node) {
+            self.recall_part_fx_and_plugin_params(&graph);
         }
     }
 
@@ -9753,7 +9127,6 @@ impl DemoApp {
         self.push_user_undo();
         let s = t.session();
         self.open_session = None;
-        self.open_setlist = None;
         self.autosave_rebase();
         let msg = match self.apply_session(&s) {
             Ok(_) => format!("Loaded template '{}'", t.title()),
@@ -9763,50 +9136,12 @@ impl DemoApp {
         self.notify_patch(&msg);
     }
 
-    /// Catalog entries a template needs that this machine has not installed.
-    fn template_missing(&self, t: Template) -> Vec<&'static crate::catalog::CatalogEntry> {
-        crate::catalog::missing(t.plugins(), |e| self.catalog_installed(e))
-    }
-
-    /// Load a template the user picked (button or hotkey) — unless it needs
-    /// plugins that are missing: then say which, and where to get them.
-    fn try_load_template(&mut self, t: Template) {
-        let missing = self.template_missing(t);
-        if missing.is_empty() {
-            self.load_template(t);
-        } else {
-            let msg = format!("{}: {}", t.title(), crate::catalog::install_hint(&missing));
-            self.session_msg = msg.clone();
-            self.notify_patch(&msg);
-        }
-    }
-
-    /// Start a template row's Install button and show the Plugins view, where
-    /// the install log runs; the template unlocks after the rescan.
-    fn install_from_template(&mut self, id: &str) {
-        match self.start_install(id) {
-            Ok(()) => {
-                let msg = format!("Installing {id}…");
-                self.session_msg = msg.clone();
-                self.notify_patch(&msg);
-                self.plugin_category = PluginCategory::Install;
-                if self.stage_view != StageView::Plugins {
-                    self.toggle_stage(StageView::Plugins);
-                }
-            }
-            Err(e) => {
-                self.session_msg = e.clone();
-                self.notify_patch(&e);
-            }
-        }
-    }
 
     /// Reload the default two-stack demo patch.
     fn load_demo_patch(&mut self) {
         self.push_user_undo();
         let s = crate::session::Session::new("Demo patch", Graph::demo_patch());
         self.open_session = None;
-        self.open_setlist = None;
         self.autosave_rebase();
         let msg = match self.apply_session(&s) {
             Ok(_) => "Loaded demo patch".to_string(),
@@ -9823,7 +9158,6 @@ impl DemoApp {
     fn load_multi_rig_demo(&mut self) {
         self.push_user_undo();
         self.open_session = None;
-        self.open_setlist = None;
         self.autosave_rebase();
         fn mk_rig(name: &str, with_delay: bool) -> crate::control::Rig {
             let mut g = Graph::default();
@@ -9848,7 +9182,6 @@ impl DemoApp {
         self.build_rack(&merged, &[]);
         self.strips.clear();
         self.sends.clear();
-        self.bus_outs.clear();
         self.stage_out.routes.clear();
         self.strip_order.clear();
         self.strip_knobs.clear();
@@ -9911,27 +9244,257 @@ impl DemoApp {
     fn exec_tool_with_origin(&mut self, name: &str, args: &serde_json::Value, origin: AgentOrigin) -> String {
         let now = self.ui_time;
         if self.rack_locked
-            && ((!tool_is_read_only(name)
-                && !tool_changes_only_system(name)
-                && !matches!(
-                    name,
-                    "flip_rack"
-                        | "select_rig"
-                        | "set_octave"
-                        | "set_keyboard_mode"
-                        | "select_setlist_part"
-                        | "play_note"
-                        | "play"
-                        | "stop"
-                        | "tap_tempo"
-                        | "record_start"
-                        | "record_stop"
-                ))
-                || matches!(name, "undo" | "redo"))
+            && ((!tool_action_is_read_only(name, args)
+                && !tool_action_changes_only_system(name, args)
+                && !tool_action_allowed_when_locked(name, args))
+                || is_undo_or_redo_action(name, args))
         {
             return "error: rack is locked for editing — unlock it first (Ctrl+L or set_rack_locked)".into();
         }
-        if !tool_is_read_only(name) && !tool_changes_only_system(name) { self.note_agent_change(origin); }
+        let (resolved_name, resolved_args) = match Self::resolve_coarse_tool(name, args) {
+            Ok(pair) => pair,
+            Err(err) => return err,
+        };
+        if !tool_action_is_read_only(name, args) && !tool_action_changes_only_system(name, args) {
+            self.note_agent_change(origin);
+        }
+        self.exec_resolved_tool(resolved_name, resolved_args.as_ref(), origin, now)
+    }
+
+    /// Map the 12 coarse MCP UI-bridge tools (`{what|action, ...}`) onto the
+    /// app's internal handlers while preserving legacy direct names for tests.
+    fn resolve_coarse_tool<'a>(
+        name: &'a str,
+        args: &'a serde_json::Value,
+    ) -> Result<(&'a str, std::borrow::Cow<'a, serde_json::Value>), String> {
+        use std::borrow::Cow;
+        let action_of = || -> Result<&'a str, String> {
+            args.get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("error: {name} needs 'action'"))
+        };
+        match name {
+            "audio_doctor" => Ok(("audio_doctor", Cow::Borrowed(args))),
+            "inspect" => {
+                let what = args
+                    .get("what")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "error: inspect needs 'what'".to_string())?;
+                let legacy = match what {
+                    "engine_info" => "get_engine_info",
+                    "channels" => "list_channels",
+                    "plugin_details" => "inspect_plugin",
+                    "params" => "list_params",
+                    "sessions" => "list_sessions",
+                    "rig_presets" => "list_rig_presets",
+                    "fx_chains" => "list_fx_chains",
+                    "sends" => "get_sends",
+                    "output_routes" => "get_output_routes",
+                    "strip_knobs" => "get_strip_knobs",
+                    "matrix" => "get_matrix",
+                    "cc_maps" => "list_cc_maps",
+                    "instrument_profiles" => "list_instrument_profiles",
+                    "setlist" => "get_setlist",
+                    "show_controls" => "get_show_controls",
+                    "keyboard" => "get_keyboard_state",
+                    "macros" => "list_macros",
+                    "audio_outputs" => "list_audio_outputs",
+                    "midi_clock" => "get_midi_clock",
+                    "plugin_folders" => "list_plugin_folders",
+                    "config" => "get_config",
+                    "graph" => "get_graph",
+                    "status" => "get_status",
+                    "rigs" => "get_rigs",
+                    "plugins" => "list_plugins",
+                    "midi_fx" => "list_midi_fx",
+                    "audio_devices" => "list_audio_devices",
+                    other => return Err(format!("error: inspect: unknown target '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "patch" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "duplicate_node" => "duplicate_node",
+                    "rename_node" | "rename_strip" => "rename_strip",
+                    "set_bypass" | "set_node_bypass" => "set_node_bypass",
+                    "add_insert" => "add_insert",
+                    "remove_insert" => "remove_insert",
+                    "save_fx_chain" => "save_fx_chain",
+                    "insert_fx_chain" => "insert_fx_chain",
+                    "set_param" => "set_param",
+                    "reset_params" => {
+                        let knob_target = args.get("target").and_then(|v| v.as_str()) == Some("knob");
+                        let no_mod = args.get("module").and_then(|v| v.as_str()).is_none();
+                        let no_q = args.get("query").and_then(|v| v.as_str()).is_none();
+                        if knob_target && no_mod && no_q {
+                            "reset_node_params"
+                        } else {
+                            "reset_params"
+                        }
+                    }
+                    "reset_node_params" => "reset_node_params",
+                    "randomize_params" | "randomize_node_params" => "randomize_node_params",
+                    "set_plugin_favorite" => "set_plugin_favorite",
+                    "flip_rack" => "flip_rack",
+                    "add_node" => "add_node",
+                    "remove_node" => "remove_node",
+                    "connect" => "connect",
+                    "disconnect" => "disconnect",
+                    "set_audio_in" => "set_audio_in",
+                    other => return Err(format!("error: patch: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "manage_racks" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "add" => "add_rig",
+                    "clone" => "clone_rig",
+                    "rename" => "rename_rig",
+                    "delete" => "delete_rig",
+                    "select" => "select_rig",
+                    "save_preset" => "save_rig",
+                    "load_preset" => "load_rig",
+                    other => return Err(format!("error: manage_racks: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "manage_session" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "save" => "save_session",
+                    "load" => "load_session",
+                    "load_template" => "load_template",
+                    "undo" => "undo",
+                    "redo" => "redo",
+                    "set_rack_locked" => "set_rack_locked",
+                    other => return Err(format!("error: manage_session: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "mix" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set_strip_mix" => "set_strip_mix",
+                    "add_bus" => "add_bus",
+                    "remove_bus" => "remove_bus",
+                    "set_send" => "set_send",
+                    "set_output_route" => "set_output_route",
+                    "set_strip_color" => "set_strip_color",
+                    "move_strip" => "move_strip",
+                    "collapse_strip" => "collapse_strip",
+                    "set_strip_knob" => "set_strip_knob",
+                    "set_rig_mix" => "set_rig_mix",
+                    "set_system_audio" => "system_audio",
+                    other => return Err(format!("error: mix: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "route_midi" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set_cell" => "set_matrix_cell",
+                    "set_cc_map" => "set_cc_map",
+                    "clear_cc_map" => "clear_cc_map",
+                    "learn_cc" => "learn_cc",
+                    "set_device_instrument" => "set_device_instrument",
+                    "set_rule" => "set_matrix_rule",
+                    "set_rig_source" => "set_rig_source",
+                    "set_rig_device" => "set_rig_device",
+                    other => return Err(format!("error: route_midi: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "manage_setlist" => {
+                let act = action_of()?;
+                match act {
+                    "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
+                    "select_part" => {
+                        let mut fwd = args.clone();
+                        if let Some(obj) = fwd.as_object_mut() {
+                            obj.remove("action");
+                            if let Some(step) = obj.remove("step").filter(|v| !v.is_null()) {
+                                obj.insert("action".into(), step);
+                            }
+                        }
+                        Ok(("select_setlist_part", Cow::Owned(fwd)))
+                    }
+                    "add_song_from_session" => Ok(("add_song_from_session", Cow::Borrowed(args))),
+                    "set_show_mode" => Ok(("set_show_mode", Cow::Borrowed(args))),
+                    "set_show_control" => {
+                        let mut fwd = args.clone();
+                        if let Some(obj) = fwd.as_object_mut() {
+                            obj.remove("action");
+                            if let Some(sa) = obj.remove("show_action").filter(|v| !v.is_null()) {
+                                obj.insert("action".into(), sa);
+                            }
+                        }
+                        Ok(("set_show_control", Cow::Owned(fwd)))
+                    }
+                    other => Err(format!("error: manage_setlist: unknown action '{other}'")),
+                }
+            }
+            "transport" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "play_file" => "play_file",
+                    "stop_file" => "stop_file",
+                    "play" => "transport_play",
+                    "stop" => "transport_stop",
+                    "set_node_playing" => "set_node_playing",
+                    "set_bpm" => "set_bpm",
+                    "set_count_in" => "set_count_in",
+                    "set_time_signature" => "set_time_signature",
+                    "set_player" => "set_player",
+                    other => return Err(format!("error: transport: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "play_notes" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "play_note" => "play_note",
+                    "panic" => "panic",
+                    "set_octave" => "set_octave",
+                    "set_keyboard_mode" => "set_keyboard_mode",
+                    "set_scale" => "set_scale",
+                    "set_arp" => "set_arp",
+                    "set_split" => "set_split",
+                    other => return Err(format!("error: play_notes: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "macros" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set" => "set_macro",
+                    "delete" => "delete_macro",
+                    "set_morph" => "set_morph",
+                    other => return Err(format!("error: macros: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "audio_settings" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set_output" => "set_audio_output",
+                    "set_backend" => "set_audio_backend",
+                    "set_buffer_size" => "set_buffer_size",
+                    "set_midi_clock" => "set_midi_clock",
+                    "reset_peaks" => "reset_engine_peaks",
+                    "add_plugin_folder" => "add_plugin_folder",
+                    "remove_plugin_folder" => "remove_plugin_folder",
+                    "set_config" => "set_config",
+                    other => return Err(format!("error: audio_settings: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            _ => Ok((name, Cow::Borrowed(args))),
+        }
+    }
+
+    fn exec_resolved_tool(&mut self, name: &str, args: &serde_json::Value, origin: AgentOrigin, now: f32) -> String {
         match name {
             "undo" => return self.undo_agent_tool(true),
             "redo" => return self.undo_agent_tool(false),
@@ -9952,7 +9515,6 @@ impl DemoApp {
                 "count_in_enabled": self.count_in_enabled,
                 "count_in_bars": self.count_in_bars,
                 "time_signature": self.time_sig.to_json(),
-                "record_sync": self.record_sync,
                 "bpm": self.bpm,
                 "player": serde_json::json!({
                     "loaded": self.player.loaded,
@@ -9981,8 +9543,6 @@ impl DemoApp {
                     "rack_w": self.rack_w, "rack_h": self.rack_h,
                     "overflow": [self.rack_overflow.x, self.rack_overflow.y],
                 },
-                "meter": serde_json::to_value(self.master_meter).unwrap_or(serde_json::json!({})),
-                "master_target": self.master_target.readout(&self.master_meter),
                 "master_mute": self.master_mute,
                 "rack_locked": self.rack_locked,
                 "audio_in": self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::AudioIn)).map(|u| serde_json::json!({
@@ -10008,17 +9568,6 @@ impl DemoApp {
                     Err(e) => e,
                 }
             }
-            "measure_mix" => {
-                if args.get("reset").and_then(|v| v.as_bool()) == Some(true) {
-                    if let Some(bus) = &self.bus {
-                        let _ = bus.lock().unwrap().send(Command::ResetMeter);
-                    }
-                }
-                serde_json::to_value(self.master_meter)
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|e| format!("meter: {e}"))
-            }
-            "get_master_target" => self.master_target.readout(&self.master_meter).to_string(),
             "get_keyboard_state" => self.keyboard_state_json().to_string(),
             "set_keyboard_mode" => match self.apply_keyboard_mode_tool(args) {
                 Ok(out) => {
@@ -10028,30 +9577,17 @@ impl DemoApp {
                 }
                 Err(e) => format!("error: {e}"),
             },
-            "set_master_target" => {
-                let preset = args.get("target").and_then(|v| v.as_str());
-                let number = args.get("lufs").and_then(|v| v.as_f64())
-                    .or_else(|| args.get("target").and_then(|v| v.as_f64()));
-                match crate::meter::parse_target(preset, number) {
-                    Ok(lufs) => {
-                        let out = self.set_master_target(lufs);
-                        let nodes: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                        let label = match lufs {
-                            Some(t) => format!("Master target → {t:.0} LUFS"),
-                            None => "Master target → off".into(),
-                        };
-                        self.agent_activity.record(origin, label, nodes, now);
-                        out.to_string()
-                    }
-                    Err(e) => format!("error: {e}"),
-                }
-            }
             "play_note" => {
                 let note = args.get("note").and_then(|v| v.as_u64()).unwrap_or(60).min(127);
                 let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(10000);
+                let velocity = args
+                    .get("velocity")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| (v as f32).clamp(0.01, 1.0))
+                    .unwrap_or(0.8);
                 let semi = note as usize;
                 self.current_source = SourceId::Keys;
-                self.fire_keys(semi, 0.8);
+                self.fire_keys(semi, velocity);
                 self.note_offs.push((
                     std::time::Instant::now() + std::time::Duration::from_millis(ms),
                     semi,
@@ -10061,64 +9597,6 @@ impl DemoApp {
                     self.agent_activity.record(origin, format!("Play note {note}"), vec![k], now);
                 }
                 format!("played note {note} for {ms} ms")
-            }
-            "play_demo" => {
-                let rig = match args.get("rig") {
-                    Some(v) if !v.is_null() => match v.as_u64() {
-                        Some(r) => r as usize,
-                        None => return "error: play_demo: rack must be a 0-based integer".into(),
-                    },
-                    _ => self.active_rig,
-                };
-                let n_rigs = self.rig_count();
-                if rig >= n_rigs {
-                    return format!("error: play_demo: no rack {rig} ({n_rigs} rack(s), 0..{})", n_rigs.saturating_sub(1));
-                }
-                let Some(auto_kind) = self.rig_demo_phrase(rig) else {
-                    return format!("error: play_demo: rack {rig} '{}' has no instrument", self.rig_name(rig));
-                };
-                let kind = match args.get("phrase").and_then(|v| v.as_str()) {
-                    Some(s) if !s.trim().is_empty() => match crate::demo::PhraseKind::parse(s) {
-                        Some(k) => k,
-                        None => return format!("error: play_demo: unknown phrase '{s}' (use keys, bass, lead, pad, organ, drums or wind)"),
-                    },
-                    _ => auto_kind,
-                };
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoPlay { rig: rig as u8, phrase: kind });
-                }
-                let p = crate::demo::phrase(kind);
-                let secs = p.seconds(self.bpm);
-                let stops_after = agent_demo_secs(secs);
-                self.agent_demo_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(stops_after));
-                let nodes: Vec<u32> = self.units.iter()
-                    .filter(|u| (n_rigs <= 1 || u.rig as usize == rig) && !matches!(u.node_kind, UnitKind::Master))
-                    .map(|u| u.node_id)
-                    .collect();
-                let label = format!("Demo {} · {}", self.rig_name(rig), kind.name());
-                self.agent_activity.touch_rig(rig, now);
-                self.agent_activity.record(origin, label, nodes, now);
-                serde_json::json!({
-                    "playing": true,
-                    "rig": rig,
-                    "rig_name": self.rig_name(rig),
-                    "phrase": kind.name(),
-                    "title": p.title,
-                    "beats": p.beats,
-                    "bpm": self.bpm,
-                    "seconds": (secs * 100.0).round() / 100.0,
-                    "stops_after_seconds": stops_after.round(),
-                    "note": "the user hears this now: tell them it is playing; it stops by itself, or call stop_demo as soon as you are done",
-                })
-                .to_string()
-            }
-            "stop_demo" => {
-                self.agent_demo_until = None;
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
-                }
-                self.agent_activity.record(origin, "Stop demo", vec![], now);
-                serde_json::json!({"playing": false}).to_string()
             }
             "set_show_mode" => match args.get("on").and_then(|v| v.as_bool()) {
                 Some(on) => {
@@ -10142,7 +9620,7 @@ impl DemoApp {
                 serde_json::json!({"panic": true}).to_string()
             }
             "set_octave" => {
-                let oct = args.get("octave").and_then(|v| v.as_u64()).unwrap_or(4).clamp(1, 7) as u8;
+                let oct = args.get("octave").and_then(|v| v.as_i64()).unwrap_or(4).clamp(1, 7) as u8;
                 self.octave = oct;
                 if let Some(k) = self.keys_unit.and_then(|u| self.units.get(u)).map(|u| u.node_id) {
                     self.agent_activity.record(origin, format!("Octave C{oct}"), vec![k], now);
@@ -10362,24 +9840,6 @@ impl DemoApp {
                     Err(e) => format!("switching to {} failed: {e}", choice.label()),
                 }
             }
-            "list_app_streams" => {
-                let streams = self.app_streams_shown();
-                serde_json::json!({"streams": streams.iter().map(|s| serde_json::json!({
-                    "index": s.index, "app": s.app, "title": s.title, "volume": s.volume, "muted": s.muted,
-                })).collect::<Vec<_>>()}).to_string()
-            }
-            "set_app_stream" => {
-                let Some(index) = args.get("index").and_then(|v| v.as_u64()) else {
-                    return "set_app_stream needs 'index' (see list_app_streams)".into();
-                };
-                if !self.app_streams_shown().iter().any(|s| s.index == index) {
-                    return format!("no playing app stream {index} (see list_app_streams)");
-                }
-                let volume = args.get("volume").and_then(|v| v.as_f64()).map(|v| v as f32);
-                let muted = args.get("muted").and_then(|v| v.as_bool());
-                self.set_app_stream(index, volume, muted);
-                format!("app stream {index}: volume {volume:?} muted {muted:?}")
-            }
             "list_audio_devices" => {
                 let devs: Vec<crate::audio_in::InputDevice> = self.input_devices.lock().map(|d| d.clone()).unwrap_or_default();
                 serde_json::json!({"devices": devs.iter().map(|d| serde_json::json!({
@@ -10441,10 +9901,6 @@ impl DemoApp {
                     "file player unavailable (no audio)".into()
                 }
             }
-            "backing_markers" => match self.backing_markers_tool(args) {
-                Ok(s) => s,
-                Err(e) => format!("error: {e}"),
-            },
             "stop_file" => {
                 if let Some(bus) = &self.bus {
                     // Disable the play-enable; the file and its settings stay
@@ -10899,7 +10355,6 @@ impl DemoApp {
                 }
             }
             "get_sends" => self.sends_json().to_string(),
-            "get_bus_outputs" => self.bus_outputs_json().to_string(),
             "get_output_routes" => self.out_routes_json().to_string(),
             "set_output_route" => {
                 // One source on channels of the audio interface (#399).
@@ -10910,36 +10365,6 @@ impl DemoApp {
                         done
                     }
                     Err(e) => format!("set_output_route NOT applied: {e}"),
-                }
-            }
-            "set_bus_output" => {
-                // One rig bus or aux bus to its own output (#147).
-                let bus = match (args.get("rig").and_then(|v| v.as_u64()), args.get("bus").and_then(|v| v.as_u64())) {
-                    (Some(r), None) => SendSource::Rig(r.min(255) as u8),
-                    (None, Some(n)) => SendSource::Node(n as u32),
-                    _ => return "set_bus_output needs exactly one bus: rack (0-based index, that rack's bus) or bus (an aux bus's node id)".into(),
-                };
-                let out = args.get("output").and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.is_empty());
-                let known = self.audio_out.lock().map(|s| s.outputs.clone()).unwrap_or_default();
-                if let Some(o) = &out {
-                    if !known.iter().any(|k| &k.raw == o) {
-                        return format!("no output named '{o}' (see list_audio_outputs)");
-                    }
-                }
-                let who = match bus {
-                    SendSource::Rig(r) => format!("{}'s rack bus", self.rig_name(r as usize)),
-                    SendSource::Node(n) => self.unit_display_name(n),
-                };
-                match self.set_bus_output(bus, out.as_deref()) {
-                    Ok(()) => {
-                        if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
-                        self.agent_activity.record(origin, format!("Output of {who}"), Vec::new(), now);
-                        match out {
-                            Some(o) => format!("{who} plays to {o} only and has left the master mix (saved with the session)"),
-                            None => format!("{who} plays into the master again"),
-                        }
-                    }
-                    Err(e) => format!("set_bus_output NOT applied: {e}"),
                 }
             }
             "set_node_bypass" => {
@@ -11283,30 +10708,6 @@ impl DemoApp {
                 }
             }
             "list_plugin_folders" | "add_plugin_folder" | "remove_plugin_folder" => self.plugin_folder_tool(name, args),
-            "list_instruments" => {
-                let installing_id = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
-                let entries: Vec<serde_json::Value> = crate::catalog::CATALOG
-                    .iter()
-                    .map(|e| crate::catalog::entry_json(e, self.catalog_installed(e), installing_id.as_deref() == Some(e.id)))
-                    .collect();
-                serde_json::json!({ "instruments": entries }).to_string()
-            }
-            "install_instrument" => {
-                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if id.is_empty() {
-                    return "install_instrument needs 'id' (from list_instruments)".into();
-                }
-                if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
-                    return format!("not installed: installing '{id}' changes the system — ask the user first, then call install_instrument with confirm=true (id '{id}')");
-                }
-                match self.start_install(id) {
-                    Ok(()) => {
-                        self.plugin_msg = format!("Installing '{id}' — see the log below");
-                        format!("installing '{id}' (see the Plugins view for the live log)")
-                    }
-                    Err(e) => format!("install failed to start: {e}"),
-                }
-            }
             "transport_play" => {
                 if !self.playing {
                     self.playing = true;
@@ -11335,89 +10736,6 @@ impl DemoApp {
                 let nodes: Vec<u32> = self.units.iter().filter(|u| u.transport).map(|u| u.node_id).collect();
                 self.agent_activity.record(origin, "Transport stop", nodes, now);
                 "master transport stopped (every metronome stops)".into()
-            }
-            "record_start" => {
-                if self.recorder.is_none() || self.bus.is_none() {
-                    return "recording unavailable: no audio engine (recorder/bus missing)".into();
-                }
-                self.sync_recorder_rig_names();
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::RecordStart);
-                }
-                let masters: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                self.agent_activity.record(origin, "Record start", masters, now);
-                "recording started (armed targets → ~/Music/kabelsalat/)".into()
-            }
-            "record_stop" => {
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::RecordStop);
-                }
-                let masters: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                self.agent_activity.record(origin, "Record stop", masters, now);
-                "recording stopped".into()
-            }
-            "record_save_last" => {
-                let secs = args.get("seconds").and_then(|v| v.as_f64());
-                match self.save_retro_take(secs) {
-                    Ok(seconds) => {
-                        let masters: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                        self.agent_activity.record(origin, "Save the last minutes", masters, now);
-                        serde_json::json!({
-                            "saving": true,
-                            "seconds": seconds,
-                            "into": crate::record::record_dir(),
-                            "next": "record_status names the take folder (retro.last_folder) once it is written",
-                        }).to_string()
-                    }
-                    Err(e) => format!("not saved: {e}"),
-                }
-            }
-            t if crate::soundcheck::TOOLS.contains(&t) => {
-                self.sync_recorder_rig_names(); // the device names a replay maps by
-                crate::soundcheck::tool(t, args, crate::soundcheck::LIVE.get(), &crate::record::record_dir()).to_string()
-            }
-            "record_status" => match &self.recorder {
-                Some(r) => serde_json::to_value(r.snapshot())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|e| format!("record status: {e}")),
-                None => "{\"recording\":false,\"available\":false}".into(),
-            },
-            "set_record_arm" => {
-                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                let rig_arg = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize);
-                let armed = args.get("armed").and_then(|v| v.as_bool()).unwrap_or(true);
-                let which: Option<usize> = if target.eq_ignore_ascii_case("master") || (rig_arg.is_none() && target.is_empty()) {
-                    None
-                } else {
-                    let r = rig_arg.unwrap_or(0);
-                    let n = self.rig_count();
-                    if r >= n {
-                        return format!("no rack {r}: there are {n}");
-                    }
-                    Some(r)
-                };
-                self.set_record_arm(which, armed);
-                let label = match which {
-                    None => "Master arm".to_string(),
-                    Some(r) => format!("Rack {} arm", r + 1),
-                };
-                self.agent_activity.record(origin, format!("{label} = {armed}"), vec![], now);
-                serde_json::json!({
-                    "target": match which { None => "master", Some(_) => "rig" },
-                    "rig": which,
-                    "armed": armed,
-                    "armed_master": self.arm_master,
-                    "armed_rigs": self.arm_rigs[..self.rig_count().min(Self::MAX_RIGS)],
-                }).to_string()
-            }
-            "set_record_sync" => {
-                let on = args.get("on").and_then(|v| v.as_bool()).unwrap_or(!self.record_sync);
-                self.set_record_sync(on);
-                if self.bus.is_some() && self.graph_pub.is_some() {
-                    self.pending_agent_origin = Some((origin, now + 1.0));
-                }
-                self.agent_activity.record(origin, format!("Record sync = {on}"), vec![], now);
-                serde_json::json!({"record_sync": self.record_sync}).to_string()
             }
             "set_node_playing" => {
                 let Some(node) = args.get("node").and_then(|v| v.as_u64()) else {
@@ -11470,61 +10788,15 @@ impl DemoApp {
                 }
             }
             "get_setlist" => self.setlist_json().to_string(),
-            "preshow_check" => self.preshow_tool(args),
             "audio_doctor" => self.audio_doctor_tool(),
-            "set_level" => match self.exec_set_level(args) {
-                Ok(val) => {
-                    self.agent_activity.record(origin, "Level set", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "set_setlist_set" => match self.exec_setlist_set(args) {
-                Ok(val) => {
-                    self.sync_setlist_window();
-                    self.agent_activity.record(origin, "Setlist set updated", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "set_setlist_window" => match self.exec_set_setlist_window(args) {
-                Ok(val) => {
-                    self.agent_activity.record(origin, "Setlist load window updated", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "set_part_sends" => match self.exec_part_sends(args) {
-                Ok(val) => {
-                    self.agent_activity.record(origin, "Part send scene", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "save_setlist" | "load_setlist" | "list_setlists" | "set_setlist_folder" => {
-                self.setlist_file_tool(name, args, origin, now)
-            }
             "set_setlist_song" => match self.exec_setlist_song(args) {
                 Ok(val) => {
-                    self.sync_setlist_window();
                     self.agent_activity.record(origin, "Setlist updated", Vec::new(), now);
                     val.to_string()
                 }
                 Err(e) => format!("error: {e}"),
             },
             "select_setlist_part" => {
-                let target_song_before = args
-                    .get("song")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize)
-                    .or_else(|| {
-                        args.get("action")
-                            .and_then(|v| v.as_str())
-                            .and_then(|a| self.peek_step_song(a))
-                    });
-                let was_ready_before = target_song_before
-                    .map(|s| self.song_load_state(s) == crate::setlist::SongLoadState::Ready)
-                    .unwrap_or(true);
                 let res = if let Some(action) = args.get("action").and_then(|v| v.as_str()) {
                     self.step_setlist(action).map(|_| ())
                 } else if let Some(song) = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize) {
@@ -11536,15 +10808,7 @@ impl DemoApp {
                 match res {
                     Ok(()) => {
                         self.agent_activity.record(origin, "Setlist switched", Vec::new(), now);
-                        let mut v = self.setlist_json();
-                        let still_loading = self.active_song_loading_notice();
-                        if !was_ready_before || still_loading.is_some() {
-                            v["loading"] = serde_json::json!(true);
-                            v["notice"] = serde_json::json!(
-                                still_loading.unwrap_or_else(|| self.session_msg.clone())
-                            );
-                        }
-                        v.to_string()
+                        self.setlist_json().to_string()
                     }
                     Err(e) => format!("error: {e}"),
                 }
@@ -11633,23 +10897,6 @@ impl DemoApp {
                 }
                 Err(e) => format!("error: {e}"),
             },
-            "get_cues" => {
-                let mut v = self.setlist.cues_json();
-                v["output"] = self.cues.status_json();
-                v.to_string()
-            }
-            "set_cues" => match self.setlist.set_cues(args) {
-                Ok(cues) => {
-                    if args.get("test").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        self.cues.fire(cues);
-                    }
-                    self.publish_show();
-                    let mut v = self.setlist.cues_json();
-                    v["output"] = self.cues.status_json();
-                    v.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
             "get_midi_clock" => self.midi_clock_json().to_string(),
             "set_midi_clock" => match self.set_midi_clock(args) {
                 Ok(json) => {
@@ -11665,23 +10912,7 @@ impl DemoApp {
                     "multi_rig" | "rigs" => { self.load_multi_rig_demo(); Some("Loaded the multi-rack demo (2 racks) — switch with set_active_rig or 1–9".to_string()) }
                     _ => Template::from_name(&name).map(|t| {
                         self.load_template(t);
-                        let mut msg = format!("Loaded template '{}'", t.title());
-                        if t == Template::GuitarRig {
-                            msg.push_str(" — Audio In → Scream → Delay → Reverb → Amp → Cabinet → Master; pick the input device on the Audio In unit's face, the tuner is there too");
-                        }
-                        if t == Template::StageSends {
-                            msg.push_str(" — Audio In → Tone → Limiter → Master at show level, aux buses Hall and Echo, and a song with Verse, Chorus and Solo that each recall a send scene (select_setlist_part steps them; set_part_sends changes a part's scene); pick the input device on the Audio In unit's face");
-                        }
-                        let missing = self.template_missing(t);
-                        if !missing.is_empty() {
-                            let ids: Vec<&str> = missing.iter().map(|e| e.id).collect();
-                            msg.push_str(&format!(
-                                ". Not installed here, so those units stay silent: {} Offer the user install_instrument for {}.",
-                                crate::catalog::install_hint(&missing),
-                                ids.join(", ")
-                            ));
-                        }
-                        msg
+                        format!("Loaded template '{}'", t.title())
                     }),
                 };
                 match res {
@@ -11835,24 +11066,6 @@ impl DemoApp {
                 };
                 self.channels_json(filter).to_string()
             }
-            "list_sounds" => {
-                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                match self.sound_target(args).and_then(|unit| Ok((self.sound_library(&unit)?, unit))) {
-                    Ok((library, unit)) => crate::sounds::list_answer(&unit, &library, q),
-                    Err(e) => format!("list_sounds failed: {e}"),
-                }
-            }
-            "load_sound" => {
-                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                match self.sound_target(args).and_then(|unit| self.load_sound(&unit, q).map(|sound| (sound, unit))) {
-                    Ok((sound, unit)) => {
-                        self.agent_activity.touch_rig(unit.rig, now);
-                        self.agent_activity.record(origin, format!("Sound → {}", sound.label()), vec![unit.node], now);
-                        crate::sounds::loaded_answer(&unit, &sound, &self.rig_name(unit.rig))
-                    }
-                    Err(e) => format!("load_sound failed: {e}"),
-                }
-            }
             "add_rig" => {
                 let n = self.rig_count();
                 if n >= Self::MAX_RIGS { return format!("at most {} racks", Self::MAX_RIGS); }
@@ -11904,16 +11117,6 @@ impl DemoApp {
                 }
                 if self.rig_count() == n { return format!("add_rig failed: {}", self.session_msg); }
                 let new_rig = self.active_rig;
-                let sound = match args.get("sound").and_then(|v| v.as_str()) {
-                    Some(q) => match self.sound_instrument(Some(new_rig), None).and_then(|unit| self.load_sound(&unit, q)) {
-                        Ok(sound) => format!(" Sound: {}.", sound.label()),
-                        Err(e) => format!(" Sound not loaded: {e}."),
-                    },
-                    None if args.get("plugin_id").and_then(|v| v.as_str()) == Some(DEXED_ID) => {
-                        " Note: Dexed's default patch 'Say Again.' is an octave-echo FX patch — call list_sounds/load_sound for a playable DX7 voice.".into()
-                    }
-                    None => String::new(),
-                };
                 let nodes: Vec<u32> = self.units.iter()
                     .filter(|u| u.rig as usize == new_rig)
                     .map(|u| u.node_id)
@@ -11925,7 +11128,7 @@ impl DemoApp {
                 for eid in edges { self.agent_activity.touch_edge(eid, now); }
                 self.agent_activity.touch_rig(new_rig, now);
                 self.agent_activity.record(origin, format!("Add {}", self.rig_name(new_rig)), nodes, now);
-                format!("{} — now in view.{sound} {}", self.session_msg, self.rigs_json())
+                format!("{} — now in view. {}", self.session_msg, self.rigs_json())
             }
             "clone_rig" => {
                 let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize).unwrap_or(self.active_rig);
@@ -12154,14 +11357,11 @@ impl DemoApp {
         let plugin_id = pool_idx
             .and_then(|i| self.clap_plugin_ids.get(i))
             .map(|id| id.as_str());
-        if plugin_id == Some(SURGE_ID) || plugin_id == Some(crate::unsampled_piano::PLUGIN_ID) {
+        if plugin_id == Some(SURGE_ID) {
             if let Some(name) = pool_idx
                 .and_then(|i| self._surge_main.get_mut(i))
                 .and_then(|m| m.save_state().ok())
-                .and_then(|st| match plugin_id {
-                    Some(SURGE_ID) => crate::host::patch_name_from_state(&st),
-                    _ => crate::unsampled_piano::detect_profile(&st).map(|p| p.name.to_string()),
-                })
+                .and_then(|st| crate::host::patch_name_from_state(&st))
             {
                 if let Some(n) = self.patch_names.get_mut(rig) { *n = Some(name); }
             }
@@ -12190,7 +11390,7 @@ impl DemoApp {
         self.lv2_editor_presets = crate::lv2::discover_presets(uri);
         self.lv2_preset_name = None;
         self.editor_filter.clear();
-        self.sound_filter.clear();
+        self.preset_filter.clear();
         self.editor_open = true;
         self.editor_status.clear();
     }
@@ -12215,21 +11415,8 @@ impl DemoApp {
         if let Some(lv2_node) = self.lv2_editor_node {
             let mut open = self.editor_open;
             let mut chosen_preset: Option<crate::lv2::Lv2Preset> = None;
-            let mut chosen_patch: Option<crate::sounds::Sound> = None;
             let gui_state = self.unit_native_gui_state(lv2_node);
             let mut toggle_native_gui = false;
-            // Vital patches (`sounds::Source::VitalPatches`) list above the LV2
-            // presets; None while the library is scanned.
-            let patches: Option<Vec<crate::sounds::Sound>> = match self.base_graph.node(lv2_node).map(|n| &n.kind) {
-                Some(NodeKind::Lv2 { uri }) if uri.as_str() == crate::vital::URI => {
-                    match self.sounds.get(&crate::sounds::Instrument::Lv2(uri.as_str().to_string())) {
-                        crate::sounds::Lookup::Ready(library) => Some(library.sounds.iter()
-                            .filter(|s| matches!(s.load, crate::sounds::Load::VitalPatch(_))).cloned().collect()),
-                        _ => None,
-                    }
-                }
-                _ => Some(Vec::new()),
-            };
             let mut ctrl_changes: Vec<(usize, f32, f32)> = Vec::new();
             let max_ed = (ctx.content_rect().size() - Vec2::splat(32.0)).clamp(Vec2::new(280.0, 240.0), Vec2::new(480.0, 700.0));
             egui::Window::new(egui::RichText::new(format!("{} — presets & parameters", self.lv2_editor_name))
@@ -12255,22 +11442,10 @@ impl DemoApp {
                     let current = self.lv2_preset_name.clone().unwrap_or_else(|| "Default".into());
                     ui.label(egui::RichText::new(current).font(theme::medium_font(15.0)).color(theme::INK));
                     let filter_w = (ui.available_width() - 18.0).max(120.0);
-                    Self::recessed_input(ui, &mut self.sound_filter, filter_w, "search presets…");
-                    let words: Vec<String> = self.sound_filter.to_lowercase().split_whitespace().map(str::to_string).collect();
+                    Self::recessed_input(ui, &mut self.preset_filter, filter_w, "search presets…");
+                    let words: Vec<String> = self.preset_filter.to_lowercase().split_whitespace().map(str::to_string).collect();
                     egui::ScrollArea::vertical().id_salt("lv2_preset_list").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
                         let mut shown = 0usize;
-                        match &patches {
-                            None => { ui.label(egui::RichText::new("scanning Vital patches…").size(12.0).color(theme::INK_2)); }
-                            Some(patches) => for s in patches {
-                                let text = if s.category.is_empty() { s.name.clone() } else { format!("{} · {}", s.category, s.name) };
-                                if !words.iter().all(|w| text.to_lowercase().contains(w.as_str())) { continue; }
-                                shown += 1;
-                                let selected = self.lv2_preset_name.as_deref() == Some(s.name.as_str());
-                                if ui.selectable_label(selected, egui::RichText::new(text).size(12.5).color(theme::CREAM)).clicked() {
-                                    chosen_patch = Some(s.clone());
-                                }
-                            },
-                        }
                         for p in &self.lv2_editor_presets {
                             let hay = p.name.to_lowercase();
                             if !words.iter().all(|w| hay.contains(w.as_str())) {
@@ -12335,13 +11510,6 @@ impl DemoApp {
             if !open {
                 self.lv2_editor_node = None;
             }
-            if let Some(patch) = chosen_patch {
-                let unit = self.instrument_units().into_iter().find(|u| u.node == lv2_node);
-                self.editor_status = match unit.ok_or_else(|| "that unit is not an instrument".to_string()).and_then(|u| self.load_sound_into(&u, &patch)) {
-                    Ok(()) => format!("loaded {}", patch.label()),
-                    Err(e) => format!("sound failed: {e}"),
-                };
-            }
             if let Some(preset) = chosen_preset {
                 if let Some(bus) = &self.bus {
                     bus.lock().unwrap().send(Command::LoadLv2Preset { node: lv2_node, preset_uri: preset.uri.clone() });
@@ -12393,7 +11561,7 @@ impl DemoApp {
         let mut changes: Vec<(u32, f64)> = Vec::new();
         let mut pin_req: Option<crate::host::ParamDesc> = None;
         let max_ed = (ctx.content_rect().size() - Vec2::splat(32.0)).clamp(Vec2::new(280.0, 240.0), Vec2::new(480.0, 700.0));
-        egui::Window::new(egui::RichText::new(format!("{name} — sound & parameters"))
+        egui::Window::new(egui::RichText::new(format!("{name} — parameters"))
                 .font(theme::medium_font(16.0)).color(theme::INK))
             .id(egui::Id::new("param_editor_window"))
             .open(&mut open)
@@ -12419,73 +11587,6 @@ impl DemoApp {
                         }
                         ui.add_space(6.0);
                     }
-                }
-                let plugin_id: Option<String> = pool_idx
-                    .and_then(|i| self.clap_plugin_ids.get(i))
-                    .cloned()
-                    .or_else(|| {
-                        let node_id = self.clap_rigs().into_iter().find(|(s, _)| *s == rig).map(|(_, n)| n)?;
-                        match &self.base_graph.node(node_id)?.kind {
-                            NodeKind::Clap { plugin_id } => Some(plugin_id.as_str().to_string()),
-                            _ => None,
-                        }
-                    });
-                // Sound: exchange the instrument (patch) of THIS synth.
-                let browser = match plugin_id.as_deref() {
-                    Some(SURGE_ID) => Some(("Init (Surge default)", "search sounds… e.g. flute, warm pad, bass", "sound_list")),
-                    Some(DEXED_ID) => Some(("Say Again. (Dexed default)", "search DX7 sounds… e.g. piano, bass, brass", "dexed_sound_list")),
-                    Some(id) if id == crate::unsampled_piano::PLUGIN_ID => Some((
-                        "Full (default)",
-                        "search CPU profiles… e.g. light, balanced, dry, full",
-                        "unsampled_piano_sound_list",
-                    )),
-                    _ => None,
-                };
-                if let (Some((init, hint, list_id)), Some(id)) = (browser, plugin_id) {
-                    theme::section_label(ui, "Sound");
-                    let current = self.patch_names.get(rig).cloned().flatten().unwrap_or_else(|| init.into());
-                    ui.label(egui::RichText::new(current).font(theme::medium_font(15.0)).color(theme::INK));
-                    ui.add_sized([ui.available_width(), 20.0],
-                        egui::TextEdit::singleline(&mut self.sound_filter).hint_text(hint));
-                    let words: Vec<String> = self.sound_filter.to_lowercase().split_whitespace().map(str::to_string).collect();
-                    let library = match self.sounds.get(&crate::sounds::Instrument::Clap(id)) {
-                        crate::sounds::Lookup::Ready(library) => Some(library),
-                        _ => None,
-                    };
-                    let mut chosen: Option<crate::sounds::Sound> = None;
-                    egui::ScrollArea::vertical().id_salt(list_id).max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-                        let Some(library) = &library else {
-                            ui.label(egui::RichText::new("scanning sounds…").size(12.0).color(theme::INK_2));
-                            return;
-                        };
-                        let mut shown = 0;
-                        for s in library.sounds.iter().filter(|s| {
-                            let f = s.label().to_lowercase();
-                            words.iter().all(|w| f.contains(w.as_str()))
-                        }) {
-                            if shown >= 150 { ui.label(egui::RichText::new("… refine the search").size(11.0).color(theme::INK_2)); break; }
-                            shown += 1;
-                            // A cartridge lists its voices by their slot number.
-                            let text = match &s.load {
-                                crate::sounds::Load::DexedVoice { program, .. } => format!("{} · {:02} {}", s.category, program + 1, s.name),
-                                _ => format!("{} · {}", s.category, s.name),
-                            };
-                            let mut resp = ui.selectable_label(false, egui::RichText::new(text).size(12.5).color(theme::CREAM));
-                            if let crate::sounds::Load::UnsampledPianoProfile(profile) = &s.load {
-                                resp = resp.on_hover_text(profile.summary);
-                            }
-                            if resp.clicked() { chosen = Some(s.clone()); }
-                        }
-                        if shown == 0 { ui.label(egui::RichText::new("no matching sound").size(12.0).color(theme::INK_2)); }
-                    });
-                    if let Some(s) = chosen {
-                        let unit = self.instrument_units().into_iter().find(|u| u.slot == Some(rig));
-                        self.editor_status = match unit.ok_or_else(|| "that synth has no voice slot".to_string()).and_then(|u| self.load_sound_into(&u, &s)) {
-                            Ok(()) => format!("loaded {}", s.label()),
-                            Err(e) => format!("sound failed: {e}"),
-                        };
-                    }
-                    ui.separator();
                 }
                 theme::section_label(ui, "Parameters");
                 ui.horizontal(|ui| {
@@ -12788,7 +11889,7 @@ impl DemoApp {
                     if menu.item(current.is_some_and(|c| c.id == p.id), &p.title()) { pick = Some(p.id.clone()); }
                 }
             })
-            .on_hover_text("The instrument on this port: its knobs, drawbars and switches drive the rack's units");
+            .on_hover_text("The instrument on this port: its knobs and switches drive the rack's units");
         if current.is_some() {
             let src = SourceId::Hardware(d);
             let mut dests: Vec<u32> = self.instrument_bound.iter().filter(|(s, _, _)| *s == src).map(|(_, n, _)| *n).collect();
@@ -13472,16 +12573,13 @@ impl DemoApp {
             NodeKind::Clap { plugin_id } => {
                 let pid = plugin_id.as_str();
                 let info = self.plugins_clap.iter().find(|p| p.id == pid);
-                let cat = crate::catalog::CATALOG.iter().find(|c| c.clap_id == Some(pid));
                 serde_json::json!({
-                    "name": info.map(|p| p.name.as_str()).or_else(|| cat.map(|c| c.name)).unwrap_or(unit_name.as_str()),
+                    "name": info.map(|p| p.name.as_str()).unwrap_or(unit_name.as_str()),
                     "unit": unit_name,
                     "format": "clap",
                     "plugin_id": pid,
                     "vendor": info.map(|p| p.vendor.as_str()),
                     "features": info.map(|p| p.features.clone()).unwrap_or_default(),
-                    "summary": cat.map(|c| c.description),
-                    "about": cat.map(|c| c.about),
                 })
             }
             NodeKind::Vst3 { plugin_id } => {
@@ -13501,18 +12599,14 @@ impl DemoApp {
             NodeKind::Lv2 { uri } => {
                 let u = uri.as_str();
                 let info = self.plugins_lv2.iter().find(|p| p.uri == u);
-                let cat = crate::catalog::CATALOG.iter().find(|c| c.lv2_uris.contains(&u));
                 serde_json::json!({
-                    "name": info.map(|p| p.name.as_str()).or_else(|| cat.map(|c| c.name)).unwrap_or(unit_name.as_str()),
+                    "name": info.map(|p| p.name.as_str()).unwrap_or(unit_name.as_str()),
                     "unit": unit_name,
                     "format": "lv2",
                     "uri": u,
                     "author": info.map(|p| p.author.as_str()),
                     "lv2_class": info.map(|p| p.lv2_class.as_str()),
-                    "is_instrument": info.map(|p| p.is_instrument).unwrap_or_else(|| crate::organ::is_organ(&n.kind)),
-                    "is_organ": crate::organ::is_organ(&n.kind),
-                    "summary": cat.map(|c| c.description),
-                    "about": cat.map(|c| c.about),
+                    "is_instrument": info.map(|p| p.is_instrument).unwrap_or(false),
                 })
             }
             NodeKind::MasterOut => serde_json::json!({
@@ -13520,7 +12614,7 @@ impl DemoApp {
                 "unit": unit_name,
                 "format": "builtin",
                 "kind": "master_out",
-                "summary": "Master output bus with volume, warmth/saturation, loudness target, and true-peak limiter.",
+                "summary": "Master output bus with volume, warmth/saturation, and true-peak limiter.",
             }),
             NodeKind::AudioIn { .. } => serde_json::json!({
                 "name": "Audio In",
@@ -13750,58 +12844,7 @@ impl DemoApp {
                     }
                 }
             }
-            Some(ref nk @ NodeKind::Lv2 { ref uri }) if crate::organ::is_organ(nk) => {
-                let _ = uri;
-                let specs = crate::organ::param_specs();
-                total = specs.len();
-                for spec in specs {
-                    let cur = self.current_node_param(node, spec.param, spec.default);
-                    let modified = (cur - spec.default).abs() > 1e-3;
-                    if modified {
-                        total_modified += 1;
-                    }
-                    if only_modified && !modified {
-                        continue;
-                    }
-                    if !words.is_empty() {
-                        let hay = format!("{} {} {}", spec.name, spec.range, spec.description).to_lowercase();
-                        if !words.iter().all(|w| hay.contains(w)) {
-                            continue;
-                        }
-                    }
-                    let mut obj = serde_json::json!({
-                        "id": spec.param,
-                        "name": spec.name,
-                        "value": cur,
-                        "text": crate::organ::format_value(spec.param, cur),
-                        "default": spec.default,
-                        "default_text": crate::organ::format_value(spec.param, spec.default),
-                        "min": 0.0,
-                        "max": 1.0,
-                        "stepped": spec.stepped,
-                        "range": spec.range,
-                        "description": spec.description,
-                        "modified": modified,
-                    });
-                    if include_options && spec.param == crate::organ::P_LESLIE {
-                        obj["options"] = serde_json::json!([
-                            {"value": 0.0, "label": "STOP"},
-                            {"value": 0.5, "label": "SLOW"},
-                            {"value": 1.0, "label": "FAST"}
-                        ]);
-                    } else if include_options && spec.param == crate::organ::P_PERC {
-                        obj["options"] = serde_json::json!([
-                            {"value": 0.0, "label": "OFF"},
-                            {"value": 0.5, "label": "ON"},
-                            {"value": 1.0, "label": "SOFT"}
-                        ]);
-                    }
-                    params_json.push(obj);
-                    if params_json.len() >= limit {
-                        break;
-                    }
-                }
-            }
+
             Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
                 let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_else(|| {
                     crate::lv2::control_descs_cached(uri.as_str())
@@ -13962,20 +13005,8 @@ impl DemoApp {
                     "summary": s.summary, "param_count": s.params.len(),
                 }))
                 .collect();
-            let catalog: Vec<_> = crate::catalog::CATALOG
-                .iter()
-                .map(|c| {
-                    let installed = c.clap_id.is_some_and(|id| self.plugins_clap.iter().any(|p| p.id == id))
-                        || c.lv2_uris.iter().any(|u| self.plugins_lv2.iter().any(|p| p.uri == *u));
-                    serde_json::json!({
-                        "id": c.id, "name": c.name, "format": c.format.label(),
-                        "description": c.description, "installed": installed,
-                    })
-                })
-                .collect();
             return serde_json::json!({
                 "builtin_dsp": builtins,
-                "catalog": catalog,
                 "installed_counts": {
                     "clap": self.plugins_clap.len(),
                     "vst3": self.plugins_vst3.len(),
@@ -14014,50 +13045,6 @@ impl DemoApp {
                         "add_with": {"tool": "add_node", "kind": "dsp", "dsp": spec.kind},
                         "params": params,
                     }));
-                }
-            }
-        }
-
-        // 2. Catalog entries
-        if matches!(format.as_str(), "all" | "catalog" | "clap" | "lv2") {
-            for c in crate::catalog::CATALOG {
-                if format == "clap" && !matches!(c.format, crate::catalog::Format::Clap) { continue; }
-                if format == "lv2" && !matches!(c.format, crate::catalog::Format::Lv2) { continue; }
-                let hay = format!(
-                    "{} {} {} {} {} {}",
-                    c.id,
-                    c.name,
-                    c.description,
-                    c.about,
-                    c.clap_id.unwrap_or(""),
-                    c.lv2_uris.join(" ")
-                ).to_lowercase();
-                if words.iter().all(|w| hay.contains(w)) {
-                    let installed = c.clap_id.is_some_and(|id| self.plugins_clap.iter().any(|p| p.id == id))
-                        || c.lv2_uris.iter().any(|u| self.plugins_lv2.iter().any(|p| p.uri == *u));
-                    let mut entry = serde_json::json!({
-                        "format": "catalog",
-                        "plugin_format": c.format.label(),
-                        "id": c.id,
-                        "name": c.name,
-                        "description": c.description,
-                        "about": c.about,
-                        "installed": installed,
-                        "clap_id": c.clap_id,
-                        "lv2_uris": c.lv2_uris,
-                    });
-                    if c.lv2_uris.contains(&crate::organ::B_SYNTH) {
-                        entry["params"] = serde_json::Value::Array(
-                            crate::organ::param_specs()
-                                .iter()
-                                .map(|p| serde_json::json!({
-                                    "id": p.param, "name": p.name, "range": p.range,
-                                    "default": p.default, "stepped": p.stepped, "description": p.description,
-                                }))
-                                .collect(),
-                        );
-                    }
-                    matches.push(entry);
                 }
             }
         }
@@ -14116,17 +13103,7 @@ impl DemoApp {
                         "is_midi_fx": p.is_midi_fx,
                         "num_ports": p.num_ports,
                     });
-                    if p.uri == crate::organ::B_SYNTH {
-                        entry["params"] = serde_json::Value::Array(
-                            crate::organ::param_specs()
-                                .iter()
-                                .map(|s| serde_json::json!({
-                                    "id": s.param, "name": s.name, "range": s.range,
-                                    "default": s.default, "stepped": s.stepped, "description": s.description,
-                                }))
-                                .collect(),
-                        );
-                    } else if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {
+                    if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {                    } else if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {
                         entry["param_count"] = serde_json::json!(infos.len());
                         entry["params"] = serde_json::Value::Array(
                             infos
@@ -14463,54 +13440,7 @@ impl DemoApp {
                     "target": "knob",
                 }).to_string()
             }
-            Some(ref nk @ NodeKind::Lv2 { .. }) if crate::organ::is_organ(nk) => {
-                let spec = if let Some(pid) = param_id {
-                    crate::organ::param_specs().iter().find(|s| s.param == pid)
-                } else {
-                    param_name.and_then(crate::organ::find_param)
-                };
-                let Some(spec) = spec else {
-                    if let Some(cc) = param_name.and_then(crate::matrix::parse_midi_cc_name) {
-                        return format!("error: '{}' is MIDI CC {cc}, not a parameter of {unit_name} — map a controller to it with set_cc_map", param_name.unwrap_or(""));
-                    }
-                    return format!("error: unknown setBfree organ control on {unit_name}; use drawbar footages (16'..1'), Leslie, Percussion, Drive, or Reverb");
-                };
-                let new_norm = if let Some(txt) = text_arg {
-                    let Some(v) = crate::organ::parse_text_value(spec.param, txt) else {
-                        return format!("error: could not parse '{txt}' for {} ({})", spec.name, spec.range);
-                    };
-                    v
-                } else if let Some(n) = norm_arg {
-                    n.clamp(0.0, 1.0) as f32
-                } else {
-                    let raw = val_arg.unwrap() as f32;
-                    if spec.param < crate::organ::P_BASE + crate::organ::DRAWBARS as u32 && raw > 1.0 {
-                        crate::organ::drawbar_value(raw.round().clamp(0.0, 8.0) as u8)
-                    } else {
-                        raw.clamp(0.0, 1.0)
-                    }
-                };
-                let before = self.current_node_param(node, spec.param, spec.default);
-                let before_text = crate::organ::format_value(spec.param, before);
-                self.send_node_engine_param(node, spec.param, new_norm);
-                let after_text = crate::organ::format_value(spec.param, new_norm);
-                if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
-                self.agent_activity.touch_node(node, now);
-                self.agent_activity.record(origin, format!("{unit_name} · {} → {after_text}", spec.name), vec![node], now);
-                serde_json::json!({
-                    "ok": true,
-                    "node": node,
-                    "unit": unit_name,
-                    "param": spec.param,
-                    "name": spec.name,
-                    "before": before,
-                    "before_text": before_text,
-                    "value": new_norm,
-                    "text": after_text,
-                    "default": spec.default,
-                    "target": "knob",
-                }).to_string()
-            }
+
             Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
                 let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_default();
                 let found = if let Some(pid) = param_id {
@@ -14833,15 +13763,7 @@ impl DemoApp {
                     reset_names.push(spec.label.to_string());
                 }
             }
-            Some(ref nk @ NodeKind::Lv2 { .. }) if crate::organ::is_organ(nk) => {
-                for spec in crate::organ::param_specs() {
-                    if !words.is_empty() && !words.iter().all(|w| spec.name.to_lowercase().contains(w)) {
-                        continue;
-                    }
-                    self.send_node_engine_param(node, spec.param, spec.default);
-                    reset_names.push(spec.name.to_string());
-                }
-            }
+
             Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
                 let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_default();
                 for info in &infos {
@@ -15029,8 +13951,7 @@ impl DemoApp {
         p.galley(Pos2::new(pill.center().x - galley.size().x * 0.5, pill.center().y - galley.size().y * 0.5), galley, theme::DARK_PANEL);
     }
 
-    /// One instrument-interface control's part in MIDI learn (keyboard dock
-    /// and expanded console): right-click arms learn or opens the menu, and
+    /// One instrument-interface control's part in MIDI learn (keyboard dock): right-click arms learn or opens the menu, and
     /// `mark` shows the pulsing learn ring / bound "CC n" badge.
     pub(super) fn instrument_learn_ui(&mut self, ui: &egui::Ui, resp: &egui::Response, mark: Rect, dest: Option<CcDest>) {
         let Some(dest) = dest else { return };
@@ -15180,7 +14101,7 @@ impl DemoApp {
             return Ok((c.id, target));
         }
         // Standard instrument MIDI CCs (swell, sustain/damper, soft, mod wheel).
-        if matches!(u.node_kind, UnitKind::Clap) || u.lv2_inst || self.is_organ_unit(unit) {
+        if matches!(u.node_kind, UnitKind::Clap) || u.lv2_inst {
             if let Some(cc) = crate::matrix::parse_midi_cc_name(knob) {
                 return Ok((cc, crate::matrix::CcTarget::MidiCc));
             }
@@ -15291,9 +14212,16 @@ impl DemoApp {
         // A binding the engine does not apply in this part (#273) moves no
         // on-screen control either, or the screen and the sound part ways.
         let gated = self.setlist.active.is_some() && !crate::engine::cc_at_rest(cc, val);
-        let (setlist, graph) = (&self.setlist, &self.base_graph);
+        let zones = self.setlist.active_zones();
+        let graph = &self.base_graph;
         let works = |dest: u32, target: CcTarget| {
-            !gated || setlist.binding_works(crate::setlist::Binding { source: src, dest, cc }, target, graph)
+            !gated
+                || target == CcTarget::Mix
+                || graph.is_bus(dest)
+                || graph.node(dest).is_none_or(|n| {
+                    matches!(n.kind, NodeKind::MasterOut)
+                        || zones.get(n.rig as usize).is_none_or(|z| z.live)
+                })
         };
         for ((rule_src, dest), edit) in &self.rule_edits {
             if *rule_src != src || !edit.enabled { continue; }
@@ -15380,11 +14308,7 @@ impl DemoApp {
         // CC 11, sustain pedal on CC 64, soft pedal on CC 67, or mod wheel on
         // CC 1) also sync to the instrument interface when transparently routed.
         if !synced_kb_target && matches!(cc, 1 | 11 | 64 | 67) {
-            if let (Some(tu), Some(dest)) = (kb_target, kb_target_node) {
-                // On setBfree, CC 1 is Leslie speed, not a synth mod wheel.
-                if cc == 1 && self.is_organ_unit(tu) {
-                    return;
-                }
+            if let (Some(_tu), Some(dest)) = (kb_target, kb_target_node) {
                 let transparent = match self.rule_edits.get(&(src, dest)) {
                     Some(e) => e.enabled && !e.cc_only && e.cc_map.is_empty() && e.channel.is_none_or(|c| c == ch),
                     None => match self.graph_pub.as_ref().and_then(|p| p.lock().ok()) {
@@ -15895,54 +14819,6 @@ impl DemoApp {
         }
     }
 
-    fn set_record_arm(&mut self, rig: Option<usize>, armed: bool) {
-        self.ui_arm_grace = self.ui_time + 0.6;
-        match rig {
-            None => {
-                self.arm_master = armed;
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::SetRecordArm { rig: None, armed });
-                }
-            }
-            Some(r) => {
-                let r = r.min(Self::MAX_RIGS - 1);
-                self.arm_rigs[r] = armed;
-                if armed {
-                    if let Some(rec) = &self.recorder {
-                        rec.ensure_stem(r as u8);
-                    }
-                }
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::SetRecordArm { rig: Some(r as u8), armed });
-                }
-            }
-        }
-        self.sync_recorder_rig_names();
-    }
-
-    fn sync_recorder_rig_names(&self) {
-        if let Some(rec) = &self.recorder {
-            let n = self.rig_count();
-            let names: Vec<String> = (0..n).map(|i| self.rig_name(i)).collect();
-            rec.set_rig_names(names);
-            // What a gig take's manifest names (#400): its inputs, its
-            // song/part markers and its MIDI devices.
-            let inputs = self.units.iter()
-                .filter(|u| matches!(u.node_kind, UnitKind::AudioIn))
-                .map(|u| (u.node_id, sentence_case(&u.name)))
-                .collect();
-            rec.set_input_names(inputs);
-            let parts = self.setlist.songs.iter()
-                .flat_map(|s| s.parts.iter().map(move |p| (s.name.clone(), p.name.clone())))
-                .collect();
-            rec.set_part_names(parts);
-            rec.set_midi_ports(self.hw_devices.clone());
-        }
-        if let Some(sc) = crate::soundcheck::LIVE.get() {
-            sc.set_ports(self.hw_devices.clone());
-        }
-    }
-
     // -- mixer strips (#72–77) ----------------------------------------------
 
     /// One node's strip state (a default row when untouched).
@@ -16005,181 +14881,15 @@ impl DemoApp {
                 SendSource::Node(n) => has(n),
             }
         });
-        // And the buses on their own output (#147).
-        self.bus_outs.retain(|o| match o.bus {
-            SendSource::Rig(r) => self.units.iter().any(|u| u.rig == r),
-            SendSource::Node(n) => self.units.iter().any(|u| u.node_id == n && matches!(u.node_kind, UnitKind::Dsp(DspKind::Bus))),
-        });
         self.ui_send_grace = self.ui_time + 0.6;
         if let Some(bus) = &self.bus {
             let mut bus = bus.lock().unwrap();
             for x in &self.sends {
                 let _ = bus.send(Command::SetSend { from: x.from, bus: x.bus, level: Some(x.level), pre: Some(x.pre) });
             }
-            for o in &self.bus_outs {
-                let _ = bus.send(Command::SetBusOutput { bus: o.bus, sink: Some(o.sink) });
-            }
         }
         // And the stage output matrix (#399).
         self.resend_out_routes();
-    }
-
-    // -- buses on their own output (#147) -----------------------------------
-
-    /// The sink a rig bus or aux bus plays to; `None` = the master's output.
-    fn bus_output_of(&self, bus: SendSource) -> Option<SinkName> {
-        self.bus_outs.iter().find(|o| o.bus == bus).map(|o| o.sink)
-    }
-
-    /// Route one rig bus or aux bus to `sink` (a PipeWire sink name), or
-    /// back into the master for `None`; in the mirror and in the engine
-    /// (rule 25). Refuses what the engine would ignore.
-    fn set_bus_output(&mut self, bus: SendSource, sink: Option<&str>) -> Result<(), String> {
-        match bus {
-            SendSource::Rig(r) if r as usize >= self.rig_count() => {
-                return Err(format!("no rack {r} (racks are 0..{})", self.rig_count().saturating_sub(1)));
-            }
-            SendSource::Node(n) if !self.bus_units().iter().any(|&u| self.units[u].node_id == n) => {
-                return Err(format!("node {n} is not an aux bus (get_bus_outputs lists the buses; a rack bus is rig=)"));
-            }
-            _ => {}
-        }
-        let sink = sink.filter(|s| !s.is_empty());
-        if let Some(s) = sink {
-            if s.len() > SinkName::MAX_LEN {
-                return Err(format!("the output name is longer than {} bytes", SinkName::MAX_LEN));
-            }
-            let name = SinkName::new(s);
-            let mut others: Vec<SinkName> = self.bus_outs.iter().filter(|o| o.bus != bus).map(|o| o.sink).collect();
-            others.dedup();
-            others.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-            others.dedup();
-            if !others.contains(&name) && others.len() >= crate::engine::MAX_OUTS {
-                return Err(format!("buses already play to {} outputs besides the master's, the most kabelsalat serves at once: route to one of those, or bring a bus back to the master first", crate::engine::MAX_OUTS));
-            }
-        }
-        self.bus_outs.retain(|o| o.bus != bus);
-        if let Some(s) = sink {
-            self.bus_outs.push(BusOut { bus, sink: SinkName::new(s) });
-            // One place per bus, as in the engine (#399).
-            self.stage_out.routes.retain(|r| r.source != OutSource::Bus(bus));
-        }
-        self.ui_send_grace = self.ui_time + 0.6;
-        if let Some(b) = &self.bus {
-            let _ = b.lock().unwrap().send(Command::SetBusOutput { bus, sink: sink.map(SinkName::new) });
-        }
-        Ok(())
-    }
-
-    /// Every rig bus and aux bus with the output it plays to, for agents.
-    fn bus_outputs_json(&self) -> serde_json::Value {
-        let known = self.audio_out.lock().map(|s| s.outputs.clone()).unwrap_or_default();
-        let out = |bus: SendSource| match self.bus_output_of(bus) {
-            None => serde_json::json!({"output": null, "plays_to": "master out"}),
-            Some(s) => {
-                let dev = known.iter().find(|o| o.raw == s.as_str());
-                serde_json::json!({
-                    "output": s.as_str(), "label": dev.map(|d| d.name.clone()),
-                    "available": dev.is_some(),
-                    "plays_to": if dev.is_some() { "its own output; it is not in the master mix" } else { "nothing: this output is not there now (silent until it returns)" },
-                })
-            }
-        };
-        let mut buses: Vec<serde_json::Value> = (0..self.rig_count()).map(|r| {
-            let mut v = out(SendSource::Rig(r as u8));
-            v["rig"] = serde_json::json!(r);
-            v["name"] = serde_json::json!(self.rig_name(r));
-            v
-        }).collect();
-        for &u in &self.bus_units() {
-            let mut v = out(SendSource::Node(self.units[u].node_id));
-            v["bus"] = serde_json::json!(self.units[u].node_id);
-            v["name"] = serde_json::json!(sentence_case(&self.units[u].name));
-            buses.push(v);
-        }
-        serde_json::json!({"buses": buses, "max_outputs": crate::engine::MAX_OUTS})
-    }
-
-    /// The output menu of a rig bus or aux bus strip (#147): Master out or
-    /// one of the sound cards, like the menu at Master out. A chosen card
-    /// that is unplugged stays chosen and says so.
-    fn bus_output_ui(&mut self, ui: &mut egui::Ui, bus: SendSource, width: f32) {
-        let outputs = self.audio_out.lock().map(|s| s.outputs.clone()).unwrap_or_default();
-        let now = self.bus_output_of(bus);
-        let raw = now.map(|s| s.as_str().to_string());
-        let dev = raw.as_ref().and_then(|r| outputs.iter().find(|o| &o.raw == r));
-        // Channels of the main interface (#399), offered next to the sound
-        // cards once there are more than two or the bus is assigned some.
-        let route = self.out_route_of(OutSource::Bus(bus));
-        let out_ch = self.stage_out.channels;
-        let same = |a: &crate::control::OutChannels, b: &crate::control::OutChannels| a.first == b.first && a.mono == b.mono;
-        let ch_opts: Vec<crate::control::OutChannels> = if out_ch > 2 || route.is_some() {
-            crate::out_routes::menu_options(out_ch, route).into_iter()
-                .filter(|o| o.first >= 2 || route.is_some_and(|r| same(&r, o))).collect()
-        } else {
-            Vec::new()
-        };
-        let route_missing = route.is_some_and(|r| !r.fits(out_ch));
-        let mut ch_pick: Option<crate::control::OutChannels> = None;
-        let selected = match (&raw, dev, route) {
-            (_, _, Some(r)) => format!("→ Out {}", r.label()),
-            (None, _, _) => "→ Master out".to_string(),
-            (Some(_), Some(d), _) => format!("→ {}", d.name),
-            (Some(_), None, _) => "→ not available".to_string(),
-        };
-        let key = match bus {
-            SendSource::Rig(r) => (0u8, r as u32),
-            SendSource::Node(n) => (1u8, n),
-        };
-        let mut pick: Option<Option<String>> = None;
-        let resp = theme::Dropdown::new(("dd_bus_output", key), &selected)
-            .width(width)
-            .popup_min_width(240.0)
-            .text_size(10.5)
-            .show_ui(ui, |menu| {
-                if menu.item(raw.is_none() && route.is_none(), "Master out") { pick = Some(None); }
-                for o in &ch_opts {
-                    let label = if o.mono { format!("Output {} (mono)", o.label()) } else { format!("Outputs {}", o.label()) };
-                    if menu.item(route.is_some_and(|r| same(&r, o)), &label) {
-                        ch_pick = Some(crate::control::OutChannels { first: o.first, mono: o.mono, ..route.unwrap_or(crate::control::OutChannels::MAIN) });
-                    }
-                }
-                for o in &outputs {
-                    if menu.item(raw.as_deref() == Some(o.raw.as_str()), &o.name) { pick = Some(Some(o.raw.clone())); }
-                }
-                if let (Some(r), true) = (route, route_missing) {
-                    menu.note(&format!("{} are not there now: this bus plays in the master mix until they return", crate::out_routes::place(&r)));
-                }
-                if let (Some(r), None) = (&raw, dev) {
-                    menu.note(&format!("{r} is not there now: this bus is silent until it returns"));
-                }
-            });
-        self.mixer_bus_out_rects.push((bus, resp.rect));
-        if (raw.is_some() && dev.is_none()) || route_missing {
-            ui.painter().rect_stroke(resp.rect, 2.0, Stroke::new(1.5, theme::CABLE_AMBER), egui::StrokeKind::Inside);
-        }
-        resp.on_hover_text(match (&raw, dev, route) {
-            (_, _, Some(r)) if route_missing => format!("assigned to {}, which this output lacks: plays in the master mix until the stage interface is connected", crate::out_routes::place(&r)),
-            (_, _, Some(r)) => format!("plays on {} only, past the master", crate::out_routes::place(&r)),
-            (None, _, _) => "where this bus plays: the master, outputs of its own on the audio interface, or a sound card of its own (it then leaves the main mix)".to_string(),
-            (Some(_), Some(d), _) => format!("plays to {} only, past the master", d.name),
-            (Some(r), None, _) => format!("{r} is not there now: this bus is silent until it returns"),
-        });
-        if pick.is_some() || ch_pick.is_some() {
-            if self.rack_locked {
-                self.notify_rack_locked();
-            } else {
-                let done = match (ch_pick, pick) {
-                    (Some(c), _) => self.set_out_route(OutSource::Bus(bus), Some(c)),
-                    (None, Some(p)) => self.set_out_route(OutSource::Bus(bus), None)
-                        .and_then(|()| self.set_bus_output(bus, p.as_deref())),
-                    (None, None) => Ok(()),
-                };
-                if let Err(e) = done {
-                    self.session_msg = e;
-                }
-            }
-        }
     }
 
     // -- sends and aux buses (issue #5) -------------------------------------
@@ -16534,20 +15244,6 @@ impl DemoApp {
         painter.layout_no_wrap(t, font, color)
     }
 
-    /// The demo phrase rig `rig` calls for: its type (#198, the mark or its
-    /// instrument's), refined by the loaded patch on a Synth rig. `None`
-    /// when the rig has no instrument (the Guitar rig).
-    fn rig_demo_phrase(&self, rig: usize) -> Option<crate::demo::PhraseKind> {
-        let ti = self.rig_instrument_unit(rig)?;
-        let ty = self.rig_type(rig)?;
-        let u = &self.units[ti];
-        let patch = self.voice_slot_of_node(u.node_id).and_then(|s| self.patch_names.get(s)).cloned().flatten();
-        let plugin = match self.base_graph.node(u.node_id).map(|n| &n.kind) {
-            Some(NodeKind::Clap { plugin_id } | NodeKind::Vst3 { plugin_id }) => self.plugin_display_name(plugin_id.as_str()),
-            _ => None,
-        }.or_else(|| Some(sentence_case(&u.name)));
-        Some(crate::demo::kind_for(ty, patch.as_deref(), plugin.as_deref()))
-    }
 
     /// Unified Left Rail (`Q`): owns the session's structural hierarchy (`Rigs`
     /// tab: rigs with live meters, MIDI/audio input badges, `+ Rig`, per-rig
@@ -16559,7 +15255,6 @@ impl DemoApp {
             self.nav_row_rects.clear();
             self.nav_chevron_rects.clear();
             self.nav_rig_more_rects.clear();
-            self.nav_rig_demo_rects.clear();
             self.nav_filter_rects = [Rect::NOTHING; 3];
             self.rail_tab_rects = [Rect::NOTHING; 2];
             self.nav_rig_menu = None;
@@ -16570,7 +15265,6 @@ impl DemoApp {
         self.nav_row_rects.clear();
         self.nav_chevron_rects.clear();
         self.nav_rig_more_rects.clear();
-        self.nav_rig_demo_rects.clear();
         self.nav_filter_rects = [Rect::NOTHING; 3];
         self.rail_tab_rects = [Rect::NOTHING; 2];
         // When the Left Rail is open, it owns the rig list and "+ Rig" CTA.
@@ -16585,36 +15279,23 @@ impl DemoApp {
         let mut add_rig = false;
         let mut rename_rig: Option<(usize, String)> = None;
         let mut open_rig_menu: Option<(usize, Pos2)> = None;
-        let mut demo_cmd: Option<Command> = None;
         let mut do_save_session = false;
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
-        let mut open_save_setlist = false;
-        let mut load_setlist: Option<String> = None;
-        let mut overwrite_setlist: Option<String> = None;
-        let mut delete_setlist: Option<String> = None;
-        let mut open_setlist_folder = false;
         let mut load_rig_preset: Option<(String, Option<usize>)> = None;
         let mut delete_rig_preset: Option<String> = None;
         let mut open_save_rig_preset = false;
         let mut load_tpl: Option<Template> = None;
-        let mut install_req: Option<&'static str> = None;
         let mut load_demo = false;
         let mut load_multi = false;
-
-        let tpl_missing: Vec<(Template, Vec<&'static crate::catalog::CatalogEntry>)> =
-            Template::ALL.iter().map(|&t| (t, self.template_missing(t))).collect();
-        let installing = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
 
         let rig_count = self.rig_count();
         let active_rig = self.active_rig;
         let active_rig_name = self.rig_name(active_rig);
         let sessions_dir = self.effective_sessions_dir();
-        let setlists_dir = self.effective_setlists_dir().to_path_buf();
         let presets_dir = self.rig_presets_dir.clone();
         let open_session = self.open_session.clone();
-        let open_setlist = self.open_setlist.clone();
         let autosave_enabled = self.autosave.enabled;
         let autosave_target = self.autosave_target();
         let session_msg = self.session_msg.clone();
@@ -16772,21 +15453,17 @@ impl DemoApp {
                                                     let level = self.rig_levels.get(r_idx).copied().unwrap_or(0.0);
                                                     let agent_t = self.agent_activity.rig_alpha(r_idx, self.ui_time);
                                                     let (src_lbl, is_audio) = self.rig_source_badge(r_idx);
-                                                    let phrase = self.rig_demo_phrase(r_idx);
-                                                    let demo_on = self.demo_playing.is_some_and(|d| d.rig as usize == r_idx);
                                                     let rig_ty = self.rig_type(r_idx);
                                                     let rig_marked = self.rig_mark(r_idx).is_some();
                                                     // Two lines: the name, and under it the rig's type (#198).
                                                     let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, 36.0), egui::Sense::hover());
-                                                    let demo_rect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.center().y - 10.0), egui::vec2(20.0, 20.0));
                                                     let more_rect = Rect::from_min_size(Pos2::new(rect.right() - 22.0, rect.center().y - 10.0), egui::vec2(20.0, 20.0));
-                                                    let body_rect = Rect::from_min_max(Pos2::new(demo_rect.right() + 2.0, rect.top()), Pos2::new(more_rect.left() - 2.0, rect.bottom()));
+                                                    let body_rect = Rect::from_min_max(rect.min, Pos2::new(more_rect.left() - 2.0, rect.bottom()));
                                                     let body_resp = ui.interact(body_rect, egui::Id::unique(("nav_rig", r_idx)), egui::Sense::click());
                                                     let menu_open_here = self.nav_rig_menu.is_some_and(|(mr, _)| mr == r_idx);
-                                                    let demo_resp = ui.interact(demo_rect, egui::Id::unique(("nav_rig_demo", r_idx)), egui::Sense::click());
                                                     let more_resp = ui.interact(more_rect, egui::Id::unique(("nav_rig_more", r_idx)), egui::Sense::click());
                                                     if more_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                                                    let hov = body_resp.hovered() || more_resp.hovered() || (phrase.is_some() && demo_resp.hovered());
+                                                    let hov = body_resp.hovered() || more_resp.hovered();
                                                     if body_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
 
                                                     if active {
@@ -16823,12 +15500,11 @@ impl DemoApp {
                                                         text_limit = brect.left() - 6.0;
                                                     }
 
-                                                    // Paint ▶/■ and ⋯ on top of any active fill without registering a second click target.
-                                                    paint_nav_demo_button(ui, demo_rect, demo_resp.hovered(), demo_on, phrase.is_some());
+                                                    // Paint ⋯ on top of any active fill without registering a second click target.
                                                     paint_nav_more(ui, more_rect, menu_open_here, more_resp.hovered());
 
                                                     let col = if active { theme::INK } else { theme::INK_2 };
-                                                    let text_x = demo_rect.right() + 6.0;
+                                                    let text_x = rect.left() + 10.0;
                                                     let g = Self::ellipsized(
                                                         ui.painter(),
                                                         &format!("{} · {name}", rig + 1),
@@ -16851,21 +15527,9 @@ impl DemoApp {
 
                                                     self.nav_row_rects.push((row.clone(), rect));
                                                     self.nav_rig_more_rects.push((r_idx, more_rect));
-                                                    self.nav_rig_demo_rects.push((r_idx, demo_rect));
                                                     self.rig_chip_rects.push(rect);
 
-                                                    let demo_tip = if phrase.is_some() {
-                                                        "Play a demo phrase through this rack"
-                                                    } else {
-                                                        "No instrument in this rack to play a demo phrase"
-                                                    };
-                                                    if demo_resp.on_hover_text(demo_tip).clicked() {
-                                                        if demo_on {
-                                                            demo_cmd = Some(Command::DemoStop);
-                                                        } else if let Some(kind) = phrase {
-                                                            demo_cmd = Some(Command::DemoPlay { rig: *rig, phrase: kind });
-                                                        }
-                                                    } else if more_resp.on_hover_text("Rack actions (rename, clone, save preset, replace, delete)").clicked() {
+                                                    if more_resp.on_hover_text("Rack actions (rename, clone, save preset, replace, delete)").clicked() {
                                                         if menu_open_here {
                                                             self.nav_rig_menu = None;
                                                         } else {
@@ -17033,15 +15697,14 @@ impl DemoApp {
                                     });
                             }
                             RailTab::Library => {
-                                // Sub-tab switcher: SESSIONS | SETLISTS | RIGS | TEMPLATES
+                                // Sub-tab switcher: SESSIONS | RIGS | TEMPLATES
                                 let segs = [
                                     ("SESSIONS", LibraryTab::Sessions),
-                                    ("SETLISTS", LibraryTab::Setlists),
                                     ("RACKS", LibraryTab::Rigs),
                                     ("TEMPLATES", LibraryTab::Templates),
                                 ];
                                 let lib_font = theme::medium_font(9.0);
-                                let tray_inner_w = (body_w - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP * 3.0).max(80.0);
+                                let tray_inner_w = (body_w - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP * 2.0).max(80.0);
                                 let natural: Vec<f32> = segs.iter()
                                     .map(|(lbl, _)| theme::segmented_item_width(ui, lbl, lib_font.clone(), 3.0))
                                     .collect();
@@ -17061,7 +15724,6 @@ impl DemoApp {
                                         ).clicked() {
                                             self.library_tab = *lt;
                                             self.confirm_session = None;
-                                            self.confirm_setlist = None;
                                         }
                                     }
                                 });
@@ -17162,112 +15824,6 @@ impl DemoApp {
                                                                         menu.separator();
                                                                         if menu.danger_item(true, "Delete…") { self.confirm_session = Some(SessionConfirm::Delete(name.clone())); }
                                                                     });
-                                                            });
-                                                        });
-                                                    });
-                                                    ui.add_space(5.0);
-                                                }
-                                            });
-                                    }
-                                    LibraryTab::Setlists => {
-                                        egui::Frame::new()
-                                            .fill(theme::PAPER_SINK)
-                                            .stroke(Stroke::new(1.0, theme::HAIRLINE))
-                                            .corner_radius(3.0)
-                                            .inner_margin(egui::Margin::same(7))
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing.y = 4.0;
-                                                let w = ui.available_width().max(80.0);
-                                                let (sr, sresp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
-                                                let hov = sresp.hovered();
-                                                ui.painter().rect_filled(sr, 2.0, if hov { theme::alpha(theme::ACCENT, 0.16) } else { theme::DARK_PANEL_HI });
-                                                ui.painter().rect_stroke(sr, 2.0, Stroke::new(1.0, if hov { theme::ACCENT } else { theme::ACCENT_DEEP }), egui::StrokeKind::Inside);
-                                                let g = Self::ellipsized(ui.painter(), "Save setlist as…", theme::medium_font(11.0), theme::CREAM, (sr.width() - 10.0).max(16.0));
-                                                ui.painter().galley(sr.center() - g.size() * 0.5, g, theme::CREAM);
-                                                if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                                                if sresp.clicked() { open_save_setlist = true; }
-                                                let folder_disp = crate::plugin_dirs::display(&setlists_dir);
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    let btn_w = theme::chip_button_width(ui, "Folder");
-                                                    let path_w = (ui.available_width() - btn_w - 6.0).max(40.0);
-                                                    let fg = Self::ellipsized(ui.painter(), &folder_disp, FontId::proportional(10.0), theme::INK_2, path_w);
-                                                    let (fr, fresp) = ui.allocate_exact_size(egui::vec2(path_w, 20.0), egui::Sense::hover());
-                                                    ui.painter().galley(Pos2::new(fr.left(), fr.center().y - fg.size().y * 0.5), fg, theme::INK_2);
-                                                    fresp.on_hover_text(setlists_dir.to_string_lossy());
-                                                    if theme::chip_button(ui, "Folder", false)
-                                                        .on_hover_text("Change setlists folder (Settings → Session)")
-                                                        .clicked()
-                                                    {
-                                                        open_setlist_folder = true;
-                                                    }
-                                                });
-                                            });
-                                        ui.add_space(4.0);
-                                        Self::stage_hairline(ui);
-                                        ui.add_space(2.0);
-
-                                        let names = crate::session::list_setlists(&setlists_dir);
-                                        let scroll_h = ui.available_height().max(1.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("rail_setlists_scroll")
-                                            .min_scrolled_height(scroll_h)
-                                            .max_height(scroll_h)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                if names.is_empty() {
-                                                    ui.add_space(6.0);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new("No saved setlists in this folder yet. Click Save setlist as… above.")
-                                                                .size(11.5)
-                                                                .color(theme::INK_2),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                    return;
-                                                }
-                                                for (i, name) in names.iter().enumerate() {
-                                                    if i > 0 { Self::stage_hairline(ui); }
-                                                    ui.add_space(5.0);
-                                                    let is_open = open_setlist.as_deref() == Some(name.as_str());
-                                                    let confirm_match = self.confirm_setlist.clone();
-                                                    ui.horizontal(|ui| {
-                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                                            match confirm_match.as_ref() {
-                                                                Some(setlist_files::SetlistConfirm::Delete(n)) if n == name => {
-                                                                    if theme::chip_button(ui, "×", false).clicked() { self.confirm_setlist = None; }
-                                                                    if theme::danger_button(ui, "Delete", true).clicked() { delete_setlist = Some(name.clone()); }
-                                                                }
-                                                                Some(setlist_files::SetlistConfirm::Overwrite(n)) if n == name => {
-                                                                    if theme::chip_button(ui, "×", false).clicked() { self.confirm_setlist = None; }
-                                                                    if theme::danger_button(ui, "Replace", true).clicked() { overwrite_setlist = Some(name.clone()); }
-                                                                }
-                                                                _ => {
-                                                                    if theme::chip_button(ui, if is_open { "Open" } else { "Load" }, false)
-                                                                        .on_hover_text(format!("load setlist '{name}'"))
-                                                                        .clicked()
-                                                                    {
-                                                                        load_setlist = Some(name.clone());
-                                                                    }
-                                                                }
-                                                            }
-                                                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                                let lbl = ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(name)
-                                                                            .font(theme::medium_font(12.0))
-                                                                            .color(if is_open { theme::LIVE_TEAL } else { theme::INK }),
-                                                                    )
-                                                                    .truncate()
-                                                                    .sense(egui::Sense::click()),
-                                                                );
-                                                                lbl.context_menu(|ui| {
-                                                                    if ui.button("Load").clicked() { load_setlist = Some(name.clone()); ui.close(); }
-                                                                    if ui.button("Overwrite with current…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Overwrite(name.clone())); ui.close(); }
-                                                                    if ui.button("Delete…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Delete(name.clone())); ui.close(); }
-                                                                });
                                                             });
                                                         });
                                                     });
@@ -17394,34 +15950,10 @@ impl DemoApp {
                                                     ui.add_space(5.0);
                                                     clicked
                                                 };
-                                                for (idx, (t, missing)) in tpl_missing.iter().enumerate() {
+                                                for (idx, &t) in Template::ALL.iter().enumerate() {
                                                     if idx > 0 { Self::stage_hairline(ui); }
-                                                    let desc = format!("{} · {}", t.blurb(), template_key_hint(*t));
-                                                    if missing.is_empty() {
-                                                        if tpl_row(ui, t.title(), &desc) { load_tpl = Some(*t); }
-                                                        continue;
-                                                    }
-                                                    let first = missing[0];
-                                                    let busy = installing.as_deref() == Some(first.id);
-                                                    ui.add_space(5.0);
-                                                    ui.vertical(|ui| {
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        ui.add(egui::Label::new(egui::RichText::new(t.title()).font(theme::medium_font(12.0)).color(theme::INK_2)).truncate());
-                                                        ui.add(egui::Label::new(egui::RichText::new(&desc).size(10.0).color(theme::INK_2)).wrap());
-                                                        ui.add(egui::Label::new(egui::RichText::new(crate::catalog::install_hint(missing)).size(10.0).color(theme::AGENT_TEXT)).wrap());
-                                                        ui.add_space(2.0);
-                                                        let label = if busy { "Installing…".to_string() } else { format!("Install {}", first.name) };
-                                                        let how = crate::catalog::local_route(first)
-                                                            .map_or_else(|| format!("no Linux build for {}", std::env::consts::ARCH), |r| r.summary());
-                                                        if theme::primary_button(ui, &label)
-                                                            .on_hover_text(format!("install {} ({how}) — progress shows in Plugins", first.name))
-                                                            .clicked()
-                                                            && !busy
-                                                        {
-                                                            install_req = Some(first.id);
-                                                        }
-                                                    });
-                                                    ui.add_space(5.0);
+                                                    let desc = format!("{} · {}", t.blurb(), template_key_hint(t));
+                                                    if tpl_row(ui, t.title(), &desc) { load_tpl = Some(t); }
                                                 }
                                                 Self::stage_hairline(ui);
                                                 if tpl_row(ui, "Demo patch", "2 Surge stacks · F8") { load_demo = true; }
@@ -17457,12 +15989,6 @@ impl DemoApp {
                 self.edit_rigs(None);
             }
         }
-        if let Some(cmd) = demo_cmd {
-            self.agent_demo_until = None;
-            if let Some(bus) = &self.bus {
-                let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
-            }
-        }
         if let Some((r, n)) = rename_rig { self.rename_rig_dialog = Some((r, n)); }
         if let Some(m) = open_rig_menu { self.nav_rig_menu = Some(m); }
         if do_save_session { self.save_current_session(&sessions_dir); }
@@ -17495,47 +16021,6 @@ impl DemoApp {
         if open_save_rig_preset {
             self.save_rig_dialog = Some((active_rig, active_rig_name));
         }
-        if open_save_setlist {
-            self.open_save_setlist_dialog();
-        }
-        if open_setlist_folder {
-            self.stage_view = StageView::Settings;
-            self.settings_page = SettingsPage::Session;
-            self.open_setlist_folder_edit();
-        }
-        if let Some(name) = load_setlist {
-            self.confirm_setlist = None;
-            if self.rack_locked {
-                self.notify_rack_locked();
-            } else {
-                self.push_user_undo();
-                let msg = match self.load_setlist_from_dir(&setlists_dir, &name) {
-                    Ok(()) => format!("Loaded setlist '{name}'"),
-                    Err(e) => format!("Load setlist failed: {e}"),
-                };
-                self.session_msg = msg.clone();
-                self.notify_patch(&msg);
-            }
-        }
-        if let Some(name) = overwrite_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match self.save_setlist_to_dir(&setlists_dir, &name) {
-                Ok(_) => format!("Overwrote setlist '{name}'"),
-                Err(e) => format!("Save setlist failed: {e}"),
-            };
-        }
-        if let Some(name) = delete_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match crate::session::delete_setlist(&setlists_dir, &name) {
-                Ok(()) => {
-                    if self.open_setlist.as_deref() == Some(name.as_str()) {
-                        self.open_setlist = None;
-                    }
-                    format!("Deleted setlist '{name}'")
-                }
-                Err(e) => format!("Delete setlist failed: {e}"),
-            };
-        }
         if let Some((name, target)) = load_rig_preset {
             if self.rack_locked {
                 self.notify_rack_locked();
@@ -17556,12 +16041,11 @@ impl DemoApp {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else {
-                if let Some(t) = load_tpl { self.try_load_template(t); }
+                if let Some(t) = load_tpl { self.load_template(t); }
                 if load_demo { self.load_demo_patch(); }
                 if load_multi { self.load_multi_rig_demo(); }
             }
         }
-        if let Some(id) = install_req { self.install_from_template(id); }
     }
 
     /// Floating per-rig `⋯` action menu in the Left Rail: Rename, Save preset,
@@ -17681,22 +16165,9 @@ impl DemoApp {
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
-        let mut open_save_setlist = false;
-        let mut open_setlist_folder = false;
-        let mut load_setlist: Option<String> = None;
-        let mut overwrite_setlist: Option<String> = None;
-        let mut delete_setlist: Option<String> = None;
-        let setlists_dir = self.effective_setlists_dir().to_path_buf();
-        let setlists = crate::session::list_setlists(&setlists_dir);
-        let open_setlist = self.open_setlist.clone();
         let mut load_tpl: Option<Template> = None;
-        let mut install_req: Option<&'static str> = None;
         let mut load_demo = false;
         let mut load_multi = false;
-
-        let tpl_missing: Vec<(Template, Vec<&'static crate::catalog::CatalogEntry>)> =
-            Template::ALL.iter().map(|&t| (t, self.template_missing(t))).collect();
-        let installing = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
         let mut open_in_rail = false;
 
         let area = egui::Area::new(egui::Id::unique("session_popover"))
@@ -17724,16 +16195,14 @@ impl DemoApp {
                     let note_col = if autosave_note.contains("failed") { theme::CLIP_BRIGHT } else { theme::AGENT_TEXT };
                     ui.add(egui::Label::new(egui::RichText::new(&autosave_note).size(11.0).color(note_col)).truncate());
 
-                    // 3-tab bar: SESSIONS (N) | SETLISTS (M) | TEMPLATES
+                    // 2-tab bar: SESSIONS (N) | TEMPLATES
                     let sess_lbl = format!("SESSIONS ({})", names.len());
-                    let set_lbl = format!("SETLISTS ({})", setlists.len());
                     let sp_tabs = [
                         (sess_lbl.as_str(), LibraryTab::Sessions),
-                        (set_lbl.as_str(), LibraryTab::Setlists),
                         ("TEMPLATES", LibraryTab::Templates),
                     ];
                     let sp_font = theme::medium_font(9.5);
-                    let tray_inner_w = (width - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP * 2.0).max(90.0);
+                    let tray_inner_w = (width - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP).max(90.0);
                     let natural: Vec<f32> = sp_tabs.iter()
                         .map(|(lbl, _)| theme::segmented_item_width(ui, lbl, sp_font.clone(), 4.0))
                         .collect();
@@ -17753,7 +16222,6 @@ impl DemoApp {
                             ).clicked() {
                                 self.session_popover_tab = tab;
                                 self.confirm_session = None;
-                                self.confirm_setlist = None;
                             }
                         }
                     });
@@ -17766,74 +16234,6 @@ impl DemoApp {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             match self.session_popover_tab {
-                                LibraryTab::Setlists => {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if theme::chip_button(ui, "Save setlist…", false).clicked() {
-                                            open_save_setlist = true;
-                                        }
-                                        if theme::chip_button(ui, "Folder…", false).clicked() {
-                                            open_setlist_folder = true;
-                                        }
-                                    });
-                                    let fdisp = crate::plugin_dirs::display(&setlists_dir);
-                                    let fw = ui.available_width().max(60.0);
-                                    let fg = Self::ellipsized(ui.painter(), &fdisp, FontId::proportional(10.5), theme::INK_2, fw);
-                                    let (fr, fresp) = ui.allocate_exact_size(egui::vec2(fw, 18.0), egui::Sense::hover());
-                                    ui.painter().galley(Pos2::new(fr.left(), fr.center().y - fg.size().y * 0.5), fg, theme::INK_2);
-                                    fresp.on_hover_text(setlists_dir.to_string_lossy());
-                                    Self::stage_hairline(ui);
-                                    if setlists.is_empty() {
-                                        ui.add_space(6.0);
-                                        ui.add(egui::Label::new(egui::RichText::new("No saved setlists in this folder yet.").size(12.0).color(theme::INK_2)).wrap());
-                                    }
-                                    for (i, name) in setlists.iter().enumerate() {
-                                        if i > 0 { Self::stage_hairline(ui); }
-                                        ui.add_space(5.0);
-                                        let is_open = open_setlist.as_deref() == Some(name.as_str());
-                                        let confirm = self.confirm_setlist.clone();
-                                        ui.horizontal(|ui| {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                match confirm.as_ref() {
-                                                    Some(setlist_files::SetlistConfirm::Delete(n)) if n == name => {
-                                                        if theme::chip_button(ui, "Cancel", false).clicked() { self.confirm_setlist = None; }
-                                                        if theme::danger_button(ui, "Confirm", true).clicked() { delete_setlist = Some(name.clone()); }
-                                                    }
-                                                    Some(setlist_files::SetlistConfirm::Overwrite(n)) if n == name => {
-                                                        if theme::chip_button(ui, "Cancel", false).clicked() { self.confirm_setlist = None; }
-                                                        if theme::danger_button(ui, "Overwrite", true).clicked() { overwrite_setlist = Some(name.clone()); }
-                                                    }
-                                                    _ => {
-                                                        if theme::danger_button(ui, "×", false).on_hover_text(format!("delete '{name}'")).clicked() {
-                                                            self.confirm_setlist = Some(setlist_files::SetlistConfirm::Delete(name.clone()));
-                                                        }
-                                                        if theme::chip_button(ui, if is_open { "Open" } else { "Load" }, false).clicked() {
-                                                            load_setlist = Some(name.clone());
-                                                        }
-                                                    }
-                                                }
-                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                    let lbl = ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(name)
-                                                                .font(theme::medium_font(12.5))
-                                                                .color(if is_open { theme::LIVE_TEAL } else { theme::INK }),
-                                                        )
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                    );
-                                                    lbl.context_menu(|ui| {
-                                                        if ui.button("Overwrite with current…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Overwrite(name.clone())); ui.close(); }
-                                                        if ui.button("Delete…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Delete(name.clone())); ui.close(); }
-                                                    });
-                                                });
-                                            });
-                                        });
-                                        ui.add_space(5.0);
-                                    }
-                                }
                                 LibraryTab::Templates => {
                                     let mut tpl_row = |ui: &mut egui::Ui, title: &str, desc: &str| -> bool {
                                         let mut clicked = false;
@@ -17853,34 +16253,10 @@ impl DemoApp {
                                         ui.add_space(4.0);
                                         clicked
                                     };
-                                    for (idx, (t, missing)) in tpl_missing.iter().enumerate() {
+                                    for (idx, &t) in Template::ALL.iter().enumerate() {
                                         if idx > 0 { Self::stage_hairline(ui); }
-                                        let desc = format!("{} · {}", t.blurb(), template_key_hint(*t));
-                                        if missing.is_empty() {
-                                            if tpl_row(ui, t.title(), &desc) { load_tpl = Some(*t); }
-                                            continue;
-                                        }
-                                        let first = missing[0];
-                                        let busy = installing.as_deref() == Some(first.id);
-                                        ui.add_space(4.0);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.label(egui::RichText::new(t.title()).font(theme::medium_font(12.5)).color(theme::INK_2));
-                                            ui.add(egui::Label::new(egui::RichText::new(&desc).size(10.5).color(theme::INK_2)).wrap());
-                                            ui.add(egui::Label::new(egui::RichText::new(crate::catalog::install_hint(missing)).size(10.5).color(theme::AGENT_TEXT)).wrap());
-                                            ui.add_space(2.0);
-                                            let label = if busy { "Installing…".to_string() } else { format!("Install {}", first.name) };
-                                            let how = crate::catalog::local_route(first)
-                                                .map_or_else(|| format!("no Linux build for {}", std::env::consts::ARCH), |r| r.summary());
-                                            if theme::primary_button(ui, &label)
-                                                .on_hover_text(format!("install {} ({how}) — progress shows in Plugins", first.name))
-                                                .clicked()
-                                                && !busy
-                                            {
-                                                install_req = Some(first.id);
-                                            }
-                                        });
-                                        ui.add_space(4.0);
+                                        let desc = format!("{} · {}", t.blurb(), template_key_hint(t));
+                                        if tpl_row(ui, t.title(), &desc) { load_tpl = Some(t); }
                                     }
                                     Self::stage_hairline(ui);
                                     if tpl_row(ui, "Demo patch (2 stacks)", "2 Surge + Delay stacks · F8") { load_demo = true; }
@@ -17995,62 +16371,15 @@ impl DemoApp {
                 Err(e) => e,
             };
         }
-        if open_save_setlist {
-            self.session_popover_open = false;
-            self.open_save_setlist_dialog();
-        }
-        if open_setlist_folder {
-            self.session_popover_open = false;
-            self.stage_view = StageView::Settings;
-            self.settings_page = SettingsPage::Session;
-            self.open_setlist_folder_edit();
-        }
-        if let Some(name) = load_setlist {
-            self.confirm_setlist = None;
-            if self.rack_locked {
-                self.notify_rack_locked();
-            } else {
-                self.push_user_undo();
-                match self.load_setlist_from_dir(&setlists_dir, &name) {
-                    Ok(()) => {
-                        let msg = format!("Loaded setlist '{name}'");
-                        self.session_msg = msg.clone();
-                        self.notify_patch(&msg);
-                        self.session_popover_open = false;
-                    }
-                    Err(e) => self.session_msg = format!("Load setlist failed: {e}"),
-                }
-            }
-        }
-        if let Some(name) = overwrite_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match self.save_setlist_to_dir(&setlists_dir, &name) {
-                Ok(_) => format!("Overwrote setlist '{name}'"),
-                Err(e) => format!("Save setlist failed: {e}"),
-            };
-        }
-        if let Some(name) = delete_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match crate::session::delete_setlist(&setlists_dir, &name) {
-                Ok(()) => {
-                    if self.open_setlist.as_deref() == Some(name.as_str()) {
-                        self.open_setlist = None;
-                    }
-                    format!("Deleted setlist '{name}'")
-                }
-                Err(e) => format!("Delete setlist failed: {e}"),
-            };
-        }
         if load_tpl.is_some() || load_demo || load_multi {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else {
-                if let Some(t) = load_tpl { self.try_load_template(t); self.session_popover_open = false; }
+                if let Some(t) = load_tpl { self.load_template(t); self.session_popover_open = false; }
                 if load_demo { self.load_demo_patch(); self.session_popover_open = false; }
                 if load_multi { self.load_multi_rig_demo(); self.session_popover_open = false; }
             }
         }
-        if let Some(id) = install_req { self.install_from_template(id); self.session_popover_open = false; }
         if open_in_rail {
             self.session_popover_open = false;
             self.nav_open = true;
@@ -18064,7 +16393,6 @@ impl DemoApp {
         if pressed_outside {
             self.session_popover_open = false;
             self.confirm_session = None;
-            self.confirm_setlist = None;
         }
     }
 
@@ -18096,10 +16424,8 @@ impl DemoApp {
         }
     }
 
-    /// Answer bridge/MCP requests for UI-owned tools (load_sound, …) with the
-    /// SAME exec_tool the in-app agent uses (rule 6 parity). Sound tools whose
-    /// library is being scanned in the background (e.g. after `vital-import`)
-    /// wait across frames until the scan lands instead of answering "try again".
+    /// Answer bridge/MCP requests for UI-owned tools with the SAME exec_tool
+    /// the in-app agent uses (rule 6 parity).
     fn serve_ui_inbox(&mut self) {
         if self.bus.is_none() { return; }
         crate::bridge::UI_ATTACHED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -18112,16 +16438,8 @@ impl DemoApp {
         let fresh_deadline = now + std::time::Duration::from_secs(4);
         let mut reqs = std::mem::take(&mut self.pending_ui_requests);
         reqs.extend(incoming.into_iter().map(|r| (r, fresh_deadline)));
-        for ((tool, args, reply), deadline) in reqs {
-            if SOUND_TOOLS.contains(&tool.as_str()) && now < deadline && self.sound_scan_running(&args) {
-                self.pending_ui_requests.push(((tool, args, reply), deadline));
-                continue;
-            }
+        for ((tool, args, reply), _deadline) in reqs {
             // Answered by the check thread, seconds later (#278).
-            if tool == "preshow_check" {
-                self.preshow_request(&args, reply);
-                continue;
-            }
             if tool == "audio_doctor" {
                 self.audio_doctor_request(reply);
                 continue;
@@ -18138,125 +16456,14 @@ impl DemoApp {
         }
     }
 
-    /// The rack's instruments (CLAP synths and LV2 instruments), in unit order.
-    fn instrument_units(&self) -> Vec<crate::sounds::Unit> {
-        let multi = self.rig_count() > 1;
-        let mut slot = 0;
-        self.units.iter().filter_map(|u| {
-            let clap = matches!(u.node_kind, UnitKind::Clap);
-            let this_slot = clap.then(|| { slot += 1; slot - 1 });
-            if (!clap || u.clap_fx) && !u.lv2_inst { return None; }
-            let instrument = crate::sounds::Instrument::of(&self.base_graph.node(u.node_id)?.kind)?;
-            Some(crate::sounds::Unit { node: u.node_id, rig: if multi { u.rig as usize } else { 0 }, name: sentence_case(&u.name), instrument, slot: this_slot })
-        }).collect()
-    }
 
-    /// The instrument a sound tool means (`sounds::pick_unit`; the rig
-    /// defaults to the one in view).
-    fn sound_instrument(&self, rig: Option<usize>, node: Option<u32>) -> Result<crate::sounds::Unit, String> {
-        let rig = rig.unwrap_or(self.active_rig);
-        if node.is_none() && rig >= self.rig_count() { return Err(format!("no rack {rig}")); }
-        crate::sounds::pick_unit(&self.instrument_units(), rig, &self.rig_name(rig), node)
-    }
-
-    /// `sound_instrument` for a tool call's `rig` / `node` arguments.
-    fn sound_target(&self, args: &serde_json::Value) -> Result<crate::sounds::Unit, String> {
-        let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize);
-        let node = args.get("node").and_then(|v| v.as_u64()).map(|n| n as u32);
-        self.sound_instrument(rig, node)
-    }
-
-    /// Is the library a sound tool call needs still being scanned? Asking
-    /// starts the scan.
-    fn sound_scan_running(&self, args: &serde_json::Value) -> bool {
-        self.sound_target(args)
-            .is_ok_and(|unit| matches!(self.sounds.get(&unit.instrument), crate::sounds::Lookup::Scanning))
-    }
-
-    /// Start scanning the libraries of the rack's instruments, so they are
-    /// there when somebody asks.
-    fn prewarm_sound_libraries(&self) {
-        for unit in self.instrument_units() {
-            let _ = self.sounds.get(&unit.instrument);
-        }
-    }
-
-    /// The sound library of one instrument unit.
-    fn sound_library(&mut self, unit: &crate::sounds::Unit) -> Result<Arc<crate::sounds::Library>, String> {
-        match self.sounds.get(&unit.instrument) {
-            crate::sounds::Lookup::Ready(library) => Ok(library),
-            crate::sounds::Lookup::Scanning => Err(format!("still scanning {}'s sounds in the background: call again in a moment", unit.name)),
-            // CLAP reads parameter texts on the plugin's main thread: this one.
-            crate::sounds::Lookup::AskPlugin => {
-                let main = unit.slot.and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-                    .ok_or_else(|| format!("{} is not running (no audio engine): its presets are read from the live plugin", unit.name))?;
-                let params = main.param_list();
-                let library = crate::sounds::preset_param_library(&params, |id, value| main.param_text(id, value));
-                Ok(self.sounds.insert(unit.instrument.clone(), library))
-            }
-        }
-    }
-
-    /// Load the sound `query` means into an instrument unit.
-    fn load_sound(&mut self, unit: &crate::sounds::Unit, query: &str) -> Result<crate::sounds::Sound, String> {
-        let library = self.sound_library(unit)?;
-        let sound = crate::sounds::find_or_explain(unit, &library, query)?;
-        self.load_sound_into(unit, sound)?;
-        Ok(sound.clone())
-    }
-
-    /// Load one sound into an instrument unit (the agent tools and the
-    /// synth editor's Sound browser share this) and note it as the unit's
-    /// current sound.
-    fn load_sound_into(&mut self, unit: &crate::sounds::Unit, sound: &crate::sounds::Sound) -> Result<(), String> {
-        let pool = unit.slot.and_then(|s| self.clap_pool_idx(s));
-        let clap = pool.and_then(|i| Some((self._surge_main.get_mut(i)?, self.surge_controllers.get(i)?)));
-        if let crate::sounds::Load::VitalPatch(path) = &sound.load {
-            let state = std::fs::read(path).map_err(|e| format!("reading patch: {e}"))?;
-            crate::vital::check_patch(&state)?;
-            self.restore_lv2_state(unit.node, state)?;
-        } else {
-            let mut bus = self.bus.as_ref().map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
-            crate::sounds::load(sound, crate::sounds::Target { node: unit.node, clap, bus: bus.as_deref_mut() })?;
-        }
-        if let crate::sounds::Load::MidiProgram(p) = sound.load {
-            self.adopt_program_drawbars(unit.node, p);
-        }
-        // An Aeolus registration changed the stops: the face reads them now.
-        if let crate::sounds::Load::AeolusRegistration(_) = sound.load { self.aeolus_poll_at = f32::NEG_INFINITY; }
-        match unit.slot {
-            Some(slot) => {
-                if let Some(n) = self.patch_names.get_mut(slot) { *n = Some(sound.name.clone()); }
-                if let Some(idx) = self.clap_pool_idx(slot) {
-                    if let Some(m) = self._surge_main.get_mut(idx) {
-                        if let Ok(blob) = m.save_state() {
-                            let pid = self
-                                .clap_plugin_ids
-                                .get(idx)
-                                .cloned()
-                                .unwrap_or_else(|| SURGE_ID.to_string());
-                            self.setlist_window.clap_states.insert(unit.node, (pid, blob));
-                        }
-                    }
-                }
-                if self.editor_open && self.lv2_editor_node.is_none() && self.editor_rig == slot { self.refresh_editor_params(); }
-            }
-            None if self.lv2_editor_node == Some(unit.node) => self.lv2_preset_name = Some(sound.name.clone()),
-            None => {}
-        }
-        Ok(())
-    }
-
-    /// A dropped Vital bank or patch is imported; other dropped files are
-    /// not for the app.
+    /// Dropped `.wav` files in the Setlist view attach as the edited song's backing track.
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if [".vital", ".vitalbank", ".vitalbank.zip"].iter().any(|x| name.ends_with(x)) {
-                self.import_vital(path);
-            } else if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
+            if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
                 if let Some(si) = self.setlist_edit_song {
                     let abs = path.to_string_lossy().into_owned();
                     if let Ok(Some(checked)) = crate::setlist::backing_path(Some(&abs)) {
@@ -18271,18 +16478,6 @@ impl DemoApp {
                 }
             }
         }
-    }
-
-    /// Import a dropped Vital bank or patch where Vitalium reads presets,
-    /// and list it: the library is read again on its next use.
-    fn import_vital(&mut self, path: &std::path::Path) {
-        self.session_msg = match crate::vital::import(path, &crate::vital::data_dir()) {
-            Ok(added) => {
-                self.sounds.forget(&crate::sounds::Instrument::Lv2(crate::vital::URI.to_string()));
-                format!("{added}: Vitalium's sound list has them")
-            }
-            Err(e) => format!("not imported: {e}"),
-        };
     }
 
     /// Every rig for the agent: index, name, device, units (node ids), mix.
@@ -18407,10 +16602,8 @@ impl DemoApp {
         // Mixer follows its rig; the new rig starts at unity (applied after
         // the reload — build_rack resets the mixer).
         let mut mix = [crate::engine::RigMix::DEFAULT; crate::control::MAX_RIGS];
-        let mut arms = [false; crate::control::MAX_RIGS];
         for (i, (k, _)) in rigs.iter().enumerate() {
             mix[i] = k.map_or(crate::engine::RigMix::DEFAULT, |o| self.rig_mix[o.min(Self::MAX_RIGS - 1)]);
-            arms[i] = k.map_or(false, |o| self.arm_rigs[o.min(Self::MAX_RIGS - 1)]);
         }
         let active = match delete {
             None => rigs.len() - 1,
@@ -18439,7 +16632,6 @@ impl DemoApp {
         self.active_rig = usize::MAX; // force set_active_rig to regroup
         self.set_active_rig(active);
         for i in 0..list.len() { self.send_rig_mix(i); }
-        for i in 0..Self::MAX_RIGS { self.set_record_arm(Some(i), if i < list.len() { arms[i] } else { false }); }
         self.session_msg = msg;
         self.editor_status.clear(); // not "rack reloaded" noise for a rig edit
     }
@@ -18560,18 +16752,9 @@ impl DemoApp {
             }
         }
         ns.set_sends(sends);
-        let mut outs = ns.bus_outs().to_vec();
-        for o in s.bus_outs() {
-            if o.bus == SendSource::Rig(rig as u8) {
-                outs.push(BusOut { bus: SendSource::Rig(new_rig as u8), ..*o });
-            }
-        }
-        ns.set_bus_outs(outs);
 
         let mut mix = self.rig_mix;
         mix[new_rig.min(Self::MAX_RIGS - 1)] = self.rig_mix[rig.min(Self::MAX_RIGS - 1)];
-        let mut arms = self.arm_rigs;
-        arms[new_rig.min(Self::MAX_RIGS - 1)] = false;
 
         self.load_as_rigs = Some((list.clone(), new_rig));
         self.apply_session(&ns)?;
@@ -18599,9 +16782,6 @@ impl DemoApp {
         for i in 0..list.len() {
             self.ui_mix_grace[i.min(Self::MAX_RIGS - 1)] = self.ui_time + 0.6;
             self.send_rig_mix(i);
-        }
-        for i in 0..Self::MAX_RIGS {
-            self.set_record_arm(Some(i), if i < list.len() { arms[i] } else { false });
         }
         self.session_msg = format!("Cloned {} → {clone_name}", names[rig]);
         self.editor_status.clear();
@@ -19195,15 +17375,12 @@ impl DemoApp {
     /// document pill (`● Name ▾`) + inline compact rig pills (ONLY when the
     /// Left Rail is closed) + 4 live `View` tabs (`Rack`, `Mixer`, `Matrix`,
     /// `Plugins`). Right: bottom-dock toggles (`Keyboard`/`Assistant`), agent
-    /// status, `REC`/`SYNC`, `DSP` readout, and monochrome `Settings` icon.
+    /// status, `DSP` readout, and monochrome `Settings` icon.
     fn rig_inputs_panel(&mut self, root: &mut egui::Ui) {
         const ROW_H: f32 = 26.0;
         let mut switch_rig: Option<usize> = None;
         let mut add_rig = false;
         let mut clone_rig: Option<usize> = None;
-        let mut inline_demo: Option<Command> = None;
-        let mut soundcheck_stop = false;
-        let mut open_soundcheck = false;
         let mut open_matrix_rig: Option<usize> = None;
         let n = self.rig_count();
         if !self.nav_open {
@@ -19214,7 +17391,6 @@ impl DemoApp {
         self.session_pill_rect = Rect::NOTHING;
         self.settings_btn_rect = Rect::NOTHING;
         self.rack_lock_btn_rect = Rect::NOTHING;
-        self.top_demo_stop_rect = Rect::NOTHING;
 
         let bar_resp = egui::Panel::top("rig_inputs")
             .resizable(false)
@@ -19244,30 +17420,9 @@ impl DemoApp {
                     (false, true) => ("●", "an external agent (MCP) is working on your racks — click to pause it"),
                 };
 
-                let recording = self.recorder.as_ref().map(|r| r.is_recording()).unwrap_or(false);
-                let snap = self.recorder.as_ref().map(|r| r.snapshot());
-                let pending = snap.as_ref().map(|s| s.pending).unwrap_or(false);
-                let secs = snap.as_ref().map(|s| s.seconds).unwrap_or(0.0);
-                let rec_err = snap.as_ref().and_then(|s| s.error.clone());
-                let show_sync = win_w >= 980.0 || (!agent_visible && win_w >= 880.0);
-                let take_path = snap.as_ref().and_then(|s| s.path.clone()).filter(|_| {
-                    !recording && win_w >= 1180.0 && snap.as_ref().is_some_and(|s| s.takes > 0 && s.finalized)
-                });
-                let show_retro = !recording
-                    && win_w >= 1180.0
-                    && snap.as_ref().is_some_and(|s| retro_save_item(s).1);
-
                 // Reserve width for transient right-side badges before picking
                 // full wordmark / dock labels so Lock and View never get overlapped.
-                // Virtual Soundcheck on: the inputs play a take (#450).
-                self.sc_refresh_engaged();
-                let sc_on = self.soundcheck.engaged;
-                let sc_lbl = if narrow { "Take" } else if compact { "■ Take" } else { "■ Soundcheck" };
-                let transient_w = if sc_on { 118.0 } else { 0.0 }
-                    + if agent_visible { 136.0 } else { 0.0 }
-                    + if self.demo_playing.is_some() { 102.0 } else { 0.0 }
-                    + if take_path.is_some() { 130.0 } else { 0.0 }
-                    + if show_retro { 58.0 } else { 0.0 };
+                let transient_w = if agent_visible { 136.0 } else { 0.0 };
                 let eff_w = win_w - transient_w;
                 let show_wordmark = eff_w >= 1180.0 || (eff_w >= 1000.0 && self.nav_open);
                 let compact_docks = compact || eff_w < 1080.0;
@@ -19297,27 +17452,17 @@ impl DemoApp {
                 let kb_w = theme::segmented_item_width(ui, kb_lbl, dock_font.clone(), dock_pad_x);
                 let dock_w = theme::segmented_tray_width(&[kb_w]);
 
-                let rec_label = rec_chip_label(recording, pending, secs);
-                let rec_w = rec_chip_width(ui, &rec_label, recording);
-                let sync_w = if show_sync { theme::chip_button_width(ui, "SYNC") + gap } else { 0.0 };
                 let agent_w = if agent_visible { theme::chip_button_width(ui, agent_label) + gap } else { 0.0 };
-                let take_play_lbl = if self.take_play_until > self.ui_time { "■ Stop" } else { "▶ Play" };
-                let take_w = if take_path.is_some() {
-                    theme::chip_button_width(ui, "Folder") + theme::chip_button_width(ui, take_play_lbl) + gap * 2.0
-                } else {
+                let has_status_chip = agent_visible;
+                let right_sep_w = if narrow {
                     0.0
-                };
-                let retro_w = if show_retro { theme::chip_button_width(ui, "Retro") + gap } else { 0.0 };
-                let demo_lbl = if narrow { "■" } else if compact_docks { "■ Demo" } else { "■ Stop demo" };
-                let demo_w = if self.demo_playing.is_some() {
-                    theme::chip_button_width(ui, demo_lbl) + gap
+                } else if has_status_chip {
+                    (1.0 + gap) * 2.0
                 } else {
-                    0.0
+                    1.0 + gap
                 };
-                let right_sep_w = if narrow { 0.0 } else { (1.0 + gap) * 2.0 };
-                let sc_w = if sc_on { theme::chip_button_width(ui, sc_lbl) + gap } else { 0.0 };
-                let right_w = 26.0 /* settings */ + gap + dsp.width + gap + sync_w + rec_w + gap
-                    + retro_w + take_w + demo_w + sc_w + agent_w + right_sep_w + dock_w + 8.0;
+                let right_w = 26.0 /* settings */ + gap + dsp.width + gap
+                    + agent_w + right_sep_w + dock_w + 8.0;
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), ROW_H),
@@ -19423,16 +17568,6 @@ impl DemoApp {
                                             }
                                             if menu.item_enabled(false, !locked, "Load rack…") {
                                                 self.load_rig_dialog = Some(Some(rig));
-                                            }
-                                            if let Some(kind) = self.rig_demo_phrase(rig) {
-                                                let demo_on = self.demo_playing.is_some_and(|d| d.rig == rig as u8);
-                                                if menu.item(demo_on, if demo_on { "Stop demo phrase" } else { "Play demo phrase" }) {
-                                                    inline_demo = Some(if demo_on {
-                                                        Command::DemoStop
-                                                    } else {
-                                                        Command::DemoPlay { rig: rig as u8, phrase: kind }
-                                                    });
-                                                }
                                             }
                                             if menu.item(false, "MIDI input → Matrix") {
                                                 open_matrix_rig = Some(rig);
@@ -19613,7 +17748,7 @@ impl DemoApp {
                             });
                         }
 
-                        // ── Zone 3 (Right): Settings ⚙ ← DSP | SYNC REC ← Take/Retro/Demo/Agent | Dock ──
+                        // ── Zone 3 (Right): Settings ⚙ ← DSP | Demo/Agent | Dock ──
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = gap;
 
@@ -19632,96 +17767,7 @@ impl DemoApp {
                                 }
                             }
 
-                            if !narrow { nav_separator(ui); }
-
-                            if show_sync {
-                                let sync = self.record_sync;
-                                if theme::live_toggle_chip(ui, "SYNC", sync)
-                                    .on_hover_text("start/stop recording with the master transport (Space)")
-                                    .clicked()
-                                {
-                                    self.set_record_sync(!sync);
-                                }
-                            }
-
-                            let rec_resp = rec_chip(ui, recording, pending, secs)
-                                .on_hover_text("record armed targets to ~/Music/kabelsalat/ (bar-quantized while playing; right-click for Sync and to save the last minutes)");
-                            if rec_resp.clicked() {
-                                self.toggle_recording();
-                            }
-                            theme::Dropdown::new("rec_ctx", "")
-                                .popup_min_width(240.0)
-                                .text_size(12.0)
-                                .show_context_menu(&rec_resp, |menu| {
-                                    if menu.item(self.record_sync, "Sync with transport (Space)") {
-                                        self.set_record_sync(!self.record_sync);
-                                    }
-                                    if menu.item(false, "Soundcheck… (Ctrl+K)") {
-                                        open_soundcheck = true;
-                                    }
-                                    menu.separator();
-                                    let (label, can) = retro_save_item(&snap.clone().unwrap_or_default());
-                                    if menu.item_enabled(false, can, &label) {
-                                        let _ = self.save_retro_take(None);
-                                    }
-                                });
-                            if let Some(err) = rec_err {
-                                if win_w >= 1100.0 {
-                                    ui.label(egui::RichText::new(err).size(11.0).color(theme::ACCENT_BRIGHT))
-                                        .on_hover_text("recording failed to start or write");
-                                }
-                            }
-
-                            if show_retro {
-                                if theme::chip_button(ui, "Retro", false)
-                                    .on_hover_text("save the retrospective audio buffer to disk")
-                                    .clicked()
-                                {
-                                    let msg = match self.save_retro_take(None) {
-                                        Ok(s) => format!("Saved last {s:.0}s retrospective take"),
-                                        Err(e) => e,
-                                    };
-                                    self.session_msg = msg.clone();
-                                    self.notify_patch(&msg);
-                                }
-                            }
-
-                            if let Some(path) = take_path {
-                                if theme::chip_button(ui, "Folder", false).on_hover_text("open the recordings folder").clicked() {
-                                    open_folder(&crate::record::record_dir());
-                                }
-                                let playing = self.take_play_until > self.ui_time;
-                                if theme::chip_button(ui, take_play_lbl, playing)
-                                    .on_hover_text("play the last take through the master")
-                                    .clicked()
-                                {
-                                    self.toggle_take_playback(&path, secs);
-                                }
-                            }
-
-                            if sc_on {
-                                let r = theme::chip_button(ui, sc_lbl, true)
-                                    .on_hover_text("Virtual Soundcheck is on: the inputs play a recorded take, not the stage. Click to stop and go back to the stage.");
-                                ui.painter().rect_stroke(r.rect, theme::RADIUS_CONTROL, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
-                                if r.clicked() {
-                                    soundcheck_stop = true;
-                                }
-                            }
-
-                            if let Some(demo) = self.demo_playing {
-                                let rig_idx = demo.rig as usize;
-                                let tip = format!(
-                                    "Stop demo phrase on Rack {} ({} · {})",
-                                    rig_idx + 1,
-                                    self.rig_name(rig_idx),
-                                    demo.phrase.name()
-                                );
-                                let r = theme::chip_button(ui, demo_lbl, true).on_hover_text(tip);
-                                self.top_demo_stop_rect = r.rect;
-                                if r.clicked() {
-                                    inline_demo = Some(Command::DemoStop);
-                                }
-                            }
+                            if !narrow && has_status_chip { nav_separator(ui); }
 
                             if agent_visible {
                                 let r = theme::chip_button(ui, agent_label, agent_paused).on_hover_text(agent_tip);
@@ -19779,18 +17825,6 @@ impl DemoApp {
                 self.notify_rack_locked();
             } else if let Err(e) = self.clone_rig(r, None) {
                 self.session_msg = format!("Clone rack failed: {e}");
-            }
-        }
-        if soundcheck_stop {
-            self.sc_stop();
-        }
-        if open_soundcheck {
-            self.open_soundcheck();
-        }
-        if let Some(cmd) = inline_demo {
-            self.agent_demo_until = None;
-            if let Some(bus) = &self.bus {
-                let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
             }
         }
         if let Some(r) = open_matrix_rig {
@@ -19896,7 +17930,6 @@ impl DemoApp {
         self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
         self.session_name = name.to_string();
         self.open_session = Some(name.to_string());
-        self.open_setlist = None;
         if name != AUTOSAVE_NAME {
             let _ = crate::config::save_last_session(Some(name));
         }
@@ -19909,7 +17942,6 @@ impl DemoApp {
     fn autosave_rebase(&mut self) {
         self.autosave.saved = None;
         self.autosave.due = AUTOSAVE_SETTLE;
-        self.recovery.autosaved = None;
     }
 
     fn autosave_target(&self) -> String {
@@ -19942,7 +17974,6 @@ impl DemoApp {
                     Ok(()) => {
                         self.session_msg = format!("Autosaved '{name}'");
                         self.autosave.saved = Some(s);
-                        self.recovery.autosaved = Some(name);
                     }
                     Err(e) => self.session_msg = format!("Autosave failed: {e}"),
                 }
@@ -19958,13 +17989,7 @@ impl DemoApp {
     }
 
     fn setlist_stage_in(&mut self, ui: &mut egui::Ui, sessions_dir: &std::path::Path) {
-        let gates_before = self.show_gates_now();
         self.setlist_stage_body(ui, sessions_dir);
-        // An edit can move a rig or bus between levels, also from a song
-        // that is not playing: the live part takes it at once (#273).
-        if self.show_gates_now() != gates_before {
-            self.send_show_gates();
-        }
     }
 
     fn setlist_stage_body(&mut self, ui: &mut egui::Ui, sessions_dir: &std::path::Path) {
@@ -19978,40 +18003,14 @@ impl DemoApp {
         let help = self.show_help;
         let n_rigs = self.rig_count();
         let rig_names: Vec<String> = (0..n_rigs).map(|r| self.rig_name(r)).collect();
-        // Levels (#273): what a part's rig and bus chips say, and each song's set.
-        let rig_level_tags: Vec<Option<String>> = (0..n_rigs as u8)
-            .map(|r| match self.setlist.rig_level(r) {
-                crate::setlist::Level::Song => None,
-                crate::setlist::Level::Show => Some("Show level: plays in every part".into()),
-                l => Some(format!("Set level ({}): plays through that set's songs", self.setlist.level_label(l))),
-            })
-            .collect();
-        let part_buses: Vec<(u32, String, bool)> = self.bus_units().into_iter()
-            .map(|u| {
-                let node = self.units[u].node_id;
-                (node, sentence_case(&self.units[u].name), self.setlist.bus_level(node) == crate::setlist::Level::Song)
-            })
-            .collect();
-        let song_sets: Vec<Option<(String, bool)>> = (0..self.setlist.songs.len())
-            .map(|si| self.setlist.set_of(si).map(|s| (s.name.clone(), s.skip)))
-            .collect();
         // Permanent/effective show controls and program-change devices (#208, #437).
         let show_rows = self.show_control_rows_data();
         let program_rows = self.show_program_rows_data();
         // Hosted instrument accounting (#275): real instance count, per-rig sharing
         // status, and each rig's audio effects for per-part effect-chain chips.
         let show_instances = self.show_instances();
-        let hosted_now = self.hosted_instrument_count();
-        let song_load_states: Vec<crate::setlist::SongLoadState> = (0..self.setlist.songs.len())
-            .map(|si| self.song_load_state(si))
-            .collect();
-        let active_loading_notice = self.active_song_loading_notice();
         let patch_notice = self.active_patch_notice().map(str::to_owned);
-        let instances_badge = if let Some(ahead) = self.setlist.load_ahead {
-            format!("{hosted_now}/{} hosted (+{ahead} ahead)", show_instances.hosted)
-        } else {
-            show_instances.summary_label(self.setlist.songs.len())
-        };
+        let instances_badge = show_instances.summary_label(self.setlist.songs.len());
         let instances_tip = if show_instances.rigs.is_empty() {
             "No plugin instruments hosted yet.".to_string()
         } else {
@@ -20054,17 +18053,10 @@ impl DemoApp {
         let mut remove_part: Option<(usize, usize)> = None;
         let mut capture_knobs_for: Option<(usize, usize)> = None;
         let mut clear_knobs_for: Option<(usize, usize)> = None;
-        // A part's send scene (#415): (song, part, capture it / clear it).
-        let mut scene_edit: Option<(usize, usize, bool)> = None;
         let mut set_backing: Option<(usize, Option<String>)> = None;
-        let track_view = self.track_view();
-        let mut marker_edit: Option<markers_ui::MarkerEdit> = None;
-        let mut vary_rig: Option<u8> = None;
         let mut split_rig: Option<(usize, usize, u8)> = None;
         let mut active_part_dirty = false;
-        let mut window_dirty = false;
         let mut enter_show = false;
-        let mut toggle_check = false;
         let mut close_subpanels = false;
         let mut show_control_actions: Vec<show_controls::ShowControlAction> = Vec::new();
         let mut open_show_settings = false;
@@ -20086,19 +18078,6 @@ impl DemoApp {
                         {
                             enter_show = true;
                         }
-                        if theme::chip_button(ui, "Sets & levels", self.setlist_levels_open)
-                            .on_hover_text("group songs into sets; choose what stays through the whole show")
-                            .clicked()
-                        {
-                            self.setlist_levels_open = !self.setlist_levels_open;
-                            self.preshow.open = false;
-                        }
-                        if theme::chip_button(ui, "Check show", self.preshow.open)
-                            .on_hover_text("what could go wrong before the first song: devices, plugins, every rack, backing tracks, disk, power")
-                            .clicked()
-                        {
-                            toggle_check = true;
-                        }
                         if self.setlist.active.is_some() {
                             if theme::chip_button(ui, "All racks", false)
                                 .on_hover_text("Deactivate setlist so every rack plays openly")
@@ -20116,11 +18095,7 @@ impl DemoApp {
                             }
                         }
                         if let Some((s, p, pos)) = self.setlist.current() {
-                            let (live_txt, live_col) = if let Some(notice) = &active_loading_notice {
-                                (format!("◐ {notice}"), theme::CABLE_AMBER)
-                            } else {
-                                (format!("LIVE  {}. {} · {}", pos.song + 1, s.name, p.name), theme::LIVE_TEAL)
-                            };
+                            let (live_txt, live_col) = (format!("LIVE  {}. {} · {}", pos.song + 1, s.name, p.name), theme::LIVE_TEAL);
                             let max_live_w = (ui.available_width() - 24.0).max(60.0);
                             ui.add_sized(
                                 egui::vec2(max_live_w.min(ui.available_width()), 18.0),
@@ -20150,8 +18125,6 @@ impl DemoApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
-                self.setlist_file_bar(ui);
                 ui.add_space(10.0);
                 Self::stage_hairline(ui);
                 ui.add_space(12.0);
@@ -20176,8 +18149,7 @@ impl DemoApp {
                                  move_song: &mut Option<(usize, usize)>,
                                  remove_song: &mut Option<usize>,
                                  jump_to: &mut Option<(usize, usize)>,
-                                 close_subpanels: &mut bool,
-                                 window_dirty: &mut bool| {
+                                 close_subpanels: &mut bool| {
                     const PROGRAM_ROW_H: f32 = 28.0;
                     // Device rows the songs list leaves room for; more scroll.
                     const PROGRAM_ROWS_SHOWN: usize = 3;
@@ -20201,30 +18173,6 @@ impl DemoApp {
                             .clicked()
                         {
                             *import_open = !*import_open;
-                        }
-                        let win_on = setlist.load_ahead.is_some();
-                        if theme::wrapped_live_toggle_chip(ui, "Load ahead", win_on)
-                            .on_hover_text("Keep only the current song and the next few hosted in memory; the rest load in the background without blocking audio")
-                            .clicked()
-                        {
-                            setlist.load_ahead = if win_on { None } else { Some(crate::setlist::DEFAULT_LOAD_AHEAD) };
-                            *window_dirty = true;
-                        }
-                        if let Some(n) = &mut setlist.load_ahead {
-                            let mut v = *n as usize;
-                            if ui.add(
-                                egui::DragValue::new(&mut v)
-                                    .range(1..=crate::setlist::MAX_LOAD_AHEAD as usize)
-                                    .speed(0.1)
-                                    .prefix("+")
-                                    .suffix(" songs"),
-                            )
-                            .on_hover_text("Upcoming songs kept preloaded ahead of the current song")
-                            .changed()
-                            {
-                                *n = v.clamp(1, crate::setlist::MAX_LOAD_AHEAD as usize) as u8;
-                                *window_dirty = true;
-                            }
                         }
                     });
                     if *import_open {
@@ -20322,14 +18270,9 @@ impl DemoApp {
                                                 if let Some(b) = song.bpm { bits.push(format!("{} BPM", b.round() as u32)); }
                                                 if let Some(sig) = song.time_sig { bits.push(sig.to_string()); }
                                                 if song.backing.is_some() { bits.push("♫ Track".into()); }
-                                                if let Some(Some((set, skip))) = song_sets.get(si) {
-                                                    bits.push(if *skip { format!("{set} (skipped)") } else { set.clone() });
-                                                }
                                                 bits.join(" · ")
                                             };
                                             let title = format!("{}. {}", si + 1, song.name);
-                                            let load_state = song_load_states.get(si).copied().unwrap_or(crate::setlist::SongLoadState::Ready);
-                                            let show_load_state = setlist.load_ahead.is_some() || load_state != crate::setlist::SongLoadState::Ready;
                                             let text_w = ui.available_width().max(40.0);
                                             let r = ui.allocate_ui_with_layout(
                                                 egui::vec2(text_w, ROW_H),
@@ -20346,36 +18289,12 @@ impl DemoApp {
                                                         )
                                                         .truncate(),
                                                     );
-                                                    if show_load_state {
-                                                        let (lbl, col) = match load_state {
-                                                            crate::setlist::SongLoadState::Ready => ("● Ready", theme::LIVE_TEAL),
-                                                            crate::setlist::SongLoadState::Loading => ("◐ Loading…", theme::CABLE_AMBER),
-                                                            crate::setlist::SongLoadState::Unloaded => ("○ Unloaded", theme::INK_2),
-                                                        };
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(text_w, 14.0),
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                                ui.label(egui::RichText::new(lbl).size(10.5).color(col));
-                                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(&meta).size(11.0).color(theme::INK_2),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-                                                                });
-                                                            },
-                                                        );
-                                                    } else {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(meta).size(11.0).color(theme::INK_2),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(meta).size(11.0).color(theme::INK_2),
+                                                        )
+                                                        .truncate(),
+                                                    );
                                                 },
                                             ).response.interact(egui::Sense::click());
                                             if r.clicked() {
@@ -20430,15 +18349,10 @@ impl DemoApp {
                                   remove_part: &mut Option<(usize, usize)>,
                                   capture_knobs_for: &mut Option<(usize, usize)>,
                                   clear_knobs_for: &mut Option<(usize, usize)>,
-                                  scene_edit: &mut Option<(usize, usize, bool)>,
                                   set_backing: &mut Option<(usize, Option<String>)>,
-                                  vary_rig: &mut Option<u8>,
                                   split_rig: &mut Option<(usize, usize, u8)>,
                                   jump_to: &mut Option<(usize, usize)>,
-                                  active_part_dirty: &mut bool,
-                                  window_dirty: &mut bool,
-                                  track_view: Option<&markers_ui::TrackView>,
-                                  marker_edit: &mut Option<markers_ui::MarkerEdit>| {
+                                  active_part_dirty: &mut bool| {
                     let Some(si) = edit_song.filter(|&i| i < setlist.songs.len()) else {
                         ui.add_space(24.0);
                         ui.label(
@@ -20525,11 +18439,6 @@ impl DemoApp {
                             *backing_open = None;
                         }
                     });
-                    if song.backing.is_some() {
-                        ui.add_space(4.0);
-                        let live = is_active_song.then_some(track_view).flatten();
-                        markers_ui::marker_block(ui, song, live, marker_edit);
-                    }
                     if *backing_open == Some(si) {
                         ui.add_space(4.0);
                         egui::Frame::new()
@@ -20547,28 +18456,6 @@ impl DemoApp {
                                         *backing_open = None;
                                     }
                                 });
-                                let wavs: Vec<std::path::PathBuf> = std::fs::read_dir(crate::record::record_dir())
-                                    .ok()
-                                    .into_iter()
-                                    .flatten()
-                                    .flatten()
-                                    .map(|e| e.path())
-                                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
-                                    .take(8)
-                                    .collect();
-                                if !wavs.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        for wav in wavs {
-                                            let lbl = wav.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                            if theme::wrapped_chip_button(ui, &lbl, false).clicked() {
-                                                *set_backing = Some((si, Some(wav.to_string_lossy().into_owned())));
-                                                *backing_open = None;
-                                            }
-                                        }
-                                    });
-                                }
                             });
                     }
                     ui.add_space(6.0);
@@ -20604,7 +18491,6 @@ impl DemoApp {
                             song.notes.clear();
                             *notes_open = None;
                         }
-                        cue_editor::cue_chip(ui, ("song", si), "this song", &song.cues);
                     });
                     if *notes_open == Some(si) {
                         ui.add_space(4.0);
@@ -20625,12 +18511,11 @@ impl DemoApp {
                                                 .font(egui::FontId::monospace(12.0))
                                                 .text_color(theme::CREAM)
                                                 .frame(egui::Frame::NONE)
-                                                .hint_text("Lyrics, cues, or ChordPro: {c: Chorus} [Am]Hello [G]world…"),
+                                                .hint_text("Lyrics or ChordPro: {c: Chorus} [Am]Hello [G]world…"),
                                         );
                                     });
                             });
                     }
-                    cue_editor::cue_body(ui, ("song", si), &mut song.cues);
                     ui.add_space(8.0);
 
                     // Add part row
@@ -20711,7 +18596,6 @@ impl DemoApp {
                                             {
                                                 *capture_knobs_for = Some((si, pi));
                                             }
-                                            cue_editor::cue_chip(ui, ("part", si, pi), "this part", &part.cues);
                                             if knob_count > 0
                                                 && theme::wrapped_chip_button(ui, "Clear knobs", false)
                                                     .on_hover_text("Clear saved knob/bypass overrides on this part")
@@ -20719,29 +18603,7 @@ impl DemoApp {
                                             {
                                                 *clear_knobs_for = Some((si, pi));
                                             }
-                                            // The part's send scene (#415), offered once the patch has an aux bus.
-                                            if !part_buses.is_empty() {
-                                                let bus_name = |n: u32| part_buses.iter().find(|b| b.0 == n).map_or_else(|| "Bus".to_string(), |b| b.1.clone());
-                                                let scene_lbl = match &part.scene {
-                                                    Some(sc) => format!("Sends: {}", sc.label(&bus_name)),
-                                                    None => "Save sends".to_string(),
-                                                };
-                                                if theme::wrapped_live_toggle_chip(ui, &scene_lbl, part.scene.is_some())
-                                                    .on_hover_text("Send scene: store the mixer's send levels and the aux buses' effect bypasses and knobs in this part. A switch to the part ramps the sends there and lets the last part's tail ring out, also for a rack at show level. Click again to store the current mixer.")
-                                                    .clicked()
-                                                {
-                                                    *scene_edit = Some((si, pi, true));
-                                                }
-                                                if part.scene.is_some()
-                                                    && theme::wrapped_chip_button(ui, "Clear sends", false)
-                                                        .on_hover_text("Remove this part's send scene: a switch to it leaves the sends alone")
-                                                        .clicked()
-                                                {
-                                                    *scene_edit = Some((si, pi, false));
-                                                }
-                                            }
                                         });
-                                        cue_editor::cue_body(ui, ("part", si, pi), &mut part.cues);
                                         ui.add_space(6.0);
                                         Self::stage_hairline(ui);
                                         ui.add_space(6.0);
@@ -20760,18 +18622,8 @@ impl DemoApp {
                                                         part.remove_rig(r_u8);
                                                     }
                                                     if is_live { *active_part_dirty = true; }
-                                                    *window_dirty = true;
                                                 }
-                                                if let Some(Some(tag)) = rig_level_tags.get(ri) {
-                                                    ui.label(egui::RichText::new(tag).size(11.0).color(theme::INK_2))
-                                                        .on_hover_text("Setlist → Sets & levels sets where this rack lives");
-                                                    if theme::wrapped_chip_button(ui, "Vary per song", false)
-                                                        .on_hover_text("Keep this 1 hosted instance in every song, and give each song its own level, pan, split and effect chain")
-                                                        .clicked()
-                                                    {
-                                                        *vary_rig = Some(r_u8);
-                                                    }
-                                                } else if let Some(pr) = part.rigs.iter_mut().find(|r| r.rig == r_u8) {
+                                                if let Some(pr) = part.rigs.iter_mut().find(|r| r.rig == r_u8) {
                                                     show_fx_row = true;
                                                     ui.label(egui::RichText::new("Keys").size(11.0).color(theme::INK_2));
                                                     let lo_lbl = crate::setlist::note_label(pr.key_lo);
@@ -20821,30 +18673,6 @@ impl DemoApp {
                                                         pr.pan = Some(pan_v.clamp(-1.0, 1.0));
                                                         if is_live { *active_part_dirty = true; }
                                                     }
-                                                    ui.label(egui::RichText::new("Vel").size(11.0).color(theme::INK_2));
-                                                    let mut moved = ui.add(egui::DragValue::new(&mut pr.vel_lo).range(0..=127).speed(0.25))
-                                                        .on_hover_text("Softest velocity this rack plays").changed();
-                                                    if moved && pr.vel_lo > pr.vel_hi { pr.vel_hi = pr.vel_lo; }
-                                                    ui.label(egui::RichText::new("–").size(11.0).color(theme::INK_2));
-                                                    if ui.add(egui::DragValue::new(&mut pr.vel_hi).range(0..=127).speed(0.25))
-                                                        .on_hover_text("Hardest velocity this rack plays").changed()
-                                                    {
-                                                        if pr.vel_hi < pr.vel_lo { pr.vel_lo = pr.vel_hi; }
-                                                        moved = true;
-                                                    }
-                                                    let curve = pr.curve;
-                                                    if theme::wrapped_live_toggle_chip(ui, curve.as_str(), curve != crate::layer::VelCurve::Linear)
-                                                        .on_hover_text("Velocity curve: linear, soft (quiet playing louder), hard (needs a firmer touch)")
-                                                        .clicked()
-                                                    {
-                                                        pr.curve = curve.next();
-                                                        moved = true;
-                                                    }
-                                                    ui.label(egui::RichText::new("Float").size(11.0).color(theme::INK_2));
-                                                    moved |= ui.add(egui::DragValue::new(&mut pr.float).range(0..=crate::layer::FLOAT_MAX).speed(0.1))
-                                                        .on_hover_text("Floating split: keys each edge of the key range follows the hand that plays across it")
-                                                        .changed();
-                                                    if moved && is_live { *active_part_dirty = true; }
                                                 }
                                             });
                                             if show_fx_row {
@@ -20902,24 +18730,6 @@ impl DemoApp {
                                                 }
                                             }
                                         }
-                                        if !part_buses.is_empty() {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                ui.label(egui::RichText::new("Buses").size(11.0).color(theme::INK_2));
-                                                for (node, name, song_level) in &part_buses {
-                                                    let on = part.buses.contains(node);
-                                                    let tip = if *song_level {
-                                                        "song level: takes signal only in the parts that use it"
-                                                    } else {
-                                                        "at show or set level: takes signal whatever the part says"
-                                                    };
-                                                    if theme::wrapped_live_toggle_chip(ui, name, on).on_hover_text(tip).clicked() {
-                                                        if on { part.buses.retain(|b| b != node) } else { part.buses.push(*node) }
-                                                        if is_live { *active_part_dirty = true; }
-                                                    }
-                                                }
-                                            });
-                                        }
                                     });
                                 ui.add_space(8.0);
                             }
@@ -20945,7 +18755,6 @@ impl DemoApp {
                                 &mut remove_song,
                                 &mut jump_to,
                                 &mut close_subpanels,
-                                &mut window_dirty,
                             );
                         });
                         ui.add_space(10.0);
@@ -20953,14 +18762,6 @@ impl DemoApp {
                         ui.painter().line_segment([div_r.center_top(), div_r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE));
                         ui.add_space(14.0);
                         ui.allocate_ui_with_layout(egui::vec2(right_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            if self.preshow.open {
-                                self.preshow_panel(ui, avail_h - 8.0);
-                                return;
-                            }
-                            if self.setlist_levels_open {
-                                self.setlist_levels_panel(ui, avail_h - 8.0);
-                                return;
-                            }
                             draw_right(
                                 ui,
                                 &mut self.setlist,
@@ -20976,15 +18777,10 @@ impl DemoApp {
                                 &mut remove_part,
                                 &mut capture_knobs_for,
                                 &mut clear_knobs_for,
-                                &mut scene_edit,
                                 &mut set_backing,
-                                &mut vary_rig,
                                 &mut split_rig,
                                 &mut jump_to,
                                 &mut active_part_dirty,
-                                &mut window_dirty,
-                                track_view.as_ref(),
-                                &mut marker_edit,
                             );
                         });
                     });
@@ -21005,42 +18801,30 @@ impl DemoApp {
                         &mut remove_song,
                         &mut jump_to,
                         &mut close_subpanels,
-                        &mut window_dirty,
                     );
                     ui.add_space(12.0);
                     Self::stage_hairline(ui);
                     ui.add_space(10.0);
-                    if self.preshow.open {
-                        self.preshow_panel(ui, avail_h - 8.0);
-                    } else if self.setlist_levels_open {
-                        self.setlist_levels_panel(ui, avail_h - 8.0);
-                    } else {
-                        draw_right(
-                            ui,
-                            &mut self.setlist,
-                            self.setlist_edit_song,
-                            &mut self.setlist_new_part_name,
-                            &mut self.setlist_backing_open,
-                            &mut self.setlist_backing_input,
-                            &mut self.setlist_notes_open,
-                            &mut self.confirm_remove_part,
-                            &mut add_part_for,
-                            &mut move_part,
-                            &mut dup_part,
-                            &mut remove_part,
-                            &mut capture_knobs_for,
-                            &mut clear_knobs_for,
-                            &mut scene_edit,
-                            &mut set_backing,
-                            &mut vary_rig,
-                            &mut split_rig,
-                            &mut jump_to,
-                            &mut active_part_dirty,
-                            &mut window_dirty,
-                            track_view.as_ref(),
-                            &mut marker_edit,
-                        );
-                    }
+                    draw_right(
+                        ui,
+                        &mut self.setlist,
+                        self.setlist_edit_song,
+                        &mut self.setlist_new_part_name,
+                        &mut self.setlist_backing_open,
+                        &mut self.setlist_backing_input,
+                        &mut self.setlist_notes_open,
+                        &mut self.confirm_remove_part,
+                        &mut add_part_for,
+                        &mut move_part,
+                        &mut dup_part,
+                        &mut remove_part,
+                        &mut capture_knobs_for,
+                        &mut clear_knobs_for,
+                        &mut set_backing,
+                        &mut split_rig,
+                        &mut jump_to,
+                        &mut active_part_dirty,
+                    );
                 }
             });
         });
@@ -21054,14 +18838,9 @@ impl DemoApp {
             self.settings_page = SettingsPage::Show;
         }
         if close_subpanels {
-            self.preshow.open = false;
-            self.setlist_levels_open = false;
             self.setlist_backing_open = None;
             self.setlist_notes_open = None;
             self.confirm_remove_part = None;
-        }
-        if toggle_check {
-            self.toggle_preshow_panel();
         }
         if add_song {
             self.push_user_undo();
@@ -21076,7 +18855,6 @@ impl DemoApp {
             (part.params, part.plugin_params, part.fx) = self.capture_part_state(&part.rigs);
             self.setlist.songs.push(Song::new(title, vec![part]));
             self.setlist_edit_song = Some(self.setlist.songs.len() - 1);
-            window_dirty = true;
         }
         if let Some(sess) = import_session {
             self.push_user_undo();
@@ -21090,7 +18868,6 @@ impl DemoApp {
                 if self.setlist_edit_song == Some(from) {
                     self.setlist_edit_song = Some(to);
                 }
-                window_dirty = true;
             }
         }
         if let Some(idx) = remove_song {
@@ -21099,7 +18876,6 @@ impl DemoApp {
                 self.notify_patch(&format!("Removed '{}' · Ctrl+Z to undo", gone.name));
             }
             self.apply_setlist_part();
-            window_dirty = true;
         }
         if let Some(si) = add_part_for {
             if let Some(part_len) = self.setlist.songs.get(si).map(|s| s.parts.len()) {
@@ -21118,21 +18894,17 @@ impl DemoApp {
                 if let Some(song) = self.setlist.songs.get_mut(si) {
                     song.parts.push(part);
                 }
-                window_dirty = true;
             }
         }
         if let Some((si, from, to)) = move_part {
             self.push_user_undo();
-            if self.setlist.move_part(si, from, to) {
-                window_dirty = true;
-            }
+            let _ = self.setlist.move_part(si, from, to);
         }
         if let Some((si, pi)) = dup_part {
             self.push_user_undo();
             if let Some(at) = self.setlist.duplicate_part(si, pi) {
                 let name = self.setlist.songs.get(si).and_then(|s| s.parts.get(at)).map(|p| p.name.clone()).unwrap_or_default();
                 self.notify_patch(&format!("Duplicated part '{name}'"));
-                window_dirty = true;
             }
         }
         if let Some((si, pi)) = remove_part {
@@ -21145,7 +18917,6 @@ impl DemoApp {
                 self.setlist.clamp_active();
                 self.apply_setlist_part();
                 self.notify_patch(&format!("Removed part '{pname}' · Ctrl+Z to undo"));
-                window_dirty = true;
             }
         }
         if let Some((si, pi)) = capture_knobs_for {
@@ -21158,18 +18929,6 @@ impl DemoApp {
                 }
             }
         }
-        if let Some((si, pi, capture)) = scene_edit {
-            self.push_user_undo();
-            let scene = capture.then(|| self.capture_send_scene());
-            if let Some(part) = self.setlist.songs.get_mut(si).and_then(|s| s.parts.get_mut(pi)) {
-                let msg = match &scene {
-                    Some(sc) => format!("Part '{}' recalls {} sends on a switch · Ctrl+Z to undo", part.name, sc.sends.len()),
-                    None => format!("Cleared the send scene of part '{}'", part.name),
-                };
-                part.scene = scene;
-                self.notify_patch(&msg);
-            }
-        }
         if let Some((si, pi)) = clear_knobs_for {
             self.push_user_undo();
             if let Some(part) = self.setlist.songs.get_mut(si).and_then(|s| s.parts.get_mut(pi)) {
@@ -21178,10 +18937,6 @@ impl DemoApp {
                 part.fx.clear();
                 self.notify_patch("Cleared saved part knobs");
             }
-        }
-        if let Some(edit) = marker_edit {
-            self.apply_marker_edit(edit);
-            window_dirty = true;
         }
         if let Some((si, path)) = set_backing {
             match crate::setlist::backing_path(path.as_deref()) {
@@ -21203,14 +18958,6 @@ impl DemoApp {
                 Err(e) => self.notify_patch(&e),
             }
         }
-        if let Some(r) = vary_rig {
-            let m = self.rig_mix[(r as usize).min(Self::MAX_RIGS - 1)];
-            self.setlist.share_rig_across_songs(r, m.vol, Some(m.pan));
-            if self.setlist.active.is_some() {
-                self.apply_setlist_part();
-            }
-            window_dirty = true;
-        }
         if let Some((si, pi, r)) = split_rig {
             if let Err(e) = self.split_part_rig_to_own_instance(si, pi, r) {
                 self.session_msg = e;
@@ -21226,10 +18973,6 @@ impl DemoApp {
             let _ = self.select_setlist(si, pi);
         } else if active_part_dirty {
             self.apply_setlist_part();
-            window_dirty = true;
-        }
-        if window_dirty {
-            self.sync_setlist_window();
         }
         if self.show_help { self.draw_help(ui, rect); }
     }
@@ -21290,14 +19033,9 @@ impl DemoApp {
                 let mut load_demo = false;
                 let mut load_multi = false;
 
-                let tpl_missing: Vec<(Template, Vec<&'static crate::catalog::CatalogEntry>)> =
-                    Template::ALL.iter().map(|&t| (t, self.template_missing(t))).collect();
-                let installing = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
-                let mut install_req: Option<&'static str> = None;
                 let draw_left = |ui: &mut egui::Ui,
                                  session_name: &mut String,
                                  do_save: &mut bool,
-                                 install_req: &mut Option<&'static str>,
                                  load_tpl: &mut Option<Template>,
                                  load_demo: &mut bool,
                                  load_multi: &mut bool| {
@@ -21339,46 +19077,16 @@ impl DemoApp {
                         clicked
                     };
 
-                    for (idx, (t, missing)) in tpl_missing.iter().enumerate() {
+                    for (idx, &t) in Template::ALL.iter().enumerate() {
                         if idx > 0 {
                             ui.add_space(6.0);
                             Self::stage_hairline(ui);
                             ui.add_space(6.0);
                         }
-                        let desc = format!("{} · {}", t.blurb(), template_key_hint(*t));
-                        if missing.is_empty() {
-                            if template_row(ui, t.title(), &desc, "load a playable pre-wired rack") {
-                                *load_tpl = Some(*t);
-                            }
-                            continue;
+                        let desc = format!("{} · {}", t.blurb(), template_key_hint(t));
+                        if template_row(ui, t.title(), &desc, "load a playable pre-wired rack") {
+                            *load_tpl = Some(t);
                         }
-                        // Greyed out: the rig needs plugins this machine lacks.
-                        // The row says which and installs the first one.
-                        let first = missing[0];
-                        let busy = installing.as_deref() == Some(first.id);
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(t.title()).font(theme::medium_font(13.5)).color(theme::INK_2));
-                            ui.add(egui::Label::new(egui::RichText::new(&desc).size(11.5).color(theme::INK_2)).wrap());
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(crate::catalog::install_hint(missing))
-                                        .size(11.5)
-                                        .color(theme::AGENT_TEXT),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(4.0);
-                            let label = if busy { "Installing…".to_string() } else { format!("Install {}", first.name) };
-                            let how = crate::catalog::local_route(first)
-                                .map_or_else(|| format!("no Linux build for {}", std::env::consts::ARCH), |r| r.summary());
-                            if theme::primary_button(ui, &label)
-                                .on_hover_text(format!("install {} ({how}) — progress shows in Plugins", first.name))
-                                .clicked()
-                                && !busy
-                            {
-                                *install_req = Some(first.id);
-                            }
-                        });
                     }
                     ui.add_space(6.0);
                     Self::stage_hairline(ui);
@@ -21533,7 +19241,6 @@ impl DemoApp {
                                             ui,
                                             &mut self.session_name,
                                             &mut do_save,
-                                            &mut install_req,
                                             &mut load_tpl,
                                             &mut load_demo,
                                             &mut load_multi,
@@ -21574,7 +19281,6 @@ impl DemoApp {
                                 ui,
                                 &mut self.session_name,
                                 &mut do_save,
-                                &mut install_req,
                                 &mut load_tpl,
                                 &mut load_demo,
                                 &mut load_multi,
@@ -21598,10 +19304,7 @@ impl DemoApp {
                     self.save_current_session(dir);
                 }
                 if let Some(t) = load_tpl {
-                    self.try_load_template(t);
-                }
-                if let Some(id) = install_req {
-                    self.install_from_template(id);
+                    self.load_template(t);
                 }
                 if load_demo {
                     self.load_demo_patch();
@@ -21748,111 +19451,6 @@ impl DemoApp {
                 }
                 _ => {}
             }
-        }
-    }
-
-    /// Distill the installed-plugin scan into the catalog's `ScanSet` (owned,
-    /// so `catalog` stays free of `host`/`lv2` types).
-    fn catalog_scan(&self) -> crate::catalog::ScanSet {
-        crate::catalog::ScanSet {
-            clap_ids: self.plugins_clap.iter().map(|p| p.id.clone()).collect(),
-            lv2_uris: self.plugins_lv2.iter().map(|p| p.uri.clone()).collect(),
-        }
-    }
-
-    /// Bundle-probe roots: the test override when set, else the real home +
-    /// system dirs.
-    fn catalog_root_paths(&self) -> Vec<std::path::PathBuf> {
-        self.catalog_roots.clone()
-            .unwrap_or_else(|| crate::catalog::plugin_roots(&crate::catalog::home_dir()))
-    }
-
-    /// Is a catalog entry installed (scan evidence OR a bundle path on disk)?
-    fn catalog_installed(&self, entry: &crate::catalog::CatalogEntry) -> bool {
-        let roots = self.catalog_root_paths();
-        let root_refs: Vec<&std::path::Path> = roots.iter().map(|p| p.as_path()).collect();
-        crate::catalog::installed(entry, &self.catalog_scan(), &root_refs)
-    }
-
-    /// Start installing a catalog instrument on a worker thread (rule 46:
-    /// never pacman/git/cmake on the UI thread). Streams a log the Plugins
-    /// view shows; a finished install triggers a plugin rescan.
-    fn start_install(&mut self, id: &str) -> Result<(), String> {
-        let entry = crate::catalog::find(id).ok_or_else(|| format!("no catalog instrument '{id}' (see list_instruments)"))?;
-        if let Some(inst) = &self.install {
-            if inst.running {
-                return Err(format!("'{}' is already installing — wait for it to finish", inst.id));
-            }
-        }
-        let cache = crate::catalog::cache_root();
-        let home = crate::catalog::home_dir();
-        if cfg!(test) {
-            // Tests never run subprocesses (rules 37/48): record the request.
-            // `poll_install` then deactivates it, so a later frame is idle.
-            self.install = Some(InstallState {
-                id: id.to_string(),
-                rx: None,
-                log: vec![format!("(test) would install '{}' — no subprocess runs here", id)],
-                running: true,
-                error: None,
-            });
-            return Ok(());
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let thread_id = id.to_string();
-        std::thread::Builder::new()
-            .name(format!("kabelsalat-install-{thread_id}"))
-            .spawn(move || {
-                let mut log = |line: String| { let _ = tx.send(InstallEvent::Log(line)); };
-                let res = crate::catalog::run_install(entry, &cache, &home, &mut log);
-                let _ = tx.send(InstallEvent::Done(res));
-            })
-            .map_err(|e| format!("spawn install: {e}"))?;
-        self.install = Some(InstallState {
-            id: id.to_string(),
-            rx: Some(rx),
-            log: Vec::new(),
-            running: true,
-            error: None,
-        });
-        Ok(())
-    }
-
-    /// Adopt install-worker progress (cheap; called every frame). On success or
-    /// failure the worker is dropped and a plugin rescan picks up new bundles.
-    fn poll_install(&mut self) {
-        let Some(inst) = &mut self.install else { return };
-        let mut done: Option<Result<(), String>> = None;
-        if let Some(rx) = &inst.rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(InstallEvent::Log(line)) => inst.log.push(line),
-                    Ok(InstallEvent::Done(res)) => { done = Some(res); break; }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        done = Some(Err("install worker stopped without a result".into()));
-                        break;
-                    }
-                }
-            }
-        } else if inst.running && cfg!(test) {
-            // The test-stub install finishes on the next poll.
-            done = Some(Ok(()));
-        }
-        if let Some(res) = done {
-            inst.rx = None;
-            inst.running = false;
-            match res {
-                Ok(()) => {}
-                Err(e) => inst.error = Some(e),
-            }
-            let keep = 64;
-            if inst.log.len() > keep {
-                let drain = inst.log.len() - keep;
-                inst.log.drain(..drain);
-            }
-            // Rule 46: rescan off-thread so a fresh setBfree/YANES shows up.
-            self.start_plugin_scan(true);
         }
     }
 
@@ -22268,61 +19866,10 @@ impl DemoApp {
             });
     }
 
-    /// Starts the star fetch on first call, then adopts what has arrived.
-    /// Tests never reach the network (rule 37).
-    fn poll_catalog_stars(&mut self, ctx: &egui::Context) {
-        if self.catalog_stars_rx.is_none() && !cfg!(test) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ctx = ctx.clone();
-            std::thread::Builder::new()
-                .name("catalog-stars".into())
-                .spawn(move || {
-                    let Ok(client) = crate::catalog::client_builder().timeout(std::time::Duration::from_secs(8)).build() else {
-                        return;
-                    };
-                    for repo in crate::catalog::CATALOG.iter().filter_map(|e| e.source.github()) {
-                        if let Some(n) = crate::catalog::fetch_stars(&client, repo) {
-                            if tx.send((repo, n)).is_err() {
-                                return;
-                            }
-                            ctx.request_repaint();
-                        }
-                    }
-                })
-                .ok();
-            self.catalog_stars_rx = Some(rx);
-        }
-        if let Some(rx) = &self.catalog_stars_rx {
-            self.catalog_stars.extend(rx.try_iter());
-        }
-    }
-
-    /// A [`plugin_card`] for catalog entries, sized to the tallest card in its
-    /// row (`min_inner_h`) so every card and band in a row lines up.
-    fn catalog_card(ui: &mut egui::Ui, width: f32, min_inner_h: f32, body: impl FnOnce(&mut egui::Ui, f32)) {
-        let inner_w = Self::browser_card_inner_w(width);
-        egui::Frame::new()
-            .fill(theme::DARK_PANEL_HI)
-            .stroke(Stroke::new(1.0, theme::HAIRLINE))
-            .corner_radius(4.0)
-            .inner_margin(egui::Margin::symmetric(Self::BROWSER_CARD_PAD_X, Self::BROWSER_CARD_PAD_Y))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(inner_w, min_inner_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.set_width(inner_w);
-                        ui.set_min_height(min_inner_h);
-                        body(ui, inner_w);
-                    },
-                );
-            });
-    }
 
     /// Main-stage plugin browser (one-window rule, F9 / B / Plugins chip),
     /// grouped by type (Instruments, Effects, MIDI FX, Utilities) and
-    /// subcategory, with a format filter and the install catalog.
+    /// subcategory, with a format filter.
     fn plugins_stage(&mut self, ui: &mut egui::Ui) {
 
         let rect = ui.available_rect_before_wrap();
@@ -22416,14 +19963,10 @@ impl DemoApp {
                     for (ty, n) in PluginType::ALL.into_iter().zip(type_counts) {
                         cats.push((PluginCategory::of_type(ty), format!("{} ({n})", ty.label())));
                     }
-                    cats.push((PluginCategory::Install, format!("Install ({})", crate::catalog::CATALOG.len())));
                     for (cat, label) in cats {
                         if theme::wrapped_nav_filter_chip(ui, &label, self.plugin_category == cat).clicked() && self.plugin_category != cat {
                             self.plugin_category = cat;
                             self.plugin_subtype = None;
-                            if cat == PluginCategory::Install {
-                                self.plugin_shelf_view = None;
-                            }
                         }
                     }
                     nav_separator(ui);
@@ -22435,9 +19978,6 @@ impl DemoApp {
                         let on = self.plugin_shelf_view == Some(view);
                         if theme::wrapped_live_toggle_chip(ui, &label, on).on_hover_text(tip).clicked() {
                             self.plugin_shelf_view = if on { None } else { Some(view) };
-                            if self.plugin_category == PluginCategory::Install {
-                                self.plugin_category = PluginCategory::All;
-                            }
                         }
                     }
                     let n_chains = crate::session::list_fx_chains(&self.fx_chains_dir).len();
@@ -22459,48 +19999,31 @@ impl DemoApp {
                 }
 
                 ui.add_space(4.0);
-                if self.plugin_category == PluginCategory::Install {
+                if sub_counts.len() > 1 {
                     chip_row(ui, &mut |ui| {
-                        let n_of = |ty| crate::catalog::CATALOG.iter().filter(|e| e.plugin_type == ty).count();
-                        if theme::wrapped_quiet_filter_chip(ui, "All catalog", self.plugin_catalog_type.is_none()).clicked() {
-                            self.plugin_catalog_type = None;
+                        if theme::wrapped_quiet_filter_chip(ui, "All", self.plugin_subtype.is_none()).clicked() {
+                            self.plugin_subtype = None;
                         }
-                        for ty in [PluginType::Instrument, PluginType::Effect, PluginType::MidiFx] {
-                            let cnt = n_of(ty);
-                            if cnt == 0 { continue; }
-                            let on = self.plugin_catalog_type == Some(ty);
-                            if theme::wrapped_quiet_filter_chip(ui, &format!("{} ({cnt})", ty.label()), on).clicked() {
-                                self.plugin_catalog_type = if on { None } else { Some(ty) };
+                        for &(sub, n) in &sub_counts {
+                            let on = self.plugin_subtype == Some(sub);
+                            if theme::wrapped_quiet_filter_chip(ui, &format!("{} ({n})", sub.label()), on).clicked() {
+                                self.plugin_subtype = if on { None } else { Some(sub) };
                             }
                         }
                     });
-                } else {
-                    if sub_counts.len() > 1 {
-                        chip_row(ui, &mut |ui| {
-                            if theme::wrapped_quiet_filter_chip(ui, "All", self.plugin_subtype.is_none()).clicked() {
-                                self.plugin_subtype = None;
-                            }
-                            for &(sub, n) in &sub_counts {
-                                let on = self.plugin_subtype == Some(sub);
-                                if theme::wrapped_quiet_filter_chip(ui, &format!("{} ({n})", sub.label()), on).clicked() {
-                                    self.plugin_subtype = if on { None } else { Some(sub) };
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-                    chip_row(ui, &mut |ui| {
-                        if theme::wrapped_quiet_filter_chip(ui, "All formats", self.plugin_format.is_none()).clicked() {
-                            self.plugin_format = None;
-                        }
-                        for fmt in PluginFormat::ALL {
-                            let on = self.plugin_format == Some(fmt);
-                            if theme::wrapped_quiet_filter_chip(ui, fmt.label(), on).clicked() {
-                                self.plugin_format = if on { None } else { Some(fmt) };
-                            }
-                        }
-                    });
+                    ui.add_space(4.0);
                 }
+                chip_row(ui, &mut |ui| {
+                    if theme::wrapped_quiet_filter_chip(ui, "All formats", self.plugin_format.is_none()).clicked() {
+                        self.plugin_format = None;
+                    }
+                    for fmt in PluginFormat::ALL {
+                        let on = self.plugin_format == Some(fmt);
+                        if theme::wrapped_quiet_filter_chip(ui, fmt.label(), on).clicked() {
+                            self.plugin_format = if on { None } else { Some(fmt) };
+                        }
+                    }
+                });
 
                 if self.plugin_scan.is_some() {
                     ui.add_space(4.0);
@@ -22527,364 +20050,6 @@ impl DemoApp {
 
                         if self.plugin_chains_view {
                             self.fx_chain_rows(ui, &filter);
-                            return;
-                        }
-                        if self.plugin_category == PluginCategory::Install {
-                            self.poll_catalog_stars(ui.ctx());
-                            let roots_raw = self.catalog_root_paths();
-                            let roots: Vec<&std::path::Path> = roots_raw.iter().map(|p| p.as_path()).collect();
-                            let scan = self.catalog_scan();
-                            let matches: Vec<&crate::catalog::CatalogEntry> = crate::catalog::CATALOG
-                                .iter()
-                                .filter(|e| {
-                                    self.plugin_catalog_type.is_none_or(|t| e.plugin_type == t)
-                                        && matches_query(
-                                            &[e.name, e.description, e.id, &e.source.url().unwrap_or_default(), e.format.label(), e.plugin_type.label()],
-                                            &filter,
-                                        )
-                                })
-                                .collect();
-
-                            theme::section_label(ui, &format!("Install from the catalog ({})", matches.len()));
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new("Hand-picked instruments and tools: a distro package where one exists, else a prebuilt release or a source build into ~/.clap or ~/.lv2")
-                                    .size(12.0)
-                                    .color(theme::INK_2),
-                            );
-                            ui.add_space(10.0);
-
-                            if let Some(inst) = &self.install {
-                                if !inst.log.is_empty() {
-                                    Self::stage_hairline(ui);
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        theme::section_label(ui, "Install log");
-                                        if let Some(err) = &inst.error {
-                                            ui.add_space(8.0);
-                                            ui.label(egui::RichText::new(err).size(11.5).color(theme::CLIP_BRIGHT));
-                                        } else if inst.running {
-                                            ui.add_space(8.0);
-                                            ui.label(egui::RichText::new("running…").size(11.5).color(theme::AGENT_COLOR));
-                                        } else {
-                                            ui.add_space(8.0);
-                                            ui.label(egui::RichText::new("done — plugins rescanned").size(11.5).color(theme::LIVE_TEAL));
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    let tail = inst.log.iter().rev().take(10).rev().cloned().collect::<Vec<_>>();
-                                    let body = if tail.is_empty() { "…".to_string() } else { tail.join("\n") };
-                                    ui.label(egui::RichText::new(body).size(11.0).monospace().color(theme::INK_2));
-                                    ui.add_space(10.0);
-                                }
-                            }
-
-                            if matches.is_empty() {
-                                ui.add_space(12.0);
-                                ui.label(egui::RichText::new("No catalog entries match.").size(13.0).color(theme::INK_2));
-                                return;
-                            }
-
-                            enum CatalogAction<'a> {
-                                Status { text: &'static str, color: Color32, hover: Option<&'a str> },
-                                Install { id: &'static str, hover: String },
-                                ShowType { ty: PluginType },
-                                OpenUrl { label: &'static str, url: String },
-                            }
-                            struct PreparedCatalogCard<'a> {
-                                entry: &'static crate::catalog::CatalogEntry,
-                                badge: String,
-                                badge_col: Color32,
-                                desc_galley: std::sync::Arc<egui::Galley>,
-                                desc_elided: bool,
-                                about_galley: std::sync::Arc<egui::Galley>,
-                                meta_galley: std::sync::Arc<egui::Galley>,
-                                action_lines: Vec<Vec<CatalogAction<'a>>>,
-                                actions_h: f32,
-                            }
-
-                            let inner_w = Self::browser_card_inner_w(card_w);
-                            let header_h = ui
-                                .fonts_mut(|f| {
-                                    f.row_height(&theme::medium_font(14.0))
-                                        .max(f.row_height(&FontId::proportional(9.5)))
-                                })
-                                .max(ui.spacing().interact_size.y)
-                                .ceil();
-                            let primary_btn_h = (egui::WidgetText::from(egui::RichText::new("Install"))
-                                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
-                                .size()
-                                .y
-                                + 10.0)
-                                .max(26.0);
-                            let chip_btn_h = (egui::WidgetText::from(egui::RichText::new("Source code").size(12.5))
-                                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
-                                .size()
-                                .y
-                                + 10.0)
-                                .max(26.0);
-                            let action_line_h = primary_btn_h.max(chip_btn_h).ceil();
-                            const ACTION_GAP_X: f32 = 6.0;
-                            const ACTION_GAP_Y: f32 = 6.0;
-                            let row_gap_y = (gap - ui.spacing().item_spacing.y).max(0.0);
-
-                            let status_width = |ui: &egui::Ui, text: &str| -> f32 {
-                                egui::WidgetText::from(egui::RichText::new(text).size(12.0))
-                                    .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
-                                    .size()
-                                    .x
-                            };
-
-                            for (row_idx, row) in matches.chunks(cols).enumerate() {
-                                if row_idx > 0 {
-                                    ui.add_space(row_gap_y);
-                                }
-                                let prepared: Vec<PreparedCatalogCard<'_>> = row
-                                    .iter()
-                                    .map(|&e| {
-                                        let is_inst = crate::catalog::installed(e, &scan, &roots);
-                                        let active = self.install.as_ref().filter(|i| i.id == e.id);
-                                        let running = active.is_some_and(|i| i.running);
-                                        let failed = active.and_then(|i| i.error.as_deref());
-                                        let badge = format!(
-                                            "{} · {}",
-                                            e.format.label(),
-                                            match e.instrument {
-                                                Some(t) => t.badge(),
-                                                None if e.plugin_type == PluginType::Instrument => "INST",
-                                                None => "FX",
-                                            }
-                                        );
-                                        let badge_col = if e.plugin_type == PluginType::Instrument {
-                                            theme::ACCENT_BRIGHT
-                                        } else {
-                                            theme::LIVE_TEAL
-                                        };
-                                        let desc_galley = egui::WidgetText::from(
-                                            egui::RichText::new(e.description).size(12.5).color(theme::INK),
-                                        )
-                                        .into_galley(ui, Some(egui::TextWrapMode::Truncate), inner_w, egui::TextStyle::Body);
-                                        let desc_elided = desc_galley.elided;
-                                        let about_galley = egui::WidgetText::from(
-                                            egui::RichText::new(e.about).size(12.0).color(theme::INK_2),
-                                        )
-                                        .into_galley(ui, Some(egui::TextWrapMode::Wrap), inner_w, egui::TextStyle::Body);
-                                        let route = crate::catalog::local_route(e);
-                                        let how = route.map_or_else(
-                                            || format!("No Linux build for {}", std::env::consts::ARCH),
-                                            |r| r.summary(),
-                                        );
-                                        let stars = e
-                                            .source
-                                            .github()
-                                            .and_then(|repo| self.catalog_stars.get(repo))
-                                            .map(|&n| format!("★ {} · ", crate::catalog::stars_label(n)))
-                                            .unwrap_or_default();
-                                        let meta_galley = egui::WidgetText::from(
-                                            egui::RichText::new(format!("{stars}License {} · {how}", e.license))
-                                                .size(11.5)
-                                                .color(theme::CREAM_DIM),
-                                        )
-                                        .into_galley(ui, Some(egui::TextWrapMode::Wrap), inner_w, egui::TextStyle::Body);
-
-                                        let mut raw_actions: Vec<(f32, CatalogAction<'_>)> = Vec::new();
-                                        if is_inst {
-                                            raw_actions.push((
-                                                status_width(ui, "Installed"),
-                                                CatalogAction::Status { text: "Installed", color: theme::LIVE_TEAL, hover: None },
-                                            ));
-                                            raw_actions.push((
-                                                theme::chip_button_width(ui, "Plugins →"),
-                                                CatalogAction::ShowType { ty: e.plugin_type },
-                                            ));
-                                        } else if running {
-                                            raw_actions.push((
-                                                status_width(ui, "Installing…"),
-                                                CatalogAction::Status { text: "Installing…", color: theme::AGENT_COLOR, hover: None },
-                                            ));
-                                        } else if let Some(err) = failed {
-                                            raw_actions.push((
-                                                status_width(ui, "Install failed"),
-                                                CatalogAction::Status {
-                                                    text: "Install failed",
-                                                    color: theme::CLIP_BRIGHT,
-                                                    hover: Some(err),
-                                                },
-                                            ));
-                                        } else if route.is_some() {
-                                            raw_actions.push((
-                                                theme::primary_button_width(ui, "Install"),
-                                                CatalogAction::Install { id: e.id, hover: how },
-                                            ));
-                                        }
-                                        if let Some(source) = e.source.url() {
-                                            raw_actions.push((
-                                                theme::chip_button_width(ui, "Source code"),
-                                                CatalogAction::OpenUrl { label: "Source code", url: source },
-                                            ));
-                                        }
-                                        if let Some(site) = e.homepage {
-                                            raw_actions.push((
-                                                theme::chip_button_width(ui, "Website"),
-                                                CatalogAction::OpenUrl { label: "Website", url: site.to_string() },
-                                            ));
-                                        }
-
-                                        let mut action_lines: Vec<Vec<CatalogAction<'_>>> = Vec::new();
-                                        let mut cur_line: Vec<CatalogAction<'_>> = Vec::new();
-                                        let mut cur_w = 0.0f32;
-                                        for (w, act) in raw_actions {
-                                            let item_w = w + 1.0;
-                                            if !cur_line.is_empty() && cur_w + ACTION_GAP_X + item_w > inner_w {
-                                                action_lines.push(cur_line);
-                                                cur_line = vec![act];
-                                                cur_w = item_w;
-                                            } else {
-                                                if !cur_line.is_empty() {
-                                                    cur_w += ACTION_GAP_X;
-                                                }
-                                                cur_line.push(act);
-                                                cur_w += item_w;
-                                            }
-                                        }
-                                        if !cur_line.is_empty() {
-                                            action_lines.push(cur_line);
-                                        }
-                                        let n_lines = action_lines.len().max(1);
-                                        let actions_h = n_lines as f32 * action_line_h + (n_lines - 1) as f32 * ACTION_GAP_Y;
-
-                                        PreparedCatalogCard {
-                                            entry: e,
-                                            badge,
-                                            badge_col,
-                                            desc_galley,
-                                            desc_elided,
-                                            about_galley,
-                                            meta_galley,
-                                            action_lines,
-                                            actions_h,
-                                        }
-                                    })
-                                    .collect();
-
-                                let row_desc_h = prepared.iter().map(|c| c.desc_galley.size().y).fold(0.0f32, f32::max);
-                                let row_meta_h = prepared.iter().map(|c| c.meta_galley.size().y).fold(0.0f32, f32::max);
-                                let row_actions_h = prepared.iter().map(|c| c.actions_h).fold(action_line_h, f32::max);
-                                let fixed_h = header_h + 4.0 + row_desc_h + 4.0 + 8.0 + row_meta_h + 10.0 + row_actions_h;
-                                let row_about_h = prepared
-                                    .iter()
-                                    .map(|c| c.about_galley.size().y)
-                                    .fold(0.0f32, f32::max)
-                                    .max((118.0 - fixed_h).max(0.0));
-                                let row_inner_h = fixed_h + row_about_h;
-
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for card in prepared {
-                                        let e = card.entry;
-                                        Self::catalog_card(ui, card_w, row_inner_h, |ui, iw| {
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, header_h),
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.set_min_size(egui::vec2(iw, header_h));
-                                                    theme::tracked_label(ui, &card.badge, 9.5, 0.12, card.badge_col);
-                                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(e.name)
-                                                                    .font(theme::medium_font(14.0))
-                                                                    .color(theme::INK),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    });
-                                                },
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_desc_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_desc_h));
-                                                    let resp = ui.add(egui::Label::new(card.desc_galley));
-                                                    if card.desc_elided {
-                                                        resp.on_hover_text(e.description);
-                                                    }
-                                                },
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_about_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_about_h));
-                                                    ui.add(egui::Label::new(card.about_galley));
-                                                },
-                                            );
-                                            ui.add_space(8.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_meta_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_meta_h));
-                                                    ui.add(egui::Label::new(card.meta_galley));
-                                                },
-                                            );
-                                            ui.add_space(10.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_actions_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_actions_h));
-                                                    for (li, line) in card.action_lines.into_iter().enumerate() {
-                                                        if li > 0 {
-                                                            ui.add_space(ACTION_GAP_Y);
-                                                        }
-                                                        ui.horizontal(|ui| {
-                                                            // Set row height before placing a label (rule 117).
-                                                            ui.set_min_height(action_line_h);
-                                                            ui.spacing_mut().item_spacing.x = ACTION_GAP_X;
-                                                            for act in line {
-                                                                match act {
-                                                                    CatalogAction::Status { text, color, hover } => {
-                                                                        let resp = ui.label(egui::RichText::new(text).size(12.0).color(color));
-                                                                        if let Some(h) = hover {
-                                                                            resp.on_hover_text(h);
-                                                                        }
-                                                                    }
-                                                                    CatalogAction::Install { id, hover } => {
-                                                                        if theme::primary_button(ui, "Install").on_hover_text(&hover).clicked() {
-                                                                            action = Some((BrowserAction::Install(id.to_string()), None));
-                                                                        }
-                                                                    }
-                                                                    CatalogAction::ShowType { ty } => {
-                                                                        if theme::chip_button(ui, "Plugins →", false)
-                                                                            .on_hover_text("switch to the installed plugins tab filtered to this plugin")
-                                                                            .clicked()
-                                                                        {
-                                                                            action = Some((BrowserAction::ShowType(ty), None));
-                                                                        }
-                                                                    }
-                                                                    CatalogAction::OpenUrl { label, url } => {
-                                                                        if theme::chip_button(ui, label, false).on_hover_text(&url).clicked() {
-                                                                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        });
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
-                            }
                             return;
                         }
 
@@ -22921,16 +20086,7 @@ impl DemoApp {
                                 (true, None) => "No plugins found in this category.".to_string(),
                                 (false, _) => format!("No plugins match '{filter}'."),
                             };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new(empty).size(13.0).color(theme::INK_2));
-                                if !filter.is_empty()
-                                    && theme::wrapped_chip_button(ui, "Search Install catalog →", false).clicked()
-                                {
-                                    self.plugin_category = PluginCategory::Install;
-                                    self.plugin_catalog_type = None;
-                                }
-                            });
+                            ui.label(egui::RichText::new(empty).size(13.0).color(theme::INK_2));
                             return;
                         }
 
@@ -23510,29 +20666,6 @@ impl DemoApp {
             );
         }
         Self::settings_gap(ui);
-
-        let minutes = self.retro_minutes;
-        let fmt_len = |m: u32| if m == 0 { "Off".to_string() } else { format!("{m} min") };
-        let mb_per_min = sr * 2.0 * 4.0 * 60.0 / 1e6;
-        let desc = format!(
-            "Keeps what you play in memory, so you can save a take after the fact (right-click REC). \
-             {mb_per_min:.0}\u{a0}MB per minute for the master and for each armed stem; a new length starts over."
-        );
-        Self::settings_row(ui, "Keep the last", &desc, |ui| {
-            let dd_w = (ui.available_width() - 8.0).clamp(130.0, 220.0);
-            theme::Dropdown::new("dd_settings_retro", &fmt_len(minutes))
-                .width(dd_w)
-                .popup_min_width(140.0)
-                .text_size(12.0)
-                .show_ui(ui, |menu| {
-                    for &m in crate::retro::MINUTES_CHOICES {
-                        if menu.item(minutes == m, &fmt_len(m)) {
-                            actions.push(SettingsAction::SetRetroMinutes(m));
-                        }
-                    }
-                });
-        });
-        Self::settings_gap(ui);
         self.settings_audio_doctor_section(ui);
     }
 
@@ -23549,30 +20682,15 @@ impl DemoApp {
             },
         );
         Self::settings_gap(ui);
-        self.settings_setlist_folder_row(ui, actions);
-        Self::settings_gap(ui);
 
         let reopen_on = self.reopen_last_session;
         Self::settings_row(
             ui,
             "Reopen last session",
-            "Loads the last saved or opened session automatically when kabelsalat starts (unless recovering from a crash).",
+            "Loads the last saved or opened session automatically when kabelsalat starts.",
             |ui| {
                 if theme::chip_button(ui, if reopen_on { "On" } else { "Off" }, reopen_on).clicked() {
                     actions.push(SettingsAction::ToggleReopenLastSession);
-                }
-            },
-        );
-        Self::settings_gap(ui);
-
-        let sync_on = self.record_sync;
-        Self::settings_row(
-            ui,
-            "Sync recording with transport",
-            "Starts and stops recording automatically with master transport play/stop (Space). Remembered across restarts.",
-            |ui| {
-                if theme::chip_button(ui, if sync_on { "On" } else { "Off" }, sync_on).clicked() {
-                    actions.push(SettingsAction::ToggleRecordSync);
                 }
             },
         );
@@ -24022,7 +21140,6 @@ impl DemoApp {
                     (Ok(()), false) => "Autosave disabled".into(),
                 };
             }
-            SettingsAction::SetSetlistsDir(dir) => self.apply_setlists_dir_setting(dir),
             SettingsAction::ToggleReopenLastSession => {
                 self.reopen_last_session = !self.reopen_last_session;
                 let saved = crate::config::save_reopen_last_session(self.reopen_last_session);
@@ -24030,15 +21147,6 @@ impl DemoApp {
                     (Err(e), _) => format!("Saving startup session preference failed: {e}"),
                     (Ok(()), true) => "Reopening last session on launch enabled".into(),
                     (Ok(()), false) => "Reopening last session on launch disabled".into(),
-                };
-            }
-            SettingsAction::ToggleRecordSync => {
-                let next = !self.record_sync;
-                self.set_record_sync(next);
-                self.settings_msg = if next {
-                    "Recording synced with transport".into()
-                } else {
-                    "Recording transport sync disabled".into()
                 };
             }
             SettingsAction::SetUiScale(scale) => {
@@ -24146,17 +21254,6 @@ impl DemoApp {
                 Ok(msg) => self.settings_msg = msg,
                 Err(e) => self.settings_msg = format!("Buffer size failed: {e}"),
             },
-            SettingsAction::SetRetroMinutes(minutes) => {
-                self.retro_minutes = minutes;
-                if let Some(rec) = &self.recorder {
-                    rec.set_retro_seconds(minutes * 60);
-                }
-                self.settings_msg = match (crate::record::save_retro_minutes(minutes), minutes) {
-                    (Err(e), _) => format!("Saving the retrospective length failed: {e}"),
-                    (Ok(()), 0) => "Retrospective recording off".into(),
-                    (Ok(()), m) => format!("Keeping the last {m} min"),
-                };
-            }
             SettingsAction::Plugins(action) => self.apply_plugin_folder_action(action),
         }
     }
@@ -24234,15 +21331,22 @@ impl DemoApp {
     /// press-and-hold (NoteOn on pointer-down, NoteOff on pointer-up), the
     /// piano reads velocity from the hit's Y position, organs glissando across
     /// the waterfall, and the synth bends or slides per its DRAG mode. Every
-    /// control is a thin view over the control plane: the Keys unit's VEL,
-    /// the organ's `P_BASE` params, Aeolus's own state, the plugin's main
-    /// controls — nothing here keeps a shadow copy of engine state.
+    fn kb_vgrad(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
+        if !r.is_positive() { return; }
+        let mut m = egui::epaint::Mesh::default();
+        m.colored_vertex(r.left_top(), top);
+        m.colored_vertex(r.right_top(), top);
+        m.colored_vertex(r.right_bottom(), bottom);
+        m.colored_vertex(r.left_bottom(), bottom);
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(0, 2, 3);
+        p.add(egui::Shape::mesh(m));
+    }
+
+    /// control is a thin view over the control plane: the Keys unit's VEL and
+    /// the plugin's main controls — nothing here keeps a shadow copy of engine state.
     fn keyboard_panel_ui(&mut self, root: &mut egui::Ui) {
         use crate::keyboard::Surface;
-        if self.kb_expanded {
-            // Expanded: the instrument's own console fills the window.
-            return self.keyboard_console_ui(root);
-        }
         let win_h = root.ctx().content_rect().height();
         // Docked: header + keys as `keyboard_dock_h` sizes them, then the
         // instrument's deck on top of that, never out of the keys (#164),
@@ -24255,13 +21359,9 @@ impl DemoApp {
         let ty = self.kb_type();
         let surface = ty.surface();
         let target = self.kb_target_unit();
-        let organ_unit = target.filter(|&u| self.is_organ_unit(u));
-        let aeolus_unit = target.filter(|&u| self.is_aeolus_unit(u));
-        // The full deck (drawbars, X/Y pad, bass neck) from the default 200 px dock up.
         let deck_h = match surface {
-            Surface::PipeOrgan => 58.0,
             Surface::Drums => 44.0,
-            Surface::Piano | Surface::ElectricPiano | Surface::JazzOrgan | Surface::Synth | Surface::Bass | Surface::Wind => {
+            Surface::Piano | Surface::ElectricPiano | Surface::JazzOrgan | Surface::PipeOrgan | Surface::Synth | Surface::Bass | Surface::Wind => {
                 if keys_h >= 196.0 { 64.0 } else { 40.0 }
             }
         };
@@ -24269,8 +21369,7 @@ impl DemoApp {
         let cheek_w = match surface {
             Surface::Piano | Surface::Drums => 46.0,
             Surface::ElectricPiano => 56.0,
-            Surface::JazzOrgan => 96.0,
-            Surface::PipeOrgan => 44.0,
+            Surface::JazzOrgan | Surface::PipeOrgan => 44.0,
             Surface::Wind => 52.0,
             Surface::Synth | Surface::Bass => 80.0,
         };
@@ -24289,7 +21388,7 @@ impl DemoApp {
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(root, |ui| {
-                self.kb_header(ui, ty, target, false);
+                self.kb_header(ui, ty, target);
                 ui.add_space(4.0);
                 // --- the surface's control deck ------------------------------
                 deck_rect = ui.allocate_ui_with_layout(
@@ -24297,10 +21396,8 @@ impl DemoApp {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         match surface {
-                            Surface::Piano => self.kb_deck_piano(ui, target, deck_h, &mut strip),
+                            Surface::Piano | Surface::JazzOrgan | Surface::PipeOrgan => self.kb_deck_piano(ui, target, deck_h, &mut strip),
                             Surface::ElectricPiano => self.kb_deck_epiano(ui, target, deck_h, &mut strip),
-                            Surface::JazzOrgan => self.kb_deck_jazz(ui, organ_unit, deck_h),
-                            Surface::PipeOrgan => self.kb_deck_pipe(ui, aeolus_unit, deck_h),
                             Surface::Synth => self.kb_deck_synth(ui, target, deck_h, &mut strip),
                             Surface::Bass => self.kb_deck_bass(ui, target, deck_h, &mut strip),
                             Surface::Wind => self.kb_deck_wind(ui, target, deck_h, &mut strip),
@@ -24319,8 +21416,7 @@ impl DemoApp {
                             match surface {
                                 Surface::Piano | Surface::Drums => self.kb_cheek_piano(ui, bed_h),
                                 Surface::ElectricPiano => self.kb_cheek_epiano(ui, bed_h, &mut strip),
-                                Surface::JazzOrgan => self.kb_cheek_jazz(ui, bed_h),
-                                Surface::PipeOrgan => self.kb_cheek_swell(ui, bed_h),
+                                Surface::JazzOrgan | Surface::PipeOrgan => self.kb_cheek_swell(ui, bed_h),
                                 Surface::Wind => self.kb_cheek_wind(ui, bed_h),
                                 Surface::Synth | Surface::Bass => self.kb_cheek_synth(ui, bed_h, &mut strip),
                             }
@@ -24343,9 +21439,8 @@ impl DemoApp {
 
     /// The keyboard's header row: the active rig's type (AUTO + one chip
     /// per type, or one menu in a narrow window), the rig badge, octave,
-    /// chord readout, EXPAND/DOCK and close. The dock and the expanded
-    /// console share it.
-    fn kb_header(&mut self, ui: &mut egui::Ui, ty: crate::keyboard::KeyboardType, target: Option<usize>, expanded: bool) {
+    /// chord readout, and close.
+    fn kb_header(&mut self, ui: &mut egui::Ui, ty: crate::keyboard::KeyboardType, target: Option<usize>) {
         use crate::keyboard::KeyboardType;
         let octave = self.octave;
         let chord = crate::keyboard::detect_chord(&self.held_note_list());
@@ -24353,7 +21448,7 @@ impl DemoApp {
         let mark = self.rig_mark(rig);
         // Chips, short chips or one menu, decided from the window (rule 64):
         // what is left beside the title, AUTO and the right-hand controls.
-        let room = ui.ctx().content_rect().width() - if expanded { 640.0 } else { 520.0 };
+        let room = ui.ctx().content_rect().width() - 520.0;
         let row_w = |short: bool| -> f32 {
             KeyboardType::ALL.iter()
                 .map(|t| theme::chip_button_width(ui, if short { t.short_label() } else { t.label() }) + 2.0 + ui.spacing().item_spacing.x)
@@ -24366,15 +21461,8 @@ impl DemoApp {
             egui::vec2(ui.available_width(), 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                if expanded {
-                    // The console names what it plays.
-                    let title = target.map(|t| sentence_case(&self.units[t].name)).unwrap_or_else(|| ty.label().to_string());
-                    ui.label(egui::RichText::new(title).font(theme::medium_font(16.0)).color(theme::INK));
-                    ui.add_space(14.0);
-                } else {
-                    ui.label(egui::RichText::new("Keyboard").font(theme::medium_font(13.5)).color(theme::INK));
-                    ui.add_space(6.0);
-                }
+                ui.label(egui::RichText::new("Keyboard").font(theme::medium_font(13.5)).color(theme::INK));
+                ui.add_space(6.0);
                 let mut pick: Option<Option<KeyboardType>> = None;
                 match chips {
                     Some(short) => {
@@ -24411,18 +21499,11 @@ impl DemoApp {
                     if theme::chip_button(ui, "×", false).on_hover_text("hide the keyboard (V)").clicked() {
                         self.release_kb_drag_note();
                         self.dock = DockView::None;
-                        self.kb_expanded = false;
-                    }
-                    ui.add_space(4.0);
-                    let exp = theme::chip_button(ui, if expanded { "DOCK" } else { "EXPAND" }, expanded);
-                    self.kb_expand_rect = exp.rect;
-                    if exp.on_hover_text("fullscreen performance view (Shift+V; Esc returns)").clicked() {
-                        self.kb_expanded = !self.kb_expanded;
                     }
                     ui.add_space(8.0);
                     let chord_txt = chord.clone().unwrap_or_else(|| "—".into());
                     ui.label(egui::RichText::new(chord_txt)
-                        .font(theme::medium_font(if expanded { 16.0 } else { 12.5 }))
+                        .font(theme::medium_font(12.5))
                         .color(if chord.is_some() { theme::LIVE_TEAL } else { theme::MUTED }));
                     ui.add_space(8.0);
                     if theme::chip_button(ui, "+", false).on_hover_text("octave up").clicked() {
@@ -24446,10 +21527,9 @@ impl DemoApp {
         );
     }
 
-    /// One keybed (two stacked manuals for a dual Jazz Organ) painted into
-    /// `area` and played: press-and-hold, glissando, SLIDE bends. The dock
-    /// and the expanded console share it; returns the (upper) bed.
-    fn kb_keybed(&mut self, ui: &mut egui::Ui, area: Rect, surface: crate::keyboard::Surface, gap: f32) -> Rect {
+    /// One keybed painted into `area` and played: press-and-hold, glissando,
+    /// SLIDE bends.
+    fn kb_keybed(&mut self, ui: &mut egui::Ui, area: Rect, surface: crate::keyboard::Surface, _gap: f32) -> Rect {
         use crate::keyboard::{Surface, SynthDragMode};
         let note_leds = self.note_leds;
         let sustained = self.kb_sustained;
@@ -24457,17 +21537,7 @@ impl DemoApp {
         let base = 12 * (self.octave as usize + 1); // the laptop keys' lowest note
         let scale = self.keys_unit.and_then(|k| self.keys_scale(k));
         let bed_resp = ui.interact(area, egui::Id::NULL.with("kb_bed"), egui::Sense::click_and_drag());
-        // Dual manual: two stacked waterfall keybeds, Upper on
-        // channel 0 and Lower on channel 1 (setBfree's manuals).
-        let dual = surface == Surface::JazzOrgan && self.kb_dual_manual && area.height() >= 130.0;
-        let (bed, lower) = if dual {
-            let uh = ((area.height() - gap) * 0.5).round();
-            let up = Rect::from_min_size(area.min, egui::vec2(area.width(), uh));
-            let lo = Rect::from_min_max(Pos2::new(area.left(), area.top() + uh + gap), area.max);
-            (up, Some(lo))
-        } else {
-            (area, None)
-        };
+        let (bed, lower): (Rect, Option<Rect>) = (area, None);
         let scale_surface = matches!(surface, Surface::Synth | Surface::Bass | Surface::Wind);
         let folded = scale_surface && self.kb_scale_fold && scale.is_some();
         let fold_keys: Vec<crate::keyboard::FoldedKey> = if folded {
@@ -24556,9 +21626,9 @@ impl DemoApp {
                 if kr.height() >= Self::KB_SHADED_KEY_H {
                     let face = kr.shrink(1.0);
                     let near = face.height() * 0.3;
-                    console::vgrad(p, Rect::from_min_max(face.min, Pos2::new(face.right(), face.top() + face.height() * 0.22)),
+                    Self::kb_vgrad(p, Rect::from_min_max(face.min, Pos2::new(face.right(), face.top() + face.height() * 0.22)),
                         theme::alpha(Color32::BLACK, 0.16), theme::alpha(Color32::BLACK, 0.0));
-                    console::vgrad(p, Rect::from_min_max(Pos2::new(face.left(), face.bottom() - near), face.max),
+                    Self::kb_vgrad(p, Rect::from_min_max(Pos2::new(face.left(), face.bottom() - near), face.max),
                         theme::alpha(Color32::WHITE, 0.0), theme::alpha(Color32::WHITE, if lit(semi) || sus(semi) { 0.2 } else { 0.1 }));
                 }
                 p.rect_stroke(kr, radius, Stroke::new(1.0, BLACK), egui::StrokeKind::Inside);
@@ -24598,7 +21668,7 @@ impl DemoApp {
                         // Its top face slopes down to the front edge.
                         let front = (kr.height() * 0.1).clamp(5.0, 14.0);
                         let top = Rect::from_min_max(Pos2::new(kr.left() + 2.0, kr.top()), Pos2::new(kr.right() - 2.0, kr.bottom() - front));
-                        console::vgrad(p, top, mix(fill, BLACK, 0.12), mix(fill, theme::CREAM, 0.13));
+                        Self::kb_vgrad(p, top, mix(fill, BLACK, 0.12), mix(fill, theme::CREAM, 0.13));
                         p.line_segment([top.left_bottom(), top.right_bottom()], Stroke::new(1.0, theme::alpha(theme::CREAM, 0.3)));
                         p.rect_filled(Rect::from_min_max(Pos2::new(kr.left() + 1.0, top.bottom() + 0.5), kr.max - egui::vec2(1.0, 1.0)), 1.0, mix(fill, Color32::BLACK, 0.45));
                     }
@@ -24765,7 +21835,6 @@ impl DemoApp {
 
     fn is_instrument_unit(&self, u: &Unit) -> bool {
         (matches!(u.node_kind, UnitKind::Clap) && !u.clap_fx) || u.lv2_inst
-            || self.base_graph.node(u.node_id).is_some_and(|n| crate::organ::is_organ(&n.kind))
     }
 
     /// The instrument unit the dock follows: the first playable instrument
@@ -24776,7 +21845,7 @@ impl DemoApp {
             .or_else(|| self.units.iter().position(|u| self.is_instrument_unit(u)))
     }
 
-    /// What instrument unit `ti` is (#198): the catalog's dedicated type,
+    /// What instrument unit `ti` is (#198): the dedicated type if known,
     /// then the loaded patch, the plugin's name, its CLAP features.
     fn unit_detected_type(&self, ti: usize) -> crate::keyboard::KeyboardType {
         use crate::keyboard::KeyboardType;
@@ -24917,132 +21986,6 @@ impl DemoApp {
         }
     }
 
-    /// One organ parameter's current value: the hosted setBfree unit's knob
-    /// when there is one, else the dock's preview state.
-    fn kb_organ_value(&self, param: u32) -> f32 {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_organ_unit(u)) {
-            if let Some(k) = self.units[u].knobs.iter().find(|k| k.param == Some(param)) {
-                return k.display_value;
-            }
-        }
-        match crate::organ::index(param) {
-            Some(i) if i < crate::organ::DRAWBARS => crate::organ::drawbar_value(self.kb_preview_drawbars[i]),
-            Some(9) => self.kb_preview_leslie as f32 / 2.0,
-            Some(10) => self.kb_preview_perc as f32 / 2.0,
-            _ => 0.0,
-        }
-    }
-
-    /// Set one organ parameter: the hosted unit's knob (publish_patch sends
-    /// the SetParam the engine turns into CCs), else preview state + the
-    /// standard B3 CCs out as the Keys source.
-    fn kb_set_organ_param(&mut self, param: u32, v: f32) {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_organ_unit(u)) {
-            if let Some(k) = self.units[u].knobs.iter_mut().find(|k| k.param == Some(param)) {
-                k.set_immediate(v);
-                return;
-            }
-        }
-        match crate::organ::index(param) {
-            Some(i) if i < crate::organ::DRAWBARS => self.kb_preview_drawbars[i] = crate::organ::drawbar_position(v),
-            Some(9) => self.kb_preview_leslie = crate::organ::step(v, 3),
-            Some(10) => self.kb_preview_perc = crate::organ::step(v, 3),
-            _ => {}
-        }
-        if let Some((ccs, n)) = crate::organ::ccs(param, v) {
-            for &(cc, val) in &ccs[..n] {
-                self.kb_cc(cc, val);
-            }
-        }
-    }
-
-    /// The Pipe Organ console's state: the hosted Aeolus unit's face when
-    /// there is one, else the dock's preview (a console to explore before
-    /// the plugin is loaded).
-    fn kb_pipe_div(&self) -> usize {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).copied().unwrap_or_default().division;
-        }
-        self.kb_preview_pipe_div
-    }
-
-    fn kb_pipe_drawn(&self) -> [u32; 4] {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).and_then(|f| f.drawn).unwrap_or([0; 4]);
-        }
-        self.kb_preview_pipe_drawn
-    }
-
-    fn kb_pipe_trem(&self, div: usize) -> bool {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).map(|f| f.tremulant[div]).unwrap_or(false);
-        }
-        self.kb_preview_pipe_trem[div]
-    }
-
-    fn kb_pipe_couplers(&self) -> [u8; 4] {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).map(|f| f.couplers).unwrap_or([0; 4]);
-        }
-        self.kb_preview_pipe_couplers
-    }
-
-    fn kb_pipe_set_div(&mut self, div: usize) {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            self.aeolus_faces.entry(node).or_default().division = div;
-        } else {
-            self.kb_preview_pipe_div = div;
-        }
-    }
-
-    /// Draw or push in stop `stop` of division `div` (which becomes the
-    /// shown division, on the rack face too).
-    fn kb_pipe_toggle_stop(&mut self, div: usize, stop: usize) {
-        self.kb_pipe_set_div(div);
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.toggle_aeolus_stop(node, stop) { self.plugin_msg = e; }
-        } else {
-            let div = self.kb_preview_pipe_div;
-            self.kb_preview_pipe_drawn[div] ^= 1 << stop;
-        }
-    }
-
-    fn kb_pipe_piston(&mut self, i: usize) {
-        let Some(reg) = crate::keyboard::pipe_piston_registration(i) else { return };
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.load_aeolus_registration(node, reg) { self.plugin_msg = e; }
-        } else if let Some(d) = crate::aeolus::drawn(&crate::aeolus::state(reg)) {
-            self.kb_preview_pipe_drawn = d;
-            self.kb_preview_pipe_trem = [reg.tremulant; 4];
-        }
-    }
-
-    fn kb_pipe_trem_toggle(&mut self, div: usize) {
-        self.kb_pipe_set_div(div);
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.toggle_aeolus_tremulant(node, div) { self.plugin_msg = e; }
-        } else {
-            self.kb_preview_pipe_trem[div] = !self.kb_preview_pipe_trem[div];
-        }
-    }
-
-    fn kb_pipe_coupler_toggle(&mut self, div: usize, link: usize) {
-        self.kb_pipe_set_div(div);
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.toggle_aeolus_coupler(node, div, link) { self.plugin_msg = e; }
-        } else {
-            self.kb_preview_pipe_couplers[div] ^= 1 << link;
-        }
-    }
 
     /// The dock's VEL slider: one source of truth — the Keys unit's VEL knob
     /// (found by label, rule 92), which laptop keys and clicks scale by too.
@@ -25087,13 +22030,9 @@ impl DemoApp {
         track
     }
 
-    /// Target node id for keyboard-dock / console MIDI learn helpers.
+    /// Target node id for keyboard-dock MIDI learn helpers.
     pub(super) fn kb_target_node(&self) -> Option<u32> {
         self.kb_target_unit().map(|u| self.units[u].node_id)
-    }
-
-    pub(super) fn kb_organ_node(&self) -> Option<u32> {
-        self.kb_target_unit().filter(|&u| self.is_organ_unit(u)).map(|u| self.units[u].node_id)
     }
 
     pub(super) fn kb_midi_cc_dest(&self, cc: u8) -> Option<CcDest> {
@@ -25104,6 +22043,31 @@ impl DemoApp {
         self.units.iter()
             .find(|u| u.rig == self.active_rig as u8 && matches!(u.node_kind, UnitKind::Arp))
             .map(|u| (u.node_id, crate::arp::P_ARP_MODE, CcTarget::Knob))
+    }
+
+    /// ARP state of the active rig: None without an Arp unit, else whether
+    /// it runs a pattern (off = CHORD mode).
+    pub(super) fn kb_arp_on(&self) -> Option<bool> {
+        let a = self.units.iter().position(|u| u.rig == self.active_rig as u8 && matches!(u.node_kind, UnitKind::Arp))?;
+        let mode_idx = self.units[a].knobs.iter().find(|k| k.param == Some(crate::arp::P_ARP_MODE))
+            .map(|k| crate::arp::step_index(k.value as f64, crate::arp::ArpMode::ALL.len()))
+            .unwrap_or(0);
+        Some(crate::arp::ArpMode::ALL[mode_idx] != crate::arp::ArpMode::Chord)
+    }
+
+    pub(super) fn kb_arp_toggle(&mut self) {
+        let Some(on) = self.kb_arp_on() else {
+            let msg = "No Arp unit in this rack — add one from the Plugins view or ask the agent.";
+            self.plugin_msg = msg.into();
+            self.notify_patch(msg);
+            return;
+        };
+        let a = self.units.iter().position(|u| u.rig == self.active_rig as u8 && matches!(u.node_kind, UnitKind::Arp));
+        let next = if on { crate::arp::ArpMode::Chord } else { crate::arp::ArpMode::Up };
+        let v = crate::arp::step_value(crate::arp::ArpMode::ALL.iter().position(|m| *m == next).unwrap_or(0), crate::arp::ArpMode::ALL.len());
+        if let Some(k) = a.and_then(|a| self.units[a].knobs.iter_mut().find(|k| k.param == Some(crate::arp::P_ARP_MODE))) {
+            k.set_immediate(v);
+        }
     }
 
     pub(super) fn kb_main_dest(&self, target: Option<usize>, label: &str) -> Option<CcDest> {
@@ -25141,37 +22105,6 @@ impl DemoApp {
         out
     }
 
-    /// One dock drawbar: footage label above a track the bar is pulled down
-    /// in (0 = pushed in at the top, 8 = pulled out at the bottom).
-    fn kb_drawbar(&mut self, ui: &mut egui::Ui, w: f32, h: f32, footage: &str, pos: u8, bar: usize, dest: Option<CcDest>) -> Option<u8> {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
-        let track = Rect::from_min_max(rect.min + egui::vec2(0.0, 15.0), rect.max - egui::vec2(0.0, 2.0));
-        let mut out = None;
-        if resp.dragged() || resp.clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                out = Some((((p.y - track.top()) / track.height()) * 8.0).round().clamp(0.0, 8.0) as u8);
-            }
-        }
-        let p = ui.painter();
-        p.text(Pos2::new(rect.center().x, rect.top() + 6.0), egui::Align2::CENTER_CENTER,
-            footage, FontId::proportional(8.5), theme::INK_2);
-        p.rect_filled(track, 2.0, theme::PAPER_SINK);
-        p.rect_stroke(track, 2.0, Stroke::new(1.0, if resp.hovered() { theme::CREAM_DIM } else { theme::HAIRLINE }), egui::StrokeKind::Inside);
-        let (cap, ink) = match bar {
-            0 | 1 => (theme::DRAWBAR_BROWN, theme::CREAM),
-            4 | 6 | 7 => (theme::MUTED, theme::CREAM),
-            _ => (theme::CREAM, theme::DARK_PANEL),
-        };
-        let len = (track.height() - 4.0) * pos as f32 / 8.0;
-        let bar_r = Rect::from_min_size(track.min + egui::vec2(2.0, 2.0), egui::vec2(track.width() - 4.0, len.max(3.0)));
-        p.rect_filled(bar_r, 1.5, if pos == 0 { alpha(cap, 0.35) } else { cap });
-        if pos > 0 && bar_r.height() >= 14.0 {
-            p.text(Pos2::new(bar_r.center().x, bar_r.bottom() - 7.0), egui::Align2::CENTER_CENTER,
-                pos.to_string(), theme::medium_font(10.0), ink);
-        }
-        self.instrument_learn_ui(ui, &resp, track, dest);
-        out
-    }
 
     /// A vertical fader at an explicit rect (SWELL): top = 1, bottom = 0.
     fn kb_fader_at(&mut self, ui: &mut egui::Ui, rect: Rect, value: f32, dest: Option<CcDest>) -> Option<f32> {
@@ -25207,51 +22140,6 @@ impl DemoApp {
         p.text(Pos2::new(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER, "PP", FontId::proportional(8.5), theme::INK_2);
     }
 
-    /// Jazz Organ cheekblock: the Leslie 3-way rocker (STOP / SLOW / FAST)
-    /// and the SWELL fader (CC 11).
-    fn kb_cheek_jazz(&mut self, ui: &mut egui::Ui, h: f32) {
-        let leslie = crate::organ::step(self.kb_organ_value(crate::organ::P_LESLIE), 3);
-        let leslie_dest = self.kb_organ_node().map(|n| (n, crate::organ::P_LESLIE, CcTarget::Knob));
-        let swell_dest = self.kb_midi_cc_dest(11);
-        // Three switches + the label fit the bed's height: a short dock
-        // (dual manual at the default window) shrinks the switches.
-        let btn_h = ((h - 24.0 - 9.0) / 3.0).clamp(14.0, 20.0).floor();
-        let mut leslie_resps: Vec<egui::Response> = Vec::with_capacity(3);
-        let mut leslie_group = Rect::NOTHING;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(((h - 3.0 * btn_h - 9.0 - 14.0) * 0.5).max(0.0));
-            for (i, name) in ["STOP", "SLOW", "FAST"].iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(46.0, btn_h), egui::Sense::click());
-                leslie_group = leslie_group.union(r);
-                let on = leslie == i;
-                let p = ui.painter();
-                let fill = if on { theme::CREAM } else if resp.hovered() { theme::DARK_PANEL_HI } else { theme::PAPER_SINK };
-                p.rect_filled(r, 2.0, fill);
-                p.rect_stroke(r, 2.0, Stroke::new(1.0, if on { theme::CREAM } else { theme::HAIRLINE }), egui::StrokeKind::Inside);
-                p.text(r.center(), egui::Align2::CENTER_CENTER, *name, theme::medium_font(9.0), if on { theme::DARK_PANEL } else { theme::INK_2 });
-                if resp.clicked() {
-                    self.kb_set_organ_param(crate::organ::P_LESLIE, i as f32 / 2.0);
-                    self.kb_strip_pulse(0.5);
-                }
-                leslie_resps.push(resp);
-                ui.add_space(3.0);
-            }
-            ui.label(egui::RichText::new("LESLIE").size(8.5).color(theme::CREAM_DIM));
-        });
-        let resp_refs: Vec<&egui::Response> = leslie_resps.iter().collect();
-        self.instrument_learn_group(ui, &resp_refs, leslie_group, leslie_dest);
-        ui.add_space(6.0);
-        let (frect, _) = ui.allocate_exact_size(egui::vec2(24.0, h - 4.0), egui::Sense::hover());
-        let track = Rect::from_min_max(frect.min + egui::vec2(0.0, 6.0), frect.max - egui::vec2(0.0, 14.0));
-        if let Some(v) = self.kb_fader_at(ui, track, self.kb_swell, swell_dest) {
-            self.kb_swell = v;
-            self.kb_cc(11, (v * 127.0).round() as u8);
-            self.kb_strip_pulse(0.3 + v * 0.4);
-        }
-        let p = ui.painter();
-        p.text(Pos2::new(frect.center().x, frect.bottom() - 6.0), egui::Align2::CENTER_CENTER, "SWELL", FontId::proportional(8.0), theme::CREAM_DIM);
-    }
 
     /// Pipe Organ cheekblock: SWELL (CC 11), the expression pedal.
     fn kb_cheek_swell(&mut self, ui: &mut egui::Ui, h: f32) {
@@ -25538,195 +22426,6 @@ impl DemoApp {
         }
     }
 
-    /// One instant registration: all nine drawbars at once.
-    fn kb_jazz_preset(&mut self, preset: &crate::keyboard::OrganPreset) {
-        for (i, &pos) in preset.drawbars.iter().enumerate() {
-            self.kb_set_organ_param(crate::organ::drawbar_param(i), crate::organ::drawbar_value(pos));
-        }
-        self.kb_strip_pulse(0.7);
-    }
-
-    /// Jazz Organ deck: four instant registrations, PERC, DUAL MANUAL, the
-    /// nine drawbars (when the dock is tall enough) and DRIVE / REVERB.
-    fn kb_deck_jazz(&mut self, ui: &mut egui::Ui, organ_unit: Option<usize>, deck_h: f32) {
-        let organ_node = organ_unit.map(|u| self.units[u].node_id);
-        for preset in crate::keyboard::JAZZ_ORGAN_PRESETS {
-            if theme::chip_button(ui, preset.short, false).on_hover_text(preset.label).clicked() {
-                self.kb_jazz_preset(&preset);
-            }
-            ui.add_space(4.0);
-        }
-        ui.add_space(4.0);
-        let perc = crate::organ::step(self.kb_organ_value(crate::organ::P_PERC), 3);
-        let perc_resp = theme::chip_button(ui, &format!("PERC {}", ["OFF", "ON", "SOFT"][perc]), perc > 0)
-            .on_hover_text("percussion (CC 80): off / normal / soft · right-click for MIDI learn");
-        if perc_resp.clicked() {
-            self.kb_set_organ_param(crate::organ::P_PERC, ((perc + 1) % 3) as f32 / 2.0);
-        }
-        self.instrument_learn_ui(ui, &perc_resp, perc_resp.rect, organ_node.map(|n| (n, crate::organ::P_PERC, CcTarget::Knob)));
-        ui.add_space(4.0);
-        let dual_tip = if organ_unit.is_some() { "stack Upper (CH 1) and Lower (CH 2) manuals" } else { "stack two manuals (a hosted setBfree plays CH 1 / CH 2)" };
-        if theme::chip_button(ui, "DUAL", self.kb_dual_manual).on_hover_text(dual_tip).clicked() {
-            self.kb_dual_manual = !self.kb_dual_manual;
-        }
-        if deck_h >= 60.0 {
-            ui.add_space(10.0);
-            for i in 0..crate::organ::DRAWBARS {
-                let param = crate::organ::drawbar_param(i);
-                let pos = crate::organ::drawbar_position(self.kb_organ_value(param));
-                let bar_w = (deck_h * 0.16).clamp(22.0, 36.0);
-                let dest = organ_node.map(|n| (n, param, CcTarget::Knob));
-                if let Some(np) = self.kb_drawbar(ui, bar_w, deck_h, crate::organ::FOOTAGES[i], pos, i, dest) {
-                    self.kb_set_organ_param(param, crate::organ::drawbar_value(np));
-                }
-                ui.add_space(3.0);
-            }
-            if ui.available_width() > 110.0 {
-                for (param, label) in [(crate::organ::P_DRIVE, "DRIVE"), (crate::organ::P_REVERB, "REVERB")] {
-                    let v = self.kb_organ_value(param);
-                    let dest = organ_node.map(|n| (n, param, CcTarget::Knob));
-                    if let Some(nv) = self.kb_mini_knob(ui, (deck_h * 0.4).clamp(36.0, 72.0), (deck_h - 4.0).min(96.0), label, v, dest) {
-                        self.kb_set_organ_param(param, nv);
-                    }
-                    ui.add_space(4.0);
-                }
-            }
-        }
-    }
-
-    /// Pipe Organ deck, like a console's stop jamb: division tabs, thumb
-    /// pistons (instant registrations), TREMULANT and couplers above the
-    /// shown division's stops. With a hosted Aeolus every toggle goes into
-    /// the plugin's own state; without one the console is a preview.
-    fn kb_deck_pipe(&mut self, ui: &mut egui::Ui, aeolus_unit: Option<usize>, deck_h: f32) {
-        let div = self.kb_pipe_div();
-        let drawn = self.kb_pipe_drawn();
-        let couplers = self.kb_pipe_couplers();
-        ui.vertical(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 26.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    for d in 0..4 {
-                        let on = d == div;
-                        let tip = crate::aeolus::DIVISIONS[d].name;
-                        if theme::chip_button(ui, crate::aeolus::division_tab(d), on).on_hover_text(tip).clicked() {
-                            self.kb_pipe_set_div(d);
-                        }
-                        ui.add_space(2.0);
-                    }
-                    ui.add_space(8.0);
-                    for (i, (short, name)) in crate::keyboard::PIPE_ORGAN_PISTONS.iter().enumerate() {
-                        let num: String = short.chars().take(1).collect();
-                        if theme::chip_button(ui, &num, false).on_hover_text(format!("piston {name}")).clicked() {
-                            self.kb_pipe_piston(i);
-                            self.kb_strip_pulse(0.7);
-                        }
-                        ui.add_space(2.0);
-                    }
-                    ui.add_space(8.0);
-                    if theme::chip_button(ui, "TREM", self.kb_pipe_trem(div))
-                        .on_hover_text(format!("tremulant of {}", crate::aeolus::DIVISIONS[div].name))
-                        .clicked()
-                    {
-                        self.kb_pipe_trem_toggle(div);
-                    }
-                    for (link, target_name) in crate::aeolus::DIVISIONS[div].links.iter().enumerate() {
-                        ui.add_space(4.0);
-                        let short = target_name.trim_start_matches("Manual ");
-                        let short = if short == "Pedal" { "P" } else { short };
-                        let on = (couplers[div] >> link) & 1 == 1;
-                        // Console convention: "II/I" couples Manual II to
-                        // Manual I (II's stops sound from the I keys).
-                        let tab = crate::aeolus::division_tab(div);
-                        if theme::chip_button(ui, &format!("{short}/{tab}"), on)
-                            .on_hover_text(format!("coupler {short}/{tab}: {target_name} sounds from {}", crate::aeolus::DIVISIONS[div].name))
-                            .clicked()
-                        {
-                            self.kb_pipe_coupler_toggle(div, link);
-                        }
-                    }
-                    if aeolus_unit.is_none() {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("preview — load Aeolus to play it").size(10.0).color(theme::CREAM_DIM));
-                    }
-                },
-            );
-            ui.add_space(3.0);
-            // The stop jamb: LED + name per stop, wrapped into as many rows
-            // as the deck holds (the rest are a count away on the rack face
-            // or in the expanded view).
-            let stops = crate::aeolus::DIVISIONS[div].stops;
-            let area_h = (deck_h - 31.0).max(18.0);
-            let big = area_h >= 80.0;
-            let line_h = if big { 34.0 } else { 26.0 };
-            let rows = ((area_h / line_h).floor() as usize).max(1);
-            let cell_h = if rows == 1 { area_h } else { line_h - 4.0 };
-            let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), area_h), egui::Sense::hover());
-            let p = ui.painter().clone();
-            let font = FontId::proportional(if big { 12.5 } else { 10.0 });
-            // Expanded: a jamb of equal stop tabs, rows filled evenly
-            // (at most 4 rows, at most 56 px tall), the whole deck used.
-            let grid = big.then(|| {
-                let n = stops.len().max(1);
-                let rows = rows.min(4).min(n);
-                let per_row = n.div_ceil(rows);
-                let w = (area.width() / per_row as f32).floor();
-                let h = (area_h / rows as f32 - 6.0).clamp(24.0, 56.0);
-                (per_row, w, h)
-            });
-            let (mut x, mut row) = (area.left(), 0usize);
-            let mut shown = 0usize;
-            for (i, name) in stops.iter().enumerate() {
-                let label = name.replace('\n', " ");
-                let cell = if let Some((per_row, w, h)) = grid {
-                    let (r, c) = (i / per_row, i % per_row);
-                    Rect::from_min_size(Pos2::new(area.left() + c as f32 * w, area.top() + r as f32 * (h + 6.0)), egui::vec2(w - 6.0, h))
-                } else {
-                    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme::CREAM)).size().x;
-                    let cell_w = tw + 26.0;
-                    if x + cell_w > area.right() - 30.0 {
-                        if row + 1 >= rows { break; }
-                        row += 1;
-                        x = area.left();
-                    }
-                    let top = area.top() + row as f32 * line_h;
-                    let cell = Rect::from_min_size(Pos2::new(x, top), egui::vec2(cell_w - 3.0, cell_h));
-                    x += cell_w;
-                    cell
-                };
-                let on = (drawn[div] >> i) & 1 == 1;
-                let resp = ui.interact(cell, ui.id().with(("kb_stop", div, i)), egui::Sense::click());
-                if big {
-                    // Expanded: each stop is a stop-tab plate, lit when drawn.
-                    p.rect_filled(cell, 3.0, if on { alpha(theme::LIVE_TEAL, 0.12) } else { theme::PAPER_SINK });
-                    p.rect_stroke(cell, 3.0, Stroke::new(1.0, if on { alpha(theme::LIVE_TEAL, 0.6) } else { theme::HAIRLINE }), egui::StrokeKind::Inside);
-                }
-                if resp.hovered() {
-                    p.rect_filled(cell, 2.0, alpha(theme::CREAM, 0.06));
-                }
-                let pad = if big { 6.0 } else { 0.0 };
-                let led = Pos2::new(cell.left() + 8.0 + pad, cell.center().y);
-                if on {
-                    p.circle_filled(led, 5.5, alpha(theme::LIVE_TEAL, 0.18));
-                    p.circle_filled(led, 3.0, theme::LIVE_TEAL);
-                } else {
-                    p.circle_stroke(led, 3.0, Stroke::new(1.0, if resp.hovered() { theme::CREAM_DIM } else { theme::MUTED }));
-                }
-                p.text(Pos2::new(cell.left() + 16.0 + pad * 1.5, cell.center().y), egui::Align2::LEFT_CENTER,
-                    &label, font.clone(), if on { theme::CREAM } else { theme::CREAM_DIM });
-                if resp.clicked() {
-                    self.kb_pipe_toggle_stop(div, i);
-                }
-                shown += 1;
-            }
-            if shown < stops.len() {
-                let last = Rect::from_min_size(Pos2::new(area.left(), area.top() + row as f32 * line_h), egui::vec2(area.width(), cell_h));
-                p.text(Pos2::new(last.right() - 4.0, last.center().y), egui::Align2::RIGHT_CENTER,
-                    format!("+{}", stops.len() - shown), FontId::proportional(9.5), theme::CREAM_DIM);
-            }
-        });
-    }
 
     /// Synth deck: the plugin's main controls as macros, the X/Y morph pad
     /// (first two macros), SCALE / FOLD / ARP / DRAG, SUSTAIN and VEL.
@@ -26026,7 +22725,6 @@ impl DemoApp {
         let rigs: Vec<serde_json::Value> = (0..self.rig_count()).map(|r| self.rig_type_json(r)).collect();
         serde_json::json!({
             "open": self.dock == DockView::Keyboard,
-            "expanded": self.kb_expanded,
             "auto": mark.is_none(),
             "marked": mark.is_some(),
             "mode": self.kb_type().as_str(),
@@ -26043,8 +22741,6 @@ impl DemoApp {
             "breath_target": self.kb_breath_target.as_str(),
             "y_breath": self.kb_y_breath,
             "pad_vel": self.kb_pad_vel,
-            "leslie": crate::organ::step_name(crate::organ::P_LESLIE, self.kb_organ_value(crate::organ::P_LESLIE)),
-            "dual_manual": self.kb_dual_manual,
             "scale_fold": self.kb_scale_fold,
             "y_touch": self.kb_y_touch,
             "synth_drag": self.kb_synth_drag.as_str(),
@@ -26093,14 +22789,8 @@ impl DemoApp {
             } else if self.dock == DockView::Keyboard {
                 self.release_kb_drag_note();
                 self.dock = DockView::None;
-                self.kb_expanded = false;
             }
         }
-        if let Some(exp) = args.get("expanded").and_then(|v| v.as_bool()) {
-            if exp { self.dock = DockView::Keyboard; }
-            self.kb_expanded = exp && self.dock == DockView::Keyboard;
-        }
-        if let Some(v) = args.get("dual_manual").and_then(|v| v.as_bool()) { self.kb_dual_manual = v; }
         if let Some(v) = args.get("scale_fold").and_then(|v| v.as_bool()) { self.kb_scale_fold = v; }
         if let Some(v) = args.get("y_touch").and_then(|v| v.as_bool()) { self.kb_y_touch = v; }
         Ok(self.keyboard_state_json())
@@ -27100,29 +23790,6 @@ impl DemoApp {
         self.master_transport(self.playing);
     }
 
-    /// Toggle master/stem recording (REC chip). The engine is the authority: it
-    /// flips the recorder's recording flag and messages the writer thread.
-    /// Save what retrospective recording kept (the last `secs`, None = all)
-    /// as a new take; the writer thread writes it.
-    fn save_retro_take(&mut self, secs: Option<f64>) -> Result<f64, String> {
-        self.sync_recorder_rig_names();
-        let rec = self.recorder.as_ref().ok_or("recording unavailable: no audio engine")?;
-        rec.save_last(secs)
-    }
-
-    fn toggle_recording(&mut self) {
-        self.sync_recorder_rig_names();
-        let (recording, pending) = self
-            .recorder
-            .as_ref()
-            .map(|r| (r.is_recording(), r.is_pending()))
-            .unwrap_or((false, false));
-        if let Some(bus) = &self.bus {
-            let cmd = if recording || pending { Command::RecordStop } else { Command::RecordStart };
-            let _ = bus.lock().unwrap().send(cmd);
-        }
-    }
-
     /// Master transport (Space, masthead circle, transport window, assistant
     /// transport_play/stop): send TransportPlay/Stop. The engine sets every
     /// transport-capable node and publishes; faces follow via
@@ -27195,193 +23862,6 @@ impl DemoApp {
         Some((chip, readout))
     }
 
-    /// Is this unit setBfree (an organ face: drawbars + CC knobs)?
-    fn is_organ_unit(&self, unit: usize) -> bool {
-        self.units.get(unit)
-            .and_then(|u| self.base_graph.node(u.node_id))
-            .is_some_and(|n| crate::organ::is_organ(&n.kind))
-    }
-
-    /// Is this unit Aeolus (a stop panel on its face)?
-    fn is_aeolus_unit(&self, unit: usize) -> bool {
-        self.units.get(unit)
-            .and_then(|u| self.base_graph.node(u.node_id))
-            .is_some_and(|n| matches!(&n.kind, NodeKind::Clap { plugin_id } if plugin_id.as_str() == crate::aeolus::AEOLUS_ID))
-    }
-
-    /// The division an Aeolus unit's face shows.
-    fn aeolus_division(&self, unit: usize) -> usize {
-        self.units.get(unit).and_then(|u| self.aeolus_faces.get(&u.node_id)).copied().unwrap_or_default().division
-    }
-
-    /// An Aeolus face, between the header and the knob row: a column of
-    /// division tabs on the left (III, II, I, P, top to bottom as on the
-    /// console), and the shown division's stops in columns right of it.
-    /// None when the stops do not fit at a readable size (never squeeze,
-    /// rule 22).
-    fn aeolus_rects(&self, unit: usize) -> Option<AeolusRects> {
-        if !self.is_aeolus_unit(unit) { return None; }
-        let r = *self.unit_rects.get(unit)?;
-        if !(r.width() > 0.0) { return None; }
-        let (left, right) = (r.left() + FACE_X, r.right() - FACE_PAD_R);
-        let (top, bottom) = (r.top() + 64.0, self.knob_row_y(unit) - KNOB_R - 14.0);
-        let (tab_w, cell_h, row_gap, col_gap, min_cell_w) = (28.0, 17.0, 3.0, 4.0, 52.0);
-        let fit_rows = ((bottom - top + row_gap) / (cell_h + row_gap)).floor().max(0.0) as usize;
-        if fit_rows < 4 { return None; }
-        let tabs: [Rect; 4] = std::array::from_fn(|i|
-            Rect::from_min_size(Pos2::new(left, top + i as f32 * (cell_h + row_gap)), Vec2::new(tab_w, cell_h)));
-        let n = crate::aeolus::DIVISIONS[self.aeolus_division(unit)].stops.len();
-        let rows = fit_rows.min(n);
-        let cols = n.div_ceil(rows);
-        let grid_left = left + tab_w + 2.0 * col_gap;
-        let cell_w = (right - grid_left - (cols - 1) as f32 * col_gap) / cols as f32;
-        if cell_w < min_cell_w { return None; }
-        // Fill column by column, like the stop jambs of a console.
-        let stops = (0..n).map(|i| {
-            let (c, row) = (i / rows, i % rows);
-            Rect::from_min_size(Pos2::new(grid_left + c as f32 * (cell_w + col_gap), top + row as f32 * (cell_h + row_gap)), Vec2::new(cell_w, cell_h))
-        }).collect();
-        Some(AeolusRects { tabs, stops })
-    }
-
-    /// Draw or push in stop `stop` of the division an Aeolus face shows: the
-    /// plugin's own state with that one stop changed goes back into it (its
-    /// stops are no parameters, aeolus.rs), and the face reads the result.
-    fn toggle_aeolus_stop(&mut self, node: u32, stop: usize) -> Result<(), String> {
-        let face = self.aeolus_faces.get(&node).copied().unwrap_or_default();
-        let on = face.drawn.map_or(true, |d| d[face.division] >> stop & 1 == 0);
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running: no stop to draw")?;
-        let state = main.save_state().map_err(|e| format!("Aeolus state: {e}"))?;
-        let next = crate::aeolus::with_stop(&state, face.division, stop, on)
-            .ok_or("this Aeolus has its own organ: its stops are not on the face")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus stop: {e}"))?;
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn toggle_aeolus_tremulant(&mut self, node: u32, division: usize) -> Result<(), String> {
-        let face = self.aeolus_faces.get(&node).copied().unwrap_or_default();
-        let on = !face.tremulant.get(division).copied().unwrap_or(false);
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running")?;
-        let state = main.save_state().map_err(|e| format!("Aeolus state: {e}"))?;
-        let next = crate::aeolus::with_tremulant(&state, division, on)
-            .ok_or("division has no tremulant")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus tremulant: {e}"))?;
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn toggle_aeolus_coupler(&mut self, node: u32, division: usize, link: usize) -> Result<(), String> {
-        let face = self.aeolus_faces.get(&node).copied().unwrap_or_default();
-        let on = (face.couplers.get(division).copied().unwrap_or(0) >> link) & 1 == 0;
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running")?;
-        let state = main.save_state().map_err(|e| format!("Aeolus state: {e}"))?;
-        let next = crate::aeolus::with_coupler(&state, division, link, on)
-            .ok_or("coupler not available")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus coupler: {e}"))?;
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn load_aeolus_registration(&mut self, node: u32, reg: &'static crate::aeolus::Registration) -> Result<(), String> {
-        let next = crate::aeolus::state(reg);
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus registration: {e}"))?;
-        if let Some(slot) = self.voice_slot_of_node(node) {
-            if let Some(p) = self.patch_names.get_mut(slot) {
-                *p = Some(reg.name.to_string());
-            }
-        }
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn update_aeolus_face_from_state(&mut self, node: u32, state: &[u8]) {
-        let entry = self.aeolus_faces.entry(node).or_default();
-        entry.drawn = crate::aeolus::drawn(state);
-        for d in 0..4 {
-            if let Some(t) = crate::aeolus::tremulant(state, d) {
-                entry.tremulant[d] = t;
-            }
-        }
-        if let Some(c) = crate::aeolus::couplers(state) {
-            entry.couplers = c;
-        }
-    }
-
-    /// Keep each Aeolus face's stops in step with its plugin (a sound load,
-    /// a session load or a new voice changes them): read every
-    /// `AEOLUS_POLL_SECS`, and forget faces whose unit is gone.
-    fn sync_aeolus_faces(&mut self) {
-        let aeolus: Vec<(usize, u32)> = (0..self.units.len()).filter(|&u| self.is_aeolus_unit(u)).map(|u| (u, self.units[u].node_id)).collect();
-        self.aeolus_faces.retain(|n, _| aeolus.iter().any(|(_, a)| a == n));
-        if aeolus.is_empty() || self.ui_time - self.aeolus_poll_at < AEOLUS_POLL_SECS { return; }
-        self.aeolus_poll_at = self.ui_time;
-        for (_, node) in aeolus {
-            let state = self.voice_slot_of_node(node)
-                .and_then(|s| self.clap_pool_idx(s))
-                .and_then(|i| self._surge_main.get_mut(i))
-                .and_then(|main| main.save_state().ok());
-            if let Some(s) = state {
-                self.update_aeolus_face_from_state(node, &s);
-            } else {
-                self.aeolus_faces.entry(node).or_default().drawn = None;
-            }
-        }
-    }
-
-    /// An organ face's nine drawbar slots (rack-local), left to right from
-    /// 16': each a footage label above a track the bar is pulled down in.
-    /// Between the header and the knob row; None when there is not room for
-    /// a usable fader (never squeeze, rule 22).
-    fn drawbar_rects(&self, unit: usize) -> Option<[Rect; crate::organ::DRAWBARS]> {
-        if !self.is_organ_unit(unit) { return None; }
-        let r = *self.unit_rects.get(unit)?;
-        if !(r.width() > 0.0) { return None; }
-        let top = r.top() + 82.0;
-        let bottom = self.knob_row_y(unit) - KNOB_R - 16.0;
-        let (left, right) = (r.left() + FACE_X, r.right() - FACE_PAD_R);
-        let gap = 6.0;
-        let w = ((right - left - 8.0 * gap) / 9.0).min(26.0);
-        if w < 14.0 || bottom - top < 64.0 { return None; }
-        Some(std::array::from_fn(|i| Rect::from_min_max(
-            Pos2::new(left + i as f32 * (w + gap), top), Pos2::new(left + i as f32 * (w + gap) + w, bottom))))
-    }
-
-    /// The part of a drawbar slot the bar travels in (below its label).
-    fn drawbar_track(slot: Rect) -> Rect {
-        Rect::from_min_max(slot.min + Vec2::new(0.0, 16.0), slot.max)
-    }
-
-    /// Pull drawbar `bar` of an organ unit to the position under rack-local `y`.
-    fn set_drawbar_at(&mut self, unit: usize, bar: usize, y: f32) {
-        let Some(slots) = self.drawbar_rects(unit) else { return };
-        let t = Self::drawbar_track(slots[bar]);
-        let pos = (((y - t.top()) / t.height()) * 8.0).round().clamp(0.0, 8.0) as u8;
-        let param = crate::organ::drawbar_param(bar);
-        if let Some(k) = self.units[unit].knobs.iter_mut().find(|k| k.param == Some(param)) {
-            k.set_immediate(crate::organ::drawbar_value(pos));
-        }
-    }
-
-    /// After a programme loads into an organ, show the registration it set
-    /// (setBfree reports nothing back; its programme file says what it is).
-    /// The organ has these values already: nothing is re-sent.
-    fn adopt_program_drawbars(&mut self, node: u32, program: u8) {
-        let Some(bars) = crate::organ::program_drawbars(program) else { return };
-        let Some(u) = self.units.iter_mut().find(|u| u.node_id == node) else { return };
-        for (i, pos) in bars.iter().enumerate() {
-            let param = crate::organ::drawbar_param(i);
-            if let Some(k) = u.knobs.iter_mut().find(|k| k.param == Some(param)) {
-                k.set_immediate(crate::organ::drawbar_value(*pos));
-                k.sent = Some(k.value);
-            }
-        }
-    }
 
     /// Octave steppers of a split Keys face, `[LOW, HIGH]` (rack-local): a
     /// row under the SPLIT control, right-aligned with it; HIGH stacks above
@@ -27643,7 +24123,6 @@ impl DemoApp {
         let split = self.units.get(unit).map_or(false, |u| u.split.is_some())
             && self.split_rects(unit).map_or(false, |(_, r)| r.contains(lp));
         split || self.bpm_rects(unit).map_or(false, |b| b.value.contains(lp))
-            || self.drawbar_rects(unit).is_some_and(|b| b.iter().any(|r| r.contains(lp)))
     }
 
     /// Set the metronome tempo, clamped to the engine's 20..=300 range, and
@@ -28311,17 +24790,13 @@ impl DemoApp {
             || self.save_rig_dialog.is_some()
             || self.save_chain_dialog.is_some()
             || self.load_rig_dialog.is_some()
-            || self.save_setlist_dialog.is_some()
-            || self.load_setlist_dialog.is_some()
             || self.rename_rig_dialog.is_some()
             || self.strip_rename.is_some()
-            || self.soundcheck.export_open
             // The quick-add picker owns keys and clicks while it is open (#307).
             || self.quick_add.is_some()
         {
             return;
         }
-        let expanded_console = self.dock == DockView::Keyboard && self.kb_expanded;
         let mut toggle_play = false;
         let mut tap_tempo = false;
         let mut flip = false;
@@ -28338,7 +24813,7 @@ impl DemoApp {
         // Pan an overflowing rack with the wheel / trackpad — only over the
         // bare stage (never over a panel or window that scrolls itself).
         let ov = self.rack_overflow;
-        if !self.show_help && !expanded_console && self.stage_view == StageView::Rack {
+        if !self.show_help && self.stage_view == StageView::Rack {
             let over_stage = ctx.pointer_hover_pos().filter(|&p| self.stage_rect.contains(p)
                 && ctx.layer_id_at(p).map_or(true, |l| l.order == egui::Order::Background));
             // Ctrl+scroll (and a trackpad pinch) zooms about the pointer (#309).
@@ -28370,9 +24845,6 @@ impl DemoApp {
             if i.consume_key(Modifiers::NONE, Key::PageDown) { setlist_step = Some("next_part"); }
             if i.consume_key(Modifiers::NONE, Key::Questionmark) || i.consume_key(Modifiers::NONE, Key::F1) {
                 self.show_help = !self.show_help;
-            }
-            if expanded_console {
-                return;
             }
             if i.consume_key(Modifiers::NONE, Key::Tab) { flip = true; }
             // Rack viewport zoom (#309). Ctrl+Shift+F before any later
@@ -28476,10 +24948,6 @@ impl DemoApp {
             if i.consume_key(Modifiers::NONE, Key::Comma) {
                 self.toggle_stage(StageView::Settings);
             }
-            // Virtual Soundcheck (#450).
-            if i.consume_key(Modifiers::COMMAND, Key::K) {
-                self.toggle_stage(StageView::Soundcheck);
-            }
             if self.cc_learn.as_ref().is_some_and(|l| l.capture.is_some())
                 && i.consume_key(Modifiers::NONE, Key::Enter)
             {
@@ -28497,10 +24965,7 @@ impl DemoApp {
                 || self.rename_rig_dialog.is_some()
                 || self.save_rig_dialog.is_some()
                 || self.save_chain_dialog.is_some()
-                || self.load_rig_dialog.is_some()
-                || self.save_setlist_dialog.is_some()
-                || self.load_setlist_dialog.is_some()
-                || self.soundcheck.export_open;
+                || self.load_rig_dialog.is_some();
             if !(self.popup_open_at_start && !self.show_help)
                 && (!modal_open || self.confirm_delete_rig_preset.is_some())
                 && i.consume_key(Modifiers::NONE, Key::Escape)
@@ -28512,7 +24977,6 @@ impl DemoApp {
                 else if self.nav_rig_menu.is_some() { self.nav_rig_menu = None; }
                 else if self.session_popover_open {
                     if self.confirm_session.is_some() { self.confirm_session = None; }
-                    else if self.confirm_setlist.is_some() { self.confirm_setlist = None; }
                     else { self.session_popover_open = false; }
                 }
                 else if self.unit_menu.is_some() { self.unit_menu = None; }
@@ -28530,11 +24994,7 @@ impl DemoApp {
                 else if self.stage_view == StageView::Matrix && self.rule_editor.is_some() { self.rule_editor = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_backing_open.is_some() { self.setlist_backing_open = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_import_open { self.setlist_import_open = false; }
-                else if self.stage_view == StageView::Setlist && self.preshow.open { self.preshow.open = false; }
-                else if self.stage_view == StageView::Setlist && self.setlist_levels_open { self.setlist_levels_open = false; }
-                else if self.stage_view == StageView::Settings && self.setlist_folder_edit.is_some() { self.setlist_folder_edit = None; }
                 else if self.confirm_session.is_some() { self.confirm_session = None; }
-                else if self.confirm_setlist.is_some() { self.confirm_setlist = None; }
                 else if self.stage_view != StageView::Rack { self.stage_view = StageView::Rack; }
                 else { self.selected = None; self.selected_unit = None; }
             }
@@ -28574,7 +25034,7 @@ impl DemoApp {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else {
-                if let Some(t) = load_tpl { self.try_load_template(t); }
+                if let Some(t) = load_tpl { self.load_template(t); }
                 if load_demo { self.load_demo_patch(); }
                 if load_multi { self.load_multi_rig_demo(); }
             }
@@ -28676,7 +25136,6 @@ impl DemoApp {
             || (self.session_popover_open && self.session_popover_rect.contains(s))
             || (self.nav_rig_menu.is_some() && self.nav_rig_menu_rect.contains(s))
             || (self.tuner_on && self.tuner_rect.contains(s))
-            || self.crash_notice_covers(s)
             || (self.stage_view == StageView::Rack && self.side == Side::Back && self.back_controls_rect.contains(s))
             || (self.stage_view == StageView::Rack && self.rack_file_rect.contains(s))
         {
@@ -28717,19 +25176,6 @@ impl DemoApp {
             return;
         }
 
-        // Expanded console covers the whole window: never hit-test the hidden
-        // rack underneath, only let a primary click outside dismiss knob_menu.
-        if self.dock == DockView::Keyboard && self.kb_expanded {
-            if self.knob_menu.is_some() && self.knob_menu_rect.contains(s) {
-                self.hover = Some(Hit::Background);
-                return;
-            }
-            if pressed && self.knob_menu.is_some() {
-                self.knob_menu = None;
-            }
-            self.hover = Some(Hit::Background);
-            return;
-        }
 
         if right_clicked && !self.dock_rect.contains(s) {
             if self.rack_locked {
@@ -28757,19 +25203,12 @@ impl DemoApp {
                         }
                     }
                     Hit::Unit(ui) => {
-                        let lp = self.xf.inv(s).to_pos2();
-                        if let Some(bar) = self.drawbar_rects(ui).and_then(|b| b.iter().position(|r| r.contains(lp))) {
-                            self.unit_menu = None;
-                            let node_id = self.units[ui].node_id;
-                            self.cc_right_click((node_id, crate::organ::drawbar_param(bar), CcTarget::Knob), s);
-                        } else {
-                            self.knob_menu = None;
-                            self.scale_menu = None;
-                            self.cc_learn = None;
-                            let node_id = self.units[ui].node_id;
-                            self.selected_unit = Some(node_id);
-                            self.unit_menu = Some(UnitMenu { node: node_id, pos: s, side: self.side });
-                        }
+                        self.knob_menu = None;
+                        self.scale_menu = None;
+                        self.cc_learn = None;
+                        let node_id = self.units[ui].node_id;
+                        self.selected_unit = Some(node_id);
+                        self.unit_menu = Some(UnitMenu { node: node_id, pos: s, side: self.side });
                     }
                     hit => {
                         // Empty rack space: the quick-add picker (#307),
@@ -28932,10 +25371,6 @@ impl DemoApp {
                             if self.bpm_rects(ui).map_or(false, |b| b.value.contains(lp)) {
                                 self.drag = Drag::Bpm { start: self.bpm, press: s };
                             }
-                            if let Some(bar) = self.drawbar_rects(ui).and_then(|b| b.iter().position(|r| r.contains(lp))) {
-                                self.drag = Drag::Drawbar { unit: ui, bar };
-                                self.set_drawbar_at(ui, bar, lp.y);
-                            }
                         }
                         _ => {}
                     }
@@ -29008,7 +25443,6 @@ impl DemoApp {
                         self.set_keys_split(unit, Some(p));
                     }
                 }
-                Drag::Drawbar { unit, bar } => self.set_drawbar_at(unit, bar, l.y),
                 Drag::Bpm { start, press } => {
                     // Up/right = faster: one BPM per 3px, whole BPMs only.
                     let d = ((press.y - s.y) + (s.x - press.x)) / 3.0;
@@ -29092,14 +25526,6 @@ impl DemoApp {
                             self.set_node_playing(node, !playing);
                         }
                         Some(Hit::Unit(ui)) if self.side == Side::Front
-                            && self.aeolus_rects(ui).is_some_and(|a| a.tabs.iter().any(|r| r.contains(l.to_pos2()))) => {
-                            let a = self.aeolus_rects(ui).unwrap();
-                            let node = self.units[ui].node_id;
-                            if let Some(d) = a.tabs.iter().position(|r| r.contains(l.to_pos2())) {
-                                self.aeolus_faces.entry(node).or_default().division = d;
-                            }
-                        }
-                        Some(Hit::Unit(ui)) if self.side == Side::Front
                             && self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
                             self.dismiss_strip_notice(ui);
                         }
@@ -29116,7 +25542,6 @@ impl DemoApp {
                                 || self.audio_in_monitor_rect(ui).map_or(false, |c| c.contains(l.to_pos2()))
                                 || self.audio_in_channel_rect(ui).map_or(false, |c| c.contains(l.to_pos2()))
                                 || self.audio_in_device_rect(ui).map_or(false, |c| c.contains(l.to_pos2()))
-                                || self.aeolus_rects(ui).is_some_and(|a| a.stops.iter().any(|r| r.contains(l.to_pos2())))
                                 || self.bypass_badge_rect(ui).is_some_and(|b| b.contains(l.to_pos2()))) => {
                             self.notify_rack_locked();
                         }
@@ -29270,17 +25695,6 @@ impl DemoApp {
                         self.cycle_audio_in_device(ui);
                     }
                     Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.aeolus_rects(ui).is_some_and(|a| a.tabs.iter().chain(&a.stops).any(|r| r.contains(l.to_pos2()))) => {
-                        // Aeolus face: a division tab shows that division, a stop toggles.
-                        let a = self.aeolus_rects(ui).unwrap();
-                        let node = self.units[ui].node_id;
-                        if let Some(d) = a.tabs.iter().position(|r| r.contains(l.to_pos2())) {
-                            self.aeolus_faces.entry(node).or_default().division = d;
-                        } else if let Some(stop) = a.stops.iter().position(|r| r.contains(l.to_pos2())) {
-                            if let Err(e) = self.toggle_aeolus_stop(node, stop) { self.plugin_msg = e; }
-                        }
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
                         && self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
                         self.dismiss_strip_notice(ui);
                     }
@@ -29357,7 +25771,7 @@ impl DemoApp {
                 CursorIcon::Grabbing
             } else if ctrl && matches!(self.hover, Some(Hit::Unit(_))) {
                 CursorIcon::Grab
-            } else if on_field || matches!(self.drag, Drag::Split { .. } | Drag::Bpm { .. } | Drag::Drawbar { .. }) {
+            } else if on_field || matches!(self.drag, Drag::Split { .. } | Drag::Bpm { .. }) {
                 CursorIcon::ResizeVertical
             } else {
                 match self.hover {
@@ -29767,13 +26181,9 @@ impl DemoApp {
         self.mixer_quick_knob_rects.clear();
         self.mixer_learn_rects.clear();
         self.mixer_send_rects.clear();
-        self.mixer_bus_out_rects.clear();
         self.stage_out.menu_rects.clear();
         let buses = self.bus_units();
         let mut switch: Option<usize> = None;
-        // System audio (#31): other apps' streams + the output choice.
-        let app_streams = self.app_streams_shown();
-        let mut stream_changes: Vec<(u64, Option<f32>, Option<bool>)> = Vec::new();
         let mut out_pick: Option<Option<String>> = None;
         // Insert edits are applied AFTER the frame's layout (a mid-frame
         // rack rebuild seeds NaN cable springs — rule 32).
@@ -29820,9 +26230,7 @@ impl DemoApp {
                 let sends_h = if buses.is_empty() { 0.0 } else { 18.0 + (SLOT_H + 3.0) * buses.len() as f32 };
                 // The latency row (#76) brings its own height (rule 167).
                 let latency_h = if self.strip_latency.is_empty() { 0.0 } else { STRIP_LATENCY_H + 3.0 };
-                // The level row (#273) shows while the setlist has songs.
-                let level_h = if self.setlist.songs.is_empty() { 0.0 } else { SLOT_H + 3.0 };
-                let overhead = 240.0 + (SLOT_H + 3.0) * max_inserts as f32 + sends_h + latency_h + level_h;
+                let overhead = 240.0 + (SLOT_H + 3.0) * max_inserts as f32 + sends_h + latency_h;
                 let fader_h = (view_h - overhead).clamp(64.0, 480.0);
                 let h = view_h.max(fader_h + overhead);
                 ui.horizontal_top(|ui| {
@@ -29838,7 +26246,6 @@ impl DemoApp {
                             }).sum();
                             s_w + STRIP_W + gap
                         }).sum();
-                        let sys = if app_streams.is_empty() { 0.0 } else { app_streams.len() as f32 * (STRIP_W + gap) + 15.0 + gap };
                         let buses_w: f32 = if buses.is_empty() { 0.0 } else {
                             15.0 + gap + buses.iter().map(|&u| {
                                 let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
@@ -29848,11 +26255,11 @@ impl DemoApp {
                         let kabelsalat_w = 15.0 + gap + STRIP_W + gap;
                         let master_w = 15.0 + gap + 152.0;
                         let pinned_w = kabelsalat_w + master_w;
-                        let content_w = sources_w + n as f32 * (15.0 + gap) + buses_w + sys + pinned_w;
+                        let content_w = sources_w + n as f32 * (15.0 + gap) + buses_w + pinned_w;
                         let pin_master = n >= 4 && scroll_w >= 640.0 && content_w > scroll_w;
                         let left_max_w = if pin_master { (scroll_w - pinned_w - 8.0).max(200.0) } else { scroll_w };
                         let pad = if pin_master { 0.0 } else { ((scroll_w - content_w) / 2.0).max(0.0) };
-                        let any_bus_ext = buses.iter().any(|&u| self.bus_output_of(SendSource::Node(self.units[u].node_id)).is_some());
+                        let any_bus_ext = buses.iter().any(|&u| self.out_route_of(OutSource::Bus(SendSource::Node(self.units[u].node_id))).is_some());
                         egui::ScrollArea::both().id_salt("mixer_scroll").max_width(left_max_w).auto_shrink([false, false]).max_height(view_h).show(ui, |ui| {
                             ui.horizontal_top(|ui| {
                                 ui.add_space(pad);
@@ -29924,59 +26331,6 @@ impl DemoApp {
                                         });
                                     });
                                 }
-                                // System audio: every other app that is playing
-                                // (YouTube in the browser, …) gets a strip —
-                                // its PipeWire stream volume and mute.
-                                if !app_streams.is_empty() {
-                                    let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
-                                    ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE));
-                                    ui.vertical(|ui| {
-                                        let gap = ui.spacing().item_spacing.x;
-                                        let group_w = app_streams.len() as f32 * (STRIP_W + gap) - gap;
-                                        ui.allocate_ui_with_layout(egui::vec2(group_w, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                                            ui.label(egui::RichText::new("System audio").font(theme::medium_font(14.0)).color(theme::INK));
-                                            theme::tracked_label(ui, "OTHER APPS", 9.0, 0.14, theme::CREAM_DIM);
-                                        });
-                                        let (rule, _) = ui.allocate_exact_size(egui::vec2(group_w, 5.0), egui::Sense::hover());
-                                        ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, theme::HAIRLINE));
-                                        ui.add_space(4.0);
-                                        ui.horizontal_top(|ui| {
-                                            for st in &app_streams {
-                                                ui.allocate_ui_with_layout(egui::vec2(STRIP_W, fader_h + 150.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                                                    let title = app_stream_title(&st.title);
-                                                    // Which app, and what it plays: one fitted line each,
-                                                    // like the rig bus header (the full text is the tip).
-                                                    for (text, size, color) in [(st.app.as_str(), 13.0, theme::INK), (title, 10.5, theme::INK_2)] {
-                                                        let (lr, _) = ui.allocate_exact_size(egui::vec2(STRIP_W - 8.0, size + 5.0), egui::Sense::hover());
-                                                        let g = fit_galley(ui.painter(), text, egui::FontId::proportional, &[size], lr.width(), color);
-                                                        ui.painter().galley(lr.center() - g.size() * 0.5, g, color);
-                                                    }
-                                                    ui.add_space(4.0);
-                                                    let shown = st.volume.min(1.0);
-                                                    let mut v = shown;
-                                                    // What the app plays, dB-scaled (rule 62), with the
-                                                    // same peak hold + clip as the patch strips (#72).
-                                                    let level = crate::audio_out::stream_level(&self.stream_levels, st.index);
-                                                    let key = app_stream_key(st.index);
-                                                    let fr = self.strip_fader_ui(ui, key, &mut v, level, fader_h, None);
-                                                    ui.interact(fr, egui::Id::unique(("app_stream_tip", st.index)), egui::Sense::hover())
-                                                        .on_hover_text(format!("{} — {}", st.app, title));
-                                                    if (v - shown).abs() > 1e-4 { stream_changes.push((st.index, Some(v), None)); }
-                                                    ui.add_space(2.0);
-                                                    ui.label(egui::RichText::new(db_readout(v)).size(11.0).monospace().color(theme::CREAM_MID));
-                                                    ui.add_space(2.0);
-                                                    let mb = egui::Button::new(egui::RichText::new("M").size(11.0)
-                                                            .color(if st.muted { theme::DARK_PANEL } else { theme::CREAM_MID }))
-                                                        .fill(if st.muted { theme::CHIP_ON } else { theme::DARK_PANEL_HI })
-                                                        .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
-                                                    if ui.add(mb).on_hover_text("mute this app").clicked() {
-                                                        stream_changes.push((st.index, None, Some(!st.muted)));
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    });
-                                }
                                 if !pin_master {
                                     // Kabelsalat master mix + Master out inline when everything fits.
                                     let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
@@ -30043,84 +26397,10 @@ impl DemoApp {
             }
         }
         if let Some(r) = switch { self.set_active_rig(r); }
-        for (index, vol, mute) in stream_changes { self.set_app_stream(index, vol, mute); }
         if let Some(o) = out_pick { self.set_audio_output(o); }
         if self.show_help { self.draw_help(ui, rect); }
     }
 
-    /// Loudness target of the master (#12): the target menu, one-LU steps,
-    /// "Match" (measure again and correct the trim), and the before/after
-    /// readout. Picking a target moves the trim in front of the limiter by
-    /// what the meter says is missing.
-    fn master_target_ui(&mut self, ui: &mut egui::Ui) {
-        use crate::meter::{TARGET_PRESETS, TARGET_RANGE_LUFS, TRUE_PEAK_CEILING_DB};
-        let t = self.master_target;
-        let lufs_text = |l: f32| format!("{} LUFS", signed_db(l, if l.fract() == 0.0 { 0 } else { 1 }));
-        theme::section_label(ui, "Loudness");
-        let selected = t.lufs.map_or("No target".to_string(), lufs_text);
-        let mut pick: Option<Option<f32>> = None;
-        theme::Dropdown::new("dd_master_target", &selected)
-            .width(144.0)
-            .popup_min_width(240.0)
-            .text_size(11.5)
-            .show_ui(ui, |menu| {
-                if menu.item(t.lufs.is_none(), "No target") { pick = Some(None); }
-                let mut seen: Vec<f32> = Vec::new();
-                for &(_, _, lufs) in TARGET_PRESETS {
-                    if seen.contains(&lufs) { continue; }
-                    seen.push(lufs);
-                    let names: Vec<&str> = TARGET_PRESETS.iter().filter(|p| p.2 == lufs).map(|p| p.1).collect();
-                    if menu.item(t.lufs == Some(lufs), &format!("{} · {}", lufs_text(lufs), names.join(", "))) {
-                        pick = Some(Some(lufs));
-                    }
-                }
-                if let Some(l) = t.lufs.filter(|l| !seen.contains(l)) {
-                    let _ = menu.item(true, &lufs_text(l));
-                }
-            })
-            .on_hover_text("integrated loudness the master is trimmed to, true peak held under \u{2212}1 dBTP");
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.set_min_height(26.0);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let base = t.lufs.unwrap_or(-14.0);
-            let down = theme::chip_button(ui, "\u{2212}", false).on_hover_text("1 LU quieter");
-            if down.clicked() { pick = Some(Some((base - 1.0).max(TARGET_RANGE_LUFS.0))); }
-            let up = theme::chip_button(ui, "+", false).on_hover_text("1 LU louder");
-            if up.clicked() { pick = Some(Some((base + 1.0).min(TARGET_RANGE_LUFS.1))); }
-            let again = ui.add_enabled_ui(t.lufs.is_some(), |ui| theme::chip_button(ui, "Match", false)).inner
-                .on_hover_text("measure what was played since the last change and correct the trim");
-            if again.clicked() { pick = Some(t.lufs); }
-            self.master_target_rects = [down.rect, up.rect, again.rect];
-        });
-        let small = |ui: &mut egui::Ui, text: String, color: Color32| {
-            ui.label(egui::RichText::new(text).size(10.5).color(color));
-        };
-        let m = self.master_meter;
-        match (t.lufs, t.before_lufs) {
-            (None, _) => small(ui, "play, then pick a target".into(), theme::INK_2),
-            (Some(_), None) => small(ui, "nothing measured yet: play, then press Match".into(), theme::INK_2),
-            (Some(_), Some(before)) => {
-                small(ui, format!("before {}", lufs_text((before * 10.0).round() / 10.0)), theme::INK_2);
-                if m.integrated_lufs.is_finite() {
-                    small(ui, format!("now {}", lufs_text((m.integrated_lufs * 10.0).round() / 10.0)), theme::INK);
-                } else {
-                    small(ui, "now: play to measure".into(), theme::INK_2);
-                }
-                if m.true_peak_max_db > -119.0 {
-                    let over = m.true_peak_max_db > TRUE_PEAK_CEILING_DB + 0.05;
-                    small(ui, format!("true peak {} dBTP", signed_db(m.true_peak_max_db, 1)),
-                        if over { theme::CLIP_BRIGHT } else { theme::INK_2 });
-                }
-                let guard = if t.guard_db < -0.05 { format!(" · guard {} dB", signed_db(t.guard_db, 1)) } else { String::new() };
-                small(ui, format!("trim {} dB{guard}", signed_db(t.gain_db, 1)), theme::INK_2);
-            }
-        }
-        if let Some(lufs) = pick {
-            let out = self.set_master_target(lufs);
-            self.session_msg = out.get("status").and_then(|s| s.as_str()).map(sentence_first).unwrap_or_default();
-        }
-    }
 
     /// One source strip (#72–77): name (click renames, drag reorders),
     /// colour dot, collapse chevron, insert slots, the dB fader with peak
@@ -30269,11 +26549,8 @@ impl DemoApp {
                     }
                 }
                 plate.on_hover_text(tip);
-                if is_bus {
-                    self.bus_output_ui(ui, SendSource::Node(node), w - 8.0);
-                    if !self.setlist.songs.is_empty() {
-                        self.level_dropdown_ui(ui, LevelItem::Bus(node), w - 8.0);
-                    }
+                if is_bus && self.stage_outputs_shown() {
+                    self.out_route_menu_ui(ui, OutSource::Bus(SendSource::Node(node)), w - 8.0);
                 }
                 // Insert slots (#74/#107): a view of the cable chain.
                 let chain = self.strip_chain(unit);
@@ -30367,17 +26644,14 @@ impl DemoApp {
         let mut m = self.rig_mix[rig.min(Self::MAX_RIGS - 1)];
         let mut vol = m.vol;
         let old = (m.vol, m.pan, m.mute, m.solo);
-        let armed = self.arm_rigs[rig.min(Self::MAX_RIGS - 1)];
-        let mut arm_toggle = false;
         // What MIDI learn binds on this bus (#75), keyed by the rig's Master node.
         let dest = |app: &Self, c: MixControl| app.rig_bus_node(rig).map(|n| (n, c.param(), CcTarget::Mix));
         let [vol_dest, pan_dest, mute_dest, solo_dest] = MixControl::ALL.map(|c| dest(self, c));
         let bus_resp = ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 10.0), egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(STRIP_W);
             ui.label(egui::RichText::new("Rack bus").size(13.0).strong().color(theme::INK));
-            self.bus_output_ui(ui, SendSource::Rig(rig as u8), STRIP_W - 8.0);
-            if !self.setlist.songs.is_empty() {
-                self.level_dropdown_ui(ui, LevelItem::Rig(rig as u8), STRIP_W - 8.0);
+            if self.stage_outputs_shown() {
+                self.out_route_menu_ui(ui, OutSource::Bus(SendSource::Rig(rig as u8)), STRIP_W - 8.0);
             }
             ui.add_space(8.0);
             let fr = self.strip_fader_ui(ui, rig_strip_key(rig), &mut vol, level, fader_h, vol_dest);
@@ -30400,8 +26674,8 @@ impl DemoApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                // M · S · R: three 26 px buttons, 4 px apart.
-                ui.add_space(((STRIP_W - 86.0) * 0.5).max(4.0));
+                // M · S: two 26 px buttons, 4 px apart.
+                ui.add_space(((STRIP_W - 56.0) * 0.5).max(4.0));
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let mb = egui::Button::new(egui::RichText::new("M").size(11.0)
                         .color(if m.mute { theme::DARK_PANEL } else { theme::CREAM_MID }))
@@ -30417,17 +26691,9 @@ impl DemoApp {
                 let sr = ui.add(sb);
                 self.mixer_learn_ui(ui, &sr, sr.rect, solo_dest);
                 if sr.on_hover_text("solo this rack (un-solos the others) · right-click: MIDI learn").clicked() { m.solo = !m.solo; }
-                let rb = egui::Button::new(egui::RichText::new("R").size(11.0)
-                        .color(if armed { theme::ON_ACCENT } else { theme::CREAM_MID }))
-                    .fill(if armed { theme::ACCENT_DEEP } else { theme::DARK_PANEL_HI })
-                    .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
-                if ui.add(rb).on_hover_text("arm this rack's post-fader stem for recording").clicked() { arm_toggle = true; }
             });
             self.send_rows_ui(ui, SendSource::Rig(rig as u8));
         });
-        if arm_toggle {
-            self.set_record_arm(Some(rig), !armed);
-        }
         if self.mixer_scroll_target == Some(NavJumpTarget::Rig(rig as u8)) {
             ui.scroll_to_rect_animation(bus_resp.response.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
             self.mixer_scroll_target = None;
@@ -30457,9 +26723,9 @@ impl DemoApp {
         let fader_dest: Option<CcDest> = master_knob
             .and_then(|(mi, k)| self.units[mi].knobs[k].cc_target().map(|(p, t)| (self.units[mi].node_id, p, t)));
         let rigs = if n == 1 {
-            if self.bus_output_of(SendSource::Rig(0)).is_none() { "1 rack".to_string() } else { "routed away".to_string() }
+            if self.out_route_of(OutSource::Bus(SendSource::Rig(0))).is_none() { "1 rack".to_string() } else { "routed away".to_string() }
         } else {
-            let on_master = (0..n).filter(|&r| self.bus_output_of(SendSource::Rig(r as u8)).is_none()).count();
+            let on_master = (0..n).filter(|&r| self.out_route_of(OutSource::Bus(SendSource::Rig(r as u8))).is_none()).count();
             if on_master == n { format!("sum of {n} racks") } else { format!("{on_master} of {n} racks") }
         };
         ui.vertical(|ui| {
@@ -30497,8 +26763,7 @@ impl DemoApp {
     }
 
     /// The master out strip (#72/#77): output device choice (#31), master
-    /// insert slots before the fixed limiter, recording arm, and aux bus
-    /// creation.
+    /// insert slots before the fixed limiter, and aux bus creation.
     #[allow(clippy::type_complexity)]
     fn master_strip_ui(
         &mut self,
@@ -30556,15 +26821,6 @@ impl DemoApp {
             };
             ui.label(egui::RichText::new(insert_note).size(10.5).color(theme::INK_2))
                 .on_hover_text("Master out → insert → … → limiter · warmth (fixed)");
-            ui.add_space(6.0);
-            let arm_m = self.arm_master;
-            let rmb = egui::Button::new(egui::RichText::new(if arm_m { "● ARM" } else { "○ ARM" }).size(11.0)
-                    .color(if arm_m { theme::ON_ACCENT } else { theme::CREAM_MID }))
-                .fill(if arm_m { theme::ACCENT_DEEP } else { theme::DARK_PANEL_HI })
-                .corner_radius(2.0).min_size(egui::vec2(58.0, 22.0));
-            if ui.add(rmb).on_hover_text("arm the master mix for recording").clicked() {
-                self.set_record_arm(None, !arm_m);
-            }
             // Aux buses return here; a new one is added here (issue #5). In
             // this column it costs the strips no width.
             ui.add_space(6.0);
@@ -30578,13 +26834,6 @@ impl DemoApp {
                     self.pending_bus_edit = Some(BusEdit::Add);
                 }
             }
-            // Loudness target (#12) sits right below Master out's controls now
-            // that the master fader lives in the Kabelsalat strip.
-            ui.add_space(8.0);
-            let (rule, _) = ui.allocate_exact_size(egui::vec2(144.0, 5.0), egui::Sense::hover());
-            ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, theme::HAIRLINE));
-            ui.add_space(4.0);
-            self.master_target_ui(ui);
         });
     }
 
@@ -31551,13 +27800,9 @@ impl DemoApp {
                     self.draw_zone_octaves(painter, ui);
                 }
                 UnitKind::Clap if u.clap_fx => self.draw_dsp_display(painter, ui),
-                UnitKind::Clap => {
-                    self.draw_surge_display(painter, ui);
-                    self.draw_aeolus_face(painter, ui);
-                }
+                UnitKind::Clap => self.draw_surge_display(painter, ui),
                 UnitKind::Dsp(DspKind::Delay) => self.draw_delay_display(painter, ui),
                 UnitKind::Dsp(_) if u.transport => self.draw_transport_face(painter, ui),
-                UnitKind::Dsp(_) if self.is_organ_unit(ui) => self.draw_organ_face(painter, ui),
                 UnitKind::Dsp(_) => self.draw_dsp_display(painter, ui),
                 UnitKind::Master => self.draw_meter(painter, ui),
                 UnitKind::AudioIn => self.draw_audio_in_face(painter, ui),
@@ -31820,104 +28065,6 @@ impl DemoApp {
         self.face_text(painter, field.center(), &text, theme::medium_font(11.5), TEXT);
     }
 
-    /// Organ face: nine drawbars, pulled down out of their tracks like a
-    /// tonewheel organ's (brown sub-octaves, cream foundation and octaves,
-    /// dark mutations), with the position on each bar's cap.
-    fn draw_organ_face(&self, painter: &egui::Painter, unit: usize) {
-        let Some(slots) = self.drawbar_rects(unit) else { return };
-        let u = &self.units[unit];
-        let xf = &self.xf;
-        for (i, slot) in slots.iter().enumerate() {
-            let param = crate::organ::drawbar_param(i);
-            let pos = u.knobs.iter().find(|k| k.param == Some(param))
-                .map_or(0, |k| crate::organ::drawbar_position(k.display_value));
-            let dragging = matches!(self.drag, Drag::Drawbar { unit: du, bar } if du == unit && bar == i);
-            let hov = dragging || self.face_hovered(painter, unit, *slot);
-            self.face_text(painter, Pos2::new(slot.center().x, slot.top() + 6.0), crate::organ::FOOTAGES[i],
-                FontId::proportional(10.0), if hov { TEXT } else { SUBTEXT });
-            let track = Self::drawbar_track(*slot);
-            let learning = self.cc_learn.as_ref().is_some_and(|l| l.dest == u.node_id && l.param == param && l.target == CcTarget::Knob);
-            let bound = self.knob_cc_binding(u.node_id, param, CcTarget::Knob);
-            painter.rect_filled(xf.rect(track), 2.0, CHASSIS);
-            let border = if learning {
-                let pulse = 0.5 + 0.5 * (self.ui_time * 6.0).sin();
-                Stroke::new(2.0, alpha(mix(theme::MIDI_BLUE, theme::CABLE_CYAN, pulse), 0.75 + 0.25 * pulse))
-            } else if bound.is_some() {
-                Stroke::new(1.5, theme::MIDI_BLUE)
-            } else if hov {
-                Stroke::new(1.0, theme::CREAM_DIM)
-            } else {
-                Stroke::new(1.0, theme::HAIRLINE)
-            };
-            painter.rect_stroke(xf.rect(track), 2.0, border, egui::StrokeKind::Inside);
-            let (cap, ink) = match i {
-                0 | 1 => (theme::DRAWBAR_BROWN, theme::CREAM),
-                // Mutations: black caps on an organ; mid-grey here so they
-                // read on the dark track (DARK_PANEL_HI vanished into it).
-                4 | 6 | 7 => (theme::MUTED, theme::CREAM),
-                _ => (theme::CREAM, theme::DARK_PANEL),
-            };
-            // The bar shows from the track top down to its position; at 0 a
-            // stub stays visible so a pushed-in bar can still be grabbed.
-            let len = (track.height() - 4.0) * pos as f32 / 8.0;
-            let bar = Rect::from_min_size(track.min + Vec2::new(2.0, 2.0), Vec2::new(track.width() - 4.0, len.max(3.0)));
-            let fill = if pos == 0 { alpha(cap, 0.35) } else { cap };
-            painter.rect_filled(xf.rect(bar), 1.5, fill);
-            if pos > 0 && bar.height() >= 16.0 {
-                self.face_text(painter, Pos2::new(bar.center().x, bar.bottom() - 8.0), &pos.to_string(), theme::medium_font(11.0), ink);
-            }
-        }
-    }
-
-    /// Aeolus face, drawn like a console's stop jamb rather than a grid of
-    /// buttons: each stop is its name beside an indicator light (live teal
-    /// when drawn, an unlit ring when not), no box. The division tabs are
-    /// plain labels; the shown one is cream with an accent bar (selection),
-    /// and a small teal dot marks a division with stops drawn. A hairline
-    /// parts tabs from stops. Hover lifts a row onto a faint plate.
-    fn draw_aeolus_face(&self, painter: &egui::Painter, unit: usize) {
-        let Some(a) = self.aeolus_rects(unit) else { return };
-        let face = self.units.get(unit).and_then(|u| self.aeolus_faces.get(&u.node_id)).copied().unwrap_or_default();
-        let hover_plate = |rect: Rect| painter.rect_filled(self.xf.rect(rect), 2.0, alpha(theme::CREAM, 0.06));
-        let tab_font = theme::medium_font(11.0);
-        for (d, tab) in a.tabs.iter().enumerate() {
-            let hov = self.face_hovered(painter, unit, *tab);
-            let shown = d == face.division;
-            if hov && !shown { hover_plate(*tab); }
-            if shown {
-                let bar = Rect::from_min_size(tab.min + Vec2::new(0.0, 2.0), Vec2::new(2.0, tab.height() - 4.0));
-                painter.rect_filled(self.xf.rect(bar), 1.0, theme::ACCENT);
-            }
-            let ink = if shown || hov { theme::CREAM } else { theme::CREAM_DIM };
-            self.face_text(painter, Pos2::new(tab.left() + 13.0, tab.center().y), crate::aeolus::division_tab(d), tab_font.clone(), ink);
-            if face.drawn.is_some_and(|b| b[d] != 0) {
-                self.ell(painter, Vec2::new(tab.right() - 3.5, tab.center().y), 2.0, theme::LIVE_TEAL, Stroke::NONE);
-            }
-        }
-        // The rule between the tab column and the stops.
-        let x = a.tabs[0].right() + 4.0;
-        painter.line_segment([self.xf.p(Vec2::new(x, a.tabs[0].top() + 1.0)), self.xf.p(Vec2::new(x, a.tabs[3].bottom() - 1.0))],
-            Stroke::new(1.0, theme::HAIRLINE));
-
-        let font = FontId::proportional(10.5);
-        let stops = crate::aeolus::DIVISIONS[face.division].stops;
-        for (i, (rect, name)) in a.stops.iter().zip(stops).enumerate() {
-            let on = face.drawn.is_some_and(|b| b[face.division] >> i & 1 == 1);
-            let hov = self.face_hovered(painter, unit, *rect);
-            if hov { hover_plate(*rect); }
-            let led = Vec2::new(rect.left() + 5.0, rect.center().y);
-            if on {
-                self.ell(painter, led, 6.0, alpha(theme::LIVE_TEAL, 0.18), Stroke::NONE);
-                self.ell(painter, led, 3.2, theme::LIVE_TEAL, Stroke::NONE);
-            } else {
-                self.ell(painter, led, 3.0, Color32::TRANSPARENT, Stroke::new(1.0, if hov { theme::CREAM_DIM } else { theme::MUTED }));
-            }
-            let ink = if on { theme::CREAM } else if hov { theme::CREAM_META } else { theme::CREAM_DIM };
-            let text_left = rect.left() + 12.0;
-            let label = fit_stop_label(painter, name, font.clone(), (rect.right() - text_left - 2.0) * self.xf.sx);
-            self.face_text_left(painter, Pos2::new(text_left, rect.center().y), &label, font.clone(), ink);
-        }
-    }
 
     /// Single-line face text starting at rack-local `left_center` (its left
     /// edge, vertically centred), faded with the flip like `face_text`.
@@ -32262,15 +28409,6 @@ impl DemoApp {
         }
     }
 
-    pub(super) fn set_record_sync(&mut self, on: bool) {
-        self.record_sync = on;
-        self.ui_transport_grace = self.ui_time + 0.6;
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap().send(Command::SetRecordSync { on });
-        }
-        let _ = crate::config::save_record_sync(on);
-    }
-
     pub(super) fn apply_startup_preferences(&mut self) {
         let last = crate::config::load_last_session();
         self.apply_startup_preferences_from(&Self::sessions_dir(), last.as_deref());
@@ -32298,8 +28436,6 @@ impl DemoApp {
                 "last_session": self.open_session.clone().or_else(crate::config::load_last_session),
                 "count_in_enabled": self.count_in_enabled,
                 "count_in_bars": self.count_in_bars,
-                "record_sync": self.record_sync,
-                "retro_minutes": self.retro_minutes,
             },
             "display": {
                 "reduce_motion": self.reduce_motion,
@@ -32384,17 +28520,6 @@ impl DemoApp {
 
         let autosave = obj.get("autosave").map(|v| parse_bool("autosave", v)).transpose()?;
         let reopen_last = obj.get("reopen_last_session").map(|v| parse_bool("reopen_last_session", v)).transpose()?;
-        let record_sync = obj.get("record_sync").map(|v| parse_bool("record_sync", v)).transpose()?;
-        let retro_minutes = match obj.get("retro_minutes") {
-            None => None,
-            Some(v) => {
-                let m = v.as_u64().ok_or("retro_minutes must be one of 0, 1, 2, 5, 10")? as u32;
-                if !crate::retro::MINUTES_CHOICES.contains(&m) {
-                    return Err("retro_minutes must be one of 0, 1, 2, 5, 10".into());
-                }
-                Some(m)
-            }
-        };
         let reduce_motion = obj.get("reduce_motion").map(|v| parse_bool("reduce_motion", v)).transpose()?;
         let ui_scale: Option<Option<f32>> = match obj.get("ui_scale") {
             None => None,
@@ -32474,18 +28599,6 @@ impl DemoApp {
             self.reopen_last_session = on;
             let _ = crate::config::save_reopen_last_session(on);
             changed.push("reopen_last_session");
-        }
-        if let Some(on) = record_sync {
-            self.set_record_sync(on);
-            changed.push("record_sync");
-        }
-        if let Some(mins) = retro_minutes {
-            self.retro_minutes = mins;
-            if let Some(rec) = &self.recorder {
-                rec.set_retro_seconds(mins * 60);
-            }
-            let _ = crate::record::save_retro_minutes(mins);
-            changed.push("retro_minutes");
         }
         if let Some(on) = reduce_motion {
             self.reduce_motion = on;
@@ -32591,13 +28704,6 @@ impl DemoApp {
                 if let Some((chip, readout)) = self.split_rects(unit) { obs.push(chip.union(readout)); }
                 if let Some((chip, readout)) = self.scale_rects(unit) { obs.push(chip.union(readout)); }
                 if let Some(f) = self.arp_status_rect(unit) { obs.push(f); }
-                if let Some(b) = self.drawbar_rects(unit) {
-                    obs.push(b[0].union(b[crate::organ::DRAWBARS - 1]));
-                }
-                if let Some(a) = self.aeolus_rects(unit) {
-                    obs.push(a.tabs[0].union(a.tabs[3]));
-                    obs.push(a.stops.iter().fold(Rect::NOTHING, |acc, rr| acc.union(*rr)));
-                }
                 if let Some(z) = self.zone_rects(unit) {
                     obs.push(z[0].all());
                     obs.push(z[1].all());
@@ -33057,19 +29163,11 @@ impl DemoApp {
             }
             // Tuner readout above the meter: note + cents (no signal → hint); clicking opens the tuner.
             let pitch = self.audio_in_tuners.get(&node).and_then(|(_, _, p)| *p);
-            // Virtual Soundcheck (#450): this input plays a take, not the device.
-            let from_take = self.soundcheck.engaged;
-            let text = if from_take {
-                "FROM TAKE".to_string()
-            } else {
-                match pitch {
-                    Some(p) => format!("{} {:+.0}¢", crate::audio_in::note_name(p.note), p.cents),
-                    None => "TUNE".into(),
-                }
+            let text = match pitch {
+                Some(p) => format!("{} {:+.0}¢", crate::audio_in::note_name(p.note), p.cents),
+                None => "TUNE".into(),
             };
-            let tcol = if from_take {
-                theme::ACCENT_BRIGHT
-            } else if self.tuner_on {
+            let tcol = if self.tuner_on {
                 theme::LIVE_TEAL
             } else if self.audio_in_tuner_rect(unit).is_some_and(|tr| self.face_hovered(painter, unit, tr)) {
                 theme::ACCENT_BRIGHT
@@ -33414,13 +29512,11 @@ impl DemoApp {
         if let Some(pin) = k.clap {
             return KnobFormat::PlainRange { min: pin.min, max: pin.max };
         }
-        // LV2 non-organ control ports carry min..max metadata in the cached scan.
+        // LV2 control ports carry min..max metadata in the cached scan.
         if let Some(NodeKind::Lv2 { uri }) = self.base_graph.node(u.node_id).map(|n| &n.kind) {
-            if !crate::organ::is_organ(&NodeKind::Lv2 { uri: uri.clone() }) {
-                if let (Some(p), Some(descs)) = (k.param, crate::lv2::control_descs_cached(uri.as_str())) {
-                    if let Some(d) = descs.iter().find(|d| d.index as u32 == p) {
-                        return KnobFormat::PlainRange { min: d.min as f64, max: d.max as f64 };
-                    }
+            if let (Some(p), Some(descs)) = (k.param, crate::lv2::control_descs_cached(uri.as_str())) {
+                if let Some(d) = descs.iter().find(|d| d.index as u32 == p) {
+                    return KnobFormat::PlainRange { min: d.min as f64, max: d.max as f64 };
                 }
             }
         }
@@ -33434,13 +29530,6 @@ impl DemoApp {
             }
         }
         let param = k.param;
-        if self.is_organ_unit(unit) {
-            return match param {
-                Some(crate::organ::P_LESLIE) => KnobFormat::OrganLeslie,
-                Some(crate::organ::P_PERC) => KnobFormat::OrganPerc,
-                _ => KnobFormat::Percent { lo: 0.0, hi: 100.0, clamp_min: None },
-            };
-        }
         match &u.node_kind {
             UnitKind::Master => match param {
                 Some(P_VOL) => KnobFormat::LinearDb,
@@ -33512,12 +29601,12 @@ impl DemoApp {
     }
 
     /// Resolve cached LV2 control metadata (including units and scale points) for
-    /// non-organ LV2 knobs without touching lilv on the UI thread (rule 127).
+    /// LV2 knobs without touching lilv on the UI thread (rule 127).
     fn knob_lv2_info(&self, unit: usize, ki: usize) -> Option<crate::lv2::Lv2ControlInfo> {
         let u = self.units.get(unit)?;
         let p = u.knobs.get(ki)?.param?;
         let uri = match self.base_graph.node(u.node_id).map(|n| &n.kind) {
-            Some(k @ NodeKind::Lv2 { uri }) if !crate::organ::is_organ(k) => uri.as_str(),
+            Some(NodeKind::Lv2 { uri }) => uri.as_str(),
             Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => uri.as_str(),
             _ => return None,
         };
@@ -34074,7 +30163,7 @@ impl DemoApp {
             app.unit_menu_rect = Rect::NOTHING;
             app.unit_menu_row_rects.clear();
         };
-        if self.stage_view != StageView::Rack || self.side != menu.side || (self.dock == DockView::Keyboard && self.kb_expanded) {
+        if self.stage_view != StageView::Rack || self.side != menu.side {
             return close(self);
         }
         let Some(ui_idx) = self.units.iter().position(|u| u.node_id == menu.node) else {
@@ -34091,7 +30180,7 @@ impl DemoApp {
         let can_randomize = self.base_graph.node(node_id).is_some_and(|n| {
             let has_other = self.units[ui_idx].knobs.iter().filter(|k| !k.hidden).count() > 1;
             self.units[ui_idx].knobs.iter().any(|k| {
-                (!k.hidden || crate::organ::is_organ(&n.kind))
+                !k.hidden
                     && crate::engine::knob_random_bounds(&n.kind, &k.label, k.param, has_other).is_some()
             })
         });
@@ -34758,39 +30847,6 @@ impl DemoApp {
             .map(|(m, _)| m.as_str())
     }
 
-    fn draw_stage_toast(&self, ctx: &egui::Context) {
-        if !(self.dock == DockView::Keyboard && self.kb_expanded) || self.show_mode.is_some() {
-            return;
-        }
-        let Some(msg) = self.active_patch_notice() else { return };
-        let screen = ctx.content_rect();
-        egui::Area::new(egui::Id::new("stage_toast"))
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::DARK_PANEL)
-                    .stroke(Stroke::new(1.0, theme::HAIRLINE))
-                    .corner_radius(theme::RADIUS_CARD)
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .shadow(egui::Shadow {
-                        offset: [0, 6],
-                        blur: 16,
-                        spread: 0,
-                        color: Color32::from_black_alpha(130),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen.width() - 48.0).max(160.0));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(msg).size(12.5).color(theme::ACCENT_BRIGHT),
-                            )
-                            .wrap(),
-                        );
-                    });
-            });
-    }
 
     /// Build tooltip data for jack `(unit, jack)` on the back panel (#303).
     fn jack_tooltip_info(&self, unit: usize, jack: usize) -> Option<JackTooltip> {
@@ -34899,7 +30955,6 @@ impl DemoApp {
             || !matches!(self.drag, Drag::None)
             || self.cable_menu.is_some()
             || self.show_help
-            || (self.dock == DockView::Keyboard && self.kb_expanded)
         {
             return;
         }
@@ -35462,10 +31517,6 @@ enum KnobFormat {
     ArpOctaves,
     /// Stepped Arp CHORD (`MAJ`, `MIN`, `SUS2`, `SUS4`, `7`, `MAJ7`, `MIN7`, `5`).
     ArpChord,
-    /// Stepped Organ LESLIE (`STOP`, `SLOW`, `FAST`).
-    OrganLeslie,
-    /// Stepped Organ PERC (`OFF`, `ON`, `SOFT`).
-    OrganPerc,
     /// Linear plain range (CLAP fallback without live voice / LV2 controls).
     PlainRange { min: f64, max: f64 },
 }
@@ -35574,8 +31625,6 @@ impl KnobFormat {
             KnobFormat::ArpChord => {
                 crate::arp::ChordShape::ALL[crate::arp::step_index(v as f64, crate::arp::ChordShape::ALL.len())].label().into()
             }
-            KnobFormat::OrganLeslie => crate::organ::step_name(crate::organ::P_LESLIE, v).unwrap_or("SLOW").into(),
-            KnobFormat::OrganPerc => crate::organ::step_name(crate::organ::P_PERC, v).unwrap_or("OFF").into(),
             KnobFormat::PlainRange { min, max } => {
                 if (min - 0.0).abs() < 1e-6 && (max - 1.0).abs() < 1e-6 {
                     format!("{}%", (v * 100.0).round() as i32)
@@ -35748,18 +31797,6 @@ impl KnobFormat {
                 let idx = crate::arp::ChordShape::ALL.iter().position(|&x| x == c)?;
                 Some(crate::arp::step_value(idx, crate::arp::ChordShape::ALL.len()))
             }
-            KnobFormat::OrganLeslie => match lower.as_str() {
-                "stop" | "0" => Some(0.0),
-                "slow" | "1" => Some(0.5),
-                "fast" | "2" => Some(1.0),
-                _ => None,
-            },
-            KnobFormat::OrganPerc => match lower.as_str() {
-                "off" | "0" => Some(0.0),
-                "on" | "normal" | "1" => Some(0.5),
-                "soft" | "2" => Some(1.0),
-                _ => None,
-            },
             KnobFormat::PlainRange { min, max } => {
                 if let Some(p) = parse_pct() {
                     return Some(p);
@@ -36266,23 +32303,6 @@ fn strip_ms_button(ui: &mut egui::Ui, row: &mut StripUiRow, which: char) -> egui
         .min_size(egui::vec2(24.0, 20.0)))
 }
 
-/// Meter-table key of an app-stream strip (they share the strip peak table;
-/// the patch's node ids live far below the top of the u32 range).
-/// Keyed by the stream, not by its place in the row (rule 135): when another
-/// app stops playing, the strips move up and must keep their own peak hold.
-fn app_stream_key(index: u64) -> u32 {
-    u32::MAX - 40 - (index % 4096) as u32
-}
-
-/// "(2) Neo Soul … - YouTube" → "Neo Soul … - YouTube": a browser tab's
-/// unread counter is noise on a strip. Only a leading "(digits) " goes.
-fn app_stream_title(title: &str) -> &str {
-    title.strip_prefix('(')
-        .and_then(|t| t.split_once(") "))
-        .filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-        .map_or(title, |(_, rest)| rest)
-}
-
 /// The strip colour palette (#77): warm/neutral jacket hues (rule 3 — tomato
 /// stays reserved for selection/CTAs) plus the live teal.
 const STRIP_PALETTE: [egui::Color32; 6] = [
@@ -36389,35 +32409,8 @@ impl DemoApp {
         }
         // Letter shortcuts yield to a focused text field (rule 12).
         if !typing(&ctx) {
-            if self.dock == DockView::Keyboard && self.kb_expanded
-                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T))
-            {
-                self.tuner_on = !self.tuner_on;
-            }
-            // Shift+V before plain V (rule 143): expand/fullscreen the keyboard dock.
-            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::V)) {
-                if self.dock != DockView::Keyboard {
-                    self.dock = DockView::Keyboard;
-                    self.kb_expanded = true;
-                } else {
-                    self.kb_expanded = !self.kb_expanded;
-                }
-            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
                 self.toggle_dock(DockView::Keyboard);
-            }
-            if self.dock == DockView::Keyboard && self.kb_expanded
-                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-            {
-                if self.show_help {
-                    self.show_help = false;
-                } else if self.knob_menu.is_some() {
-                    self.knob_menu = None;
-                } else if self.cc_learn.is_some() {
-                    self.cc_learn = None;
-                } else {
-                    self.kb_expanded = false;
-                }
             }
             // Rack edit lock toggle (Ctrl+L, #363).
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
@@ -36444,16 +32437,9 @@ impl DemoApp {
         self.take_dropped_files(&ctx);
 
         // Single adaptive top bar, then bottom dock, then unified Left Rail.
-        // Expanded keyboard: the instrument's console is the whole window
-        // (no top bar, no rail, no rack).
-        if self.dock == DockView::Keyboard && self.kb_expanded {
-            self.rig_chip_rects.clear();
-            self.dock_panel_ui(ui);
-        } else {
-            self.rig_inputs_panel(ui);
-            self.dock_panel_ui(ui);
-            self.navigator_panel_ui(ui);
-        }
+        self.rig_inputs_panel(ui);
+        self.dock_panel_ui(ui);
+        self.navigator_panel_ui(ui);
 
         // Native rig editor (task-26): handle open/close requests from unit
         // double-clicks. No X11 — the editor is a plain egui window drawn below.
@@ -36494,7 +32480,6 @@ impl DemoApp {
 
         self.sync_main_knobs();
         self.sync_midi_knobs();
-        self.sync_aeolus_faces();
         if self.step_rack_zoom(dt) { ctx.request_repaint(); }
         self.layout(rect);
         if let Some(node) = self.nav_pan_target.take() {
@@ -36527,37 +32512,21 @@ impl DemoApp {
         self.refresh_knob_readouts();
 
         self.tessellate();
-        if !self.show_help || (self.dock == DockView::Keyboard && self.kb_expanded) {
+        if !self.show_help {
             self.help_card_rect = Rect::NOTHING;
         }
-        if !(self.dock == DockView::Keyboard && self.kb_expanded) {
-            if self.stage_view != StageView::Rack {
-                self.back_controls_rect = Rect::NOTHING;
-                self.rack_file_rect = Rect::NOTHING;
-            }
-            match self.stage_view {
-                StageView::Rack => self.draw(ui),
-                StageView::Matrix => self.matrix_stage(ui),
-                StageView::Mixer => self.mixer_stage(ui),
-                StageView::Setlist => self.setlist_stage(ui),
-                StageView::Sessions => self.sessions_stage(ui),
-                StageView::Plugins => self.plugins_stage(ui),
-                StageView::Settings => self.settings_stage(ui),
-                StageView::Soundcheck => self.soundcheck_stage(ui),
-            }
-        } else {
+        if self.stage_view != StageView::Rack {
             self.back_controls_rect = Rect::NOTHING;
             self.rack_file_rect = Rect::NOTHING;
-            if self.show_help {
-                let r = ctx.content_rect();
-                egui::Area::new(egui::Id::new("expanded_help"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(r.min)
-                    .show(&ctx, |ui| {
-                        ui.set_min_size(r.size());
-                        self.draw_help(ui, r);
-                    });
-            }
+        }
+        match self.stage_view {
+            StageView::Rack => self.draw(ui),
+            StageView::Matrix => self.matrix_stage(ui),
+            StageView::Mixer => self.mixer_stage(ui),
+            StageView::Setlist => self.setlist_stage(ui),
+            StageView::Sessions => self.sessions_stage(ui),
+            StageView::Plugins => self.plugins_stage(ui),
+            StageView::Settings => self.settings_stage(ui),
         }
         self.knob_menu_ui(&ctx);
         self.scale_menu_ui(&ctx);
@@ -36573,41 +32542,22 @@ impl DemoApp {
         self.save_rig_modal(&ctx);
         self.save_chain_modal(&ctx);
         self.load_rig_modal(&ctx);
-        self.soundcheck_modal(&ctx);
-        self.save_setlist_modal(&ctx);
-        self.load_setlist_modal(&ctx);
         self.param_editor_window(&ctx);
         self.tuner_panel(&ctx);
-        self.draw_stage_toast(&ctx);
 
         self.frame_end(&ctx);
     }
 
     /// What every frame serves, whatever the screen shows: agents, the
     /// engine's publications, plugins, scans and hardware MIDI.
-    /// Stops a demo phrase an agent started once its time is up.
-    fn expire_agent_demo(&mut self, now: std::time::Instant) {
-        let Some(until) = self.agent_demo_until else { return };
-        if now < until {
-            return;
-        }
-        self.agent_demo_until = None;
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
-        }
-    }
-
     fn frame_feeds(&mut self, ctx: &egui::Context) {
         // Before remote edits: a part they pick this frame
         // wins over a foot-switch step the engine took before it.
         self.follow_show();
         self.follow_show_presses();
-        self.sync_markers();
         self.serve_ui_inbox();
-        self.poll_preshow();
         self.poll_audio_doctor();
         self.sync_from_engine();
-        self.poll_setlist_window();
         for main in &mut self._surge_main {
             if let Some(msg) = main.poll_recovery() {
                 self.plugin_msg = msg;
@@ -36620,10 +32570,7 @@ impl DemoApp {
         self.follow_output_channels();
         self.sync_instrument_maps();
         self.poll_plugin_scan();
-        self.poll_install();
         if self.plugin_scan.is_some()
-            || self.install.as_ref().is_some_and(|i| i.running)
-            || self.setlist_window.is_active_work()
             || self.audio_doctor.is_busy()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -36631,10 +32578,6 @@ impl DemoApp {
 
         // Scheduled note-offs (assistant play_note tool).
         let now = std::time::Instant::now();
-        if self.agent_demo_until.is_some() {
-            self.expire_agent_demo(now);
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
         let mut i = 0;
         while i < self.note_offs.len() {
             if self.note_offs[i].0 <= now {
@@ -36714,10 +32657,7 @@ impl DemoApp {
         // After every view and dialog of the frame, so their setlist edits
         // reach the engine before the next foot-switch press can.
         self.publish_show();
-        self.crash_notice(&ctx);
-        self.track_recovery();
         self.track_hotplug();
-        self.track_first_run();
 
         // Full frame rate while focused (the cables are the show) or while an
         // animation / agent run is active; ~30 fps when unfocused and idle.
@@ -36749,7 +32689,6 @@ impl DemoApp {
         self.frame_feeds(ctx);
         self.sync_main_knobs();
         self.sync_midi_knobs();
-        self.sync_aeolus_faces();
         self.publish_patch();
         self.publish_focus();
         self.publish_macros();
@@ -36818,11 +32757,6 @@ impl eframe::App for DemoApp {
         }
         self.editor_open = false;
         self.editor_params.clear();
-        // Drain + finalize any take in flight and join the writer thread, so a
-        // clean exit never leaves a RIFF=36/data_size=0 shell behind.
-        if let Some(r) = self.recorder.take() {
-            r.shutdown();
-        }
     }
 }
 
@@ -37077,8 +33011,6 @@ fn startup_voices(sample_rate: f64) -> anyhow::Result<(Vec<(u32, ClapVoice)>, Ve
 /// a new backend, ALSA device, or buffer size without losing voices, patches,
 /// or rack state, and comes back by itself after a device or server loss.
 struct AudioStreamHost {
-    /// Plays buses routed to their own output (#147); stops when dropped.
-    _bus_outs: Option<crate::audio_out::BusOutputs>,
     sup: crate::audio_recover::Supervisor<crate::audio_backend::OutputStream>,
     backend_choice: crate::audio_backend::AudioBackendChoice,
     active_backend: crate::audio_backend::ActiveBackend,
@@ -37094,7 +33026,6 @@ impl AudioStreamHost {
     /// Take over the stream `opened` (opened with `health`) for `engine`.
     #[allow(clippy::too_many_arguments)]
     fn new(
-        bus_outs: Option<crate::audio_out::BusOutputs>,
         opened: crate::audio_backend::OpenedStream,
         health: Arc<crate::audio_recover::Health>,
         engine: Arc<Mutex<GraphEngine>>,
@@ -37145,7 +33076,6 @@ impl AudioStreamHost {
             rec::Timing::default(),
         );
         Self {
-            _bus_outs: bus_outs,
             sup,
             backend_choice,
             active_backend,
@@ -37288,7 +33218,6 @@ struct BuiltAudio {
     player_ctrl: crate::player::PlayerControl,
     /// Retired player buffers to free on this (UI) thread.
     player_retire_rx: rtrb::Consumer<Arc<[f32]>>,
-    recorder: std::sync::Arc<crate::record::RecorderShared>,
     rig_snapshot: Arc<Mutex<crate::control::RigSnapshot>>,
     graph_pub: Arc<Mutex<crate::engine::GraphPub>>,
     edge_levels: Arc<EdgeLevels>,
@@ -37340,9 +33269,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     // block; the clock thread schedules ticks from it (never per UI frame).
     let clock_pos = crate::clocksend::ClockPos::new();
     engine.set_clock_pos(clock_pos.clone());
-    // Show cues (#401): the parts a foot switch steps to reach the cue thread
-    // through a lock-free ring, never through a UI frame.
-    engine.set_cue_steps(crate::cues::global().engine_ring());
     // System-audio capture: other apps' streams (e.g. YouTube), one reader
     // each, never our own output (#27). Muted by default (gain 0); the
     // audio-out scan thread starts readers once the gain comes up.
@@ -37358,16 +33284,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let (player_back_tx, player_retire_rx) = rtrb::RingBuffer::<Arc<[f32]>>::new(4);
     engine.set_player_channels(player_rx, player_back_tx);
     let player_ctrl = crate::player::start(player_tx);
-    // Master recorder: writer thread + ring; engine holds the tap, the UI (and
-    // the bridge via LIVE_RECORDER) hold the shared status.
-    let (recorder_tap, recorder) = crate::record::start(crate::record::record_dir(), sample_rate as u32, 2);
-    engine.set_recorder(recorder_tap);
-    let _ = crate::record::LIVE_RECORDER.set(recorder.clone());
-    // Virtual Soundcheck (#400): its chunk pool is allocated here, off the
-    // audio thread.
-    let (soundcheck_feed, soundcheck) = crate::soundcheck::channel(sample_rate as u32);
-    engine.set_soundcheck(soundcheck_feed);
-    let _ = crate::soundcheck::LIVE.set(soundcheck);
     let (voice_tx, voice_rx) = rtrb::RingBuffer::<VoiceMsg>::new(VOICE_RING);
     let (voice_retire_tx, voice_retire_rx) = rtrb::RingBuffer::<VoiceBack>::new(VOICE_RING);
     engine.set_voice_channels(voice_rx, voice_retire_tx);
@@ -37378,8 +33294,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let audio_in_levels = engine.audio_in_levels_handle();
     engine.spawn_lv2_loader();
     let lv2_loader_client = engine.lv2_loader_client();
-    let bus_outs = engine.take_out_taps()
-        .map(|taps| crate::audio_out::BusOutputs::spawn(taps, graph_pub.clone(), sample_rate as u32));
     let engine = Arc::new(Mutex::new(engine));
     let mut startup_note: Option<String> = None;
     let health = crate::audio_recover::Health::new();
@@ -37425,7 +33339,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     crate::bridge::set_configured_buffer_frames(active_buffer);
     crate::bridge::set_active_audio_backend(Some(opened.backend));
     let audio_host = AudioStreamHost::new(
-        bus_outs,
         opened,
         health,
         engine,
@@ -37446,7 +33359,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
         sample_rate,
         player_ctrl,
         player_retire_rx,
-        recorder,
         rig_snapshot,
         graph_pub,
         edge_levels,
@@ -37554,7 +33466,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                             sample_rate,
                             player_ctrl,
                             player_retire_rx,
-                            recorder,
                             rig_snapshot,
                             graph_pub,
                             edge_levels,
@@ -37574,7 +33485,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                         let clock_in = crate::clockin::global();
                         clock_in.set_engine(clock_pos_in, bus.clone());
                         crate::clockin::spawn_clockin_thread(clock_in);
-                        crate::cues::spawn_cue_thread(crate::cues::global());
                         // Control bridge (task-16): MCP/CLI drive THIS app via
                         // the same bus + a live graph mirror. Additive — if the
                         // socket is unavailable the app just runs without it.
@@ -37615,7 +33525,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                             shared_graph,
                             player_ctrl,
                             player_retire_rx,
-                            recorder,
                             rig_snapshot,
                             graph_pub,
                             edge_levels,
@@ -37632,7 +33541,7 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                 }
             }
             let mut app = DemoApp::new_with_sink(sink);
-            app.first_run.no_output = no_output;
+            let _ = no_output;
             // Scan plugins in the background from the start, so the browser
             // opens instantly.
             app.start_plugin_scan(false);
@@ -37650,7 +33559,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                     shared_graph,
                     player_ctrl,
                     player_retire_rx,
-                    recorder,
                     rig_snapshot,
                     graph_pub,
                     edge_levels,
@@ -37666,12 +33574,9 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                     app.graph_pub = Some(graph_pub);
                     app.clock = crate::clocksend::global();
                     app.clock_in = crate::clockin::global();
-                    app.cues = crate::cues::global();
                     app.remote = crate::bridge::remote();
                     app.player_ctrl = Some(player_ctrl);
                     app.player_retire_rx = Some(player_retire_rx);
-                    recorder.set_retro_seconds(app.retro_minutes * 60);
-                    app.recorder = Some(recorder);
                     app.audio_in_tx = Some(audio_in_tx);
                     app.audio_in_levels = Some(audio_in_levels);
                     app.lv2_loader_client = lv2_loader_client;
@@ -37700,9 +33605,8 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                 }
             };
             let mut app = app;
-            let recovered = app.start_recovery();
             let demo_args = std::env::args().any(|a| a == "--demo-agent" || a == "--demo-agent-anim");
-            if !recovered && !demo_args {
+            if !demo_args {
                 app.apply_startup_preferences();
             }
             Ok(Box::new(app))
@@ -38132,6 +34036,23 @@ mod matrix_ui_tests {
         // A 2 s count-in swallows a 120 ms pre-roll.
         let a = crate::clocksend::arm_preroll(1_000_000_000, -120_000_000, 2.0, 120.0);
         assert_eq!(a.play_at_ns, 1_000_000_000, "the count-in is the pre-roll");
+    }
+
+    #[test]
+    fn following_a_clock_is_a_tool_never_both_ways_and_named_inputs_resolve() {
+        let mut app = DemoApp::new_with_sink(None);
+        app.clock_in.stats.lock().unwrap().inputs = vec!["Roland SPD:SPD MIDI 1".into(), "Korg:Volca".into()];
+        let tool = |app: &mut DemoApp, name: &str, args: serde_json::Value| -> serde_json::Value {
+            let out = app.exec_tool(name, &args);
+            serde_json::from_str(&out).unwrap_or_else(|_| serde_json::json!({"error": out}))
+        };
+        let v = tool(&mut app, "set_midi_clock", serde_json::json!({"follow": true, "input": "volca"}));
+        assert_eq!((&v["follow"]["follow"], &v["follow"]["input"]), (&serde_json::json!(true), &serde_json::json!("Korg:Volca")), "{v}");
+        let v = tool(&mut app, "set_midi_clock", serde_json::json!({"enabled": true}));
+        assert_eq!(v["enabled"], true, "send can be turned on: it turns following off");
+        let v = tool(&mut app, "set_midi_clock", serde_json::json!({"follow": true}));
+        assert!(v["error"].as_str().unwrap_or("").contains("both"), "{v}");
+        assert!(tool(&mut app, "set_midi_clock", serde_json::json!({"input": "nothing"}))["error"].as_str().unwrap_or("").contains("no MIDI in port"));
     }
 
     #[test]
@@ -38736,20 +34657,6 @@ mod rig_switch_tests {
     }
 
     #[test]
-    fn add_rig_for_dexed_without_sound_warns_about_say_again_default() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.plugins_clap = vec![
-            ClapPluginInfo { id: DEXED_ID.into(), name: "Dexed".into(), vendor: "Digital Suburban".into(), features: vec!["instrument".into()] },
-            ClapPluginInfo { id: "org.example.synth".into(), name: "Example".into(), vendor: "V".into(), features: vec!["instrument".into()] },
-        ];
-        app.plugins_loaded = true;
-        let dexed = app.exec_tool("add_rig", &serde_json::json!({"plugin_id": DEXED_ID, "name": "DX7"}));
-        assert!(dexed.contains("Say Again.") && dexed.contains("load_sound"), "{dexed}");
-        let other = app.exec_tool("add_rig", &serde_json::json!({"plugin_id": "org.example.synth"}));
-        assert!(!other.contains("Say Again."), "{other}");
-    }
-
-    #[test]
     fn a_saved_multi_rig_session_loads_as_rigs() {
         let mut app = DemoApp::new_with_sink(None);
         app.load_multi_rig_demo();
@@ -39027,7 +34934,6 @@ mod rig_switch_tests {
         // is asked for after F5 loads the F5 template instead.
         let ctx = egui::Context::default();
         let mut app = DemoApp::new_with_sink(None);
-        template_plugins_installed(&mut app);
         for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
         let press = |key: Key, shift: bool| {
             let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
@@ -39038,18 +34944,6 @@ mod rig_switch_tests {
             frame(&mut app, &ctx, press(key, shift));
             assert_eq!(app.session_msg, format!("Loaded template '{}'", t.title()), "{} on {}", t.title(), template_key_hint(t));
         }
-    }
-
-    #[test]
-    fn a_template_hotkey_whose_plugins_are_missing_says_what_to_install() {
-        let ctx = egui::Context::default();
-        let mut app = DemoApp::new_with_sink(None);
-        app.catalog_roots = Some(vec![]); // nothing installed
-        for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
-        let before: Vec<String> = app.units.iter().map(|u| u.name.clone()).collect();
-        frame(&mut app, &ctx, key(Key::F7)); // Rock Organ: setBfree + Guitarix
-        assert_eq!(app.session_msg, "Rock Organ: Needs setBfree and Guitarix — install them from Plugins (F9).");
-        assert_eq!(app.units.iter().map(|u| u.name.clone()).collect::<Vec<_>>(), before, "the rack is untouched");
     }
 
     #[test]
@@ -39288,82 +35182,6 @@ mod rig_switch_tests {
         }
     }
 
-    #[test]
-    fn unsampled_piano_sound_browser_lists_cpu_profiles() {
-        let setup = || {
-            let mut app = DemoApp::new_with_sink(None);
-            app.sounds = crate::sounds::Libraries::blocking(crate::sounds::scan);
-            let mut g = crate::control::Graph::default();
-            let keys = g.add_node(NodeKind::Keys, crate::control::name_bytes("KEYS"));
-            let inst = g.add_node(
-                NodeKind::Clap {
-                    plugin_id: crate::control::ClapId::new(crate::unsampled_piano::PLUGIN_ID),
-                },
-                crate::control::name_bytes("UNSAMPLED PIANO"),
-            );
-            let master = g.add_node(NodeKind::MasterOut, crate::control::name_bytes("MASTER"));
-            g.connect_with_id(
-                1,
-                crate::control::PortRef { node: keys, port: 0 },
-                crate::control::PortRef { node: inst, port: 0 },
-                crate::control::PortKind::Midi,
-            );
-            g.connect_with_id(
-                2,
-                crate::control::PortRef { node: inst, port: 0 },
-                crate::control::PortRef { node: master, port: 0 },
-                crate::control::PortKind::Audio,
-            );
-            app.build_rack(&g, &[]);
-            app.editor_open = true;
-            app.editor_rig = 0;
-            app.lv2_editor_node = None;
-            app
-        };
-        let mut app = setup();
-        let ctx = egui::Context::default();
-        let mut texts = Vec::new();
-        for _ in 0..2 {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
-            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-            texts.clear();
-            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
-                match shape {
-                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
-                    egui::Shape::Vec(v) => for s in v { walk(s, out); },
-                    _ => {}
-                }
-            }
-            for cs in &out.shapes {
-                walk(&cs.shape, &mut texts);
-            }
-            out.textures_delta.clear(); // rule 11
-        }
-        assert!(texts.iter().any(|t| t == "Full (default)"), "expected default profile label, got: {texts:?}");
-        for label in [
-            "CPU · Full",
-            "CPU · Balanced",
-            "CPU · Light",
-            "CPU · Dry",
-            "CPU · Light Dry",
-        ] {
-            assert!(
-                texts.iter().any(|t| t == label),
-                "expected {label:?} in Unsampled Piano Sound browser, got: {texts:?}"
-            );
-        }
-        if let Ok(dir) = std::env::var("KABELSALAT_SHOTS_DIR") {
-            let _ = std::fs::create_dir_all(&dir);
-            let mut shot_app = setup();
-            super::offline_shots::shot(
-                &mut shot_app,
-                Vec2::new(1280.0, 800.0),
-                &std::path::Path::new(&dir).join("unsampled-piano-cpu-profiles.png"),
-            );
-        }
-    }
 
     #[test]
     fn dragging_a_unit_previews_the_layout_and_release_commits_it() {
@@ -39498,23 +35316,6 @@ mod rig_switch_tests {
         for n in extra { app.send_rig_source(n); }
     }
 
-    /// Live report "the agent throws errors when searching for patches":
-    /// `list_sounds` used the rig in view as a voice slot, so with two synths
-    /// in rig A the second rig searched the third slot's library (Dexed for a
-    /// Surge rig) and the following load failed. Sound tools resolve the
-    /// rig's own unit, and its slot comes from the unit.
-    #[test]
-    fn sound_tools_resolve_the_rigs_own_instrument_not_slot_by_rig_number() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.edit_rigs(None); // demo rack (Surge A + Surge B) becomes rig A; rig B gets a Surge
-        let units = app.instrument_units();
-        let rig1: Vec<_> = units.iter().filter(|u| u.rig == 1).collect();
-        assert!(!rig1.is_empty(), "rack B has an instrument: {:?}", units.iter().map(|u| (u.rig, u.slot)).collect::<Vec<_>>());
-        let picked = app.sound_instrument(Some(1), None).expect("rack B's instrument");
-        assert_eq!(picked.rig, 1);
-        assert_eq!(picked.node, rig1[0].node, "the unit in rack B, whatever its slot");
-        assert_eq!(picked.slot, Some(2), "rack A holds two synths, so rack B's synth is slot 2, not 1");
-    }
 
     #[test]
     fn deleting_a_rig_keeps_the_survivor_patch_knobs_and_mix() {
@@ -39572,9 +35373,9 @@ mod rig_switch_tests {
             app.serve_ui_inbox();
             rx.recv().unwrap()
         };
-        let missing = ask(&mut app, "play_file", serde_json::json!({"path": "/nonexistent/take.wav"}));
+        let missing = ask(&mut app, "transport", serde_json::json!({"action": "play_file", "path": "/nonexistent/take.wav"}));
         assert!(missing.contains("no file"), "{missing}");
-        let stopped = ask(&mut app, "stop_file", serde_json::json!({}));
+        let stopped = ask(&mut app, "transport", serde_json::json!({"action": "stop_file"}));
         assert_eq!(stopped, "file player stopped");
         let mut cmds = Vec::new();
         drain.drain(|c| cmds.push(c));
@@ -39586,6 +35387,24 @@ mod rig_switch_tests {
         // Rule 6 for the attached path: an MCP tool forwarded to the app that
         // the app does not serve answers "not served over the UI bridge"
         // (list_instruments/install_instrument shipped like that once).
+        assert_eq!(
+            UI_BRIDGE_TOOLS,
+            &[
+                "inspect",
+                "patch",
+                "manage_racks",
+                "manage_session",
+                "mix",
+                "route_midi",
+                "manage_setlist",
+                "transport",
+                "play_notes",
+                "macros",
+                "audio_settings",
+                "audio_doctor",
+            ],
+            "UI_BRIDGE_TOOLS must list only the 12 coarse MCP tools"
+        );
         let src = include_str!("mcp.rs");
         let mut missing = Vec::new();
         for part in src.split("ui_bridge_tool(\"").skip(1).chain(src.split("ui_bridge_tool_within(\"").skip(1)) {
@@ -39593,6 +35412,154 @@ mod rig_switch_tests {
             if !name.is_empty() && !UI_BRIDGE_TOOLS.contains(&name) { missing.push(name.to_string()); }
         }
         assert!(missing.is_empty(), "MCP forwards these to the app, which does not serve them: {missing:?}");
+        for name in UI_BRIDGE_TOOLS {
+            assert!(src.contains(&format!("#[tool(name = \"{name}\"")), "MCP server missing {name}");
+        }
+    }
+
+    #[test]
+    fn coarse_tools_dispatch_classification_and_rack_locked_rules() {
+        use serde_json::json;
+        assert!(tool_action_is_read_only("inspect", &json!({"what": "engine_info"})));
+        assert!(tool_action_is_read_only("audio_doctor", &json!({})));
+        assert!(tool_action_is_read_only("manage_session", &json!({"action": "undo"})));
+        assert!(tool_action_is_read_only("manage_session", &json!({"action": "redo"})));
+        assert!(!tool_action_is_read_only("manage_session", &json!({"action": "load"})));
+
+        assert!(tool_action_changes_only_system("audio_settings", &json!({"action": "set_config"})));
+        assert!(tool_action_changes_only_system("patch", &json!({"action": "flip_rack"})));
+        assert!(tool_action_changes_only_system("patch", &json!({"action": "set_plugin_favorite"})));
+        assert!(tool_action_changes_only_system("patch", &json!({"action": "save_fx_chain"})));
+        assert!(!tool_action_changes_only_system("patch", &json!({"action": "set_param"})));
+        assert!(tool_action_changes_only_system("manage_racks", &json!({"action": "select"})));
+        assert!(tool_action_changes_only_system("manage_racks", &json!({"action": "save_preset"})));
+        assert!(!tool_action_changes_only_system("manage_racks", &json!({"action": "add"})));
+        assert!(tool_action_changes_only_system("manage_session", &json!({"action": "save"})));
+        assert!(tool_action_changes_only_system("manage_session", &json!({"action": "set_rack_locked"})));
+        assert!(tool_action_changes_only_system("route_midi", &json!({"action": "set_device_instrument"})));
+        assert!(!tool_action_changes_only_system("route_midi", &json!({"action": "set_cell"})));
+        assert!(tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_mode"})));
+        assert!(tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "global"})));
+        assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "session"})));
+        assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "select_part"})));
+        assert!(tool_action_changes_only_system("transport", &json!({"action": "play_file"})));
+        assert!(!tool_action_changes_only_system("transport", &json!({"action": "set_time_signature"})));
+        assert!(tool_action_changes_only_system("play_notes", &json!({"action": "play_note"})));
+        assert!(tool_action_changes_only_system("play_notes", &json!({"action": "set_octave"})));
+        assert!(!tool_action_changes_only_system("play_notes", &json!({"action": "set_keyboard_mode"})));
+        assert!(!tool_action_changes_only_system("play_notes", &json!({"action": "set_scale"})));
+
+        let (mut app, _) = two_rigs();
+        let setup_song = app.exec_tool("manage_setlist", &json!({
+            "action": "set_song",
+            "name": "Encore",
+            "parts": [{"name": "A", "rigs": [{"rig": 0}]}, {"name": "B", "rigs": [{"rig": 1}]}]
+        }));
+        assert!(!setup_song.starts_with("error:"), "{setup_song}");
+        let undo_before = app.undo_past.len();
+
+        app.set_rack_locked(true);
+        assert!(app.exec_tool("manage_session", &json!({"action": "undo"})).contains("locked"));
+        assert!(app.exec_tool("manage_session", &json!({"action": "redo"})).contains("locked"));
+        assert!(app.exec_tool("manage_session", &json!({"action": "load", "name": "x"})).contains("locked"));
+        assert!(app.exec_tool("patch", &json!({"action": "set_param", "node": 2, "name": "MIX", "value": 0.5})).contains("locked"));
+        assert!(app.exec_tool("manage_racks", &json!({"action": "add", "name": "Locked"})).contains("locked"));
+        assert!(app.exec_tool("mix", &json!({"action": "add_bus"})).contains("locked"));
+        assert!(app.exec_tool("route_midi", &json!({"action": "set_cell", "node": 1, "source": "keys", "on": false})).contains("locked"));
+        assert!(app.exec_tool("manage_setlist", &json!({"action": "set_song", "name": "Blocked"})).contains("locked"));
+        assert!(app.exec_tool("manage_setlist", &json!({"action": "set_show_control", "show_action": "master_mute", "cc": 64, "scope": "session"})).contains("locked"));
+        assert!(app.exec_tool("transport", &json!({"action": "set_time_signature", "numerator": 3, "denominator": 4})).contains("locked"));
+        assert!(app.exec_tool("play_notes", &json!({"action": "set_scale", "key": "D"})).contains("locked"));
+        assert!(app.exec_tool("macros", &json!({"action": "set", "node": 2, "name": "M"})).contains("locked"));
+
+        // Exempt / read / system actions while locked:
+        assert!(!app.exec_tool("inspect", &json!({"what": "setlist"})).starts_with("error:"));
+        assert!(!app.exec_tool("patch", &json!({"action": "flip_rack"})).contains("locked"));
+        assert!(!app.exec_tool("manage_racks", &json!({"action": "select", "rig": 1})).contains("locked"));
+        assert!(!app.exec_tool("play_notes", &json!({"action": "set_octave", "octave": 3})).contains("locked"));
+        assert!(!app.exec_tool("play_notes", &json!({"action": "set_keyboard_mode", "mode": "drums"})).contains("locked"));
+        assert!(!app.exec_tool("audio_settings", &json!({"action": "reset_peaks"})).contains("locked"));
+        let sel = app.exec_tool("manage_setlist", &json!({"action": "select_part", "song": 0, "part": 0}));
+        assert!(!sel.starts_with("error:") && !sel.contains("locked"), "{sel}");
+        let step = app.exec_tool("manage_setlist", &json!({"action": "select_part", "step": "next_part"}));
+        assert!(!step.starts_with("error:") && !step.contains("locked"), "{step}");
+        assert!(!app.exec_tool("transport", &json!({"action": "stop_file"})).contains("locked"));
+        assert!(!app.exec_tool("audio_doctor", &json!({})).contains("locked"));
+        assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 1 }));
+        assert_eq!(app.undo_past.len(), undo_before, "same-job part select & system actions add no extra undo snapshot");
+
+        let unlocked = app.exec_tool("manage_session", &json!({"action": "set_rack_locked", "locked": false}));
+        assert!(unlocked.contains("false"), "{unlocked}");
+        assert!(!app.rack_locked);
+    }
+
+    #[test]
+    fn coarse_tools_roundtrip_all_twelve_domains() {
+        use serde_json::json;
+        let mut app = DemoApp::new_with_sink(None);
+        let (bus, _drain) = crate::control::command_bus();
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+
+        // inspect
+        assert!(app.exec_tool("inspect", &json!({})).starts_with("error:"));
+        assert!(app.exec_tool("inspect", &json!({"what": "bogus"})).starts_with("error:"));
+        let eng: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect", &json!({"what": "engine_info"}))).unwrap();
+        assert!(eng["sample_rate"].is_number(), "{eng}");
+        let det: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect", &json!({"what": "plugin_details", "query": "delay"}))).unwrap();
+        assert_eq!(det["matches"][0]["kind"], "delay");
+
+        // patch (including reset_params knob vs plugin branch)
+        assert!(app.exec_tool("patch", &json!({"action": "rename_node", "node": 2, "name": "Echo"})).starts_with("renamed node 2"));
+        assert!(app.exec_tool("patch", &json!({"action": "set_bypass", "node": 2, "bypass": true})).contains("bypass true"));
+        let rnd: serde_json::Value = serde_json::from_str(&app.exec_tool("patch", &json!({"action": "randomize_params", "node": 2, "seed": 7}))).unwrap();
+        assert!(rnd["randomized_count"].as_u64().unwrap_or(0) > 0, "{rnd}");
+        let rst_knob: serde_json::Value = serde_json::from_str(&app.exec_tool("patch", &json!({"action": "reset_params", "node": 2, "target": "knob"}))).unwrap();
+        assert!(rst_knob["knobs"].is_array(), "{rst_knob}");
+        let rst_param: serde_json::Value = serde_json::from_str(&app.exec_tool("patch", &json!({"action": "reset_params", "node": 2}))).unwrap();
+        assert_eq!(rst_param["ok"], true, "{rst_param}");
+
+        // manage_racks + manage_session undo/redo
+        app.undo_job = None;
+        let undo_before = app.undo_past.len();
+        assert!(app.exec_tool("manage_racks", &json!({"action": "add", "name": "Lead"})).contains("Added Lead"));
+        assert_eq!(app.rig_count(), 2);
+        assert_eq!(app.undo_past.len(), undo_before + 1);
+        assert!(app.exec_tool("manage_racks", &json!({"action": "rename", "rig": 1, "name": "Solo"})).contains("'Solo'"));
+        assert!(app.exec_tool("manage_racks", &json!({"action": "select", "rig": 0})).contains("showing rig 0"));
+        assert!(app.exec_tool("manage_session", &json!({"action": "undo"})).contains("undid"));
+        assert_eq!(app.rig_count(), 1);
+        assert_eq!(app.undo_past.len(), undo_before);
+        assert!(app.exec_tool("manage_session", &json!({"action": "redo"})).contains("redid"));
+        assert_eq!(app.rig_count(), 2);
+
+        // mix
+        assert!(app.exec_tool("mix", &json!({"action": "add_bus", "rig": 0, "name": "Verb"})).starts_with("added aux bus"));
+        assert!(app.exec_tool("mix", &json!({"action": "set_strip_color", "node": 2, "color": "amber"})).contains("colour #"));
+        assert!(app.exec_tool("mix", &json!({"action": "collapse_strip", "node": 2, "collapsed": true})).contains("collapsed"));
+        assert!(app.exec_tool("mix", &json!({"action": "set_strip_knob", "node": 2, "knob": "MIX"})).contains("quick knob set to"));
+
+        // route_midi
+        assert!(app.exec_tool("route_midi", &json!({"action": "set_cell", "node": 1, "source": "keys", "on": true})).contains("matrix cell"));
+        assert!(app.exec_tool("route_midi", &json!({"action": "set_cc_map", "node": 1, "source": "keys", "cc": 74, "param": 55})).contains("\"cc\":74"));
+        assert!(app.exec_tool("route_midi", &json!({"action": "clear_cc_map", "node": 1, "source": "keys", "cc": 74})).contains("\"cc_map\":[]"));
+
+        // manage_setlist (show_action & step collision guards)
+        let sc: serde_json::Value = serde_json::from_str(&app.exec_tool("manage_setlist", &json!({
+            "action": "set_show_control", "show_action": "master_mute", "note": 42, "device": 0
+        }))).unwrap();
+        assert_eq!(sc["actions"].as_array().unwrap().iter().find(|r| r["action"] == "master_mute").unwrap()["control"]["note"], 42);
+        assert!(app.exec_tool("manage_setlist", &json!({"action": "set_show_control"})).starts_with("error:"));
+
+        // transport + play_notes + macros + audio_settings + audio_doctor
+        assert_eq!(app.exec_tool("transport", &json!({"action": "stop_file"})), "file player stopped");
+        assert_eq!(app.exec_tool("play_notes", &json!({"action": "set_octave", "octave": -1})), "octave set to C1");
+        assert!(app.exec_tool("play_notes", &json!({"action": "play_note", "note": 60, "ms": 20, "velocity": 0.5})).contains("played note 60"));
+        let mac: serde_json::Value = serde_json::from_str(&app.exec_tool("macros", &json!({"action": "set", "node": 2, "name": "Mix"}))).unwrap();
+        let mac_id = mac["id"].as_u64().unwrap();
+        let del: serde_json::Value = serde_json::from_str(&app.exec_tool("macros", &json!({"action": "delete", "macro": mac_id}))).unwrap();
+        assert_eq!(del["deleted"], mac_id);
+        assert!(app.exec_tool("audio_settings", &json!({"action": "reset_peaks"})).starts_with("reset:"));
+        assert_eq!(app.exec_tool("audio_doctor", &json!({})), "running Audio Doctor");
     }
 
     #[test]
@@ -39704,7 +35671,7 @@ mod rig_switch_tests {
         assert!((slot1_vol - 0.42).abs() < 1e-5);
         assert_eq!(app.rule_edits.get(&(crate::matrix::SourceId::Keys, slot1_surge)).unwrap().transpose, -5);
 
-        for name in ["save_rig", "load_rig", "list_rig_presets"] {
+        for name in ["inspect", "manage_racks"] {
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
         }
@@ -39821,9 +35788,9 @@ mod rig_switch_tests {
         assert_eq!(app.rig_name(5), "Pad Copy");
         assert_eq!(app.active_rig, 5);
 
-        // Parity check: MCP + UI_BRIDGE_TOOLS both list clone_rig.
-        assert!(UI_BRIDGE_TOOLS.contains(&"clone_rig"), "UI_BRIDGE_TOOLS missing clone_rig");
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"clone_rig\""), "MCP missing clone_rig");
+        // Parity check: MCP + UI_BRIDGE_TOOLS both list manage_racks (clone).
+        assert!(UI_BRIDGE_TOOLS.contains(&"manage_racks"), "UI_BRIDGE_TOOLS missing manage_racks");
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"manage_racks\""), "MCP missing manage_racks");
     }
 
     #[test]
@@ -40167,42 +36134,6 @@ mod rig_switch_tests {
         assert_eq!(app.stage_view, StageView::Rack, "Esc leaves the mixer");
     }
 
-    #[test]
-    fn the_mixers_loudness_buttons_aim_and_match_the_master() {
-        // #12: − / + step the target by 1 LU, Match corrects the trim from
-        // what was measured since; the readout follows.
-        let (mut app, ctx) = two_rigs();
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        open_mixer(&mut app, &ctx);
-        let click = |app: &mut DemoApp, which: usize| {
-            for _ in 0..2 { frame(app, &ctx, vec![]); }
-            let c = app.master_target_rects[which].center();
-            let b = |pressed| egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            frame(app, &ctx, vec![egui::Event::PointerMoved(c)]);
-            frame(app, &ctx, vec![b(true)]);
-            frame(app, &ctx, vec![b(false)]);
-        };
-        app.master_meter.integrated_lufs = -20.0;
-        click(&mut app, 1); // "+" from no target: −14 + 1
-        assert_eq!((app.master_target.lufs, app.master_target.gain_db, app.master_target.before_lufs), (Some(-13.0), 7.0, Some(-20.0)));
-        // The limiter held 2 LU back: Match makes up for them (at the yield
-        // the first step had, 5 LU for 7 dB), "before" stays.
-        app.master_meter.integrated_lufs = -15.0;
-        click(&mut app, 2);
-        let t = app.master_target;
-        assert!((t.gain_db - 9.8).abs() < 1e-3 && t.lufs == Some(-13.0) && t.before_lufs == Some(-20.0), "{t:?}");
-        app.master_meter.integrated_lufs = -13.0;
-        click(&mut app, 0); // "−": one LU quieter
-        let t = app.master_target;
-        assert!(t.lufs == Some(-14.0) && t.gain_db < 9.8 - 1.0 && t.gain_db > 9.8 - 3.0, "{t:?}");
-        let mut sent = Vec::new();
-        drain.drain(|c| if let Command::SetMasterTarget { lufs } = c { sent.push(lufs) });
-        assert_eq!(sent, vec![Some(-13.0), Some(-13.0), Some(-14.0)], "every click reaches the engine");
-        for r in app.master_target_rects {
-            assert!(r.width() >= 24.0 && r.height() >= 20.0, "a button you can hit: {r:?}");
-        }
-    }
 
     #[test]
     fn mixer_lists_every_source_per_rig() {
@@ -40387,7 +36318,8 @@ mod transport_tests {
     #[test]
     fn set_node_playing_tool_parity() {
         // Rule 6: the tool exists in MCP AND exec_tool.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_node_playing\""));
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"transport\""));
+        assert!(UI_BRIDGE_TOOLS.contains(&"transport"));
         let (mut app, _ctx, m) = metro_app();
         let r = app.exec_tool("set_node_playing", &serde_json::json!({"node": m, "playing": true}));
         assert!(!r.starts_with("unknown tool"), "{r}");
@@ -40709,481 +36641,6 @@ mod split_bpm_tests {
         app.units[keys(app)].jacks.iter().filter(|j| j.dir == Dir::Out).map(|j| j.label).collect()
     }
 
-    #[test]
-    fn instrument_catalog_parity_and_confirm_gate() {
-        // Rule 6/23: both tools exist in MCP, UI_BRIDGE_TOOLS AND exec_tool; installing is
-        // confirm-gated and surfaces through list_instruments.
-        for name in ["list_instruments", "install_instrument"] {
-            assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
-            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
-        }
-
-        let (mut app, _ctx) = demo();
-        app.plugins_loaded = true;
-        app.plugins_clap = vec![ClapPluginInfo {
-            id: SURGE_ID.into(), name: "Surge XT".into(), vendor: "Surge Synth Team".into(), features: vec!["instrument".into()],
-        }];
-        app.catalog_roots = Some(vec![]); // machine-independent: only scan evidence
-
-        assert!(app.catalog_installed(crate::catalog::find("surge-xt").unwrap()), "surge-xt detected from the CLAP scan");
-        assert!(!app.catalog_installed(crate::catalog::find("setbfree").unwrap()), "empty roots + no scan URI = not installed");
-
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("list_instruments", &serde_json::json!({}))).unwrap();
-        let instruments = v["instruments"].as_array().unwrap();
-        assert_eq!(instruments.len(), crate::catalog::CATALOG.len());
-        let surge = instruments.iter().find(|e| e["id"] == "surge-xt").unwrap();
-        assert_eq!(surge["installed"], serde_json::json!(true));
-        assert_eq!(surge["format"], serde_json::json!("CLAP"));
-        let yanes = instruments.iter().find(|e| e["id"] == "yanes").unwrap();
-        assert_eq!(yanes["route"], serde_json::json!("source"));
-        assert_eq!(yanes["source_url"], serde_json::json!("https://github.com/andrewfader/yanes"));
-        assert_eq!(yanes["license"], serde_json::json!("Source-available"));
-
-        // Refused without confirm, nothing starts.
-        let r = app.exec_tool("install_instrument", &serde_json::json!({"id": "setbfree"}));
-        assert!(r.starts_with("not installed"), "{r}");
-        assert!(app.install.is_none(), "refused install starts nothing");
-        // Accepted with confirm.
-        let r = app.exec_tool("install_instrument", &serde_json::json!({"id": "setbfree", "confirm": true}));
-        assert!(r.contains("installing 'setbfree'"), "{r}");
-        assert!(app.install.as_ref().unwrap().running, "test-stub install runs");
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("list_instruments", &serde_json::json!({}))).unwrap();
-        assert_eq!(v["instruments"].as_array().unwrap().iter().find(|e| e["id"] == "setbfree").unwrap()["installing"], serde_json::json!(true));
-        // A second install is refused while one runs; an unknown id errors.
-        assert!(app.exec_tool("install_instrument", &serde_json::json!({"id": "yanes", "confirm": true})).contains("already installing"));
-        assert!(app.exec_tool("install_instrument", &serde_json::json!({"id": "nope", "confirm": true})).contains("no catalog instrument"));
-
-        // #392: once poll_install finishes, self.install remains populated for the
-        // Plugins log view, but list_instruments must report installing: false.
-        app.poll_install();
-        assert!(app.install.is_some() && !app.install.as_ref().unwrap().running);
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("list_instruments", &serde_json::json!({}))).unwrap();
-        assert_eq!(
-            v["instruments"].as_array().unwrap().iter().find(|e| e["id"] == "setbfree").unwrap()["installing"],
-            serde_json::json!(false)
-        );
-    }
-
-    #[test]
-    fn instrument_catalog_renders_install_cards_in_stage() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.plugins_loaded = true;
-        app.plugins_clap = vec![ClapPluginInfo {
-            id: SURGE_ID.into(), name: "Surge XT".into(), vendor: "Surge Synth Team".into(), features: vec!["instrument".into()],
-        }];
-        app.catalog_roots = Some(vec![]); // only Surge XT reads as installed
-        app.stage_view = StageView::Plugins;
-        app.plugin_category = PluginCategory::Install;
-        let ctx = egui::Context::default();
-        for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
-        let texts = frame(&mut app, &ctx, vec![]);
-        let n = crate::catalog::CATALOG.len();
-        assert!(texts.iter().any(|t| *t == format!("Install ({n})")), "the tab counts every card: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Install"), "an Install button is painted: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Installed"), "installed entries show an Installed badge: {texts:?}");
-        // The "★ Favorites" shelf tab is not a star count.
-        let star_counts = |texts: &[String]| texts.iter().filter(|t| t.contains('★') && !t.starts_with("★ Favorites")).count();
-        assert_eq!(star_counts(&texts), 0, "no stars without a fetched count: {texts:?}");
-        app.catalog_stars.insert("pantherb/setBfree", 235);
-        app.catalog_stars.insert("surge-synthesizer/surge", 3870);
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|t| t.starts_with("★ 235 · License ")), "setBfree's card shows its stars: {texts:?}");
-        assert!(texts.iter().any(|t| t.starts_with("★ 3.9k · License ")), "Surge's card shows its stars: {texts:?}");
-        assert_eq!(star_counts(&texts), 2, "only fetched repos show stars: {texts:?}");
-
-        // The list scrolls past the window: every card is found by its name.
-        for e in crate::catalog::CATALOG {
-            app.plugin_filter = e.name.to_string();
-            let texts = frame(&mut app, &ctx, vec![]);
-            assert!(texts.iter().any(|t| t == e.name), "a search finds {}: {texts:?}", e.name);
-            assert!(texts.iter().any(|t| t == e.about), "{}'s card shows its about text", e.name);
-            assert!(texts.iter().any(|t| t.contains(&format!("License {} · ", e.license))), "{}'s card names its licence: {texts:?}", e.name);
-            let source_button = texts.iter().any(|t| t == "Source code");
-            assert_eq!(source_button, e.source.url().is_some(), "{} has a Source code button iff its source is published", e.name);
-        }
-    }
-
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat catalog_shots -- --ignored`:
-    /// the Install tab, whole, scrolled and searched, one fresh app per image (rule 148).
-    #[test]
-    #[ignore]
-    fn catalog_shots() {
-        let Ok(dir) = std::env::var("KABELSALAT_SHOTS") else { return };
-        let seed_app = |filter: &str| {
-            let mut app = DemoApp::new_with_sink(None);
-            app.plugins_loaded = true;
-            app.plugins_clap = vec![
-                ClapPluginInfo {
-                    id: SURGE_ID.into(),
-                    name: "Surge XT".into(),
-                    vendor: "Surge Synth Team".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: crate::sounds::ODIN_ID.into(),
-                    name: "Odin2".into(),
-                    vendor: "TheWaveWarden".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: "fr.mgth.unsampled-piano".into(),
-                    name: "Unsampled Piano".into(),
-                    vendor: "mgth".into(),
-                    features: vec!["instrument".into()],
-                },
-            ];
-            app.plugins_lv2 = vec![Lv2PluginInfo {
-                uri: "http://gareus.org/oss/lv2/b_synth".into(),
-                name: "setBfree DSP Tonewheel Organ".into(),
-                author: "Robin Gareus".into(),
-                lv2_class: "InstrumentPlugin".into(),
-                num_ports: 4,
-                is_instrument: true,
-                is_midi_fx: false,
-                ..Default::default()
-            }];
-            app.catalog_roots = Some(vec![]);
-            app.stage_view = StageView::Plugins;
-            app.plugin_category = PluginCategory::Install;
-            app.plugin_filter = filter.to_string();
-            app.catalog_stars.insert("pantherb/setBfree", 235);
-            app.catalog_stars.insert("surge-synthesizer/surge", 4147);
-            app.catalog_stars.insert("kayrockscreenprinting/ultramaster_kr106", 205);
-            app.catalog_stars.insert("baconpaul/six-sines", 317);
-            app.catalog_stars.insert("DISTRHO/Cardinal", 3300);
-            app.catalog_stars.insert("mgth/unsampled-piano", 6);
-            app
-        };
-        for (name, filter, size) in [
-            ("catalog", "", Vec2::new(1280.0, 800.0)),
-            ("catalog-1600x1000", "", Vec2::new(1600.0, 1000.0)),
-            ("catalog-781x950", "", Vec2::new(781.0, 950.0)),
-            ("catalog-onetrick", "OneTrick", Vec2::new(1280.0, 800.0)),
-            ("catalog-starbreath", "Starbreath", Vec2::new(1280.0, 800.0)),
-            ("catalog-drums", "drum", Vec2::new(1280.0, 800.0)),
-        ] {
-            let mut app = seed_app(filter);
-            super::offline_shots::shot(&mut app, size, &std::path::Path::new(&dir).join(format!("{name}.png")));
-        }
-        let mut app = seed_app("");
-        super::offline_shots::shot_with(
-            &mut app,
-            Vec2::new(1600.0, 1000.0),
-            &std::path::Path::new(&dir).join("catalog-1600x1000-scrolled.png"),
-            |_, i| match i {
-                2 => vec![egui::Event::PointerMoved(Pos2::new(800.0, 500.0))],
-                3 => vec![egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, -420.0),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                    modifiers: Modifiers::NONE,
-                }],
-                _ => Vec::new(),
-            },
-        );
-    }
-
-    #[test]
-    fn catalog_cards_align_per_row_and_stay_within_columns() {
-        let make_app = |nav_open: bool| {
-            let mut app = DemoApp::new_with_sink(None);
-            app.plugins_loaded = true;
-            app.plugins_clap = vec![
-                ClapPluginInfo {
-                    id: SURGE_ID.into(),
-                    name: "Surge XT".into(),
-                    vendor: "Surge Synth Team".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: crate::sounds::ODIN_ID.into(),
-                    name: "Odin2".into(),
-                    vendor: "TheWaveWarden".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: "fr.mgth.unsampled-piano".into(),
-                    name: "Unsampled Piano".into(),
-                    vendor: "mgth".into(),
-                    features: vec!["instrument".into()],
-                },
-            ];
-            app.plugins_lv2 = vec![Lv2PluginInfo {
-                uri: "http://gareus.org/oss/lv2/b_synth".into(),
-                name: "setBfree DSP Tonewheel Organ".into(),
-                author: "Robin Gareus".into(),
-                lv2_class: "InstrumentPlugin".into(),
-                num_ports: 4,
-                is_instrument: true,
-                is_midi_fx: false,
-                ..Default::default()
-            }];
-            app.catalog_roots = Some(vec![]);
-            app.stage_view = StageView::Plugins;
-            app.plugin_category = PluginCategory::Install;
-            app.nav_open = nav_open;
-            app.catalog_stars.insert("pantherb/setBfree", 235);
-            app.catalog_stars.insert("surge-synthesizer/surge", 4147);
-            app.catalog_stars.insert("kayrockscreenprinting/ultramaster_kr106", 205);
-            app.catalog_stars.insert("baconpaul/six-sines", 317);
-            app.catalog_stars.insert("DISTRHO/Cardinal", 3300);
-            app.catalog_stars.insert("mgth/unsampled-piano", 6);
-            app
-        };
-
-        let walk_shapes = |app: &DemoApp, shapes: &[egui::epaint::ClippedShape]| {
-            fn walk(
-                app: &DemoApp,
-                shape: &Shape,
-                clip: Rect,
-                cards: &mut Vec<(Rect, Rect)>,
-                texts: &mut Vec<(String, Rect, Rect)>,
-            ) {
-                match shape {
-                    Shape::Rect(r)
-                        if r.fill == theme::DARK_PANEL_HI
-                            && (r.stroke.width - 1.0).abs() < 0.1
-                            && r.rect.width() >= 180.0
-                            && r.rect.height() >= 100.0
-                            && (!app.nav_open || !app.nav_panel_rect.intersects(r.rect.shrink(1.0))) =>
-                    {
-                        cards.push((r.rect, clip));
-                    }
-                    Shape::Text(t) if !t.galley.text().trim().is_empty() => {
-                        texts.push((
-                            t.galley.text().to_owned(),
-                            t.visual_bounding_rect(),
-                            t.galley.rect.translate(t.pos.to_vec2()),
-                        ));
-                    }
-                    Shape::Vec(v) => {
-                        for s in v {
-                            walk(app, s, clip, cards, texts);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut cards = Vec::new();
-            let mut texts = Vec::new();
-            for cs in shapes {
-                walk(app, &cs.shape, cs.clip_rect, &mut cards, &mut texts);
-            }
-            (cards, texts)
-        };
-
-        let assert_aligned = |tag: &str, size: Vec2, nav_open: bool, scroll_dy: f32| {
-            let mut app = make_app(nav_open);
-            let ctx = egui::Context::default();
-            theme::install_fonts(&ctx);
-            let mut last_shapes = Vec::new();
-            for i in 0..6 {
-                let mut raw = egui::RawInput::default();
-                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-                raw.time = Some(i as f64 * 0.1);
-                raw.focused = true;
-                if scroll_dy != 0.0 && i == 3 {
-                    raw.events = vec![
-                        egui::Event::PointerMoved(Pos2::new(size.x * 0.5, size.y * 0.5)),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: Vec2::new(0.0, scroll_dy),
-                            phase: egui::TouchPhase::Move,
-                            source: egui::MouseWheelSource::Unknown,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ];
-                }
-                eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-                let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-                out.textures_delta.clear(); // rule 11
-                last_shapes = out.shapes;
-            }
-            let (cards, texts) = walk_shapes(&app, &last_shapes);
-            assert!(!cards.is_empty(), "{tag}: expected catalog cards");
-
-            // Group cards into visual rows by top coordinate.
-            let mut sorted = cards;
-            sorted.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()).then(a.0.left().total_cmp(&b.0.left())));
-            let mut rows: Vec<Vec<(Rect, Rect)>> = Vec::new();
-            for item in sorted {
-                if let Some(last) = rows.last_mut() {
-                    if (last[0].0.top() - item.0.top()).abs() <= 1.0 {
-                        last.push(item);
-                        continue;
-                    }
-                }
-                rows.push(vec![item]);
-            }
-            for row in &mut rows {
-                row.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
-            }
-            let cols = rows[0].len();
-            assert!(cols >= 1, "{tag}: expected at least 1 column");
-
-            for (r_idx, row) in rows.iter().enumerate() {
-                assert!(row.len() <= cols, "{tag}: row {r_idx} has {} cards > cols {cols}", row.len());
-                let row_top = row[0].0.top();
-                let row_bottom = row[0].0.bottom();
-                let col_w = row[0].0.width();
-                for (c_idx, &(card, clip)) in row.iter().enumerate() {
-                    assert!(
-                        (card.top() - row_top).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: top {} != {}",
-                        card.top(),
-                        row_top
-                    );
-                    assert!(
-                        (card.bottom() - row_bottom).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: bottom {} != {} (height {} vs {})",
-                        card.bottom(),
-                        row_bottom,
-                        card.height(),
-                        row[0].0.height()
-                    );
-                    assert!(
-                        (card.width() - col_w).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: width {} != {}",
-                        card.width(),
-                        col_w
-                    );
-                    assert!(
-                        (card.left() - rows[0][c_idx].0.left()).abs() < 0.5
-                            && (card.right() - rows[0][c_idx].0.right()).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: {:?} misaligned with col 0 {:?}",
-                        card,
-                        rows[0][c_idx].0
-                    );
-                    if c_idx > 0 {
-                        let gap_x = card.left() - row[c_idx - 1].0.right();
-                        assert!((gap_x - 12.0).abs() < 1.0, "{tag} row {r_idx}: horizontal gap {gap_x}");
-                    }
-                    assert!(
-                        card.left() >= -0.5 && card.right() <= size.x + 0.5,
-                        "{tag} row {r_idx} col {c_idx}: card {card:?} escapes window {size:?}"
-                    );
-
-                    // Inside any fully unclipped card, text must stay inside card bounds.
-                    if clip.expand(0.5).contains_rect(card) {
-                        for (txt, tr, _) in &texts {
-                            if card.expand(0.5).contains(tr.center()) {
-                                assert!(
-                                    tr.left() >= card.left() - 0.5 && tr.right() <= card.right() + 0.5,
-                                    "{tag} row {r_idx} col {c_idx}: text {txt:?} {tr:?} overflows card {card:?}"
-                                );
-                            }
-                        }
-                    }
-                }
-                if r_idx > 0 {
-                    let gap_y = row_top - rows[r_idx - 1][0].0.bottom();
-                    assert!((gap_y - 12.0).abs() < 1.0, "{tag} row {r_idx}: vertical gap {gap_y}");
-                }
-
-                // If every card in this row is completely inside the scroll clip rect,
-                // verify metadata top Y and first-line action galley center Y match across the row.
-                let row_visible = row.iter().all(|&(card, clip)| clip.expand(0.5).contains_rect(card));
-                if row_visible && row.len() > 1 {
-                    let mut meta_tops = Vec::new();
-                    let mut action_line0_centers = Vec::new();
-                    for &(card, _) in row {
-                        let card_texts: Vec<(&str, Rect)> = texts
-                            .iter()
-                            .filter(|(_, ink, _)| card.expand(0.5).contains(ink.center()))
-                            .map(|(s, _, box_rect)| (s.as_str(), *box_rect))
-                            .collect();
-                        let meta = card_texts
-                            .iter()
-                            .find(|(s, _)| s.starts_with("★ ") || s.starts_with("License "))
-                            .unwrap_or_else(|| panic!("{tag} row {r_idx}: missing metadata line in {card_texts:?}"));
-                        meta_tops.push(meta.1.top());
-
-                        let mut actions: Vec<(&str, Rect)> = card_texts
-                            .iter()
-                            .copied()
-                            .filter(|(s, _)| matches!(*s, "Install" | "Installed" | "Installing…" | "Install failed" | "Plugins →" | "Source code" | "Website"))
-                            .collect();
-                        actions.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
-                        assert!(!actions.is_empty(), "{tag} row {r_idx}: missing action items");
-                        let line0_top = actions[0].1.top();
-                        let line0_cy = actions[0].1.center().y;
-                        for (lbl, ar) in &actions {
-                            if (ar.top() - line0_top).abs() <= 8.0 {
-                                assert!(
-                                    (ar.center().y - line0_cy).abs() < 1.5,
-                                    "{tag} row {r_idx}: {lbl:?} center.y {} != {} on same action line",
-                                    ar.center().y,
-                                    line0_cy
-                                );
-                            }
-                        }
-                        action_line0_centers.push(line0_cy);
-                    }
-                    for w in meta_tops.windows(2) {
-                        assert!(
-                            (w[0] - w[1]).abs() < 1.0,
-                            "{tag} row {r_idx}: metadata tops misaligned across row: {meta_tops:?}"
-                        );
-                    }
-                    for w in action_line0_centers.windows(2) {
-                        assert!(
-                            (w[0] - w[1]).abs() < 1.5,
-                            "{tag} row {r_idx}: action row center Y misaligned across row: {action_line0_centers:?}"
-                        );
-                    }
-                }
-            }
-        };
-
-        assert_aligned("1600x1000", Vec2::new(1600.0, 1000.0), false, 0.0);
-        assert_aligned("1600x1000-scrolled", Vec2::new(1600.0, 1000.0), false, -420.0);
-        assert_aligned("1280x800", Vec2::new(1280.0, 800.0), false, 0.0);
-        assert_aligned("1280x800-nav", Vec2::new(1280.0, 800.0), true, 0.0);
-        assert_aligned("781x950", Vec2::new(781.0, 950.0), false, 0.0);
-        assert_aligned("760x520", Vec2::new(760.0, 520.0), false, 0.0);
-    }
-
-    #[test]
-    fn a_catalog_source_code_button_opens_the_repo() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.plugins_loaded = true;
-        app.plugins_clap = vec![ClapPluginInfo {
-            id: crate::sounds::ODIN_ID.into(), name: "Odin2".into(), vendor: "TheWaveWarden".into(), features: vec!["instrument".into()],
-        }];
-        app.catalog_roots = Some(vec![]);
-        app.stage_view = StageView::Plugins;
-        app.plugin_category = PluginCategory::Install;
-        app.plugin_filter = "odin".into();
-        let ctx = egui::Context::default();
-        let run = |app: &mut DemoApp, events: Vec<egui::Event>| {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
-            raw.events = events;
-            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-            out.textures_delta.clear(); // rule 11
-            let mut texts = Vec::new();
-            for cs in &out.shapes {
-                if let Shape::Text(t) = &cs.shape {
-                    texts.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
-                }
-            }
-            (texts, out.platform_output.commands)
-        };
-        for _ in 0..2 { run(&mut app, vec![]); }
-        let (texts, _) = run(&mut app, vec![]);
-        let center = |label: &str| texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no '{label}'")).1.center();
-        let at = center("Source code");
-        assert!((center("Installed").y - at.y).abs() < 1.0, "the status sits on the buttons' line: {} vs {}", center("Installed").y, at.y);
-        run(&mut app, vec![egui::Event::PointerMoved(at)]);
-        run(&mut app, vec![ptr(at, true)]);
-        let (_, commands) = run(&mut app, vec![ptr(at, false)]);
-        let urls: Vec<&str> = commands
-            .iter()
-            .filter_map(|c| match c { egui::OutputCommand::OpenUrl(u) => Some(u.url.as_str()), _ => None })
-            .collect();
-        assert_eq!(urls, ["https://github.com/TheWaveWarden/odin2"]);
-    }
 
     #[test]
     fn keys_face_shows_one_or_two_midi_outs() {
@@ -41327,8 +36784,9 @@ mod split_bpm_tests {
     #[test]
     fn agent_operates_on_all_rigs() {
         // Rule 6: every rig tool exists in MCP AND in exec_tool.
-        for t in ["get_rigs", "add_rig", "delete_rig", "select_rig"] {
+        for t in ["inspect", "manage_racks"] {
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP has {t}");
+            assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS has {t}");
         }
         let mut app = DemoApp::new_with_sink(None);
         let r = app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
@@ -41354,7 +36812,8 @@ mod split_bpm_tests {
     #[test]
     fn set_split_tool_parity() {
         // Rule 6: MCP AND exec_tool.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_split\""));
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"play_notes\""));
+        assert!(UI_BRIDGE_TOOLS.contains(&"play_notes"));
         let (mut app, _ctx) = demo();
         let r = app.exec_tool("set_split", &serde_json::json!({"point": 64}));
         assert!(r.contains("split at note 64"), "{r}");
@@ -41500,34 +36959,6 @@ mod split_bpm_tests {
         }
     }
 
-    /// Vitalium's editor lists its Vital patches by bank above its LV2 presets.
-    #[test]
-    fn vitaliums_editor_lists_its_vital_patches() {
-        fn library(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-            use crate::sounds::{Load, Sound};
-            let patch = |bank: &str, name: &str| Sound { category: bank.into(), name: name.into(), preferred: false, load: Load::VitalPatch(format!("/nowhere/{name}.vital").into()) };
-            match instrument {
-                crate::sounds::Instrument::Lv2(uri) if uri == crate::vital::URI => crate::sounds::Library {
-                    kind: "Vital patches".into(),
-                    sounds: vec![patch("ElectrowindsVol1", "Woody"), patch("ElectrowindsVol1_Dry", "Woody_Dry")],
-                    params: vec![],
-                },
-                _ => Default::default(),
-            }
-        }
-        let mut g = Graph::default();
-        g.reserve(4, 4);
-        let vital = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, name_bytes("VITALIUM"));
-        let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(library);
-        app.build_rack(&g, &[]);
-        app.toggle_lv2_editor(vital, crate::vital::URI, "VITALIUM");
-        let ctx = egui::Context::default();
-        let texts = (0..3).map(|_| frame(&mut app, &ctx, vec![])).last().unwrap();
-        for listed in ["ElectrowindsVol1 · Woody", "ElectrowindsVol1_Dry · Woody_Dry"] {
-            assert!(texts.iter().any(|t| t == listed), "{listed} is listed: {texts:?}");
-        }
-    }
 
     #[test]
     fn vitalium_and_dexed_editor_support() {
@@ -41550,7 +36981,6 @@ mod split_bpm_tests {
         assert!(!app.lv2_editor_controls.is_empty(), "Vitalium controls should populate");
         assert!(!app.lv2_editor_presets.is_empty(), "Vitalium presets should populate");
         frame(&mut app, &ctx, vec![]);
-        assert!(!crate::host::discover_dexed_patches().is_empty() || !crate::host::list_clap_plugins().iter().any(|p| p.id == DEXED_ID));
     }
 
     /// Rule 127: a session load classifies LV2 units from the background
@@ -41617,7 +37047,7 @@ mod split_bpm_tests {
 
     #[test]
     fn cc_tools_parity_and_roundtrip() {
-        for t in ["set_cc_map", "clear_cc_map", "list_cc_maps", "list_params", "learn_cc"] {
+        for t in ["inspect", "route_midi"] {
             assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
         }
@@ -41794,13 +37224,12 @@ mod split_bpm_tests {
     }
 
     #[test]
-    fn top_bar_lock_never_overlaps_dock_with_agent_and_demo_at_1280() {
+    fn top_bar_lock_never_overlaps_dock_with_agent_at_1280() {
         let (mut app, ctx) = demo();
         app.load_multi_rig_demo();
         app.nav_open = false;
         app.set_rack_locked(true);
         app.remote.last_ms.store(crate::bridge::now_ms(), std::sync::atomic::Ordering::Relaxed);
-        app.demo_playing = Some(crate::engine::DemoPub { rig: 0, phrase: crate::demo::PhraseKind::Keys });
 
         let size = Vec2::new(1280.0, 800.0);
         for _ in 0..3 {
@@ -41819,8 +37248,6 @@ mod split_bpm_tests {
             app.dock_group_rect
         );
         assert!(app.agent_chip_rect.is_positive(), "agent chip laid out");
-        assert!(app.top_demo_stop_rect.is_positive(), "Stop demo chip laid out");
-        assert!(app.top_demo_stop_rect.right() <= size.x, "Stop demo fits inside 1280px");
         assert!(app.add_rig_rect.is_positive(), "inline + rack button laid out");
         assert!(
             app.add_rig_rect.right() < app.view_group_rect.left(),
@@ -42526,8 +37953,9 @@ mod split_bpm_tests {
         drain.drain(|c| cmds.push(c));
         assert!(cmds.iter().any(|c| matches!(c, Command::SetBpm { bpm } if (*bpm - 120.0).abs() < 1e-3)));
 
-        // MCP set_count_in + get_status tool parity.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_count_in\""), "MCP missing set_count_in");
+        // MCP transport (set_count_in) + inspect (status) tool parity.
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"transport\""), "MCP missing transport");
+        assert!(UI_BRIDGE_TOOLS.contains(&"transport"));
         let res = app.exec_tool("set_count_in", &serde_json::json!({"enabled": true, "bars": 2}));
         assert!(res.contains("\"enabled\":true") && res.contains("\"bars\":2"), "{res}");
         let st: serde_json::Value = serde_json::from_str(&app.exec_tool("get_status", &serde_json::json!({}))).unwrap();
@@ -42536,83 +37964,15 @@ mod split_bpm_tests {
         assert_eq!(st["bpm"], serde_json::json!(120.0));
     }
 
-    #[test]
-    fn record_tools_parity_and_failure_surfacing() {
-        // Rule 6 + finding #10: record tools exist in MCP AND
-        // exec_tool, and record_start does not claim success without a recorder.
-        for t in ["record_start", "record_stop", "record_status", "record_save_last", "set_record_sync", "set_record_arm"] {
-            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
-        }
-
-        // No audio engine (bus/recorder absent): record_start must fail loudly.
-        let mut app = DemoApp::new_with_sink(None);
-        assert!(app.bus.is_none() && app.recorder.is_none());
-        let r = app.exec_tool("record_start", &serde_json::json!({}));
-        assert!(r.contains("unavailable"), "record_start must not claim success without a recorder: {r}");
-        assert!(app.exec_tool("record_stop", &serde_json::json!({})).contains("stopped"));
-        assert!(app.exec_tool("record_status", &serde_json::json!({})).contains("\"available\":false"));
-
-        // set_record_sync flips the mirror and, with a bus, sends the command.
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        let r = app.exec_tool("set_record_sync", &serde_json::json!({"on": true}));
-        assert!(r.contains("\"record_sync\":true"), "{r}");
-        assert!(app.record_sync, "exec_tool mirrors record_sync");
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetRecordSync { on: true })), "sent SetRecordSync: {cmds:?}");
-
-        // set_record_arm: rig 0 arms its stem, master can be disarmed, and a
-        // rig that does not exist is refused (never clamped onto another rig).
-        let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 0, "armed": true}));
-        assert!(r.contains("\"armed\":true"), "{r}");
-        assert!(app.arm_rigs[0]);
-        app.exec_tool("set_record_arm", &serde_json::json!({"target": "master", "armed": false}));
-        assert!(!app.arm_master);
-        let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 9, "armed": true}));
-        assert!(r.contains("no rack 9"), "{r}");
-        assert!(!app.arm_rigs[7], "an out-of-range rack never arms the last slot");
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetRecordArm { rig: Some(0), armed: true })), "{cmds:?}");
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetRecordArm { rig: None, armed: false })), "{cmds:?}");
-    }
-
-    #[test]
-    fn record_arms_survive_a_rig_add_and_its_undo() {
-        // Rule 59/106: arm state is per rig and follows it through a rig add
-        // (renumbering reload) and an undo of a LATER job. Non-default values
-        // (rig armed, master disarmed) so a reset would show.
-        let (mut app, ctx) = demo();
-        app.undo_job = None;
-        app.exec_tool("set_record_arm", &serde_json::json!({"rig": 0, "armed": true}));
-        app.exec_tool("set_record_arm", &serde_json::json!({"target": "master", "armed": false}));
-        app.undo_job = None;
-        app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rig_count(), 2);
-        assert!(app.arm_rigs[0], "rack A stays armed across the rack add");
-        assert!(!app.arm_rigs[1], "the new rack starts disarmed");
-        assert!(!app.arm_master);
-        app.exec_tool("undo", &serde_json::json!({}));
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rig_count(), 1, "the rack add was undone");
-        assert!(app.arm_rigs[0], "undoing the later job keeps rack A armed");
-        assert!(!app.arm_master, "and the master disarmed");
-        app.exec_tool("undo", &serde_json::json!({}));
-        frame(&mut app, &ctx, vec![]);
-        assert!(!app.arm_rigs[0] && app.arm_master, "undoing the arm job restores the defaults");
-    }
-
     /// #87: the time signature is an agent tool, reaches the engine, is
     /// refused when the clock cannot count it, is undone, and travels with
     /// the session (a session that states none leaves it alone, rule 165).
     #[test]
     fn the_time_signature_tool_sets_undoes_and_travels_with_the_session() {
         use crate::transport::TimeSig;
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_time_signature\""), "MCP missing set_time_signature");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_time_signature"));
-        assert!(!tool_is_read_only("set_time_signature"));
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"transport\""), "MCP missing transport");
+        assert!(UI_BRIDGE_TOOLS.contains(&"transport"));
+        assert!(!tool_action_is_read_only("transport", &serde_json::json!({"action": "set_time_signature"})));
 
         let mut app = DemoApp::new_with_sink(None);
         let (tx, mut drain) = crate::control::command_bus();
@@ -42681,90 +38041,6 @@ mod split_bpm_tests {
         assert_eq!(app.count_in_beat, 3, "the offline count-in counts the signature's beats");
     }
 
-    #[test]
-    fn the_master_target_tools_aim_read_undo_and_travel_with_the_session() {
-        // Rule 6/23: in MCP, exec_tool and the bridge list.
-        for tool in ["set_master_target", "get_master_target"] {
-            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
-            assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
-        }
-        assert!(tool_is_read_only("get_master_target") && !tool_is_read_only("set_master_target"));
-
-        let mut app = DemoApp::new_with_sink(None);
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        let json = |s: String| -> serde_json::Value { serde_json::from_str(&s).unwrap_or_else(|_| panic!("not JSON: {s}")) };
-        assert!(json(app.exec_tool("get_master_target", &serde_json::json!({})))["target_lufs"].is_null());
-
-        // The mix measured −21.5 LUFS so far; Apple Music wants −16.
-        app.master_meter.integrated_lufs = -21.5;
-        let out = json(app.exec_tool("set_master_target", &serde_json::json!({"target": "apple"})));
-        assert_eq!((out["target_lufs"].as_f64(), out["gain_db"].as_f64(), out["before_lufs"].as_f64()), (Some(-16.0), Some(5.5), Some(-21.5)), "{out}");
-        assert!(out["after_lufs"].is_null(), "nothing is 'after' until sound played: {out}");
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetMasterTarget { lufs: Some(l) } if *l == -16.0)), "{cmds:?}");
-        // The engine publishes its new measurement; the readout shows it.
-        app.master_meter.integrated_lufs = -16.2;
-        app.master_meter.true_peak_max_db = -1.4;
-        let read = json(app.exec_tool("get_master_target", &serde_json::json!({})));
-        assert_eq!((read["after_lufs"].as_f64(), read["true_peak_ok"].as_bool()), (Some(-16.2), Some(true)), "{read}");
-        let status = json(app.exec_tool("get_status", &serde_json::json!({})));
-        assert_eq!(status["master_target"]["target_lufs"], -16.0, "get_status carries the readout");
-
-        // A number, and what is no target.
-        let custom = json(app.exec_tool("set_master_target", &serde_json::json!({"lufs": -12})));
-        assert_eq!(custom["target_lufs"], -12.0);
-        assert!(app.exec_tool("set_master_target", &serde_json::json!({"target": "loud"})).starts_with("error:"));
-        assert!(app.exec_tool("set_master_target", &serde_json::json!({"lufs": 4})).starts_with("error:"));
-        assert_eq!(app.master_target.lufs, Some(-12.0), "a refused call changes nothing");
-
-        // The session carries it (rule 65) and a load puts it back without measuring.
-        let held = app.master_target;
-        let saved = app.capture_session("t").unwrap();
-        assert_eq!(saved.master_target, Some(held));
-        // Undo (rule 59, from a non-default value): the next job's change is reverted.
-        app.undo_job = None; // a new request opens a new undo step
-        let _ = app.exec_tool("set_master_target", &serde_json::json!({"target": "off"}));
-        assert_eq!(app.master_target, crate::meter::MasterTarget::OFF);
-        let undone = app.exec_tool("undo", &serde_json::json!({}));
-        assert!(undone.contains("undid"), "{undone}");
-        assert_eq!(app.master_target, held, "undo restored target, trim and 'before'");
-        cmds.clear();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::RestoreMasterTarget { target } if *target == held)), "the engine is told: {cmds:?}");
-        // A session that says nothing (a template) leaves the target alone.
-        app.apply_session(&crate::session::Session::new("plain", Graph::demo_patch())).unwrap();
-        assert_eq!(app.master_target, held);
-        let mut off = crate::session::Session::new("off", Graph::demo_patch());
-        off.master_target = Some(crate::meter::MasterTarget::OFF);
-        app.apply_session(&off).unwrap();
-        assert_eq!(app.master_target, crate::meter::MasterTarget::OFF, "a session saved without a target turns it off");
-    }
-
-    #[test]
-    fn measure_mix_tool_parity_and_reset() {
-        // Rule 6/23 (Bravo 1): `measure_mix` exists in MCP and
-        // in exec_tool, reads the mirrored meter, and reset sends ResetMeter.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"measure_mix\""), "MCP missing measure_mix");
-
-        let mut app = DemoApp::new_with_sink(None);
-        assert!(app.bus.is_none());
-        // Read-only by default: no undo step is opened.
-        let r = app.exec_tool("measure_mix", &serde_json::json!({}));
-        let v: serde_json::Value = serde_json::from_str(&r).unwrap();
-        for key in ["momentary_lufs", "short_term_lufs", "integrated_lufs", "true_peak_db", "low_end_corr", "low_end_mono", "band_db"] {
-            assert!(v.get(key).is_some(), "measure_mix missing '{key}': {r}");
-        }
-
-        // With a bus, reset=true sends Command::ResetMeter.
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        let _ = app.exec_tool("measure_mix", &serde_json::json!({"reset": true}));
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::ResetMeter)), "reset must send ResetMeter: {cmds:?}");
-    }
 }
 
 #[cfg(test)]
@@ -43348,35 +38624,6 @@ mod stage_views_tests {
         stage_frame(app, ctx, dir, vec![b(false)]);
     }
 
-    #[test]
-    fn the_sessions_stage_greys_out_templates_with_missing_plugins_and_installs_them() {
-        let mut app = DemoApp::new_with_sink(None);
-        let dir = session_dir("tpl-missing");
-        // Only Aeolus is installed: the Cathedral Organ loads, the tonewheel
-        // organs name their plugins and offer to install the first one.
-        let root = dir.join("plugins");
-        std::fs::create_dir_all(root.join("Aeolus.clap")).unwrap();
-        app.catalog_roots = Some(vec![root]);
-        app.stage_view = StageView::Sessions;
-        let ctx = egui::Context::default();
-        let texts: Vec<String> = stage_frame(&mut app, &ctx, &dir, vec![]).into_iter().map(|(t, _)| t).collect();
-        for t in [Template::CathedralOrgan, Template::JazzOrgan, Template::RockOrgan] {
-            assert!(texts.iter().any(|x| x == t.title()), "{} listed: {texts:?}", t.title());
-        }
-        assert!(!texts.iter().any(|t| t.contains("Aeolus")), "Aeolus is installed: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Load"), "the Cathedral Organ loads: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Needs setBfree — install it from Plugins (F9)."), "{texts:?}");
-        assert!(texts.iter().any(|t| t.starts_with("Needs setBfree and Guitarix")), "{texts:?}");
-        assert_eq!(texts.iter().filter(|t| *t == "Install setBfree").count(), 2, "jazz + rock organ: {texts:?}");
-
-        click_text(&mut app, &ctx, &dir, "Load");
-        assert_eq!(app.session_msg, "Loaded template 'Cathedral Organ'");
-        app.stage_view = StageView::Sessions;
-        click_text(&mut app, &ctx, &dir, "Install setBfree");
-        assert_eq!(app.install.as_ref().map(|i| i.id.as_str()), Some("setbfree"), "the row starts the install");
-        assert_eq!(app.stage_view, StageView::Plugins, "and shows the install log");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn overwrite_in_the_sessions_list_replaces_that_session_after_a_confirm() {
@@ -43523,196 +38770,6 @@ mod ui_polish_agent_tests {
     const TEST_ORGAN: &str = "urn:test:organ";
     const TEST_OSC: &str = "urn:test:osc";
 
-    /// What the test instruments hold: a Surge of two patches, an organ of
-    /// one preset and two programmes, an oscillator without sounds.
-    fn test_sounds(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-        use crate::sounds::{Instrument, Library, Load, Sound};
-        let sound = |category: &str, name: &str, load| Sound { category: category.into(), name: name.into(), preferred: true, load };
-        match instrument {
-            Instrument::Clap(_) | Instrument::Vst3(_) => Library {
-                kind: "Surge patches".into(),
-                sounds: vec![sound("Basses", "Deep Bass", Load::SurgePatch("/nowhere/Deep Bass.fxp".into())), sound("Pads", "Warm Pad", Load::SurgePatch("/nowhere/Warm Pad.fxp".into()))],
-                params: vec![],
-            },
-            Instrument::Lv2(uri) if uri == TEST_ORGAN => Library {
-                kind: "LV2 presets and MIDI programmes".into(),
-                sounds: vec![sound("", "Full Organ", Load::Lv2Preset("urn:test:organ#full".into())), sound("", "Jazz 1 all", Load::MidiProgram(0)), sound("", "Jimmy Smith", Load::MidiProgram(103))],
-                params: vec![],
-            },
-            Instrument::Lv2(_) => Library { kind: "LV2 presets".into(), sounds: vec![], params: vec!["Frequency".into(), "Waveform".into()] },
-        }
-    }
-
-    fn vital_test_patch() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("ksalat-ui-vital-{}", std::process::id())).join("Woody.vital")
-    }
-
-    fn vital_sounds(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-        use crate::sounds::{Instrument, Library, Load, Sound};
-        match instrument {
-            Instrument::Lv2(uri) if uri == crate::vital::URI => Library {
-                kind: "Vital patches".into(),
-                sounds: vec![Sound { category: "Winds".into(), name: "Woody".into(), preferred: false, load: Load::VitalPatch(vital_test_patch()) }],
-                params: vec![],
-            },
-            other => test_sounds(other),
-        }
-    }
-
-    /// A Vital patch is Vitalium's state: loading one sends it to the engine,
-    /// and it stays with its unit through a session save and load and a rig
-    /// edit that renumbers the unit, each of which loads new LV2 instances.
-    #[test]
-    fn a_loaded_vital_patch_survives_sessions_and_rig_edits() {
-        let patch = serde_json::json!({"synth_version": "1.0.7", "settings": {"modulations": [], "sample": {}, "wavetables": [], "lfos": []}}).to_string().into_bytes();
-        std::fs::create_dir_all(vital_test_patch().parent().unwrap()).unwrap();
-        std::fs::write(vital_test_patch(), &patch).unwrap();
-        let vital = (NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, "VITALIUM");
-        let rigs = vec![
-            instrument_rig("Rack A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
-            instrument_rig("Winds", &[vital]),
-        ];
-        let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(vital_sounds);
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        for u in app.units.iter_mut().filter(|u| u.name == "VITALIUM") { u.lv2_inst = true; }
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        let node = node_named(&app, 1, "VITALIUM");
-
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "woody", "rig": 1}));
-        assert_eq!(out, format!("loaded 'Winds/Woody' into Vitalium (node {node}), rig 1 'Rack B'"));
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        assert!(sent.iter().any(|c| matches!(c, Command::LoadLv2State { node: n, state } if *n == node && *state == patch)), "{sent:?}");
-
-        let saved = app.capture_session("Winds").unwrap();
-        assert_eq!(saved.plugin_state(node).map(|s| (s.plugin_id.as_str(), &s.data)), Some((crate::vital::URI, &patch)));
-        let dir = vital_test_patch().parent().unwrap().join("session");
-        saved.save(&dir).expect("a session with a Vital patch saves");
-        let loaded = crate::session::Session::load(&dir).unwrap();
-        app.apply_session(&loaded).unwrap();
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        let load = sent.iter().position(|c| matches!(c, Command::LoadRigs { .. } | Command::LoadGraph { .. })).expect("the graph is loaded");
-        let state = sent.iter().position(|c| matches!(c, Command::LoadLv2State { node: n, state } if *n == node && *state == patch)).expect("the patch is restored");
-        assert!(load < state, "the patch follows the graph load that builds the node's instance: {sent:?}");
-
-        // Deleting rig A renumbers the Vitalium node.
-        app.edit_rigs(Some(0));
-        let moved = node_named(&app, 0, "VITALIUM");
-        assert_ne!(moved, node);
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        assert!(sent.iter().any(|c| matches!(c, Command::LoadLv2State { node: n, state } if *n == moved && *state == patch)), "{sent:?}");
-        assert_eq!(app.capture_session("after").unwrap().plugin_state(moved).map(|s| &s.data), Some(&patch));
-        let _ = std::fs::remove_dir_all(vital_test_patch().parent().unwrap());
-    }
-
-    fn cli_import_data_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("ksalat-ui-vital-cli-{}", std::process::id())).join("data")
-    }
-
-    fn cli_import_sounds(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-        match instrument {
-            crate::sounds::Instrument::Lv2(uri) if uri == crate::vital::URI => crate::sounds::Library {
-                kind: "Vital patches".into(),
-                sounds: crate::vital::patches(&cli_import_data_dir()),
-                params: vec![],
-            },
-            other => test_sounds(other),
-        }
-    }
-
-    /// `kabelsalat vital-import` runs in another process and tells the app
-    /// nothing (#136): the running app's next `list_sounds` and `load_sound`
-    /// still have the imported patches.
-    #[test]
-    fn patches_imported_by_the_cli_reach_the_running_apps_sound_tools() {
-        let data = cli_import_data_dir();
-        let _ = std::fs::remove_dir_all(data.parent().unwrap());
-        std::fs::create_dir_all(data.join("Factory/Presets")).unwrap();
-        let patch = serde_json::json!({"synth_version": "1.0.7", "settings": {"modulations": [], "sample": {}, "wavetables": [], "lfos": []}}).to_string();
-        std::fs::write(data.join("Factory/Presets/Init.vital"), &patch).unwrap();
-        let bank = data.parent().unwrap().join("Electrowinds.vitalbank");
-        {
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&bank).unwrap());
-            for name in ["Electrowinds/Presets/Woody.vital", "Electrowinds/Presets/Brass/Horn.vital"] {
-                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-                std::io::Write::write_all(&mut zip, patch.as_bytes()).unwrap();
-            }
-            zip.finish().unwrap();
-        }
-
-        let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(cli_import_sounds)
-            .watching(|_| crate::sounds::dirs_stamp(&cli_import_data_dir()));
-        let rigs = vec![instrument_rig("Winds", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, "VITALIUM")])];
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        for u in app.units.iter_mut().filter(|u| u.name == "VITALIUM") { u.lv2_inst = true; }
-        let (bus, mut drain) = command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-
-        let before = app.exec_tool("list_sounds", &serde_json::json!({"rig": 0}));
-        assert!(before.contains("Factory/Init") && !before.contains("Woody"), "{before}");
-
-        // The CLI's whole effect: `vital::import` into the data folder.
-        crate::vital::import(&bank, &data).unwrap();
-
-        let after = app.exec_tool("list_sounds", &serde_json::json!({"rig": 0}));
-        assert!(after.contains("Electrowinds/Woody") && after.contains("Electrowinds/Brass/Horn") && after.contains("Factory/Init"), "{after}");
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "horn", "rig": 0}));
-        assert!(out.starts_with("loaded 'Electrowinds/Brass/Horn' into Vitalium"), "{out}");
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        assert!(sent.iter().any(|c| matches!(c, Command::LoadLv2State { state, .. } if *state == patch.as_bytes())), "{sent:?}");
-
-        // The real running-app path: background-scanned library + MCP UI bridge
-        // (`serve_ui_inbox`). Even the very first `list_sounds` after a CLI
-        // import waits for the background rescan and returns the new patches.
-        app.sounds = crate::sounds::Libraries::background(cli_import_sounds)
-            .watching(|_| crate::sounds::dirs_stamp(&cli_import_data_dir()));
-        let bridge_call = |app: &mut DemoApp, tool: &str, args: serde_json::Value| -> String {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut first = vec![(tool.into(), args, tx)];
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                app.serve_ui_requests(std::mem::take(&mut first));
-                if let Ok(reply) = rx.try_recv() {
-                    return reply;
-                }
-                assert!(std::time::Instant::now() < deadline, "bridge {tool} never answered");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        let first = bridge_call(&mut app, "list_sounds", serde_json::json!({"rig": 0}));
-        assert!(first.contains("Electrowinds/Woody") && !first.contains("Flute"), "{first}");
-        std::fs::write(data.join("Electrowinds/Presets/Flute.vital"), &patch).unwrap();
-        let refreshed = bridge_call(&mut app, "list_sounds", serde_json::json!({"rig": 0}));
-        assert!(refreshed.contains("Electrowinds/Flute") && refreshed.contains("Electrowinds/Woody"), "{refreshed}");
-
-        let _ = std::fs::remove_dir_all(data.parent().unwrap());
-    }
-
-    /// A Vital bank dropped on the window lands where Vitalium reads presets.
-    #[test]
-    fn a_dropped_vital_bank_is_imported_not_attached() {
-        let dir = std::env::temp_dir().join(format!("ksalat-ui-vitalbank-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let bank = dir.join("Winds.vitalbank");
-        {
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&bank).unwrap());
-            zip.start_file("Winds/Presets/Woody.vital", zip::write::SimpleFileOptions::default()).unwrap();
-            let patch = serde_json::json!({"synth_version": "1.0.7", "settings": {"modulations": [], "sample": {}, "wavetables": [], "lfos": []}});
-            std::io::Write::write_all(&mut zip, patch.to_string().as_bytes()).unwrap();
-            zip.finish().unwrap();
-        }
-        // SAFETY: only this test reads XDG_DATA_HOME (vital::data_dir).
-        unsafe { std::env::set_var("XDG_DATA_HOME", dir.join("data")) };
-        let mut app = DemoApp::new_with_sink(None);
-        app.import_vital(&bank);
-        unsafe { std::env::remove_var("XDG_DATA_HOME") };
-        assert_eq!(app.session_msg, "added 1 Vital patches (Winds): Vitalium's sound list has them");
-        assert!(dir.join("data/Vitalium/Winds/Presets/Woody.vital").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     fn instrument_rig(name: &str, instruments: &[(NodeKind, &str)]) -> crate::control::Rig {
         let mut g = Graph::default();
@@ -43738,7 +38795,6 @@ mod ui_polish_agent_tests {
             instrument_rig("Rack C", &[surge(), lv2(TEST_ORGAN, "ORGAN"), lv2(TEST_OSC, "OSC")]),
         ];
         let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(test_sounds);
         app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
         // The test plugins are not installed, so the scan cannot class them.
         for u in app.units.iter_mut().filter(|u| u.name == "ORGAN" || u.name == "OSC") { u.lv2_inst = true; }
@@ -43781,75 +38837,6 @@ mod ui_polish_agent_tests {
         app.units.iter().find(|u| u.rig == rig && u.name == name).map(|u| u.node_id).expect("that unit")
     }
 
-    /// A Nord Electro 2 behind a MIDI interface: the port name does not say
-    /// what is plugged in, so the user picks the profile. Its drawbars,
-    /// rotary, percussion and drive then drive the organ face, a session
-    /// load that drops the bindings gets them back, and "No profile" takes
-    /// back exactly what the profile bound.
-    #[test]
-    fn a_picked_nord_electro_2_profile_binds_the_organ_and_unbinds_cleanly() {
-        let rigs = vec![instrument_rig("Organ", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "ORGAN")])];
-        let mut app = DemoApp::new_with_sink(None);
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        let ctx = egui::Context::default();
-        *app.hw_midi.devices.lock().unwrap() = vec![
-            ("U6MIDI Pro:U6MIDI Pro MIDI 1 32:0".into(), true),
-            ("ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 28:0".into(), true),
-        ];
-        app.hw_midi.rev.fetch_add(1, Ordering::Release);
-        let organ = node_named(&app, 0, "ORGAN");
-        let nord = SourceId::Hardware(1);
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        assert!(app.device_profile(1).is_none(), "an interface's name says nothing about the instrument");
-        while drain.pop().is_some() {}
-
-        app.pick_device_profile(1, "nord-electro-2");
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let mut sent = Vec::new();
-        drain.drain(|c| sent.push(c));
-        let bound: Vec<u8> = sent.iter().filter_map(|c| match c {
-            Command::MatrixCcMap { source, dest, cc, param: Some(_), target: crate::matrix::CcTarget::Knob, .. }
-                if *source == nord && *dest == organ => Some(*cc),
-            _ => None,
-        }).collect();
-        let mut bound = bound;
-        bound.sort();
-        assert_eq!(bound, [16, 17, 18, 19, 20, 21, 22, 23, 24, 82, 87, 111], "nine drawbars, rotary, percussion, overdrive");
-        assert!(!sent.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(0), .. })), "the other port keeps its CCs");
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let mut resent = Vec::new();
-        drain.drain(|c| if matches!(c, Command::MatrixCcMap { .. }) { resent.push(c); });
-        assert!(resent.is_empty(), "nothing is resent once the bindings are in place: {resent:?}");
-
-        // The Nord moves: 8' drawbar to position 6, rotary fast, percussion on.
-        let u = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let knob = |app: &DemoApp, param| app.units[u].knobs.iter().find(|k| k.param == Some(param)).unwrap().display_value;
-        for (cc, v) in [(18u8, 86u8), (82, 127), (87, 100)] {
-            app.hw_cc_queue.lock().unwrap().push_back((nord, 0, cc, v));
-        }
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        assert_eq!(crate::organ::drawbar_position(knob(&app, crate::organ::drawbar_param(2))), 6);
-        assert_eq!(crate::organ::step_name(crate::organ::P_LESLIE, knob(&app, crate::organ::P_LESLIE)), Some("FAST"));
-        assert_eq!(crate::organ::step_name(crate::organ::P_PERC, knob(&app, crate::organ::P_PERC)), Some("ON"));
-
-        // A load without the bindings: the next frame binds them again.
-        app.rule_edits.clear();
-        while drain.pop().is_some() {}
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let mut again = 0;
-        drain.drain(|c| if matches!(c, Command::MatrixCcMap { param: Some(_), .. }) { again += 1; });
-        assert_eq!(again, 12);
-
-        // A hand-made binding on the profile's controller survives the unpick.
-        app.set_cc_binding(nord, organ, 111, Some(crate::organ::P_REVERB), crate::matrix::CcTarget::Knob);
-        app.pick_device_profile(1, "");
-        while drain.pop().is_some() {}
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let cc_map: Vec<(u8, u32)> = app.rule_edits.get(&(nord, organ)).map_or(vec![], |e| e.cc_map.iter().map(|m| (m.cc, m.param)).collect());
-        assert_eq!(cc_map, vec![(111, crate::organ::P_REVERB)], "the profile's bindings are gone, the hand-made one stays");
-    }
 
     #[test]
     fn ewi_5000_auto_matches_usb_port_and_ewi_4000s_picks_on_din_interface() {
@@ -43920,19 +38907,22 @@ mod ui_polish_agent_tests {
 
     /// #56: an agent lists the profiles and picks one per port, and that is
     /// the matrix picker's own state: the same profile shows there, the same
-    /// bindings go to the engine and into the saved session, the instrument's
-    /// raw controllers move the organ face, and "none" takes them back.
+    /// bindings go to the engine and into the saved session, and "none" takes
+    /// them back.
     #[test]
     fn an_agent_picks_a_devices_instrument_profile_like_the_matrix_picker() {
-        for t in ["list_instrument_profiles", "set_device_instrument"] {
+        for t in ["inspect", "route_midi"] {
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "{t} missing in mcp.rs");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "{t} is not served to attached agents");
         }
-        assert!(tool_is_read_only("list_instrument_profiles"));
-        assert!(!tool_is_read_only("set_device_instrument") && tool_changes_only_system("set_device_instrument"),
-            "a port's instrument is the machine's setup (config.json), not an undo step of the patch");
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "instrument_profiles"})));
+        assert!(
+            !tool_action_is_read_only("route_midi", &serde_json::json!({"action": "set_device_instrument"}))
+                && tool_action_changes_only_system("route_midi", &serde_json::json!({"action": "set_device_instrument"})),
+            "a port's instrument is the machine's setup (config.json), not an undo step of the patch"
+        );
 
-        let rigs = vec![instrument_rig("Organ", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "ORGAN")])];
+        let rigs = vec![instrument_rig("Synth", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")])];
         let mut app = DemoApp::new_with_sink(None);
         app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
         let (bus, mut drain) = command_bus();
@@ -43943,8 +38933,8 @@ mod ui_polish_agent_tests {
             ("ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 28:0".into(), true),
         ];
         app.hw_midi.rev.fetch_add(1, Ordering::Release);
-        let organ = node_named(&app, 0, "ORGAN");
-        let nord = SourceId::Hardware(1);
+        let surge = node_named(&app, 0, "SURGE");
+        let din = SourceId::Hardware(1);
         let size = Vec2::new(1600.0, 1000.0);
         super::face_layout_tests::frame_at(&mut app, &ctx, size);
         while drain.pop().is_some() {}
@@ -43952,40 +38942,35 @@ mod ui_polish_agent_tests {
 
         // The list: the profile, what it would drive here, and the ports.
         let list = json(app.exec_tool("list_instrument_profiles", &serde_json::json!({})));
-        let electro = list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == "nord-electro-2").expect("the built-in profile");
-        assert_eq!((&electro["name"], &electro["controllers"]), (&serde_json::json!("Nord Electro 2"), &serde_json::json!(59)));
-        let drives = electro["drives"].as_array().unwrap();
-        assert_eq!((drives.len(), &drives[0]["node"], &drives[0]["name"]), (1, &serde_json::json!(organ), &serde_json::json!("ORGAN")), "{electro}");
-        let controls = drives[0]["controls"].as_array().unwrap();
-        assert_eq!(controls.len(), 12);
-        assert!(controls.iter().any(|c| c["cc"] == 18 && c["control"] == "8' upper drawbar" && c["param"] == crate::organ::drawbar_param(2)), "{controls:?}");
+        let ewi = list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == "akai-ewi-4000s").expect("the built-in EWI profile");
+        assert_eq!(ewi["name"], "Akai EWI 4000s");
+        let drives = ewi["drives"].as_array().unwrap();
+        assert_eq!((drives.len(), &drives[0]["node"], &drives[0]["name"]), (1, &serde_json::json!(surge), &serde_json::json!("SURGE")), "{ewi}");
         let devices = list["devices"].as_array().unwrap();
         assert_eq!(devices.len(), 2);
         assert_eq!((&devices[1]["device"], &devices[1]["source"], &devices[1]["profile"]), (&serde_json::json!(1), &serde_json::json!("hw:1"), &serde_json::Value::Null), "{devices:?}");
         assert!(devices[1]["name"].as_str().unwrap().contains("ESI MIDIMATE eX"), "{devices:?}");
 
         // Refusals change nothing and say what would work.
-        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "nord-stage"}));
-        assert!(bad.contains("no instrument profile 'nord-stage'") && bad.contains("nord-electro-2"), "{bad}");
-        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 7, "profile": "nord-electro-2"}));
+        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "no-such-profile"}));
+        assert!(bad.contains("no instrument profile 'no-such-profile'") && bad.contains("akai-ewi-4000s"), "{bad}");
+        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 7, "profile": "akai-ewi-4000s"}));
         assert!(bad.contains("no hardware MIDI device 7"), "{bad}");
         assert!(app.device_profile(1).is_none() && app.rule_edits.is_empty());
 
         // Picked by its name, as a user would say it.
-        let set = json(app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "Nord Electro 2"})));
-        assert_eq!(set["profile"], "nord-electro-2", "{set}");
-        assert_eq!(set["drives"], serde_json::json!([{"node": organ, "name": "ORGAN", "controls": 12}]), "{set}");
-        assert_eq!(app.device_profile(1).map(|p| p.title()).as_deref(), Some("Nord Electro 2"), "the matrix picker shows the agent's pick");
+        let set = json(app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "Akai EWI 4000s"})));
+        assert_eq!(set["profile"], "akai-ewi-4000s", "{set}");
+        assert_eq!(set["drives"], serde_json::json!([{"node": surge, "name": "SURGE", "controls": 1}]), "{set}");
+        assert_eq!(app.device_profile(1).map(|p| p.title()).as_deref(), Some("Akai EWI 4000s"), "the matrix picker shows the agent's pick");
         assert!(app.device_profile(0).is_none(), "the other port has none");
         let mut sent = Vec::new();
         drain.drain(|c| sent.push(c));
-        let mut bound: Vec<u8> = sent.iter().filter_map(|c| match c {
-            Command::MatrixCcMap { source, dest, cc, param: Some(_), target: crate::matrix::CcTarget::Knob, .. }
-                if *source == nord && *dest == organ => Some(*cc),
-            _ => None,
-        }).collect();
-        bound.sort();
-        assert_eq!(bound, [16, 17, 18, 19, 20, 21, 22, 23, 24, 82, 87, 111], "the engine got the bindings in the tool call itself");
+        assert!(sent.iter().any(|c| matches!(
+            c,
+            Command::MatrixCcMap { source, dest, cc: 2, param: Some(0), target: crate::matrix::CcTarget::ChannelPressure, .. }
+                if *source == din && *dest == surge
+        )), "the engine got the breath binding in the tool call itself");
         super::face_layout_tests::frame_at(&mut app, &ctx, size);
         let mut resent = 0;
         drain.drain(|c| if matches!(c, Command::MatrixCcMap { .. }) { resent += 1; });
@@ -43993,26 +38978,16 @@ mod ui_polish_agent_tests {
 
         // What the UI and the other tools show.
         let list = json(app.exec_tool("list_instrument_profiles", &serde_json::json!({})));
-        assert_eq!((&list["devices"][1]["profile"], &list["devices"][1]["chosen_by"]), (&serde_json::json!("nord-electro-2"), &serde_json::json!("pick")), "{list}");
-        assert_eq!(list["devices"][1]["drives"][0]["controls"], 12);
-        let maps = app.exec_tool("list_cc_maps", &serde_json::json!({"node": organ, "source": "hw:1"}));
-        assert!(maps.contains("\"cc\":18"), "list_cc_maps shows the profile's bindings: {maps}");
+        assert_eq!((&list["devices"][1]["profile"], &list["devices"][1]["chosen_by"]), (&serde_json::json!("akai-ewi-4000s"), &serde_json::json!("pick")), "{list}");
+        assert_eq!(list["devices"][1]["drives"][0]["controls"], 1);
+        let maps = app.exec_tool("list_cc_maps", &serde_json::json!({"node": surge, "source": "hw:1"}));
+        assert!(maps.contains("\"cc\":2"), "list_cc_maps shows the profile's binding: {maps}");
 
-        // The session saves them.
-        let saved = app.capture_session("nord").unwrap();
+        // The session saves it.
+        let saved = app.capture_session("ewi").unwrap();
         let rules = saved.matrix().expect("the session holds the matrix").as_array().unwrap().clone();
-        let rule = rules.iter().find(|r| r["dest"] == organ && r["source"] == serde_json::json!({"Hardware": 1})).unwrap_or_else(|| panic!("{rules:?}"));
-        assert_eq!(rule["cc_map"].as_array().unwrap().len(), 12, "{rule}");
-
-        // Raw controllers from that port: 8' drawbar to 6, rotary fast.
-        let u = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let knob = |app: &DemoApp, param| app.units[u].knobs.iter().find(|k| k.param == Some(param)).unwrap().display_value;
-        for (cc, v) in [(18u8, 86u8), (82, 127)] {
-            app.hw_cc_queue.lock().unwrap().push_back((nord, 0, cc, v));
-        }
-        super::face_layout_tests::frame_at(&mut app, &ctx, size);
-        assert_eq!(crate::organ::drawbar_position(knob(&app, crate::organ::drawbar_param(2))), 6);
-        assert_eq!(crate::organ::step_name(crate::organ::P_LESLIE, knob(&app, crate::organ::P_LESLIE)), Some("FAST"));
+        let rule = rules.iter().find(|r| r["dest"] == surge && r["source"] == serde_json::json!({"Hardware": 1})).unwrap_or_else(|| panic!("{rules:?}"));
+        assert_eq!(rule["cc_map"].as_array().unwrap().len(), 1, "{rule}");
 
         // "none" takes back what the profile bound, at once and for good.
         while drain.pop().is_some() {}
@@ -44020,142 +38995,11 @@ mod ui_polish_agent_tests {
         assert_eq!((&off["profile"], &off["drives"]), (&serde_json::Value::Null, &serde_json::json!([])), "{off}");
         let mut unbound = 0;
         drain.drain(|c| if matches!(c, Command::MatrixCcMap { param: None, .. }) { unbound += 1; });
-        assert_eq!(unbound, 12);
+        assert_eq!(unbound, 1);
         super::face_layout_tests::frame_at(&mut app, &ctx, size);
         assert!(app.device_profile(1).is_none() && app.rule_edits.is_empty(), "{:?}", app.rule_edits.keys());
     }
 
-    /// setBfree's face: drawbars and four CC knobs, all ordinary knob
-    /// parameters (organ.rs). Pulling a drawbar sends its parameter; a
-    /// loaded programme shows its registration without sending it back.
-    #[test]
-    fn the_organ_face_pulls_drawbars_and_shows_a_programmes_registration() {
-        let rigs = vec![
-            instrument_rig("Rack A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
-            instrument_rig("Organ", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "ORGAN")]),
-        ];
-        let mut app = DemoApp::new_with_sink(None);
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        let ctx = egui::Context::default();
-        let organ = node_named(&app, 1, "ORGAN");
-        let ui = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let labels: Vec<&str> = app.units[ui].knobs.iter().filter(|k| !k.hidden).map(|k| k.label.as_str()).collect();
-        assert_eq!(labels, ["LESLIE", "PERC", "DRIVE", "REVERB"]);
-        assert_eq!(app.units[ui].knobs.iter().filter(|k| k.hidden).count(), crate::organ::DRAWBARS);
-        app.set_active_rig(1);
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        while drain.pop().is_some() {}
-        // Pull the 4' bar (index 3) all the way out: drag to the track bottom.
-        let slots = app.drawbar_rects(ui).expect("drawbars on the organ face");
-        let t = DemoApp::drawbar_track(slots[3]);
-        app.drag = Drag::Drawbar { unit: ui, bar: 3 };
-        app.set_drawbar_at(ui, 3, t.bottom());
-        app.publish_patch();
-        let mut sent = Vec::new();
-        while let Some(c) = drain.pop() { sent.push(c); }
-        assert!(sent.iter().any(|c| matches!(c, Command::SetParam { node, param, value }
-            if *node == organ && *param == crate::organ::drawbar_param(3) && (*value - 1.0).abs() < 1e-6)), "{sent:?}");
-        // Halfway up the track = position 4.
-        app.set_drawbar_at(ui, 3, t.top() + t.height() / 2.0);
-        let k = app.units[ui].knobs.iter().find(|k| k.param == Some(crate::organ::drawbar_param(3))).unwrap();
-        assert_eq!(crate::organ::drawbar_position(k.value), 4);
-        app.drag = Drag::None;
-        app.publish_patch();
-        while drain.pop().is_some() {}
-        // A programme load shows its drawbars and sends none of them.
-        app.adopt_program_drawbars(organ, 1); // display 2, "Fredriks tfn 1" = 75 8757 200 (when installed)
-        if let Some(bars) = crate::organ::program_drawbars(1) {
-            let shown: Vec<u8> = (0..9).map(|i| crate::organ::drawbar_position(
-                app.units[ui].knobs.iter().find(|k| k.param == Some(crate::organ::drawbar_param(i))).unwrap().value)).collect();
-            assert_eq!(shown, bars.to_vec());
-            app.publish_patch();
-            let mut resent = Vec::new();
-            while let Some(c) = drain.pop() {
-                if let Command::SetParam { param, .. } = c { if crate::organ::index(param).is_some() { resent.push(param); } }
-            }
-            assert!(resent.is_empty(), "the organ has the programme's values already: {resent:?}");
-        }
-    }
-
-    #[test]
-    fn sounds_are_searched_in_the_library_of_the_rig_asked() {
-        let (mut app, _drain) = app_of_instruments();
-        let json = |out: String| serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|_| panic!("not a hit list: {out}"));
-        let in_view = json(app.exec_tool("list_sounds", &serde_json::json!({"query": "pad"})));
-        assert_eq!(in_view["instrument"], "Surge");
-        assert_eq!(in_view["library"], "Surge patches");
-        assert_eq!(in_view["sounds"], serde_json::json!(["Pads/Warm Pad"]));
-
-        let organ = json(app.exec_tool("list_sounds", &serde_json::json!({"query": "jazz drawbar", "rig": 1})));
-        assert_eq!(organ["instrument"], "Organ");
-        assert_eq!(organ["node"], node_named(&app, 1, "ORGAN"));
-        assert_eq!(organ["library"], "LV2 presets and MIDI programmes");
-        assert_eq!(organ["sounds"], serde_json::json!(["Jazz 1 all"]));
-        assert_eq!(organ["words_no_sound_has"], serde_json::json!(["drawbar"]));
-
-        let miss = app.exec_tool("list_sounds", &serde_json::json!({"query": "pad", "rig": 1}));
-        assert!(miss.starts_with("no LV2 presets and MIDI programmes of Organ match 'pad' (3 in its library"), "a Surge pad is not offered to the organ: {miss}");
-    }
-
-    #[test]
-    fn a_sound_is_loaded_into_the_rigs_instrument_along_its_own_path() {
-        let (mut app, mut drain) = app_of_instruments();
-        while drain.pop().is_some() {}
-        let organ = node_named(&app, 1, "ORGAN");
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "jimmy smith", "rig": 1}));
-        assert_eq!(out, format!("loaded 'Jimmy Smith' into Organ (node {organ}), rig 1 'Rack B'"));
-        assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 103 }) if node == organ));
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "Full Organ", "rig": 1}));
-        assert!(out.starts_with("loaded 'Full Organ'"), "{out}");
-        assert!(matches!(drain.pop(), Some(Command::LoadLv2Preset { node, preset_uri }) if node == organ && preset_uri == "urn:test:organ#full"));
-        let done = app.agent_activity.log.iter().find(|a| a.summary.starts_with("Sound → Full")).expect("the load is on the activity log");
-        assert_eq!(done.summary, "Sound → Full Organ");
-
-        // No sound of another instrument, and nothing sent for a miss.
-        let miss = app.exec_tool("load_sound", &serde_json::json!({"query": "warm pad", "rig": 1}));
-        assert!(miss.starts_with("load_sound failed: no LV2 presets and MIDI programmes of Organ match 'warm pad'"), "{miss}");
-        // A Surge patch is read from its file (none here): nothing is sent.
-        let headless = app.exec_tool("load_sound", &serde_json::json!({"query": "warm pad", "rig": 0}));
-        assert_eq!(headless, "load_sound failed: reading patch: No such file or directory (os error 2)");
-        assert!(drain.pop().is_none());
-    }
-
-    #[test]
-    fn a_rig_of_different_instruments_asks_which_one() {
-        let (mut app, mut drain) = app_of_instruments();
-        while drain.pop().is_some() {}
-        let (surge, organ, osc) = (node_named(&app, 2, "SURGE"), node_named(&app, 2, "ORGAN"), node_named(&app, 2, "OSC"));
-        for tool in ["list_sounds", "load_sound"] {
-            let which = app.exec_tool(tool, &serde_json::json!({"query": "jazz", "rig": 2}));
-            assert_eq!(which, format!("{tool} failed: rig 2 'Rack C' has 3 different instruments: Surge (node {surge}), Organ (node {organ}), Osc (node {osc}). Say which one with node=<id>"));
-        }
-        assert!(drain.pop().is_none(), "nothing is loaded on a guess");
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "jazz", "node": organ}));
-        assert_eq!(out, format!("loaded 'Jazz 1 all' into Organ (node {organ}), rig 2 'Rack C'"));
-        assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 0 }) if node == organ));
-
-        let nothing = app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "node": osc}));
-        assert_eq!(nothing, format!("Osc has no sounds to browse (it has no LV2 presets). It is shaped by its parameters (Frequency, Waveform): see list_params(node={osc})"));
-        let not_one = app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "node": 0}));
-        assert!(not_one.starts_with("list_sounds failed: node 0 is not an instrument (instruments: Surge (node "), "{not_one}");
-        assert_eq!(app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "rig": 9})), "list_sounds failed: no rack 9");
-    }
-
-    /// A library is scanned off the UI thread; direct exec_tool reports the
-    /// running scan cleanly.
-    #[test]
-    fn a_sound_tool_reports_a_running_library_scan() {
-        fn slow(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            test_sounds(instrument)
-        }
-        let mut live = Live::new();
-        live.app.sounds = crate::sounds::Libraries::background(slow);
-        let busy = live.app.exec_tool("list_sounds", &serde_json::json!({"query": "pad"}));
-        assert_eq!(busy, "list_sounds failed: still scanning Surge A's sounds in the background: call again in a moment");
-    }
 
     /// The Plugins browser's buttons reach the engine, not only the rack:
     /// "Add to rig" wires an instrument Keys → it → Master L/R in the active
@@ -45039,13 +39883,6 @@ mod face_layout_tests {
         if let Some((chip, readout)) = app.split_rects(ui) { v.push(("split".into(), chip.union(readout))); }
         if let Some((chip, readout)) = app.scale_rects(ui) { v.push(("scale".into(), chip.union(readout))); }
         if let Some(f) = app.arp_status_rect(ui) { v.push(("arp status".into(), f)); }
-        if let Some(b) = app.drawbar_rects(ui) {
-            v.push(("drawbars".into(), b[0].union(b[crate::organ::DRAWBARS - 1])));
-        }
-        if let Some(a) = app.aeolus_rects(ui) {
-            v.push(("aeolus tabs".into(), a.tabs[0].union(a.tabs[3])));
-            v.push(("aeolus stops".into(), a.stops.iter().fold(Rect::NOTHING, |u, r| u.union(*r))));
-        }
         if let Some(z) = app.zone_rects(ui) {
             v.push(("zone low".into(), z[0].all()));
             v.push(("zone high".into(), z[1].all()));
@@ -45221,167 +40058,6 @@ mod face_layout_tests {
         }
     }
 
-    #[test]
-    fn organ_faces_with_drawbars_are_padded_and_clear() {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = crate::control::Graph::default();
-        let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let organ = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
-        let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: organ, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        app.build_rack(&g, &[]);
-        check(app, "organ");
-    }
-
-    /// The reported shape (#58): a synth+delay stack next to a setBfree organ
-    /// column, seen at the default window size — the organ column used to be
-    /// as narrow as every other mid column (200 px), which put the LESLIE
-    /// knob over the neighbouring unit and hid the drawbars.
-    #[test]
-    fn organ_next_to_a_synth_stack_fits_at_the_default_window_size() {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = crate::control::Graph::default();
-        let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let surge = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, name_bytes("SURGE"));
-        let delay = g.add_node(NodeKind::Dsp(crate::control::DspKind::Delay), name_bytes("DELAY"));
-        let organ = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
-        let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: surge, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: surge, port: 0 }, PortRef { node: delay, port: 0 }, CPortKind::Audio);
-        g.connect_with_id(3, PortRef { node: delay, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        g.connect_with_id(4, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        app.build_rack(&g, &[]);
-        let organ_ui = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let ctx = egui::Context::default();
-        for size in [Vec2::new(781.0, 950.0), Vec2::new(1280.0, 800.0), Vec2::new(1600.0, 1000.0), Vec2::new(2560.0, 1440.0)] {
-            for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-            let bad = audit(&app);
-            assert!(bad.is_empty(), "face layout violations at {}x{}:\n{}", size.x, size.y, bad.join("\n"));
-            assert!(app.drawbar_rects(organ_ui).is_some(),
-                "drawbars hidden at {}x{}", size.x, size.y);
-        }
-    }
-
-    /// Keys → Aeolus → Master, its unit with the main knobs a real Aeolus has.
-    fn aeolus_rack() -> (DemoApp, usize) {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = crate::control::Graph::default();
-        let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let organ = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) }, name_bytes("AEOLUS"));
-        let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: organ, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        app.build_rack(&g, &[]);
-        super::main_control_tests::give_clap_units_main_knobs(&mut app);
-        let ui = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        (app, ui)
-    }
-
-    #[test]
-    fn aeolus_faces_with_stops_are_padded_and_clear() {
-        let (app, _) = aeolus_rack();
-        check(app, "aeolus");
-        // Every division fits, the longest (Manual III, 15 stops) too.
-        let (mut app, ui) = aeolus_rack();
-        let ctx = egui::Context::default();
-        for size in [Vec2::new(1280.0, 800.0), Vec2::new(1600.0, 1000.0)] {
-            for d in 0..4 {
-                app.aeolus_faces.entry(app.units[ui].node_id).or_default().division = d;
-                for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-                let a = app.aeolus_rects(ui).unwrap_or_else(|| panic!("no stop panel at {size:?} for division {d}"));
-                assert_eq!(a.stops.len(), crate::aeolus::DIVISIONS[d].stops.len());
-                assert!(audit(&app).is_empty(), "{:?}", audit(&app));
-            }
-        }
-        // The default rack with both Surges swapped for Aeolus: two short
-        // units stacked over their delays (the real app's first look).
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = app.base_graph.clone();
-        for n in g.nodes.iter_mut() {
-            if let NodeKind::Clap { plugin_id } = &mut n.kind {
-                *plugin_id = crate::control::ClapId::new(crate::aeolus::AEOLUS_ID);
-                n.name = name_bytes(&format!("AEOLUS {}", n.id));
-            }
-        }
-        app.build_rack(&g, &[]);
-        super::main_control_tests::give_clap_units_main_knobs(&mut app);
-        for size in [Vec2::new(1280.0, 800.0), Vec2::new(1600.0, 1000.0)] {
-            for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-            for u in (0..app.units.len()).filter(|&u| app.is_aeolus_unit(u)) {
-                assert!(app.aeolus_rects(u).is_some(), "no stop panel on a stacked Aeolus at {size:?} ({:?})", app.unit_rects[u]);
-            }
-            assert!(audit(&app).is_empty(), "{:?}", audit(&app));
-        }
-        // Other plugins have no stop panel.
-        let mut app = DemoApp::new_with_sink(None);
-        for _ in 0..3 { frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0)); }
-        assert!((0..app.units.len()).all(|u| app.aeolus_rects(u).is_none()));
-    }
-
-    /// In the stacked default rack at 1600x1000 (this laptop's window) every
-    /// stop of every division reads in whole words: short forms, never
-    /// letters cut off with "…". At 1280x800 the chips are ~38 px inside and
-    /// some names are cut; the panel still shows (see above).
-    #[test]
-    fn aeolus_stop_labels_fit_without_cutting_words() {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = app.base_graph.clone();
-        for n in g.nodes.iter_mut() {
-            if let NodeKind::Clap { plugin_id } = &mut n.kind { *plugin_id = crate::control::ClapId::new(crate::aeolus::AEOLUS_ID); }
-        }
-        app.build_rack(&g, &[]);
-        super::main_control_tests::give_clap_units_main_knobs(&mut app);
-        let ctx = egui::Context::default();
-        let ui = (0..app.units.len()).find(|&u| app.is_aeolus_unit(u)).unwrap();
-        for size in [Vec2::new(1600.0, 1000.0)] {
-            let mut all = Vec::new();
-            for d in 0..4 {
-                app.aeolus_faces.entry(app.units[ui].node_id).or_default().division = d;
-                for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-                let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
-                let a = app.aeolus_rects(ui).unwrap();
-                for (r, name) in a.stops.iter().zip(crate::aeolus::DIVISIONS[d].stops) {
-                    // The width draw_aeolus_face gives the text.
-                    all.push(fit_stop_label(&painter, name, FontId::proportional(10.5), (r.width() - 14.0) * app.xf.sx));
-                }
-            }
-            println!("{size:?}: {all:?}");
-            assert!(all.iter().all(|l| !l.contains('…')), "{size:?}: {all:?}");
-        }
-    }
-
-    /// A division tab shows that division; a stop click with no plugin
-    /// running says so and changes nothing (the plugin's state is the truth).
-    #[test]
-    fn aeolus_tabs_switch_the_division_shown() {
-        let (mut app, ui) = aeolus_rack();
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        let click = |app: &mut DemoApp, local: Pos2| {
-            let pos = app.xf.p(local.to_vec2());
-            for ev in [egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }] {
-                let mut raw = egui::RawInput::default();
-                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-                raw.events = vec![ev];
-                eframe::App::raw_input_hook(app, &ctx, &mut raw);
-                let mut out = ctx.run_ui(raw, |u| app.frame_ui(u));
-                out.textures_delta.clear();
-            }
-        };
-        for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-        assert_eq!(app.aeolus_division(ui), 2, "a fresh face shows Manual I");
-        let pedal = app.aeolus_rects(ui).unwrap().tabs[3];
-        click(&mut app, pedal.center());
-        assert_eq!(app.aeolus_division(ui), 3);
-        assert_eq!(app.aeolus_rects(ui).unwrap().stops.len(), 12, "the pedal's twelve stops");
-        let stop = app.aeolus_rects(ui).unwrap().stops[1];
-        click(&mut app, stop.center());
-        assert!(app.plugin_msg.contains("not running"), "{}", app.plugin_msg);
-        assert_eq!(app.aeolus_faces[&app.units[ui].node_id].drawn, None);
-    }
 
     #[test]
     fn multi_rig_faces_are_padded_and_clear() {
@@ -45684,9 +40360,9 @@ mod main_control_tests {
     #[test]
     fn set_param_tool_parity_dsp_lv2_and_errors() {
         let mcp_src = include_str!("mcp.rs");
-        assert!(mcp_src.contains("#[tool(name = \"set_param\""), "MCP server exposes set_param");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_param"), "UI bridge serves set_param");
-        assert!(!tool_is_read_only("set_param"), "set_param opens an undo step");
+        assert!(mcp_src.contains("#[tool(name = \"patch\""), "MCP server exposes patch");
+        assert!(UI_BRIDGE_TOOLS.contains(&"patch"), "UI bridge serves patch");
+        assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": "set_param"})), "set_param opens an undo step");
 
         // DSP Delay: edit by name and by id, syncs face knob + sends Command::SetParam.
         let mut app = DemoApp::new_with_sink(None);
@@ -46299,12 +40975,10 @@ mod settings_and_dropdown_tests {
         }
     }
 
-    // ---- #31: other apps' audio and the output device ---------------------
+    // ---- #31: main output device ----------------------------------------
 
-    /// An app with one other app playing and two sound cards, as the scan
-    /// thread would report them, and the receiving end of its commands.
-    fn app_with_system_audio() -> (DemoApp, std::sync::mpsc::Receiver<crate::audio_out::StreamCmd>) {
-        use crate::audio_out::{AppStream, OutputDevice, OutputState};
+    fn app_with_audio_outputs() -> DemoApp {
+        use crate::audio_out::{OutputDevice, OutputState};
         let mut app = DemoApp::new_with_sink(None);
         *app.audio_out.lock().unwrap() = OutputState {
             outputs: vec![
@@ -46313,94 +40987,15 @@ mod settings_and_dropdown_tests {
             ],
             current: Some("alsa_output.speakers".into()),
             current_channels: Some(2),
-            streams: vec![AppStream {
-                index: 77, app: "Zen".into(),
-                title: "(2) Neo Soul Guitar Backing Track in A minor - YouTube".into(),
-                volume: 1.0, muted: false,
-            }],
             capturable: vec![77],
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        app.stream_cmds = Some(tx);
         app.stage_view = StageView::Mixer;
-        (app, rx)
-    }
-
-    #[test]
-    fn another_apps_strip_names_the_app_and_its_fader_and_mute_reach_the_stream() {
-        use crate::audio_out::StreamCmd;
-        for size in [Vec2::new(1600.0, 1000.0), Vec2::new(1280.0, 800.0)] {
-            let (mut app, rx) = app_with_system_audio();
-            let ctx = egui::Context::default();
-            let (texts, _, _) = warm(&mut app, &ctx, size);
-            let (_, meter) = app.mixer_meter_rects.iter().copied().find(|(k, _)| *k == app_stream_key(77))
-                .expect("the app's strip with its meter");
-            let fader_x = meter.left() - 25.0;
-            let in_strip = |r: &Rect| (r.center().x - fader_x).abs() < STRIP_W * 0.5;
-            assert!(texts.iter().any(|(t, _)| t == "System audio"), "{size:?}: the section is titled");
-            // Which app, and what it plays (the tab counter dropped, the long
-            // title cut to the strip): both inside the strip, above the fader.
-            let (_, app_r) = texts.iter().find(|(t, r)| t == "Zen" && in_strip(r)).expect("the app's name on its strip");
-            let (title, title_r) = texts.iter().find(|(t, r)| t.starts_with("Neo Soul") && in_strip(r))
-                .expect("what the app plays on its strip");
-            assert!(title.ends_with('\u{2026}'), "{size:?}: a long title is cut, not wrapped: {title:?}");
-            for r in [app_r, title_r] {
-                assert!(r.width() <= STRIP_W && r.bottom() <= meter.top() + 1.0, "{size:?}: label {r:?} fits above the fader {meter:?}");
-            }
-            assert!(app_r.bottom() <= title_r.top() + 1.0, "{size:?}: name {app_r:?} above title {title_r:?}");
-
-            // Pull the fader down: the stream gets a lower volume, and the
-            // strip keeps it although the scan still reports the old one.
-            let (from, to) = (Pos2::new(fader_x, meter.top() + 8.0), Pos2::new(fader_x, meter.center().y));
-            let ptr = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            run_frame(&mut app, &ctx, size, vec![egui::Event::PointerMoved(from)]);
-            run_frame(&mut app, &ctx, size, vec![ptr(from, true)]);
-            for i in 1..=6 {
-                run_frame(&mut app, &ctx, size, vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
-            }
-            run_frame(&mut app, &ctx, size, vec![ptr(to, false)]);
-            let vols: Vec<f32> = rx.try_iter().map(|c| match c {
-                StreamCmd::Volume(77, v) => v,
-                other => panic!("{size:?}: only volume changes of stream 77, got {other:?}"),
-            }).collect();
-            let last = *vols.last().expect("the drag sent volume changes");
-            assert!(last > 0.02 && last < 0.6, "{size:?}: half-way down is well below 100 % ({last})");
-            let shown = app.app_streams_shown();
-            assert_eq!(shown[0].volume, last, "{size:?}: the strip shows the fader's value until the scan catches up");
-
-            // The M button under it mutes that app.
-            let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-            let m = texts.iter().filter(|(t, r)| t == "M" && in_strip(r) && r.top() > meter.bottom())
-                .map(|(_, r)| r.center()).next().expect("the strip's mute button");
-            click_at(&mut app, &ctx, size, m);
-            assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![StreamCmd::Mute(77, true)], "{size:?}");
-            assert!(app.app_streams_shown()[0].muted, "{size:?}: the button lights at once");
-        }
-    }
-
-    #[test]
-    fn a_strip_keeps_its_meter_when_another_app_stops_playing() {
-        // Keyed by the stream (rule 135), so a strip that moves up in the row
-        // does not inherit the peak hold and clip light of the one that left.
-        let (mut app, _rx) = app_with_system_audio();
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        let second = crate::audio_out::AppStream { index: 91, app: "Spotify".into(), title: "Song".into(), volume: 0.5, muted: false };
-        app.audio_out.lock().unwrap().streams.push(second);
-        warm(&mut app, &ctx, size);
-        app.mixer_peaks.get_mut(&app_stream_key(77)).expect("first strip's peak hold").clip = true;
-        app.audio_out.lock().unwrap().streams.remove(0);
-        warm(&mut app, &ctx, size);
-        assert!(app.mixer_meter_rects.iter().any(|(k, _)| *k == app_stream_key(91)), "the remaining app keeps its strip");
-        assert!(!app.mixer_peaks[&app_stream_key(91)].clip, "and did not take over the clip light of the app that stopped");
-        assert_eq!(app_stream_title("(12) Song - YouTube"), "Song - YouTube");
-        assert_eq!(app_stream_title("(null)"), "(null)", "only a tab counter is dropped");
-        assert_eq!(app_stream_title("(Live) Song"), "(Live) Song");
+        app
     }
 
     #[test]
     fn the_master_output_menu_picks_a_sound_card_and_returns_to_the_default() {
-        let (mut app, _rx) = app_with_system_audio();
+        let mut app = app_with_audio_outputs();
         let ctx = egui::Context::default();
         let size = Vec2::new(1280.0, 900.0);
         let (texts, _, _) = warm(&mut app, &ctx, size);
@@ -46419,9 +41014,8 @@ mod settings_and_dropdown_tests {
     }
 
     #[test]
-    fn agents_choose_the_output_and_turn_other_apps_down() {
-        use crate::audio_out::StreamCmd;
-        let (mut app, rx) = app_with_system_audio();
+    fn agents_choose_the_output() {
+        let mut app = app_with_audio_outputs();
         let outs: serde_json::Value = serde_json::from_str(&app.exec_tool("list_audio_outputs", &serde_json::json!({}))).unwrap();
         assert_eq!(outs["outputs"][1], serde_json::json!({"name": "alsa_output.m2", "label": "MOTU M2", "default": false}));
         assert_eq!(outs["current"], "alsa_output.speakers");
@@ -46441,40 +41035,23 @@ mod settings_and_dropdown_tests {
             assert_eq!(*app.wanted_output.lock().unwrap(), None, "{back}");
         }
 
-        let streams: serde_json::Value = serde_json::from_str(&app.exec_tool("list_app_streams", &serde_json::json!({}))).unwrap();
-        assert_eq!(streams["streams"][0]["index"], 77);
-        assert_eq!(streams["streams"][0]["app"], "Zen");
-        assert_eq!(streams["streams"][0]["title"], "(2) Neo Soul Guitar Backing Track in A minor - YouTube");
-        let gone = app.exec_tool("set_app_stream", &serde_json::json!({"index": 5, "volume": 0.2}));
-        assert!(gone.contains("no playing app stream 5"), "{gone}");
-        assert!(app.exec_tool("set_app_stream", &serde_json::json!({"volume": 0.2})).contains("needs 'index'"));
-        assert!(rx.try_recv().is_err(), "a refused call sends nothing");
-        app.exec_tool("set_app_stream", &serde_json::json!({"index": 77, "volume": 0.25, "muted": true}));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![StreamCmd::Volume(77, 0.25), StreamCmd::Mute(77, true)]);
-        let streams: serde_json::Value = serde_json::from_str(&app.exec_tool("list_app_streams", &serde_json::json!({}))).unwrap();
-        assert_eq!(streams["streams"][0]["volume"], 0.25, "the next read answers with what was just set");
-        assert_eq!(streams["streams"][0]["muted"], true);
-        app.exec_tool("set_app_stream", &serde_json::json!({"index": 77, "volume": 9.0}));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![StreamCmd::Volume(77, 1.5)], "volume is held to 150 %");
-        // Both tool tables offer all four (rule 6).
+        // Both tool tables offer both (rule 6).
         let mcp_src = include_str!("mcp.rs");
-        for t in ["list_audio_outputs", "set_audio_output", "list_app_streams", "set_app_stream"] {
+        for t in ["inspect", "audio_settings"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "attached MCP agents reach {t}");
         }
     }
 
     #[test]
-    fn kabelsalat_master_mix_strip_sits_after_system_audio_and_mutes_master() {
-        let (mut app, _rx) = app_with_system_audio();
+    fn kabelsalat_master_mix_strip_mutes_master() {
+        let mut app = app_with_audio_outputs();
         let ctx = egui::Context::default();
         let size = Vec2::new(1600.0, 1000.0);
         let (texts, _, _) = warm(&mut app, &ctx, size);
 
-        let sys_r = texts.iter().find(|(t, _)| t == "System audio").expect("System audio heading").1;
         let kab_r = texts.iter().find(|(t, _)| t == "Kabelsalat").expect("Kabelsalat heading").1;
         let master_r = texts.iter().find(|(t, _)| t == "System default").expect("Master out output menu").1;
-        assert!(sys_r.right() < kab_r.left(), "Kabelsalat strip ({kab_r:?}) sits right after System audio ({sys_r:?})");
         assert!(kab_r.right() < master_r.left(), "Kabelsalat strip ({kab_r:?}) sits before Master out ({master_r:?})");
 
         let (_, meter) = app.mixer_meter_rects.iter().copied().find(|(k, _)| *k == MASTER_STRIP_KEY)
@@ -47026,331 +41603,13 @@ mod settings_and_dropdown_tests {
     }
 
     #[test]
-    fn the_keep_the_last_dropdown_sets_how_far_back_a_save_reaches() {
-        let dir = std::env::temp_dir().join(format!("ksalat-retro-ui-{}", std::process::id()));
-        let (tap, recorder) = crate::record::start(dir.clone(), 48_000, 2);
-        let mut app = DemoApp::new_with_sink(None);
-        app.recorder = Some(recorder.clone());
-        app.retro_minutes = 0;
-        app.stage_view = StageView::Settings;
-        assert!(app.exec_tool("record_save_last", &serde_json::json!({})).contains("retrospective recording is off"));
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 900.0);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        let title = texts.iter().find(|(t, _)| t == "Keep the last").expect("the row on the Audio page").1;
-        let trigger = texts.iter()
-            .find(|(t, r)| t == "Off" && (r.center().y - title.center().y).abs() < 12.0)
-            .expect("its dropdown, showing Off").1.center();
-        let (texts, _, _) = open_dropdown(&mut app, &ctx, size, trigger);
-        let opt = texts.iter().find(|(t, _)| t == "1 min").expect("the 1 min choice").1.center();
-        click_at(&mut app, &ctx, size, opt);
-        assert_eq!(app.retro_minutes, 1);
-        assert_eq!(recorder.snapshot().retro.length_seconds, 60, "the recorder keeps what the dropdown says");
-        assert!(app.settings_msg.contains("1 min"), "{}", app.settings_msg);
-        let r = app.exec_tool("record_save_last", &serde_json::json!({}));
-        assert!(r.contains("nothing has been played"), "no engine renders here: {r}");
-        drop(tap);
-        recorder.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #215: the Audio page's "Keep the last" row, and REC's right-click
-    /// menu offering what a recorder kept of 30 s rendered offline.
-    #[test]
-    #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat retro_shots -- --ignored"]
-    fn retro_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (w, h, name) in [(1280.0, 800.0, "retro-settings.png"), (781.0, 950.0, "retro-settings-781x950.png")] {
-            let mut app = DemoApp::new_with_sink(None);
-            app.retro_minutes = 2;
-            app.stage_view = StageView::Settings;
-            super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(name));
-        }
-        let takes = std::env::temp_dir().join(format!("ksalat-retro-shots-{}", std::process::id()));
-        let (tap, recorder) = crate::record::start(takes.clone(), 48_000, 2);
-        recorder.set_retro_seconds(120);
-        let (_bus, drain) = crate::control::command_bus();
-        let mut engine = crate::engine::GraphEngine::new(Graph::demo_patch(), drain, 48000.0, vec![]);
-        engine.set_recorder(tap);
-        let mut buf = vec![0.0f32; 512 * 2];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while recorder.snapshot().retro.kept_seconds == 0.0 {
-            assert!(std::time::Instant::now() < deadline, "the ring was never allocated");
-            engine.render(&mut buf, 2);
-        }
-        for _ in 0..(30 * 48000 / 512) {
-            engine.render(&mut buf, 2);
-        }
-        let size = Vec2::new(1280.0, 800.0);
-        let rec_at = {
-            let mut probe = DemoApp::new_with_sink(None);
-            probe.recorder = Some(recorder.clone());
-            let ctx = egui::Context::default();
-            let (texts, _, _) = warm(&mut probe, &ctx, size);
-            texts.iter().find(|(t, _)| t.ends_with("REC")).expect("the REC chip").1.center()
-        };
-        let mut app = DemoApp::new_with_sink(None);
-        app.recorder = Some(recorder.clone());
-        let press = |pressed| egui::Event::PointerButton {
-            pos: rec_at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
-        };
-        super::offline_shots::shot_with(&mut app, size, &dir.join("retro-rec-menu.png"), |_, i| match i {
-            2 => vec![egui::Event::PointerMoved(rec_at)],
-            3 => vec![press(true)],
-            4 => vec![press(false)],
-            _ => Vec::new(),
-        });
-        drop(engine);
-        recorder.shutdown();
-        let _ = std::fs::remove_dir_all(&takes);
-    }
-
-    #[test]
-    fn the_rec_menu_says_what_a_retrospective_save_holds() {
-        let mut r = crate::record::RecordStatus { armed_master: true, ..Default::default() };
-        assert_eq!(retro_save_item(&r), ("Save the last minutes: off in Settings → Audio".to_string(), false));
-        r.retro.length_seconds = 120;
-        assert!(!retro_save_item(&r).1, "nothing kept yet");
-        r.retro.kept_seconds = 83.6;
-        assert_eq!(retro_save_item(&r), ("Save the last 1:23".to_string(), true));
-        r.armed_master = false;
-        r.armed_rigs = vec![false, false];
-        assert_eq!(retro_save_item(&r), ("Save the last minutes: nothing is armed".to_string(), false));
-        r.armed_rigs[1] = true;
-        assert!(retro_save_item(&r).1, "an armed stem is enough");
-        r.recording = true;
-        assert_eq!(retro_save_item(&r), ("Save the last minutes: stop REC first".to_string(), false));
-        r.recording = false;
-        assert!(tool_changes_only_system("record_save_last"), "a save changes no patch: no undo step");
-        r.retro.saving = true;
-        assert!(!retro_save_item(&r).1, "one save at a time");
-    }
-
-    // ---- #147: a bus on its own output ------------------------------------
-
-    const M2: &str = "alsa_output.m2";
-    const PHONES: &str = "alsa_output.phones";
-
-    /// Two rigs and an aux bus in the SECOND rig, three sound cards, the
-    /// mixer open. Returns the bus's node id.
-    fn app_with_buses_and_cards() -> (DemoApp, u32) {
-        let (mut app, _rx) = app_with_system_audio();
-        app.audio_out.lock().unwrap().outputs.push(crate::audio_out::OutputDevice {
-            raw: PHONES.into(), name: "Headphones".into(), default: false,
-        });
-        app.load_multi_rig_demo();
-        let out = app.exec_tool("add_bus", &serde_json::json!({ "rig": 1, "name": "Mon" }));
-        assert!(out.starts_with("added aux bus"), "{out}");
-        app.stage_view = StageView::Mixer;
-        let bus = app.bus_units().first().map(|&u| app.units[u].node_id).expect("a bus unit");
-        (app, bus)
-    }
-
-    fn sorted_outs(app: &DemoApp) -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = app.bus_outs.iter().map(|o| (format!("{:?}", o.bus), o.sink.as_str().to_string())).collect();
-        v.sort();
-        v
-    }
-
-    fn sink_of(app: &DemoApp, bus: SendSource) -> Option<String> {
-        app.bus_output_of(bus).map(|s| s.as_str().to_string())
-    }
-
-    #[test]
-    fn the_bus_output_tools_set_list_and_refuse() {
-        let (mut app, bus) = app_with_buses_and_cards();
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 1, "output": M2 }));
-        assert!(out.contains("plays to alsa_output.m2 only") && out.contains("left the master mix"), "{out}");
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "bus": bus, "output": PHONES }));
-        assert!(out.starts_with("Mon plays to alsa_output.phones"), "{out}");
-        let listed: serde_json::Value = serde_json::from_str(&app.exec_tool("get_bus_outputs", &serde_json::json!({}))).unwrap();
-        let buses = listed["buses"].as_array().unwrap();
-        assert_eq!(buses.len(), 3, "two rack buses and the aux bus: {listed}");
-        assert!(buses[0]["rig"] == 0 && buses[0]["output"].is_null() && buses[0]["plays_to"] == "master out", "{listed}");
-        assert!(buses[1]["rig"] == 1 && buses[1]["output"] == M2 && buses[1]["label"] == "MOTU M2" && buses[1]["available"] == true, "{listed}");
-        assert!(buses[2]["bus"] == bus && buses[2]["name"] == "Mon" && buses[2]["output"] == PHONES, "{listed}");
-        // Refusals say why (rule 77) and change nothing.
-        let synth = app.units.iter().find(|u| matches!(u.node_kind, UnitKind::Clap)).unwrap().node_id;
-        for (args, why) in [
-            (serde_json::json!({ "rig": 0, "bus": bus, "output": M2 }), "exactly one bus"),
-            (serde_json::json!({ "output": M2 }), "exactly one bus"),
-            (serde_json::json!({ "rig": 7, "output": M2 }), "no rack 7"),
-            (serde_json::json!({ "bus": synth, "output": M2 }), "is not an aux bus"),
-            (serde_json::json!({ "rig": 0, "output": "MOTU M2" }), "no output named 'MOTU M2'"),
-        ] {
-            let out = app.exec_tool("set_bus_output", &args);
-            assert!(out.contains(why), "{args}: {out}");
-        }
-        assert_eq!(app.bus_outs.len(), 2);
-        // Four outputs besides the master's are the most (the engine's limit).
-        let real = app.bus_outs.clone();
-        app.bus_outs = (2..6).map(|r| BusOut { bus: SendSource::Rig(r), sink: SinkName::new(&format!("card{r}")) }).collect();
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 0, "output": M2 }));
-        assert!(out.contains("NOT applied") && out.contains("4 outputs"), "{out}");
-        app.bus_outs = real;
-        // An unplugged device keeps its bus's choice and says so.
-        app.audio_out.lock().unwrap().outputs.retain(|o| o.raw != PHONES);
-        let listed: serde_json::Value = serde_json::from_str(&app.exec_tool("get_bus_outputs", &serde_json::json!({}))).unwrap();
-        assert!(listed["buses"][2]["output"] == PHONES && listed["buses"][2]["available"] == false, "{listed}");
-        assert!(listed["buses"][2]["plays_to"].as_str().unwrap().contains("silent until it returns"), "{listed}");
-        // Back into the master.
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 1, "output": null }));
-        assert!(out.contains("plays into the master again"), "{out}");
-        assert_eq!(app.bus_output_of(SendSource::Rig(1)), None);
-        // Every tool exists in MCP (rule 6) and is served to attached clients (rule 66).
-        let mcp_src = include_str!("mcp.rs");
-        for t in ["set_bus_output", "get_bus_outputs"] {
-            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
-            assert!(UI_BRIDGE_TOOLS.contains(&t), "the bridge serves {t}");
-        }
-        assert!(tool_is_read_only("get_bus_outputs") && !tool_is_read_only("set_bus_output"));
-    }
-
-    #[test]
-    fn a_bus_output_is_picked_in_the_mixer_and_reaches_the_engine() {
-        let (mut app, bus) = app_with_buses_and_cards();
-        let (ebus, edrain) = crate::control::command_bus();
-        let mut engine = crate::engine::GraphEngine::new(app.base_graph.clone(), edrain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(crate::engine::GraphPub::default()));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(ebus)));
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        warm(&mut app, &ctx, size);
-        // Every bus strip has the menu, inside its strip (rule 124).
-        let menu = |app: &DemoApp, b: SendSource| app.mixer_bus_out_rects.iter().find(|(x, _)| *x == b).map(|(_, r)| *r)
-            .unwrap_or_else(|| panic!("an output menu for {b:?} in {:?}", app.mixer_bus_out_rects));
-        for b in [SendSource::Rig(0), SendSource::Rig(1), SendSource::Node(bus)] { menu(&app, b); }
-        let (_, _, strip) = app.mixer_strip_rects.iter().copied().find(|(_, n, _)| *n == bus).expect("the bus strip");
-        assert!(strip.contains_rect(menu(&app, SendSource::Node(bus))), "the menu sits in the bus strip");
-        // Pick the M2 for rig 2's bus.
-        let pos = menu(&app, SendSource::Rig(1)).center();
-        let (texts, _, _) = open_dropdown(&mut app, &ctx, size, pos);
-        for want in ["Master out", "Built-in Speakers", "MOTU M2", "Headphones"] {
-            assert!(texts.iter().any(|(t, _)| t == want), "the open menu lists {want:?}");
-        }
-        let item = texts.iter().find(|(t, _)| t == "MOTU M2").unwrap().1.center();
-        click_at(&mut app, &ctx, size, item);
-        assert_eq!(sink_of(&app, SendSource::Rig(1)).as_deref(), Some(M2));
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        assert!(texts.iter().any(|(t, _)| t.starts_with("→ MOTU")), "the strip names its output");
-        // The engine holds and publishes the same (rules 25, 33).
-        let mut buf = vec![0.0f32; 64 * 2];
-        engine.render(&mut buf, 2);
-        let held: Vec<BusOut> = pub_.lock().unwrap().bus_outs.iter().copied().filter(|o| !o.sink.is_none()).collect();
-        assert_eq!(held, vec![BusOut { bus: SendSource::Rig(1), sink: SinkName::new(M2) }]);
-        // A remote edit (MCP, CLI) reaches the mirror and the strip.
-        app.bus.as_ref().unwrap().lock().unwrap().send(Command::SetBusOutput { bus: SendSource::Node(bus), sink: Some(SinkName::new(PHONES)) });
-        engine.render(&mut buf, 2);
-        app.graph_pub = Some(pub_.clone());
-        app.ui_send_grace = -1.0;
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        assert_eq!(sink_of(&app, SendSource::Node(bus)).as_deref(), Some(PHONES));
-        assert!(texts.iter().any(|(t, _)| t.starts_with("→ Headph")), "the aux bus strip names its output");
-        // The device goes: the choice stays and the strip says so.
-        app.audio_out.lock().unwrap().outputs.retain(|o| o.raw != PHONES);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        assert!(texts.iter().any(|(t, _)| t.starts_with("→ not avail")), "an unplugged output shows as not available");
-        assert_eq!(sink_of(&app, SendSource::Node(bus)).as_deref(), Some(PHONES));
-        // Back to the master from the menu (its first item, right under it).
-        let at = menu(&app, SendSource::Rig(1));
-        let (texts, _, _) = open_dropdown(&mut app, &ctx, size, at.center());
-        let item = texts.iter().filter(|(t, r)| t == "Master out" && r.top() > at.bottom() - 1.0)
-            .map(|(_, r)| r.center())
-            .min_by(|a, b| a.distance(at.center_bottom()).total_cmp(&b.distance(at.center_bottom())))
-            .expect("the Master out item");
-        click_at(&mut app, &ctx, size, item);
-        assert_eq!(app.bus_output_of(SendSource::Rig(1)), None);
-    }
-
-    #[test]
-    fn bus_outputs_survive_a_session_round_trip_an_undo_and_a_rig_delete() {
-        // Rules 44, 59, 65: through every reload path, and into the engine.
-        let (mut app, bus) = app_with_buses_and_cards();
-        let (ebus, edrain) = crate::control::command_bus();
-        let mut engine = crate::engine::GraphEngine::new(app.base_graph.clone(), edrain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(crate::engine::GraphPub::default()));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(ebus)));
-        app.set_bus_output(SendSource::Rig(1), Some(M2)).unwrap();
-        app.set_bus_output(SendSource::Node(bus), Some(PHONES)).unwrap();
-        let want = sorted_outs(&app);
-        assert_eq!(want.len(), 2);
-
-        // Through the session FILE (rule 54), loaded while the phones are
-        // unplugged: the choice is kept by name.
-        let dir = std::env::temp_dir().join(format!("ksalat-busout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let pkg = dir.join("busout.kabelsalat");
-        app.capture_session("busout").unwrap().save(&pkg).expect("the session saves");
-        let loaded = crate::session::Session::load(&pkg).expect("and loads");
-        let _ = std::fs::remove_dir_all(&dir);
-        app.load_demo_patch();
-        assert!(app.bus_outs.is_empty(), "another patch routes nothing");
-        app.audio_out.lock().unwrap().outputs.retain(|o| o.raw != PHONES);
-        app.apply_session(&loaded).unwrap();
-        assert_eq!(sorted_outs(&app), want, "the outputs survived save and load, the missing one too");
-        // The load reset the engine's table; the app sent it again.
-        let mut buf = vec![0.0f32; 64 * 2];
-        engine.render(&mut buf, 2);
-        let mut held: Vec<(String, String)> = pub_.lock().unwrap().bus_outs.iter().filter(|o| !o.sink.is_none())
-            .map(|o| (format!("{:?}", o.bus), o.sink.as_str().to_string())).collect();
-        held.sort();
-        assert_eq!(held, want, "the engine plays what the session holds");
-
-        // Undo restores them after a later job changed them.
-        app.undo_job = None;
-        app.note_agent_change(AgentOrigin::Remote);
-        app.set_bus_output(SendSource::Rig(1), None).unwrap();
-        app.set_bus_output(SendSource::Rig(0), Some(M2)).unwrap();
-        assert_ne!(sorted_outs(&app), want);
-        let out = app.exec_tool("undo", &serde_json::json!({}));
-        assert!(out.contains("undid"), "{out}");
-        assert_eq!(sorted_outs(&app), want, "undo restored every bus output");
-
-        // Deleting the first rig: rig 2 is now rig 1 and keeps its output,
-        // and the aux bus keeps its own under its new node id.
-        app.edit_rigs(Some(0));
-        let bus = app.bus_units().first().map(|&u| app.units[u].node_id).expect("the bus is still there");
-        assert_eq!(sink_of(&app, SendSource::Rig(0)).as_deref(), Some(M2));
-        assert_eq!(sink_of(&app, SendSource::Node(bus)).as_deref(), Some(PHONES));
-        assert_eq!(app.bus_outs.len(), 2);
-    }
-
-    /// The mixer with rig B routed to headphones and an aux bus ("Mon")
-    /// routed to a second sound card:
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat bus_outputs_shots -- --ignored`
-    #[test]
-    #[ignore = "writes PNGs"]
-    fn bus_outputs_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        // A fresh app per image (rule 148).
-        let make = || {
-            let (mut app, bus) = app_with_buses_and_cards();
-            app.exec_tool("set_send", &serde_json::json!({ "bus": bus, "rig": 0, "level": 0.65, "pre": true }));
-            app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 1, "output": PHONES }));
-            app.exec_tool("set_bus_output", &serde_json::json!({ "bus": bus, "output": M2 }));
-            app
-        };
-        for (w, h, name) in [
-            (1600.0, 1000.0, "bus-outputs.png"),
-            (781.0, 950.0, "bus-outputs-781x950.png"),
-        ] {
-            let mut app = make();
-            super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(name));
-        }
-    }
-
-    #[test]
     fn settings_persistent_preferences_and_ui_scale_dropdown_and_startup_prefs() {
         let mut app = DemoApp::new_with_sink(None);
         app.stage_view = StageView::Settings;
         let ctx = egui::Context::default();
         let size = Vec2::new(1280.0, 900.0);
 
-        // Session page: Reopen last session & Sync recording with transport.
+        // Session page: Reopen last session.
         let (texts, _, _) = open_settings_page(&mut app, &ctx, size, SettingsPage::Session.label());
         assert_settings_text_layout(&app, &texts, size);
         let chip_right_of = |texts: &[(String, Rect)], row_title: &str| {
@@ -47364,9 +41623,6 @@ mod settings_and_dropdown_tests {
         };
         click_at(&mut app, &ctx, size, chip_right_of(&texts, "Reopen last session"));
         assert!(app.reopen_last_session);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        click_at(&mut app, &ctx, size, chip_right_of(&texts, "Sync recording with transport"));
-        assert!(app.record_sync);
 
         // Display page: UI scale dropdown, Rack CPU overlay, System IME.
         let (texts, _, _) = open_settings_page(&mut app, &ctx, size, SettingsPage::Display.label());
@@ -47783,7 +42039,7 @@ mod mixer_parity_tests {
         assert!(out.contains("cannot send into a bus"), "{out}");
         // Every tool exists in MCP (rule 6) and is served to attached clients (rule 66).
         let mcp_src = include_str!("mcp.rs");
-        for t in ["add_bus", "set_send", "get_sends", "remove_bus"] {
+        for t in ["inspect", "mix"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "the bridge serves {t}");
         }
@@ -48133,31 +42389,6 @@ mod mixer_parity_tests {
             "the strip moved to slot 2");
     }
 
-    /// The Mixer's loudness block (#12) without a target and with one:
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat master_target_shots -- --ignored`
-    #[test]
-    #[ignore = "writes PNGs"]
-    fn master_target_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (w, h) in [(1280.0, 800.0), (781.0, 950.0), (760.0, 520.0)] {
-            for with_target in [false, true] {
-                // A fresh app per image (rule 148).
-                let mut app = DemoApp::new_with_sink(None);
-                app.stage_view = StageView::Mixer;
-                app.master_meter.integrated_lufs = -21.4;
-                if with_target {
-                    let out = app.exec_tool("set_master_target", &serde_json::json!({ "target": "spotify" }));
-                    assert!(out.contains("\"gain_db\":7.4"), "{out}");
-                    // What the engine publishes once the phrase played again.
-                    app.master_meter.integrated_lufs = -14.2;
-                    app.master_meter.true_peak_max_db = -1.3;
-                }
-                let name = format!("loudness-{}-{w}x{h}.png", if with_target { "target" } else { "none" });
-                super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(name));
-            }
-        }
-    }
 
     /// A populated mixer (inserts, colours, collapse, mute, pan, a master
     /// insert) written as PNGs for the PR's evidence:
@@ -48646,12 +42877,12 @@ mod mixer_parity_tests {
         assert!(bad_node.contains("no unit with node id 999"), "{bad_node}");
 
         let mcp_src = include_str!("mcp.rs");
-        for name in ["get_strip_knobs", "set_strip_knob"] {
+        for name in ["inspect", "mix"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
         }
-        assert!(tool_is_read_only("get_strip_knobs"));
-        assert!(!tool_is_read_only("set_strip_knob"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "strip_knobs"})));
+        assert!(!tool_action_is_read_only("mix", &serde_json::json!({"action": "set_strip_knob"})));
     }
 
     #[test]
@@ -49263,19 +43494,19 @@ mod mixer_midi_learn_tests {
 #[cfg(test)]
 mod instrument_midi_learn_tests {
     use super::*;
-    use crate::control::{Graph, Lv2Uri, NodeKind};
+    use crate::control::PortKind as CPortKind;
     use crate::matrix::{CcTarget, SourceId};
 
     const SIZE: Vec2 = Vec2 { x: 1400.0, y: 900.0 };
 
-    fn organ_graph() -> (Graph, u32) {
+    fn swell_graph() -> (Graph, u32) {
         let mut g = Graph::default();
         let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let organ = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
+        let synth = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new("urn:test:organ") }, name_bytes("ORGAN"));
         let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: organ, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        (g, organ)
+        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: synth, port: 0 }, CPortKind::Midi);
+        g.connect_with_id(2, PortRef { node: synth, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
+        (g, synth)
     }
 
     fn frame(app: &mut DemoApp, ctx: &egui::Context, events: Vec<egui::Event>) {
@@ -49301,17 +43532,18 @@ mod instrument_midi_learn_tests {
         frame(app, ctx, vec![]);
     }
 
-    fn organ_console_app() -> (DemoApp, egui::Context, crate::control::CommandDrain, u32) {
+    fn swell_dock_app() -> (DemoApp, egui::Context, crate::control::CommandDrain, u32) {
         let mut app = DemoApp::new_with_sink(None);
         let (bus_tx, drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(bus_tx)));
-        let (g, organ) = organ_graph();
+        let (g, inst) = swell_graph();
         app.build_rack(&g, &[]);
+        for u in app.units.iter_mut().filter(|u| u.node_id == inst) { u.lv2_inst = true; }
         app.dock = DockView::Keyboard;
-        app.kb_expanded = true;
+        app.set_rig_mark(0, Some(crate::keyboard::KeyboardType::JazzOrgan));
         let ctx = egui::Context::default();
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        (app, ctx, drain, organ)
+        (app, ctx, drain, inst)
     }
 
     /// Continuous learns keep listening until the controller is still for
@@ -49329,70 +43561,45 @@ mod instrument_midi_learn_tests {
     }
 
     #[test]
-    fn organ_console_swell_and_buttons_learn_and_sync_from_hardware() {
-        let (mut app, ctx, mut drain, organ) = organ_console_app();
+    fn dock_swell_learns_and_syncs_from_hardware() {
+        let (mut app, ctx, mut drain, inst) = swell_dock_app();
         while drain.pop().is_some() {}
 
-        // 1. Right-click SWELL shoe → arms MIDI learn for (organ, 11, MidiCc).
-        let swell_dest = (organ, 11, CcTarget::MidiCc);
+        let swell_dest = (inst, 11, CcTarget::MidiCc);
         let swell_r = rect_for(&app, swell_dest);
         rclick(&mut app, &ctx, swell_r.center());
         assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == swell_dest),
             "right-click on SWELL arms MIDI learn: {:?}", app.cc_learn.as_ref().map(|l| (l.dest, l.param, l.target)));
 
-        // Hardware CC 74 completes learn, sends MatrixCcMap + catch-up CC, and moves kb_swell.
         cc(&mut app, &ctx, 1, 74, 32);
         settle_learn(&mut app, &ctx);
         assert!((app.kb_swell - 32.0 / 127.0).abs() < 1e-4, "kb_swell synced immediately: {}", app.kb_swell);
         let mut cmds = Vec::new();
         while let Some(c) = drain.pop() { cmds.push(c); }
-        assert!(cmds.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(1), dest, cc: 74, param: Some(11), target: CcTarget::MidiCc, .. } if *dest == organ)),
+        assert!(cmds.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(1), dest, cc: 74, param: Some(11), target: CcTarget::MidiCc, .. } if *dest == inst)),
             "sent MatrixCcMap for SWELL: {cmds:?}");
         assert!(cmds.iter().any(|c| matches!(c, Command::Cc { source: SourceId::Hardware(1), cc: 74, value: 32, .. })),
             "rule 51 catch-up CC sent: {cmds:?}");
 
-        // Subsequent hardware CC 74 moves kb_swell smoothly.
         cc(&mut app, &ctx, 1, 74, 127);
         assert!((app.kb_swell - 1.0).abs() < 1e-4, "kb_swell followed CC 74 to 1.0");
 
-        // Second right-click on bound SWELL opens KnobMenu and stays open on the expanded console.
         rclick(&mut app, &ctx, swell_r.center());
         assert!(app.knob_menu.as_ref().is_some_and(|m| m.from_dock && m.target == CcTarget::MidiCc && m.param == 11),
-            "KnobMenu opened on expanded console");
+            "KnobMenu opened on dock");
         assert_eq!(app.cc_dest_title(swell_dest).as_deref(), Some("Organ · Swell"));
 
-        // Escape closes KnobMenu without collapsing the expanded console.
         frame(&mut app, &ctx, vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
-        assert!(app.knob_menu.is_none() && app.kb_expanded, "Esc closed menu while keeping console expanded");
-
-        // 2. Right-click ROTARY (Leslie) button group → arms learn, hardware CC 82 syncs Leslie.
-        let leslie_dest = (organ, crate::organ::P_LESLIE, CcTarget::Knob);
-        let leslie_r = rect_for(&app, leslie_dest);
-        rclick(&mut app, &ctx, leslie_r.center());
-        assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == leslie_dest));
-        cc(&mut app, &ctx, 1, 82, 127);
-        settle_learn(&mut app, &ctx);
-        assert_eq!(crate::organ::step_name(crate::organ::P_LESLIE, app.kb_organ_value(crate::organ::P_LESLIE)), Some("FAST"),
-            "hardware CC synced Leslie buttons to FAST");
-
-        // 3. Right-click a drawbar → arms learn, hardware CC 18 syncs drawbar.
-        let bar_dest = (organ, crate::organ::drawbar_param(2), CcTarget::Knob);
-        let bar_r = rect_for(&app, bar_dest);
-        rclick(&mut app, &ctx, bar_r.center());
-        assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == bar_dest));
-        cc(&mut app, &ctx, 1, 18, 64);
-        settle_learn(&mut app, &ctx);
-        assert_eq!(crate::organ::drawbar_position(app.kb_organ_value(crate::organ::drawbar_param(2))), 4,
-            "hardware CC synced 8' drawbar to position 4");
+        assert!(app.knob_menu.is_none(), "Esc closed menu");
     }
 
     #[test]
     fn set_param_never_sends_a_pedal_name_as_a_parameter_id() {
-        let (mut app, _ctx, mut drain, organ) = organ_console_app();
+        let (mut app, _ctx, mut drain, inst) = swell_dock_app();
         while drain.pop().is_some() {}
-        let out = app.exec_tool("set_param", &serde_json::json!({"node": organ, "name": "swell", "normalized": 0.5}));
+        let out = app.exec_tool("set_param", &serde_json::json!({"node": inst, "name": "swell", "normalized": 0.5}));
         assert!(out.starts_with("error:") && out.contains("MIDI CC 11") && out.contains("set_cc_map"), "{out}");
-        let out = app.exec_tool("set_param", &serde_json::json!({"node": organ, "param": 11, "target": "cc", "normalized": 0.5}));
+        let out = app.exec_tool("set_param", &serde_json::json!({"node": inst, "param": 11, "target": "cc", "normalized": 0.5}));
         assert!(out.starts_with("error:"), "{out}");
         let mut cmds = Vec::new();
         while let Some(c) = drain.pop() { cmds.push(c); }
@@ -49401,11 +43608,11 @@ mod instrument_midi_learn_tests {
 
     #[test]
     fn a_learned_sustain_pedal_is_a_switch_and_binds_on_the_first_cc() {
-        let (mut app, ctx, _drain, organ) = organ_console_app();
-        app.cc_learn = Some(CcLearn::new(SourceId::Keys, organ, 64, CcTarget::MidiCc, true));
+        let (mut app, ctx, _drain, inst) = swell_dock_app();
+        app.cc_learn = Some(CcLearn::new(SourceId::Keys, inst, 64, CcTarget::MidiCc, true));
         app.feed_cc_learn(SourceId::Hardware(1), 66, 127);
         assert!(app.cc_learn.is_none(), "a pedal learn finishes on its first CC, no range capture");
-        let e = app.rule_edits.get(&(SourceId::Hardware(1), organ)).expect("binding stored");
+        let e = app.rule_edits.get(&(SourceId::Hardware(1), inst)).expect("binding stored");
         assert!(e.cc_map.iter().any(|m| m.cc == 66 && m.param == 64 && m.target == CcTarget::MidiCc
             && m.scale == crate::matrix::CcScale::IDENTITY), "{:?}", e.cc_map);
         frame(&mut app, &ctx, vec![]);
@@ -49413,11 +43620,9 @@ mod instrument_midi_learn_tests {
 
     #[test]
     fn unmapped_hardware_pedals_and_wheels_sync_to_interface() {
-        let (mut app, ctx, _drain, _organ) = organ_console_app();
-        // Transparent hardware CC 11 moves kb_swell without any MIDI learn binding.
+        let (mut app, ctx, _drain, _inst) = swell_dock_app();
         cc(&mut app, &ctx, 0, 11, 0);
         assert!(app.kb_swell.abs() < 1e-4, "passthrough CC 11 closed swell: {}", app.kb_swell);
-        // Transparent hardware CC 64 presses SUSTAIN, CC 67 presses SOFT.
         cc(&mut app, &ctx, 0, 64, 127);
         assert!(app.kb_sustain, "passthrough CC 64 engaged sustain");
         cc(&mut app, &ctx, 0, 64, 0);
@@ -49427,59 +43632,14 @@ mod instrument_midi_learn_tests {
     }
 
     #[test]
-    fn organ_console_midi_learn_works_via_agent_tools() {
-        let (mut app, ctx, _drain, organ) = organ_console_app();
-        let out = app.exec_tool("set_cc_map", &serde_json::json!({"node": organ, "source": "hw:2", "cc": 4, "knob": "swell", "min": 0.25, "max": 0.75}));
+    fn dock_midi_learn_works_via_agent_tools() {
+        let (mut app, ctx, _drain, inst) = swell_dock_app();
+        let out = app.exec_tool("set_cc_map", &serde_json::json!({"node": inst, "source": "hw:2", "cc": 4, "knob": "swell", "min": 0.25, "max": 0.75}));
         assert!(out.contains("\"target\":\"cc\"") && out.contains("\"param\":11"), "{out}");
         cc(&mut app, &ctx, 2, 4, 127);
         assert!((app.kb_swell - 95.0 / 127.0).abs() < 1e-3, "max=0.75 caps swell: {}", app.kb_swell);
         let listed = app.exec_tool("list_cc_maps", &serde_json::json!({}));
         assert!(listed.contains("Swell (MIDI CC)"), "{listed}");
-    }
-
-    /// Screenshots of the Organ console with MIDI-learned controls & active learn state:
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat instrument_midi_learn_shots -- --ignored`
-    #[test]
-    #[ignore = "writes PNGs"]
-    fn instrument_midi_learn_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dev = SourceId::Hardware(0);
-
-        // 1. Jazz Organ expanded console: SWELL bound to CC 11, ROTARY to CC 82,
-        //    8' drawbar learning, DRIVE to CC 111.
-        let mut app = DemoApp::new_with_sink(None);
-        let (g, organ) = organ_graph();
-        app.build_rack(&g, &[]);
-        app.dock = DockView::Keyboard;
-        app.kb_expanded = true;
-        app.set_cc_binding(dev, organ, 11, Some(11), CcTarget::MidiCc);
-        app.set_cc_binding(dev, organ, 82, Some(crate::organ::P_LESLIE), CcTarget::Knob);
-        app.set_cc_binding(dev, organ, 111, Some(crate::organ::P_DRIVE), CcTarget::Knob);
-        app.apply_cc_to_knobs(dev, 0, 11, 88, false);
-        app.apply_cc_to_knobs(dev, 0, 82, 127, false);
-        app.apply_cc_to_knobs(dev, 0, 111, 76, false);
-        app.cc_learn = Some(CcLearn {
-            source: SourceId::Keys,
-            dest: organ,
-            param: crate::organ::drawbar_param(2),
-            target: CcTarget::Knob,
-            replace_existing: true,
-            capture: None,
-        });
-        super::offline_shots::shot(&mut app, SIZE, &dir.join("organ-console-midi-learn.png"));
-
-        // 2. Jazz Organ dock (non-expanded) with SWELL & LESLIE bound.
-        let mut app2 = DemoApp::new_with_sink(None);
-        let (g2, organ2) = organ_graph();
-        app2.build_rack(&g2, &[]);
-        app2.dock = DockView::Keyboard;
-        app2.set_cc_binding(dev, organ2, 11, Some(11), CcTarget::MidiCc);
-        app2.set_cc_binding(dev, organ2, 82, Some(crate::organ::P_LESLIE), CcTarget::Knob);
-        app2.set_cc_binding(dev, organ2, 18, Some(crate::organ::drawbar_param(2)), CcTarget::Knob);
-        app2.apply_cc_to_knobs(dev, 0, 11, 96, false);
-        app2.apply_cc_to_knobs(dev, 0, 82, 127, false);
-        super::offline_shots::shot(&mut app2, SIZE, &dir.join("organ-dock-midi-learn.png"));
     }
 }
 
@@ -49766,12 +43926,13 @@ mod engine_info_tests {
     #[test]
     fn the_engine_info_tools_return_the_snapshot_and_reset_it() {
         let mcp_src = include_str!("mcp.rs");
-        for tool in ["get_engine_info", "reset_engine_peaks"] {
+        for tool in ["inspect", "audio_settings"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
         }
-        assert!(tool_is_read_only("get_engine_info"));
-        assert!(!tool_is_read_only("reset_engine_peaks") && tool_changes_only_system("reset_engine_peaks"), "a reset is no rack edit: no undo step");
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "engine_info"})));
+        let reset_args = serde_json::json!({"action": "reset_peaks"});
+        assert!(!tool_action_is_read_only("audio_settings", &reset_args) && tool_action_changes_only_system("audio_settings", &reset_args), "a reset is no rack edit: no undo step");
 
         let (mut app, ctx) = app_at(EngineCounters { render_max_us: 2310, render_late: 4, xruns: 3, midi_latency_us: 420, ..counters(22.0) }, SIZE);
         run_frame(&mut app, &ctx, SIZE, vec![]);
@@ -49807,9 +43968,10 @@ mod engine_info_tests {
     #[test]
     fn set_audio_backend_tool_validates_updates_and_is_in_all_tables() {
         let mcp_src = include_str!("mcp.rs");
-        assert!(mcp_src.contains("#[tool(name = \"set_audio_backend\""), "MCP missing set_audio_backend");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_audio_backend"), "UI_BRIDGE_TOOLS missing set_audio_backend");
-        assert!(!tool_is_read_only("set_audio_backend") && tool_changes_only_system("set_audio_backend"));
+        assert!(mcp_src.contains("#[tool(name = \"audio_settings\""), "MCP missing audio_settings");
+        assert!(UI_BRIDGE_TOOLS.contains(&"audio_settings"), "UI_BRIDGE_TOOLS missing audio_settings");
+        let backend_args = serde_json::json!({"action": "set_backend"});
+        assert!(!tool_action_is_read_only("audio_settings", &backend_args) && tool_action_changes_only_system("audio_settings", &backend_args));
 
         let (mut app, _ctx) = app_at(counters(22.0), SIZE);
         let bad = app.exec_tool("set_audio_backend", &serde_json::json!({"backend": "oss"}));
@@ -49869,9 +44031,10 @@ mod engine_info_tests {
     #[test]
     fn set_buffer_size_tool_validates_updates_and_is_in_all_tables() {
         let mcp_src = include_str!("mcp.rs");
-        assert!(mcp_src.contains("#[tool(name = \"set_buffer_size\""), "MCP missing set_buffer_size");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_buffer_size"), "UI_BRIDGE_TOOLS missing set_buffer_size");
-        assert!(!tool_is_read_only("set_buffer_size") && tool_changes_only_system("set_buffer_size"));
+        assert!(mcp_src.contains("#[tool(name = \"audio_settings\""), "MCP missing audio_settings");
+        assert!(UI_BRIDGE_TOOLS.contains(&"audio_settings"), "UI_BRIDGE_TOOLS missing audio_settings");
+        let buf_args = serde_json::json!({"action": "set_buffer_size"});
+        assert!(!tool_action_is_read_only("audio_settings", &buf_args) && tool_action_changes_only_system("audio_settings", &buf_args));
 
         let (mut app, ctx) = app_at(EngineCounters { xruns: 3, ..counters(22.0) }, SIZE);
         run_frame(&mut app, &ctx, SIZE, vec![]);
@@ -49907,7 +44070,7 @@ mod engine_info_tests {
         let clock_pos = crate::clocksend::ClockPos::new();
         let health = crate::audio_recover::Health::new();
         let opened = open_output_stream(engine.clone(), clock_pos.clone(), choice, None, Some(sr), 256, health.clone()).expect("open 256");
-        let mut audio_host = AudioStreamHost::new(None, opened, health, engine, clock_pos, choice, None, None);
+        let mut audio_host = AudioStreamHost::new(opened, health, engine, clock_pos, choice, None, None);
         let wait_frames = |want: u32| -> u32 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
@@ -50496,7 +44659,6 @@ mod bench;
 pub use bench::{run as run_ui_bench, run_session_load as run_session_load_bench, run_startup as run_startup_bench};
 mod headless;
 pub use headless::run as run_headless;
-mod recovery;
 #[cfg(test)]
 mod hw_ports_tests;
 #[cfg(test)]
@@ -50730,7 +44892,7 @@ mod window_size_layout_tests {
         assert!(bad.is_empty(), "{} layout defects:\n{}", bad.len(), bad.join("\n"));
     }
 
-    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 51] = [
+    const VIEWS: &[(&str, &dyn Fn(&mut DemoApp))] = &[
             ("rack", &|_| {}),
             ("rack back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -50778,12 +44940,6 @@ mod window_size_layout_tests {
             ("twenty-rig setlist", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.stage_view = StageView::Setlist }),
             ("mixer", &|a| a.stage_view = StageView::Mixer),
             ("two-rig mixer", &|a| { a.load_multi_rig_demo(); a.stage_view = StageView::Mixer }),
-            ("mixer with a loudness target", &|a| {
-                a.stage_view = StageView::Mixer;
-                a.master_target = crate::meter::MasterTarget { lufs: Some(-14.0), gain_db: 7.4, before_lufs: Some(-21.4), guard_db: -0.6, last_point: None, limited: false };
-                a.master_meter.integrated_lufs = -14.2;
-                a.master_meter.true_peak_max_db = -1.1;
-            }),
             ("two-rig mixer with late strips", &|a| {
                 a.load_multi_rig_demo();
                 a.stage_view = StageView::Mixer;
@@ -50796,33 +44952,7 @@ mod window_size_layout_tests {
                 a.clock.set_wired("MIDIMATE eX:MIDIMATE eX MIDI 1", true);
             }),
             ("plugins", &|a| a.stage_view = StageView::Plugins),
-            ("plugins-install", &|a| {
-                a.stage_view = StageView::Plugins;
-                a.plugin_category = PluginCategory::Install;
-                a.plugins_loaded = true;
-                a.catalog_roots = Some(vec![]);
-                a.plugins_clap = vec![
-                    ClapPluginInfo {
-                        id: SURGE_ID.into(),
-                        name: "Surge XT".into(),
-                        vendor: "Surge Synth Team".into(),
-                        features: vec!["instrument".into()],
-                    },
-                    ClapPluginInfo {
-                        id: crate::sounds::ODIN_ID.into(),
-                        name: "Odin2".into(),
-                        vendor: "TheWaveWarden".into(),
-                        features: vec!["instrument".into()],
-                    },
-                ];
-                a.catalog_stars.insert("surge-synthesizer/surge", 4147);
-                a.catalog_stars.insert("pantherb/setBfree", 235);
-            }),
             ("sessions", &|a| a.stage_view = StageView::Sessions),
-            ("sessions-installed", &|a| { a.stage_view = StageView::Sessions; template_plugins_installed(a) }),
-            ("soundcheck", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Empty)),
-            ("soundcheck-takes", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Ready)),
-            ("soundcheck-playing", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Playing)),
             ("settings", &|a| a.stage_view = StageView::Settings),
             ("settings-audio-doctor", &|a| {
                 a.stage_view = StageView::Settings;
@@ -50830,45 +44960,18 @@ mod window_size_layout_tests {
                 a.audio_doctor = super::audio_doctor::tests::sample_state();
             }),
             ("piano keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Piano)]),
-            ("jazz organ keyboard", &|a| { a.rig_types = vec![Some(crate::keyboard::KeyboardType::JazzOrgan)]; a.kb_dual_manual = true }),
+            ("jazz organ keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::JazzOrgan)]),
             ("pipe organ keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::PipeOrgan)]),
-            ("piano console", &|a| { a.kb_expanded = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::Piano)] }),
-            ("jazz organ console", &|a| { a.kb_expanded = true; a.kb_dual_manual = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::JazzOrgan)] }),
-            ("pipe organ console", &|a| { a.kb_expanded = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::PipeOrgan)] }),
-            ("synth console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Synth)] }),
-            // #198: every type's header, docked and expanded.
             ("e-piano keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::ElectricPiano)]),
             ("bass keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Bass)]),
             ("wind keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Wind)]),
             ("drums keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Drums)]),
-            ("e-piano console", &|a| { a.kb_expanded = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::ElectricPiano)] }),
-            ("bass console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Bass)] }),
-            ("wind console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Wind)] }),
-            ("drums console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Drums)] }),
             ("settings-session", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Session }),
             ("settings-show", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Show }),
             ("settings-display", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Display }),
             ("settings-plugins", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Plugins }),
             ("settings-mcp", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Mcp }),
             ("show mode", &|a| a.set_show_mode(true)),
-            ("show mode in a set", &|a| {
-                for name in ["Opener", "A song with a title long enough to fill the stage screen twice"] {
-                    let parts = r#"[{"name": "Second chorus after the long bridge", "rigs": [{"rig": 0}]}]"#;
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name, "bpm": 132, "parts": parts}));
-                }
-                a.exec_tool("set_setlist_set", &serde_json::json!({"name": "The second set of the evening", "songs": "0,1"}));
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 1}));
-                a.set_show_mode(true);
-            }),
-            ("setlist pre-show check", &|a| {
-                for name in ["Opener", "Ballad", "Encore"] {
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name}));
-                }
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 1}));
-                a.stage_view = StageView::Setlist;
-                a.preshow.open = true;
-                a.preshow.report = Some(super::preshow::tests::a_report());
-            }),
             ("setlist show controls", &|a| {
                 for name in ["Opener", "Ballad"] {
                     a.exec_tool("set_setlist_song", &serde_json::json!({"name": name}));
@@ -50884,32 +44987,6 @@ mod window_size_layout_tests {
                 a.setlist.set_program_selects_song(1, true);
                 a.show_learn = Some(crate::show::ShowAction::TapTempo);
                 a.stage_view = StageView::Setlist;
-            }),
-            ("windowed setlist", &|a| {
-                while a.rig_count() < 5 { a.edit_rigs(None); }
-                for (i, name) in ["Opening Overture With A Long Title", "Ballad", "Encore", "Outro"].into_iter().enumerate() {
-                    let parts = format!(r#"[{{"name": "Main", "rigs": [{{"rig": {i}}}]}}]"#);
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name, "bpm": 120, "parts": parts}));
-                }
-                a.exec_tool("set_setlist_window", &serde_json::json!({"load_ahead": 1}));
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 0, "part": 0}));
-                if let Some(&n) = a.setlist.plugin_nodes_needed_by_song(0, &a.base_graph).first() {
-                    a.setlist_window.simulated_loading = vec![n];
-                }
-                a.stage_view = StageView::Setlist;
-            }),
-            ("show mode loading", &|a| {
-                while a.rig_count() < 3 { a.edit_rigs(None); }
-                for (i, name) in ["Opener", "A song with a title long enough to fill the stage screen twice"].into_iter().enumerate() {
-                    let parts = format!(r#"[{{"name": "Main", "rigs": [{{"rig": {i}}}]}}]"#);
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name, "bpm": 132, "parts": parts}));
-                }
-                a.exec_tool("set_setlist_window", &serde_json::json!({"load_ahead": 1}));
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 1, "part": 0}));
-                if let Some(&n) = a.setlist.plugin_nodes_needed_by_song(1, &a.base_graph).first() {
-                    a.setlist_window.simulated_loading = vec![n];
-                }
-                a.set_show_mode(true);
             }),
         ];
 }
@@ -50966,8 +45043,7 @@ mod instrument_keyboard_tests {
         (app, log)
     }
 
-    fn organ() -> NodeKind { NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) } }
-    fn aeolus() -> NodeKind { NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) } }
+
 
     /// A point low on white key `wi`, clear of the black keys.
     fn white_key(app: &DemoApp, wi: usize) -> Pos2 {
@@ -50981,8 +45057,6 @@ mod instrument_keyboard_tests {
     fn the_dock_follows_the_rigs_instrument_type() {
         for (kind, want, surface) in [
             (None, KeyboardType::Synth, Surface::Synth), // the default rig plays Surge XT
-            (Some(organ()), KeyboardType::JazzOrgan, Surface::JazzOrgan),
-            (Some(aeolus()), KeyboardType::PipeOrgan, Surface::PipeOrgan),
             (Some(clap("com.punklabs.onetrick.keys")), KeyboardType::Piano, Surface::Piano),
             (Some(clap("com.punklabs.onetrick.chonk")), KeyboardType::Bass, Surface::Bass),
             (Some(clap("org.starbreath.starbreath")), KeyboardType::Wind, Surface::Wind),
@@ -51116,16 +45190,16 @@ mod instrument_keyboard_tests {
     #[test]
     fn marking_one_rig_leaves_the_other_on_its_own_type() {
         let (mut app, _) = rack_with(None);
-        app.edit_rigs_with(None, Some("Church"), Some((crate::aeolus::AEOLUS_ID, "Aeolus")));
+        app.edit_rigs_with(None, Some("Drums"), Some(("com.punklabs.onetrick.cryptid", "Cryptid")));
         assert_eq!(app.rig_count(), 2);
         assert_eq!(app.rig_type(0), Some(KeyboardType::Synth));
-        assert_eq!(app.rig_type(1), Some(KeyboardType::PipeOrgan));
+        assert_eq!(app.rig_type(1), Some(KeyboardType::Drums));
         app.set_rig_mark(0, Some(KeyboardType::Bass));
         assert_eq!(app.rig_type(0), Some(KeyboardType::Bass));
-        assert_eq!(app.rig_type(1), Some(KeyboardType::PipeOrgan), "rack B keeps its own type");
+        assert_eq!(app.rig_type(1), Some(KeyboardType::Drums), "rack B keeps its own type");
         assert_eq!(app.rig_mark(1), None);
         app.set_active_rig(1);
-        assert_eq!(app.kb_type(), KeyboardType::PipeOrgan, "the dock plays the rack in view");
+        assert_eq!(app.kb_type(), KeyboardType::Drums, "the dock plays the rack in view");
         app.set_active_rig(0);
         assert_eq!(app.kb_type(), KeyboardType::Bass);
     }
@@ -51186,7 +45260,7 @@ mod instrument_keyboard_tests {
     /// click length).
     #[test]
     fn a_held_dock_key_sounds_until_the_pointer_lifts() {
-        for kind in [None, Some(organ()), Some(aeolus())] {
+        for kind in [None, Some(clap(SURGE_ID))] {
             let (mut app, log) = rack_with(kind.clone());
             app.rig_types = vec![Some(KeyboardType::Piano)];
             let ctx = egui::Context::default();
@@ -51210,7 +45284,8 @@ mod instrument_keyboard_tests {
     /// and releases each one it leaves: one note at a time, none left.
     #[test]
     fn an_organ_glissando_releases_every_key_it_leaves() {
-        let (mut app, log) = rack_with(Some(organ()));
+        let (mut app, log) = rack_with(None);
+        app.set_rig_mark(0, Some(KeyboardType::JazzOrgan));
         let ctx = egui::Context::default();
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
         assert_eq!(app.kb_type(), KeyboardType::JazzOrgan);
@@ -51260,37 +45335,33 @@ mod instrument_keyboard_tests {
     }
 
     /// Agent parity (rules 6, 23): the agent reads and sets what the
-    /// header chips and EXPAND set, on the active rig or a named one, and a
+    /// header chips set, on the active rig or a named one, and a
     /// bad mode or rig is refused, not guessed, and changes nothing.
     #[test]
-    fn the_keyboard_tools_mark_expand_and_report() {
-        let (mut app, _) = rack_with(Some(organ()));
+    fn the_keyboard_tools_mark_and_report() {
+        let (mut app, _) = rack_with(None);
         app.dock = DockView::None;
         let ctx = egui::Context::default();
-        let out = app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "pipe_organ", "expanded": true}));
+        let out = app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "pipe_organ", "open": true}));
         assert!(!out.starts_with("error"), "{out}");
         assert_eq!(app.rig_mark(0), Some(KeyboardType::PipeOrgan));
-        assert_eq!(app.dock, DockView::Keyboard, "expanding opens the dock");
-        assert!(app.kb_expanded);
+        assert_eq!(app.dock, DockView::Keyboard, "open: true opens the dock");
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        assert!(app.dock_rect.height() > SIZE.y * 0.7, "expanded takes the stage: {:?}", app.dock_rect);
+        assert!(app.dock_rect.height() < SIZE.y * 0.5, "docked: {:?}", app.dock_rect);
         let state: serde_json::Value = serde_json::from_str(&app.exec_tool("get_keyboard_state", &serde_json::json!({}))).unwrap();
         assert_eq!(state["mode"], "pipe_organ", "{state}");
         assert_eq!(state["marked"], true, "{state}");
-        assert_eq!(state["detected_mode"], "jazz_organ", "{state}");
-        assert_eq!(state["expanded"], true, "{state}");
+        assert_eq!(state["detected_mode"], "synth", "{state}");
         assert_eq!(state["rigs"][0]["type"], "pipe_organ", "{state}");
-        assert_eq!(state["rigs"][0]["detected"], "jazz_organ", "{state}");
+        assert_eq!(state["rigs"][0]["detected"], "synth", "{state}");
         for bad in [serde_json::json!({"mode": "theremin"}), serde_json::json!({"mode": "piano", "rig": 5}), serde_json::json!({"mode": "piano", "synth_drag": "wobble"})] {
             let out = app.exec_tool("set_keyboard_mode", &bad);
             assert!(out.starts_with("error"), "{bad}: {out}");
             assert_eq!(app.rig_mark(0), Some(KeyboardType::PipeOrgan), "{bad}: a refused call changes nothing");
         }
-        app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "auto", "expanded": false}));
+        app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "auto"}));
         assert_eq!(app.rig_mark(0), None);
-        assert_eq!(app.kb_type(), KeyboardType::JazzOrgan);
-        for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        assert!(app.dock_rect.height() < SIZE.y * 0.5, "docked again: {:?}", app.dock_rect);
+        assert_eq!(app.kb_type(), KeyboardType::Synth);
         // A named rig: rig 1 is marked, the active rig 0 keeps following.
         app.exec_tool("add_rig", &serde_json::json!({"name": "Kit"}));
         app.set_active_rig(0);
@@ -51299,7 +45370,7 @@ mod instrument_keyboard_tests {
         assert_eq!(app.rig_mark(1), Some(KeyboardType::Drums));
         assert_eq!(app.rig_mark(0), None);
         let rigs: serde_json::Value = serde_json::from_str(&app.exec_tool("get_rigs", &serde_json::json!({}))).unwrap();
-        assert_eq!(rigs["rigs"][0]["type"], "jazz_organ", "{rigs}");
+        assert_eq!(rigs["rigs"][0]["type"], "synth", "{rigs}");
         assert_eq!(rigs["rigs"][1]["type"], "drums", "{rigs}");
         assert_eq!(rigs["rigs"][1]["type_marked"], true, "{rigs}");
     }
@@ -51491,42 +45562,17 @@ mod offline_shots {
             g.connect_with_id(2, PortRef { node: inst, port: 0 }, PortRef { node: master, port: 0 }, crate::control::PortKind::Audio);
             app.build_rack(&g, &[]);
         };
-        let organ = || NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) };
-        let aeolus = || NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) };
         let mains = |a: &mut DemoApp| super::main_control_tests::give_clap_units_main_knobs(a);
-        // A hosted Aeolus with piston 2 (Principal Chorus) drawn.
-        let chorus = |a: &mut DemoApp| {
-            if let Some(u) = a.kb_target_unit() {
-                let node = a.units[u].node_id;
-                let reg = crate::keyboard::pipe_piston_registration(1).unwrap();
-                a.aeolus_faces.entry(node).or_default().drawn = crate::aeolus::drawn(&crate::aeolus::state(reg));
-                a.aeolus_poll_at = a.ui_time + 1e6; // no live plugin to poll in a shot
-            }
-        };
         let clap = |id: &str| NodeKind::Clap { plugin_id: crate::control::ClapId::new(id) };
-        let views: [(&str, &dyn Fn(&mut DemoApp)); 19] = [
-            // #198 phase 1: the four new types, detected from their catalog
-            // plugin and drawn with the interim surface.
+        let views: &[(&str, &dyn Fn(&mut DemoApp))] = &[
             ("electric-piano", &|a| a.rig_types = vec![Some(KeyboardType::ElectricPiano)]),
-            ("electric-piano-expanded", &|a| { a.rig_types = vec![Some(KeyboardType::ElectricPiano)]; a.kb_expanded = true }),
-            // A bass plays in its own register: the held chord lands on the neck.
             ("bass", &|a| { rig(a, clap("com.punklabs.onetrick.chonk"), "CHONK"); mains(a); a.octave = 2 }),
-            ("bass-expanded", &|a| { rig(a, clap("com.punklabs.onetrick.chonk"), "CHONK"); mains(a); a.octave = 2; a.kb_expanded = true }),
             ("wind", &|a| { rig(a, clap("org.starbreath.starbreath"), "STARBREATH"); mains(a) }),
-            ("wind-expanded", &|a| { rig(a, clap("org.starbreath.starbreath"), "STARBREATH"); mains(a); a.kb_expanded = true }),
             ("drums", &|a| { rig(a, clap("com.punklabs.onetrick.cryptid"), "CRYPTID"); mains(a) }),
-            ("drums-expanded", &|a| { rig(a, clap("com.punklabs.onetrick.cryptid"), "CRYPTID"); mains(a); a.kb_expanded = true }),
             ("synth", &|a| mains(a)),
-            ("synth-expanded", &|a| { mains(a); a.kb_expanded = true }),
-            ("jazz-organ-expanded", &|a| { rig(a, organ(), "ORGAN"); a.kb_expanded = true }),
-            ("jazz-organ-dual-expanded", &|a| { rig(a, organ(), "ORGAN"); a.kb_dual_manual = true; a.kb_expanded = true }),
             ("piano", &|a| a.rig_types = vec![Some(KeyboardType::Piano)]),
-            ("piano-expanded", &|a| { a.rig_types = vec![Some(KeyboardType::Piano)]; a.kb_expanded = true; a.kb_sustain = true }),
-            ("jazz-organ", &|a| rig(a, organ(), "ORGAN")),
-            ("jazz-organ-dual", &|a| { rig(a, organ(), "ORGAN"); a.kb_dual_manual = true }),
-            ("pipe-organ", &|a| { rig(a, aeolus(), "AEOLUS"); chorus(a) }),
-            ("pipe-organ-expanded", &|a| { rig(a, aeolus(), "AEOLUS"); chorus(a); a.kb_expanded = true }),
-            ("pipe-organ-preview-expanded", &|a| { a.rig_types = vec![Some(KeyboardType::PipeOrgan)]; a.kb_expanded = true }),
+            ("jazz-organ", &|a| a.rig_types = vec![Some(KeyboardType::JazzOrgan)]),
+            ("pipe-organ", &|a| a.rig_types = vec![Some(KeyboardType::PipeOrgan)]),
         ];
         let only = std::env::var("KABELSALAT_SHOTS_ONLY").ok();
         // KABELSALAT_SHOTS_SIZES=781x950,1576x468 renders other window sizes.
@@ -51534,7 +45580,7 @@ mod offline_shots {
             .map(|s| s.split(',').filter_map(|wh| { let (w, h) = wh.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).collect())
             .unwrap_or_else(|| vec![(1600.0, 1000.0), (1000.0, 700.0), (781.0, 468.0)]);
         for (w, h) in sizes {
-            for (name, setup) in &views {
+            for (name, setup) in views {
                 if only.as_deref().is_some_and(|o| !name.contains(o)) { continue; }
                 let mut app = DemoApp::new_with_sink(None); // rule 148: fresh per image
                 setup(&mut app);
@@ -51566,7 +45612,6 @@ mod offline_shots {
             ("1600x1000-effects-drive.png", PluginCategory::Effects, Some(PluginSubtype::DriveAmp), Vec2::new(1600.0, 1000.0)),
             ("1600x1000-midifx.png", PluginCategory::MidiFx, None, Vec2::new(1600.0, 1000.0)),
             ("1600x1000-utilities.png", PluginCategory::Utilities, None, Vec2::new(1600.0, 1000.0)),
-            ("1600x1000-install.png", PluginCategory::Install, None, Vec2::new(1600.0, 1000.0)),
             ("781x950-effects.png", PluginCategory::Effects, None, Vec2::new(781.0, 950.0)),
             ("760x520-all.png", PluginCategory::All, None, Vec2::new(760.0, 520.0)),
         ];
@@ -51629,7 +45674,7 @@ mod offline_shots {
     fn window_size_shots() {
         let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
         std::fs::create_dir_all(&dir).unwrap();
-        let views: [(&str, &dyn Fn(&mut DemoApp)); 29] = [
+        let views: &[(&str, &dyn Fn(&mut DemoApp))] = &[
             ("rack", &|_| {}),
             ("back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -51639,11 +45684,6 @@ mod offline_shots {
             ("twentyrigs-rail", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.nav_open = true }),
             ("twentyrigs-mixer", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.stage_view = StageView::Mixer }),
             ("mixer", &|a| { a.load_multi_rig_demo(); a.stage_view = StageView::Mixer }),
-            ("armed", &|a| {
-                a.load_multi_rig_demo();
-                a.stage_view = StageView::Mixer;
-                a.set_record_arm(Some(1), true);
-            }),
             ("matrix", &|a| a.stage_view = StageView::Matrix),
             ("matrix-clock", &|a| {
                 a.stage_view = StageView::Matrix;
@@ -51652,28 +45692,6 @@ mod offline_shots {
                 a.clock.set_wired("MIDIMATE eX:MIDIMATE eX MIDI 1", true);
             }),
             ("plugins", &|a| a.stage_view = StageView::Plugins),
-            ("plugins-install", &|a| {
-                a.stage_view = StageView::Plugins;
-                a.plugin_category = PluginCategory::Install;
-                a.plugins_loaded = true;
-                a.catalog_roots = Some(vec![]);
-                a.plugins_clap = vec![
-                    ClapPluginInfo {
-                        id: SURGE_ID.into(),
-                        name: "Surge XT".into(),
-                        vendor: "Surge Synth Team".into(),
-                        features: vec!["instrument".into()],
-                    },
-                    ClapPluginInfo {
-                        id: crate::sounds::ODIN_ID.into(),
-                        name: "Odin2".into(),
-                        vendor: "TheWaveWarden".into(),
-                        features: vec!["instrument".into()],
-                    },
-                ];
-                a.catalog_stars.insert("surge-synthesizer/surge", 4147);
-                a.catalog_stars.insert("pantherb/setBfree", 235);
-            }),
             ("plugins-foreign", &|a| {
                 a.stage_view = StageView::Plugins;
                 a.plugins_unloadable = ["Vital.clap", "Aeolus.clap", "floe.so"]
@@ -51693,16 +45711,11 @@ mod offline_shots {
             ("settings-plugins", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Plugins }),
             ("settings-mcp", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Mcp }),
             ("sessions", &|a| a.stage_view = StageView::Sessions),
-            ("sessions-installed", &|a| { a.stage_view = StageView::Sessions; template_plugins_installed(a) }),
-            ("soundcheck", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Empty)),
-            ("soundcheck-takes", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Ready)),
-            ("soundcheck-playing", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Playing)),
-            ("soundcheck-export", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Export)),
             ("agent", &|a| a.stage_demo_agent(false)),
         ];
         let only = std::env::var("KABELSALAT_SHOTS_ONLY").ok();
         for (w, h) in super::window_size_layout_tests::SIZES {
-            for (name, setup) in &views {
+            for (name, setup) in views {
                 for (dock, dn) in [(DockView::None, ""), (DockView::Keyboard, "-kbd")] {
                     let file = format!("{w}x{h}-{name}{dn}.png");
                     if only.as_ref().is_some_and(|o| !file.contains(o.as_str())) { continue; }
@@ -51842,7 +45855,6 @@ mod offline_shots {
             app.load_multi_rig_demo();
             app.set_rack_locked(true);
             app.remote.last_ms.store(crate::bridge::now_ms(), std::sync::atomic::Ordering::Relaxed);
-            app.demo_playing = Some(crate::engine::DemoPub { rig: 0, phrase: crate::demo::PhraseKind::Keys });
             app.test_counters = Some(live_stats(0));
             shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join("rack-locked-agent-1280x800.png"));
         }
@@ -51875,14 +45887,6 @@ mod offline_shots {
             app.stage_view = StageView::Plugins;
             app.plugin_category = PluginCategory::Effects;
             shot(&mut app, Vec2::new(1600.0, 1000.0), &dir.join("plugins-effects-1600x1000.png"));
-        }
-        {
-            let mut app = DemoApp::new_with_sink(None);
-            seed_plugins(&mut app);
-            app.catalog_roots = Some(vec![]);
-            app.stage_view = StageView::Plugins;
-            app.plugin_category = PluginCategory::Install;
-            shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join("plugins-install-1280x800.png"));
         }
         {
             let mut app = DemoApp::new_with_sink(None);
@@ -52197,7 +46201,7 @@ mod navigator_tests {
         app.nav_folded.insert(na);
         assert_eq!(app.nav_rows(NavFilter::Plugins), pl);
 
-        assert!(tool_is_read_only("list_channels"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "channels"})));
         let json: serde_json::Value = serde_json::from_str(&app.exec_tool("list_channels", &serde_json::json!({"filter": "plugins"}))).unwrap();
         assert_eq!(json["rows"].as_array().unwrap().len(), app.nav_rows(NavFilter::Plugins).len());
     }
@@ -52239,11 +46243,8 @@ mod navigator_tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         app.exec_tool("set_rig_mix", &serde_json::json!({"rig": 19, "vol": 0.4, "pan": 0.5}));
-        let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 19, "armed": true}));
-        assert!(r.contains("\"armed\":true"), "{r}");
         assert_eq!((app.rig_mix[19].vol, app.rig_mix[19].pan), (0.4, 0.5));
         assert_eq!(app.rig_mix[7], crate::engine::RigMix::DEFAULT, "rack 8 keeps its own fader");
-        assert!(app.arm_rigs[19] && !app.arm_rigs[7], "rack 20 arms its own stem");
         let sel = app.exec_tool("select_setlist_part", &serde_json::json!({"song": 0, "part": 0}));
         assert!(sel.contains("\"song_name\":\"Encore\""), "{sel}");
         assert_eq!(app.rig_mix[19].vol, 0.3, "the saved part sets rack 20's level");
@@ -52534,308 +46535,7 @@ mod navigator_tests {
     }
 
     #[test]
-    fn rail_rig_demo_button_plays_follows_engine_pub_survives_frames_and_stops() {
-        use crate::demo::PhraseKind;
-        use crate::engine::{DemoPub, GraphEngine, GraphPub};
-
-        fn collect_text(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()))),
-                egui::Shape::Vec(v) => for c in v { collect_text(c, out); },
-                _ => {}
-            }
-        }
-
-        let (mut app, _) = two_rigs_with_inserts(false);
-        // Name Rig B's patch a bass sound so its button picks the Bass phrase.
-        if let Some(slot) = app.patch_names.get_mut(1) {
-            *slot = Some("Basses/Sub Bass 1".into());
-        }
-        let (bus, drain) = crate::control::command_bus();
-        let mut engine = GraphEngine::new(app.base_graph.clone(), drain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(GraphPub {
-            graph: app.base_graph.clone(),
-            ..Default::default()
-        }));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.graph_pub = Some(pub_.clone());
-        app.nav_open = true;
-
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 800.0);
-        let mut buf = vec![0.0f32; 256 * 2];
-
-        let mut shapes = Vec::new();
-        for _ in 0..3 {
-            shapes = run_frame_at(&mut app, &ctx, size, vec![]);
-            engine.render(&mut buf, 2);
-        }
-        assert_eq!(app.nav_rig_demo_rects.len(), 2, "each rack row has a demo button");
-        let demo_b = app.nav_rig_demo_rects[1].1;
-        let sym_in = |shapes: &[egui::epaint::ClippedShape], r: Rect| -> Vec<String> {
-            let mut texts = Vec::new();
-            for cs in shapes {
-                collect_text(&cs.shape, &mut texts);
-            }
-            texts.into_iter().filter(|(_, tr)| r.expand(1.0).contains(tr.center())).map(|(t, _)| t).collect()
-        };
-        assert_eq!(sym_in(&shapes, demo_b), vec!["▶"], "button starts as ▶");
-
-        // 1. Click Rig B's ▶ button: sends DemoPlay { rig: 1, phrase: Bass }.
-        // Before the engine renders, the UI still shows ▶ (rule 33: only the
-        // engine's publication flips it to ■).
-        click_at(&mut app, &ctx, size, demo_b.center());
-        assert_eq!(app.demo_playing, None, "UI waits for engine publication before showing ■");
-
-        // 2. Engine drains DemoPlay and publishes GraphPub::demo; across several
-        // real UI frames (each running publish_patch's duplicate Connect commands),
-        // the demo keeps running and the button shows ■.
-        for _ in 0..6 {
-            engine.render(&mut buf, 2);
-            shapes = run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert_eq!(
-            app.demo_playing,
-            Some(DemoPub { rig: 1, phrase: PhraseKind::Bass }),
-            "demo stayed live across real app frames and published to UI"
-        );
-        assert_eq!(sym_in(&shapes, demo_b), vec!["■"], "published demo flips button to ■");
-        assert_eq!(sym_in(&shapes, app.nav_rig_demo_rects[0].1), vec!["▶"], "Rack A stays ▶");
-
-        // 3. Second click on Rig B's ■ button sends DemoStop; once the engine
-        // publishes, the button flips back to ▶.
-        click_at(&mut app, &ctx, size, demo_b.center());
-        for _ in 0..3 {
-            engine.render(&mut buf, 2);
-            shapes = run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert_eq!(app.demo_playing, None);
-        assert_eq!(sym_in(&shapes, demo_b), vec!["▶"], "stopped demo flips back to ▶");
-
-        // 4. An audio-only rig (Guitar rig) has no instrument: its demo phrase is
-        // None and clicking the disabled button sends no command.
-        app.load_template(Template::GuitarRig);
-        assert_eq!(app.rig_demo_phrase(0), None, "audio-only Guitar rack has no demo phrase");
-        let (bus2, mut drain2) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus2)));
-        for _ in 0..2 {
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        let mut sent = Vec::new();
-        drain2.drain(|c| sent.push(c));
-        sent.clear();
-        let demo_guitar = app.nav_rig_demo_rects[0].1;
-        click_at(&mut app, &ctx, size, demo_guitar.center());
-        drain2.drain(|c| sent.push(c));
-        assert!(
-            !sent.iter().any(|c| matches!(c, Command::DemoPlay { .. } | Command::DemoStop)),
-            "disabled button on an audio-only rack sends no demo command: {sent:?}"
-        );
-    }
-
-    #[test]
-    fn play_demo_and_stop_demo_tools_are_in_all_tables_and_send_commands() {
-        use crate::demo::PhraseKind;
-        let mcp_src = include_str!("mcp.rs");
-        for tool in ["play_demo", "stop_demo"] {
-            assert!(mcp_src.contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
-            assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
-            assert!(!tool_is_read_only(tool) && tool_changes_only_system(tool));
-        }
-
-        let (mut app, _) = two_rigs_with_inserts(false);
-        if let Some(slot) = app.patch_names.get_mut(1) {
-            *slot = Some("Winds/Flute".into());
-        }
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.bpm = 120.0;
-        let undo_before = app.undo_past.len();
-
-        let res: serde_json::Value = serde_json::from_str(
-            &app.exec_tool("play_demo", &serde_json::json!({"rig": 1})),
-        )
-        .unwrap();
-        assert_eq!(res["playing"], serde_json::json!(true));
-        assert_eq!(res["rig"], serde_json::json!(1));
-        assert_eq!(res["phrase"], serde_json::json!("wind"));
-        assert_eq!(res["seconds"], serde_json::json!(8.0));
-        assert_eq!(app.undo_past.len(), undo_before, "play_demo opens no undo snapshot");
-
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(
-            cmds.iter().any(|c| matches!(c, Command::DemoPlay { rig: 1, phrase: PhraseKind::Wind })),
-            "sent DemoPlay: {cmds:?}"
-        );
-
-        let bad_rig = app.exec_tool("play_demo", &serde_json::json!({"rig": 9}));
-        assert!(bad_rig.starts_with("error:"), "{bad_rig}");
-        let bad_phrase = app.exec_tool("play_demo", &serde_json::json!({"phrase": "bagpipes"}));
-        assert!(bad_phrase.starts_with("error:"), "{bad_phrase}");
-
-        cmds.clear();
-        let stop: serde_json::Value = serde_json::from_str(
-            &app.exec_tool("stop_demo", &serde_json::json!({})),
-        )
-        .unwrap();
-        assert_eq!(stop["playing"], serde_json::json!(false));
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::DemoStop)), "sent DemoStop: {cmds:?}");
-    }
-
-    #[test]
-    #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat rig_demo_shots -- --ignored"]
-    fn rig_demo_shots() {
-        use crate::demo::PhraseKind;
-        use crate::engine::DemoPub;
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Rule 148: build a fresh app per image so the font atlas stays clean.
-        for (name, playing) in [
-            ("rail-demo-stopped", None),
-            ("rail-demo-playing", Some(DemoPub { rig: 0, phrase: PhraseKind::Organ })),
-        ] {
-            let (mut app, _) = two_rigs_with_inserts(true);
-            app.nav_open = true;
-            app.rail_tab = RailTab::Rigs;
-            app.demo_playing = playing;
-            super::offline_shots::shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join(format!("{name}.png")));
-        }
-        // #198: each rig row names its type; a mark says so.
-        for size in [Vec2::new(1280.0, 800.0), Vec2::new(781.0, 950.0)] {
-            let (mut app, _) = two_rigs_with_inserts(true);
-            app.nav_open = true;
-            app.rail_tab = RailTab::Rigs;
-            app.set_rig_mark(1, Some(crate::keyboard::KeyboardType::Drums));
-            super::offline_shots::shot(&mut app, size, &dir.join(format!("rail-rig-types-{}x{}.png", size.x, size.y)));
-        }
-        // #398: on-screen Stop demo chip in top bar with Left Rail closed.
-        for (name, size, dock) in [
-            ("topbar-demo-wide", Vec2::new(1280.0, 800.0), DockView::None),
-            ("topbar-demo-compact", Vec2::new(820.0, 640.0), DockView::None),
-        ] {
-            let (mut app, _) = two_rigs_with_inserts(true);
-            app.nav_open = false;
-            app.dock = dock;
-            app.demo_playing = Some(DemoPub { rig: 0, phrase: PhraseKind::Keys });
-            super::offline_shots::shot(&mut app, size, &dir.join(format!("{name}.png")));
-        }
-    }
-
-    #[test]
-    fn an_agents_demo_stops_by_itself() {
-        let (mut app, _) = two_rigs_with_inserts(false);
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.bpm = 120.0;
-        let stops = |drain: &mut crate::control::CommandDrain| {
-            let mut n = 0;
-            drain.drain(|c| if matches!(c, Command::DemoStop) { n += 1 });
-            n
-        };
-
-        let res: serde_json::Value =
-            serde_json::from_str(&app.exec_tool("play_demo", &serde_json::json!({"rig": 0}))).unwrap();
-        let after = res["stops_after_seconds"].as_f64().expect("result names when it stops");
-        assert!((8.0..=20.0).contains(&after), "{res}");
-        let until = app.agent_demo_until.expect("an agent's demo has a deadline");
-        stops(&mut drain);
-
-        app.expire_agent_demo(until - std::time::Duration::from_millis(1));
-        assert_eq!(stops(&mut drain), 0, "plays until its time is up");
-
-        app.expire_agent_demo(until);
-        assert_eq!(stops(&mut drain), 1, "stops on time");
-        assert_eq!(app.agent_demo_until, None);
-        app.expire_agent_demo(until + std::time::Duration::from_secs(1));
-        assert_eq!(stops(&mut drain), 0, "stops once");
-
-        // stop_demo clears the deadline, and a user's demo has none.
-        let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
-        let _ = app.exec_tool("stop_demo", &serde_json::json!({}));
-        assert_eq!(app.agent_demo_until, None);
-        assert_eq!(agent_demo_secs(1.0), 8.0);
-        assert_eq!(agent_demo_secs(6.0), 12.0);
-        assert_eq!(agent_demo_secs(30.0), 20.0);
-    }
-
-    #[test]
-    fn demo_stop_button_shows_in_top_bar_when_playing_and_stops_demo() {
-        use crate::engine::{GraphEngine, GraphPub};
-
-        let (mut app, _) = two_rigs_with_inserts(false);
-        let (bus, drain) = crate::control::command_bus();
-        let mut engine = GraphEngine::new(app.base_graph.clone(), drain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(GraphPub {
-            graph: app.base_graph.clone(),
-            ..Default::default()
-        }));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.graph_pub = Some(pub_.clone());
-        app.nav_open = false;
-        app.dock = DockView::None;
-
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 800.0);
-        let mut buf = vec![0.0f32; 256 * 2];
-
-        // Idle: stop button is not drawn.
-        for _ in 0..2 {
-            run_frame_at(&mut app, &ctx, size, vec![]);
-            engine.render(&mut buf, 2);
-        }
-        assert_eq!(app.top_demo_stop_rect, Rect::NOTHING);
-
-        // 1. MCP agent triggers play_demo while Left Rail is closed:
-        //    the top-bar "■ Stop demo" button appears and clicking it stops the demo.
-        let res = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
-        assert!(res.contains("\"playing\":true"), "play_demo succeeded: {res}");
-        for _ in 0..4 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert!(app.demo_playing.is_some(), "engine published running demo");
-        assert!(app.top_demo_stop_rect.is_positive(), "top-bar Stop demo button is visible with Left Rail closed");
-        assert!(app.view_group_rect.right() < app.dock_group_rect.left(), "view and dock groups stay separate");
-        assert!(app.dock_group_rect.right() < app.top_demo_stop_rect.left(), "Stop demo sits cleanly to the right of Dock");
-        assert!(app.top_demo_stop_rect.right() <= size.x, "Stop demo stays inside window");
-
-        let top_pos = app.top_demo_stop_rect.center();
-        click_at(&mut app, &ctx, size, top_pos);
-        for _ in 0..3 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert_eq!(app.demo_playing, None, "clicking top-bar Stop demo stops the demo");
-        assert_eq!(app.agent_demo_until, None, "a user's stop clears the agent demo's deadline");
-        assert_eq!(app.top_demo_stop_rect, Rect::NOTHING, "top-bar Stop demo hides once stopped");
-
-        // 2. Compact width (820x640): compact "■ Demo" button stays inside the window without overlapping View/Dock.
-        let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
-        let narrow = Vec2::new(820.0, 640.0);
-        for _ in 0..4 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, narrow, vec![]);
-        }
-        assert!(app.top_demo_stop_rect.is_positive(), "compact Stop demo button visible at 820px");
-        assert!(
-            app.view_group_rect.right() < app.dock_group_rect.left(),
-            "compact view/dock stay separate: view={:?} dock={:?} demo={:?}",
-            app.view_group_rect, app.dock_group_rect, app.top_demo_stop_rect
-        );
-        assert!(
-            app.dock_group_rect.right() < app.top_demo_stop_rect.left(),
-            "compact Stop demo does not overlap dock: view={:?} dock={:?} demo={:?}",
-            app.view_group_rect, app.dock_group_rect, app.top_demo_stop_rect
-        );
-        assert!(app.top_demo_stop_rect.right() <= narrow.x, "compact Stop demo fits within 820px");
-    }
-
-    #[test]
-    fn after_an_engine_step_the_app_sends_the_parts_gates_but_not_its_zones() {
+    fn after_an_engine_step_the_app_does_not_resend_zones() {
         let (mut app, _) = two_rigs_with_inserts(false);
         let (tx, mut drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(tx)));
@@ -52851,7 +46551,6 @@ mod navigator_tests {
         let mut sent = Vec::new();
         drain.drain(|c| sent.push(c));
         assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 1 }));
-        assert!(sent.iter().any(|c| matches!(c, Command::ClearShowGates)), "the chorus's buses and bindings go out: {sent:?}");
         assert!(
             !sent.iter().any(|c| matches!(c, Command::SetRigZones { .. })),
             "its zones do not: the engine set them, and may be past them already"
@@ -52889,7 +46588,7 @@ mod navigator_tests {
         };
 
         send_raw(2, &[0xC4, 1]);
-        let ballad = app.setlist.zones_of(&app.setlist.songs[1], &app.setlist.songs[1].parts[0]);
+        let ballad = app.setlist.zones_of(&app.setlist.songs[1].parts[0]);
         assert_eq!(pub_.lock().unwrap().zones, ballad, "the engine plays song 2 before any frame ran");
         app.sync_from_engine();
         app.follow_show();
@@ -53025,21 +46724,19 @@ mod navigator_tests {
             ]
         }));
         let _ = app.exec_tool("set_show_control", &serde_json::json!({"action": "next_part", "cc": 80}));
-        // Rig A plays through the whole show (#273), whatever the part names.
-        app.setlist.pin_rig(0, crate::setlist::Level::Show);
         app.select_setlist(0, 0).unwrap();
         app.publish_show();
         let mut buf = vec![0.0f32; 64 * 2];
         engine.render(&mut buf, 2);
-        let zones_of = |app: &DemoApp, part: usize| app.setlist.zones_of(&app.setlist.songs[0], &app.setlist.songs[0].parts[part]);
+        let zones_of = |app: &DemoApp, part: usize| app.setlist.zones_of(&app.setlist.songs[0].parts[part]);
 
         let pedal = |value: u8| Command::Cc { source: SourceId::Hardware(0), channel: 0, cc: 80, value };
         assert!(bus.lock().unwrap().send(pedal(127)));
         engine.render(&mut buf, 2);
         assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 0 }), "no frame ran yet");
         let chorus = zones_of(&app, 1);
-        assert!(chorus[0].live && chorus[1].live && chorus[1].transpose == 12, "{chorus:?}");
-        assert_eq!(pub_.lock().unwrap().zones, chorus, "the engine plays the chorus already, the show-level rack A too");
+        assert!(!chorus[0].live && chorus[1].live && chorus[1].transpose == 12, "{chorus:?}");
+        assert_eq!(pub_.lock().unwrap().zones, chorus, "the engine plays the chorus already");
 
         // The second press reaches the bus before the app follows the first.
         assert!(bus.lock().unwrap().send(pedal(0)));
@@ -53060,13 +46757,13 @@ mod navigator_tests {
     fn setlist_ui_tests_tools_persistence_rig_edits_undo_and_footswitch() {
         // 1. MCP parity (rules 6, 23).
         let mcp_src = include_str!("mcp.rs");
-        for name in ["get_setlist", "set_setlist_song", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control"] {
+        for name in ["inspect", "manage_setlist"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
         }
-        assert!(tool_is_read_only("get_setlist"));
-        assert!(!tool_is_read_only("set_setlist_song"));
-        assert!(!tool_is_read_only("select_setlist_part"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "setlist"})));
+        assert!(!tool_action_is_read_only("manage_setlist", &serde_json::json!({"action": "set_song"})));
+        assert!(!tool_action_is_read_only("manage_setlist", &serde_json::json!({"action": "select_part"})));
 
         // 2. Build a 2-rig app and create a song with two parts via exec_tool.
         let (mut app, _) = two_rigs_with_inserts(true);
@@ -53159,68 +46856,6 @@ mod navigator_tests {
     }
 
     #[test]
-    fn a_velocity_layer_and_a_floating_split_are_set_by_the_assistant_and_in_the_part_editor() {
-        use crate::layer::VelCurve;
-        fn collect_text(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()))),
-                egui::Shape::Vec(v) => for c in v { collect_text(c, out); },
-                _ => {}
-            }
-        }
-        let (mut app, _) = two_rigs_with_inserts(true);
-        let res = app.exec_tool("set_setlist_song", &serde_json::json!({
-            "name": "Ballad",
-            "parts": [{"name": "Layered", "rigs": [
-                {"rig": 0, "vel_hi": 90},
-                {"rig": 1, "key_lo": 48, "vel_lo": 60, "vel_curve": "hard", "float": 3}
-            ]}]
-        }));
-        let v: serde_json::Value = serde_json::from_str(&res).expect("valid setlist json");
-        let piano = &v["songs"][0]["parts"][0]["rigs"][1];
-        assert_eq!((&piano["vel_lo"], &piano["vel_hi"], &piano["vel_curve"], &piano["float"]), (&serde_json::json!(60), &serde_json::json!(127), &serde_json::json!("hard"), &serde_json::json!(3)), "{piano}");
-        let bad = app.exec_tool("set_setlist_song", &serde_json::json!({"song": 0, "parts": [{"name": "Solo", "rigs": [{"rig": 0, "vel_curve": "loud"}]}]}));
-        assert!(bad.contains("unknown velocity curve"), "{bad}");
-        assert_eq!(app.setlist.songs[0].parts[0].name, "Layered", "a refused call changes nothing");
-
-        let _ = app.exec_tool("select_setlist_part", &serde_json::json!({"song": 0, "part": 0}));
-        assert_eq!((app.rig_zones[0].vel_lo, app.rig_zones[0].vel_hi, app.rig_zones[0].curve), (0, 90, VelCurve::Linear));
-        assert_eq!((app.rig_zones[1].vel_lo, app.rig_zones[1].curve, app.rig_zones[1].float), (60, VelCurve::Hard, 3));
-
-        // The part editor shows each rig's curve as a chip; a click steps it
-        // and the live part goes to the engine at once.
-        app.stage_view = StageView::Setlist;
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 800.0);
-        let chip = |app: &mut DemoApp, label: &str| {
-            let shapes = run_frame_at(app, &ctx, size, vec![]);
-            let mut texts = Vec::new();
-            for c in &shapes { collect_text(&c.shape, &mut texts); }
-            texts.into_iter().find(|(t, _)| t == label).map(|(_, r)| r.center())
-                .unwrap_or_else(|| panic!("no '{label}' chip in the part editor"))
-        };
-        for _ in 0..2 { run_frame_at(&mut app, &ctx, size, vec![]); }
-        let hard = chip(&mut app, "hard");
-        click_at(&mut app, &ctx, size, hard);
-        assert_eq!(app.rig_zones[1].curve, VelCurve::Linear, "hard steps on to linear");
-        let first_row = chip(&mut app, "linear");
-        click_at(&mut app, &ctx, size, first_row);
-        assert_eq!((app.rig_zones[0].curve, app.rig_zones[1].curve), (VelCurve::Soft, VelCurve::Linear), "rack 1's chip steps linear on to soft");
-
-        // Saved with the session.
-        let dir = std::env::temp_dir().join(format!("kabelsalat-layers-ui-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pkg = crate::session::Session::package_path(&dir, "Ballad").unwrap();
-        app.capture_session("Ballad").unwrap().save(&pkg).unwrap();
-        let loaded = crate::session::Session::load(&pkg).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(loaded.setlist, app.setlist);
-        let back = loaded.setlist.songs[0].parts[0].rigs[1];
-        assert_eq!((back.key_lo, back.vel_lo, back.float), (48, 60, 3));
-    }
-
-    #[test]
     #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat setlist_shots -- --ignored"]
     fn setlist_shots() {
         let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
@@ -53239,8 +46874,8 @@ mod navigator_tests {
                 "parts": [
                     {"name": "Verse", "rigs": [{"rig": 0, "key_lo": 36, "key_hi": 96, "transpose": 0, "level": 0.9, "pan": -0.2}], "fx": verse_fx, "capture_knobs": true},
                     {"name": "Chorus", "rigs": [
-                        {"rig": 0, "key_lo": 36, "key_hi": 59, "transpose": 0, "level": 0.85, "pan": -0.35, "float": 3},
-                        {"rig": 1, "key_lo": 60, "key_hi": 96, "transpose": 12, "level": 0.8, "pan": 0.35, "vel_lo": 40, "vel_curve": "soft", "float": 3}
+                        {"rig": 0, "key_lo": 36, "key_hi": 59, "transpose": 0, "level": 0.85, "pan": -0.35},
+                        {"rig": 1, "key_lo": 60, "key_hi": 96, "transpose": 12, "level": 0.8, "pan": 0.35}
                     ], "fx": chorus_fx, "capture_knobs": true}
                 ]
             }));
@@ -53271,26 +46906,23 @@ mod navigator_tests {
     fn assistant_plugin_intelligence_inspect_list_set_reset_and_session_persist() {
         // 1. Tool parity: MCP + UI_BRIDGE_TOOLS + read-only classification.
         let mcp_src = include_str!("mcp.rs");
-        for t in ["inspect_plugin", "list_params", "set_param", "reset_params"] {
+        for t in ["inspect", "patch"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
         }
-        assert!(tool_is_read_only("inspect_plugin"));
-        assert!(tool_is_read_only("list_params"));
-        assert!(!tool_is_read_only("set_param"));
-        assert!(!tool_is_read_only("reset_params"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "plugin_details"})));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "params"})));
+        assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": "set_param"})));
+        assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": "reset_params"})));
 
         let mut app = DemoApp::new_with_sink(None);
         let (bus, mut drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(bus)));
 
-        // 2. inspect_plugin works for built-in DSP and catalog instruments (like setBfree).
+        // 2. inspect_plugin works for built-in DSP.
         let insp_delay: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect_plugin", &serde_json::json!({"query": "delay"}))).unwrap();
         assert_eq!(insp_delay["matches"][0]["kind"], "delay");
         assert_eq!(insp_delay["matches"][0]["params"].as_array().unwrap().len(), 5);
-
-        let insp_organ: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect_plugin", &serde_json::json!({"query": "setbfree"}))).unwrap();
-        assert!(insp_organ["matches"].as_array().unwrap().iter().any(|m| m["id"] == "setbfree" && m["params"].as_array().unwrap().len() == 13));
 
         // 3. list_params on Delay (demo node 2) returns ALL 5 native params with rich metadata.
         let lp: serde_json::Value = serde_json::from_str(&app.exec_tool("list_params", &serde_json::json!({"node": 2, "include_options": true}))).unwrap();
@@ -53417,10 +47049,10 @@ mod navigator_tests {
     fn unit_context_menu_and_bypass_faces_work_front_back_shortcuts_undo_and_parity() {
         // 1. Parity: MCP tools + UI_BRIDGE_TOOLS + undoable (not read-only).
         let mcp_src = include_str!("mcp.rs");
-        for t in ["set_node_bypass", "duplicate_node", "reset_node_params", "randomize_node_params"] {
-            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
-            assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
-            assert!(!tool_is_read_only(t), "{t} must record undo");
+        assert!(mcp_src.contains("#[tool(name = \"patch\""), "MCP missing patch");
+        assert!(UI_BRIDGE_TOOLS.contains(&"patch"), "UI_BRIDGE_TOOLS missing patch");
+        for act in ["set_bypass", "duplicate_node", "reset_params", "randomize_params"] {
+            assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": act})), "{act} must record undo");
         }
 
         let ctx = egui::Context::default();
@@ -54213,8 +47845,6 @@ mod precision_knob_tests {
         assert_eq!(KnobFormat::ArpRate.format(0.6), "1/16");
         assert_eq!(KnobFormat::ArpOctaves.format(1.0), "4 oct");
         assert_eq!(KnobFormat::ArpChord.format(0.0), "MAJ");
-        assert_eq!(KnobFormat::OrganLeslie.format(1.0), "FAST");
-        assert_eq!(KnobFormat::OrganPerc.format(0.5), "ON");
 
         // 2. Live UI paint: hover and drag both show formatted units, never raw normalized "0.40".
         let mut app = DemoApp::new_with_sink(None);

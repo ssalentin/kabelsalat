@@ -519,9 +519,13 @@ mod tests {
         assert_eq!(chain_of(&mut app, 1).len(), 3);
         let bad = app.exec_tool("insert_fx_chain", &serde_json::json!({"name": "Missing"}));
         assert!(bad.contains("failed"), "{bad}");
-        for tool in ["save_fx_chain", "insert_fx_chain", "list_fx_chains"] {
+        for tool in ["inspect", "patch"] {
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "{tool} is served to attached agents");
+            assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{tool}\"")), "MCP misses {tool}");
         }
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "fx_chains"})));
+        assert!(tool_action_changes_only_system("patch", &serde_json::json!({"action": "save_fx_chain"})));
+        assert!(!tool_action_changes_only_system("patch", &serde_json::json!({"action": "insert_fx_chain"})));
     }
 
     // -- the click-through ---------------------------------------------------

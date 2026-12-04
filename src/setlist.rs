@@ -6,18 +6,9 @@
 //! [`crate::control::Command::SetRigZones`] (plus tempo, time signature, rig
 //! levels, and knob values) without changing routing — held notes keep
 //! sounding until released and reverb/delay tails ring out.
-//!
-//! Songs can be grouped into sets, and every rig, send bus and controller
-//! binding has a level (show, set or song) that decides what a switch
-//! touches: see [`levels`] (#273).
 
 mod controls;
-mod cues;
-pub use cues::lines_of as cue_lines_of;
 mod instances;
-mod levels;
-mod scene;
-mod window;
 pub use controls::msg_label;
 pub(crate) use controls::{control_json, parse_show_control_args, ParsedShowControl};
 #[allow(unused_imports)]
@@ -26,17 +17,11 @@ pub use instances::{
     rig_instrument_signature, FxBypass, InstrumentSig, MatchResult, RigInstances, SharingKind,
     ShowInstances, SoundChange,
 };
-pub use scene::{is_send_fx, part_scene, SendScene};
-pub use levels::{part_buses, source_str, Binding, Gates, Level, Levels, Set, SetId};
-pub use window::{
-    is_master_insert, is_plugin_node, SongLoadState, DEFAULT_LOAD_AHEAD, MAX_LOAD_AHEAD,
-};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::control::{Graph, NodeId, RigZone};
-use crate::layer::{VelCurve, FLOAT_MAX};
 use crate::session::ParamValue;
 use crate::show::{ShowAction, ShowControl, ShowControls, ShowMsg, ShowPart, NO_SHOW_CONTROLS};
 pub use crate::show::MAX_PROGRAM_DEVICES;
@@ -62,14 +47,6 @@ pub struct PartRig {
     /// `None` leaves the rig's pan alone (sessions saved before #275).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<f32>,
-    /// Struck velocity range (inclusive, 0..=127) that plays this rig: a
-    /// velocity layer (#276).
-    pub vel_lo: u8,
-    pub vel_hi: u8,
-    /// What the rig makes of the struck velocity.
-    pub curve: VelCurve,
-    /// Keys each edge of the key range follows the hands (0..=12, 0 = fixed).
-    pub float: u8,
 }
 
 impl Default for PartRig {
@@ -81,10 +58,6 @@ impl Default for PartRig {
             transpose: 0,
             level: 1.0,
             pan: None,
-            vel_lo: 0,
-            vel_hi: 127,
-            curve: VelCurve::Linear,
-            float: 0,
         }
     }
 }
@@ -94,55 +67,15 @@ impl PartRig {
         Self { rig, ..Self::default() }
     }
 
-    /// Convert to the engine's [`RigZone`] (always `live: true`, ranges ordered).
+    /// Convert to the engine's [`RigZone`] (always `live: true`, range ordered).
     pub fn to_zone(self) -> RigZone {
         let (lo, hi) = (self.key_lo.min(127), self.key_hi.min(127));
-        let (vlo, vhi) = (self.vel_lo.min(127), self.vel_hi.min(127));
         RigZone {
             live: true,
             key_lo: lo.min(hi),
             key_hi: lo.max(hi),
             transpose: self.transpose.clamp(-48, 48),
-            vel_lo: vlo.min(vhi),
-            vel_hi: vlo.max(vhi),
-            curve: self.curve,
-            float: self.float.min(FLOAT_MAX),
         }
-    }
-
-    /// The velocity layer and floating split an agent tool names; what it
-    /// leaves out stays as it is.
-    pub fn set_layer(&mut self, vel_lo: Option<u64>, vel_hi: Option<u64>, curve: Option<&str>, float: Option<u64>) -> Result<(), String> {
-        if let Some(c) = curve {
-            self.curve = VelCurve::parse(c)?;
-        }
-        let (lo, hi) = (vel_lo.map_or(self.vel_lo, |v| v.min(127) as u8), vel_hi.map_or(self.vel_hi, |v| v.min(127) as u8));
-        (self.vel_lo, self.vel_hi) = (lo.min(hi), lo.max(hi));
-        if let Some(f) = float {
-            self.float = f.min(FLOAT_MAX as u64) as u8;
-        }
-        Ok(())
-    }
-
-    /// [`PartRig::set_layer`] from a tool's part-rig entry (`vel_lo`,
-    /// `vel_hi`, `vel_curve`, `float`). A value of the wrong type is refused,
-    /// never defaulted (rule 77).
-    pub fn set_layer_json(&mut self, r: &serde_json::Value) -> Result<(), String> {
-        use serde_json::Value;
-        let num = |k: &str| -> Result<Option<u64>, String> {
-            match r.get(k) {
-                None | Some(Value::Null) => Ok(None),
-                Some(v) => v.as_u64()
-                    .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64))
-                    .map(Some)
-                    .ok_or_else(|| format!("{k} must be a whole number, got {v}")),
-            }
-        };
-        let curve = match r.get("vel_curve") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().ok_or_else(|| format!("vel_curve must be 'linear', 'soft' or 'hard', got {v}"))?),
-        };
-        self.set_layer(num("vel_lo")?, num("vel_hi")?, curve, num("float")?)
     }
 }
 
@@ -166,18 +99,6 @@ pub struct Part {
     /// part's rigs are active (`bypass: false`) or bypassed (`bypass: true`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fx: Vec<FxBypass>,
-    /// Aux buses (node ids) that take signal in this part when they are at
-    /// song level (#273).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub buses: Vec<NodeId>,
-    /// What a switch to this part sets on the send effects (#415): send
-    /// levels, and the bypass and knobs of the aux buses' chains, whatever
-    /// level the sending rig lives at. `None` leaves them alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scene: Option<SendScene>,
-    /// Messages sent when the setlist enters this part (#401).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cues: Vec<crate::cues::Cue>,
 }
 
 impl Part {
@@ -188,10 +109,18 @@ impl Part {
             params: Vec::new(),
             plugin_params: Vec::new(),
             fx: Vec::new(),
-            buses: Vec::new(),
-            scene: None,
-            cues: Vec::new(),
         }
+    }
+
+    /// Build the 8-slot zone table for `Command::SetRigZones`.
+    pub fn zones(&self) -> [RigZone; MAX_RIGS] {
+        let mut zones = [RigZone { live: false, ..RigZone::OPEN }; MAX_RIGS];
+        for pr in &self.rigs {
+            if (pr.rig as usize) < MAX_RIGS {
+                zones[pr.rig as usize] = pr.to_zone();
+            }
+        }
+        zones
     }
 
     /// Upsert a rig entry in this part (one entry per rig index).
@@ -260,24 +189,13 @@ pub struct Song {
     /// Ordered sections of the song (at least one).
     #[serde(default)]
     pub parts: Vec<Part>,
-    /// The [`Set`] this song belongs to (#273); a set's songs are consecutive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub set: Option<SetId>,
     /// The backing-track file (absolute path to a WAV) the file player
     /// starts when the song is selected (#278).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<String>,
-    /// The backing track's markers (#291), in file order: read from the
-    /// file's cue points when the track first loads, and edited in the app.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub markers: Vec<crate::markers::Marker>,
-    /// Optional lyrics, cues, or ChordPro chart shown in Show mode.
+    /// Optional lyrics or ChordPro chart shown in Show mode.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// Messages sent when the setlist enters this song (#401), before its
-    /// part's own.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cues: Vec<crate::cues::Cue>,
 }
 
 impl Song {
@@ -287,22 +205,8 @@ impl Song {
             bpm: None,
             time_sig: None,
             parts,
-            set: None,
             backing: None,
-            markers: Vec::new(),
             notes: String::new(),
-            cues: Vec::new(),
-        }
-    }
-}
-
-impl Song {
-    /// Renumber the parts the markers select after the parts moved: `map`
-    /// answers a part's new index, or `None` when it is gone (its markers
-    /// then select no part).
-    pub fn remap_marker_parts(&mut self, map: impl Fn(usize) -> Option<usize>) {
-        for m in &mut self.markers {
-            m.part = m.part.and_then(&map);
         }
     }
 }
@@ -454,9 +358,7 @@ pub struct FootSwitch {
     pub channel: Option<u8>,
 }
 
-/// The session's setlist: ordered songs, active position, the show
-/// controls, the sets that group songs, and the chosen levels of rigs,
-/// buses and bindings (#273).
+/// The session's setlist: ordered songs, active position, and show controls.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setlist {
@@ -465,7 +367,6 @@ pub struct Setlist {
     pub active: Option<SetlistPos>,
     /// Every show action's learned control, then the devices whose program
     /// change N selects song N+1 (#208), in table order (`normalize`).
-    /// They work in every song: show controls are at show level (#273).
     /// Devices are indices: a session names their ports (`hw_ports`, #227).
     #[serde(rename = "show_controls", skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<ShowControl>,
@@ -477,16 +378,6 @@ pub struct Setlist {
     pub(crate) prev_cc: Option<FootSwitch>,
     #[serde(skip_serializing)]
     pub(crate) program_devices: Vec<u32>,
-    /// Sets in song order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sets: Vec<Set>,
-    #[serde(skip_serializing_if = "Levels::is_empty")]
-    pub levels: Levels,
-    /// Optional song load window (#207): when `Some(n)`, only the rigs of the
-    /// current song and the next `n` playable songs stay hosted in memory.
-    /// `None` (default) keeps every rig loaded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub load_ahead: Option<u8>,
 }
 
 impl Setlist {
@@ -498,9 +389,55 @@ impl Setlist {
             && self.next_cc.is_none()
             && self.prev_cc.is_none()
             && self.program_devices.is_empty()
-            && self.sets.is_empty()
-            && self.levels.is_empty()
-            && self.load_ahead.is_none()
+    }
+
+    /// The zone table for the engine right now (every rig open without an
+    /// active part).
+    pub fn active_zones(&self) -> [RigZone; MAX_RIGS] {
+        match self.current() {
+            Some((_, part, _)) => part.zones(),
+            None => [RigZone::OPEN; MAX_RIGS],
+        }
+    }
+
+    /// The zone table of `part`.
+    pub fn zones_of(&self, part: &Part) -> [RigZone; MAX_RIGS] {
+        part.zones()
+    }
+
+    /// The active part's rig entries (fader level, pan, key range).
+    pub fn recalled_rigs(&self) -> Vec<PartRig> {
+        self.current().map_or_else(Vec::new, |(_, part, _)| part.rigs.clone())
+    }
+
+    /// The active part's stored knobs whose unit is in `graph`.
+    pub fn recalled_params(&self, graph: &Graph) -> Vec<ParamValue> {
+        let Some((_, part, _)) = self.current() else { return Vec::new() };
+        part.params.iter().filter(|p| graph.node(p.node).is_some()).copied().collect()
+    }
+
+    /// The active part's stored CLAP plugin knobs whose unit is in `graph` (#275).
+    pub fn recalled_plugin_params(&self, graph: &Graph) -> Vec<ParamValue> {
+        let Some((_, part, _)) = self.current() else { return Vec::new() };
+        part.plugin_params.iter().filter(|p| graph.node(p.node).is_some()).copied().collect()
+    }
+
+    /// The active part's stored effect-chain bypasses whose effect is in `graph` (#275).
+    pub fn recalled_fx(&self, graph: &Graph) -> Vec<FxBypass> {
+        let Some((_, part, _)) = self.current() else { return Vec::new() };
+        part.fx.iter().filter(|f| graph.node(f.node).is_some()).copied().collect()
+    }
+
+    /// Default rig index when creating a song/part with no explicit rigs.
+    pub fn default_part_rig(&self, preferred: u8, rigs: usize) -> Option<u8> {
+        let rigs = rigs.min(MAX_RIGS) as u8;
+        if rigs == 0 {
+            None
+        } else if preferred < rigs {
+            Some(preferred)
+        } else {
+            Some(0)
+        }
     }
 
     /// The currently active `(song, part)` if any.
@@ -520,35 +457,22 @@ impl Setlist {
     }
 
     /// Every part in setlist order as the engine steps through it on a foot
-    /// switch (#261): its song, whether stepping passes over that song, and
-    /// its level-aware zones. Songs without parts add nothing.
+    /// switch (#261). Songs without parts add nothing.
     pub fn show_parts(&self) -> Vec<ShowPart> {
         self.songs
             .iter()
             .enumerate()
             .flat_map(|(i, song)| {
-                let skip = self.song_skipped(i);
-                song.parts.iter().map(move |part| ShowPart { song: i, skip, zones: self.zones_of(song, part) })
+                song.parts.iter().map(move |part| ShowPart { song: i, zones: part.zones() })
             })
             .collect()
     }
 
-    /// The cues of every part in `show_parts` order (#401); a cue's data
-    /// bytes and channel are made sendable (`Cue::normalized`).
-    pub fn cue_table(&self) -> Vec<crate::cues::CueSlot> {
-        let norm = |c: &[crate::cues::Cue]| c.iter().cloned().map(crate::cues::Cue::normalized).collect::<Vec<_>>();
-        self.songs
-            .iter()
-            .enumerate()
-            .flat_map(|(i, song)| {
-                let song_cues = norm(&song.cues);
-                song.parts.iter().map(move |part| crate::cues::CueSlot {
-                    song: i,
-                    song_cues: song_cues.clone(),
-                    part_cues: norm(&part.cues),
-                })
-            })
-            .collect()
+    /// Replace a song's parts.
+    pub fn replace_parts(&mut self, song: usize, parts: Vec<Part>) {
+        if let Some(s) = self.songs.get_mut(song) {
+            s.parts = parts;
+        }
     }
 
     /// The active part's index in `show_parts`.
@@ -680,9 +604,9 @@ impl Setlist {
         None
     }
 
-    /// A song stepping can land on: it has parts and its set is not skipped.
+    /// A song stepping can land on: it has parts.
     fn playable(&self, song: usize) -> bool {
-        self.songs.get(song).is_some_and(|s| !s.parts.is_empty()) && !self.song_skipped(song)
+        self.songs.get(song).is_some_and(|s| !s.parts.is_empty())
     }
 
     /// Step to the previous part (crossing into the previous song's last part).
@@ -773,7 +697,6 @@ impl Setlist {
                 pos.song += 1;
             }
         }
-        self.settle_moved_song(to);
         true
     }
 
@@ -787,18 +710,6 @@ impl Setlist {
         }
         let part = s.parts.remove(from);
         s.parts.insert(to, part);
-        // A marker keeps the part it selects, wherever that part moved.
-        s.remap_marker_parts(|p| {
-            Some(if p == from {
-                to
-            } else if from < to && p > from && p <= to {
-                p - 1
-            } else if to < from && p >= to && p < from {
-                p + 1
-            } else {
-                p
-            })
-        });
         if let Some(pos) = &mut self.active {
             if pos.song == song {
                 if pos.part == from {
@@ -820,7 +731,6 @@ impl Setlist {
         copy.name = format!("{} copy", copy.name);
         let at = index + 1;
         s.parts.insert(at, copy);
-        s.remap_marker_parts(|p| Some(if p > index { p + 1 } else { p }));
         if let Some(pos) = &mut self.active {
             if pos.song == song && pos.part > index {
                 pos.part += 1;
@@ -902,13 +812,8 @@ impl Setlist {
                 fx.sort_by_key(|f| f.node);
                 fx.dedup_by_key(|f| f.node);
                 part.fx = fx;
-
-                part.buses = part.buses.iter().filter_map(|&b| node_map(b)).collect();
-                part.buses.dedup();
-                part.scene = part.scene.as_ref().map(|sc| sc.remap(&rig_map, &node_map));
             }
         }
-        out.remap_levels(&rig_map, &node_map);
         out.clamp_active();
         out
     }
@@ -922,13 +827,8 @@ impl Setlist {
                 part.params.retain(|p| graph.node(p.node).is_some());
                 part.plugin_params.retain(|p| graph.node(p.node).is_some());
                 part.fx.retain(|f| graph.node(f.node).is_some());
-                part.buses.retain(|&b| graph.is_bus(b));
-                if let Some(sc) = &mut part.scene {
-                    sc.prune(graph);
-                }
             }
         }
-        self.prune_levels(graph);
         self.clamp_active();
     }
 
@@ -948,9 +848,6 @@ impl Setlist {
                     pr.key_lo = lo.min(hi);
                     pr.key_hi = lo.max(hi);
                     pr.transpose = pr.transpose.clamp(-48, 48);
-                    let (vlo, vhi) = (pr.vel_lo.min(127), pr.vel_hi.min(127));
-                    (pr.vel_lo, pr.vel_hi) = (vlo.min(vhi), vlo.max(vhi));
-                    pr.float = pr.float.min(FLOAT_MAX);
                     if !pr.level.is_finite() {
                         pr.level = 1.0;
                     } else {
@@ -964,14 +861,9 @@ impl Setlist {
                 part.plugin_params.dedup_by_key(|p| (p.node, p.param));
                 part.fx.sort_by_key(|f| f.node);
                 part.fx.dedup_by_key(|f| f.node);
-                if let Some(sc) = &mut part.scene {
-                    sc.normalize();
-                }
             }
         }
         self.normalize_controls();
-        self.normalize_levels();
-        self.load_ahead = self.load_ahead.map(|n| n.clamp(1, MAX_LOAD_AHEAD));
         self.clamp_active();
     }
 
@@ -1102,14 +994,6 @@ impl Setlist {
                         );
                     }
                 }
-                if let Some(node) = part.scene.as_ref().and_then(|sc| sc.missing_node(graph)) {
-                    bail!(
-                        "Setlist song '{}' part '{}' has a send scene for node {} which is no longer in the patch.",
-                        song.name,
-                        part.name,
-                        node
-                    );
-                }
             }
         }
         if let Some(pos) = self.active {
@@ -1118,33 +1002,12 @@ impl Setlist {
                 _ => bail!("Setlist active position ({}, {}) is out of range.", pos.song, pos.part),
             }
         }
-        for song in &self.songs {
-            if song.set.is_some_and(|id| self.set(id).is_none()) {
-                bail!("Setlist song '{}' is in a set that does not exist.", song.name);
-            }
-        }
-        let levels = self.levels.rigs.iter().map(|p| p.level)
-            .chain(self.levels.buses.iter().map(|p| p.level))
-            .chain(self.levels.bindings.iter().map(|p| p.level));
-        for level in levels {
-            if let Level::Set(id) = level {
-                if self.set(id).is_none() {
-                    bail!("A rack, bus or binding is at the level of a set that does not exist.");
-                }
-            }
-        }
-        if let Some(n) = self.load_ahead {
-            if n == 0 || n > MAX_LOAD_AHEAD {
-                bail!("Setlist load_ahead must be 1..={MAX_LOAD_AHEAD} (got {n}).");
-            }
-        }
         Ok(())
     }
 }
 
 /// A song's backing track as a tool gives it: an absolute path, or
-/// nothing (None or empty clears it). The file need not exist yet: the
-/// pre-show check says when it is missing (#278).
+/// nothing (None or empty clears it).
 pub fn backing_path(path: Option<&str>) -> Result<Option<String>, String> {
     match path.map(str::trim).filter(|p| !p.is_empty()) {
         None => Ok(None),
@@ -1265,10 +1128,10 @@ mod tests {
         assert_eq!(sl.control_of(ShowAction::NextPart).map(|c| c.msg), Some(ShowMsg::Note(36)));
         assert_eq!(sl.learn(ShowAction::Panic, None, ShowMsg::Note(36)), Some(ShowAction::NextPart));
         assert_eq!(sl.control_of(ShowAction::NextPart), None);
-        sl.learn(ShowAction::Record, Some(2), ShowMsg::Note(37));
+        sl.learn(ShowAction::MasterMute, Some(2), ShowMsg::Note(37));
         assert_eq!(sl.learn(ShowAction::Tuner, Some(3), ShowMsg::Note(37)), None, "the same note on another device is another control");
         assert_eq!(sl.controls.len(), 3);
-        assert_eq!(sl.show_controls().iter().flatten().map(|c| c.action).collect::<Vec<_>>(), [ShowAction::Panic, ShowAction::Tuner, ShowAction::Record]);
+        assert_eq!(sl.show_controls().iter().flatten().map(|c| c.action).collect::<Vec<_>>(), [ShowAction::Panic, ShowAction::Tuner, ShowAction::MasterMute]);
     }
 
     /// A session saved before #277 kept two foot switches and a program_devices
@@ -1294,7 +1157,7 @@ mod tests {
         let z = sl.active_zones();
         assert!(z[0].live && z[0].key_lo == 0 && z[0].key_hi == 59);
         assert!(z[1].live && z[1].key_lo == 60 && z[1].key_hi == 127 && z[1].transpose == 12);
-        assert_eq!(z[2], RigZone::OPEN, "rack 2, which no part names, is at show level (#273)");
+        assert!(!z[2].live, "rack 2 is not in this part");
         assert_eq!(sl.next_part(), Some(SetlistPos { song: 1, part: 0 }));
         assert_eq!(sl.next_part(), None, "stops at the end");
         assert_eq!(sl.prev_part(), Some(SetlistPos { song: 0, part: 1 }));
@@ -1368,34 +1231,6 @@ mod tests {
         assert_eq!(sl.duplicate_part(0, 0), Some(1));
         assert_eq!(sl.songs[0].parts[1].name, "Bridge copy");
         assert_eq!(sl.active, Some(SetlistPos { song: 0, part: 2 }));
-    }
-
-    #[test]
-    fn a_velocity_layer_and_a_floating_split_reach_the_zone_and_survive_a_save() {
-        let mut pad = PartRig::new(1);
-        pad.set_layer(Some(90), Some(20), Some("soft"), Some(40)).unwrap();
-        assert_eq!((pad.vel_lo, pad.vel_hi, pad.curve, pad.float), (20, 90, VelCurve::Soft, FLOAT_MAX), "ranges ordered, float capped");
-        pad.set_layer(None, Some(100), None, None).unwrap();
-        assert_eq!((pad.vel_lo, pad.vel_hi, pad.curve), (20, 100, VelCurve::Soft), "what a call leaves out stays");
-        assert!(pad.set_layer(None, None, Some("loud"), None).is_err());
-        let z = pad.to_zone();
-        assert_eq!((z.vel_lo, z.vel_hi, z.curve, z.float), (20, 100, VelCurve::Soft, FLOAT_MAX));
-        let back: PartRig = serde_json::from_str(&serde_json::to_string(&pad).unwrap()).unwrap();
-        assert_eq!(back, pad, "the layer is saved with the session");
-        let mut tool = PartRig::new(0);
-        tool.set_layer_json(&serde_json::json!({"vel_lo": 60.0, "vel_curve": "hard", "float": 3})).unwrap();
-        assert_eq!((tool.vel_lo, tool.curve, tool.float), (60, VelCurve::Hard, 3), "a whole float is a number");
-        for bad in [serde_json::json!({"vel_lo": "60"}), serde_json::json!({"vel_hi": 0.5}), serde_json::json!({"float": -2}), serde_json::json!({"vel_curve": 1})] {
-            assert!(PartRig::new(0).set_layer_json(&bad).is_err(), "{bad} is refused, never defaulted");
-        }
-        let mut sl = sample_setlist();
-        let pr = &mut sl.songs[0].parts[0].rigs[0];
-        (pr.vel_lo, pr.vel_hi, pr.float) = (100, 40, 30);
-        sl.normalize();
-        let pr = sl.songs[0].parts[0].rigs[0];
-        assert_eq!((pr.vel_lo, pr.vel_hi, pr.float), (40, 100, FLOAT_MAX), "a hand-edited session loads ordered and capped");
-        let old: PartRig = serde_json::from_str(r#"{"rig":0,"key_lo":0,"key_hi":59,"transpose":0,"level":0.9}"#).unwrap();
-        assert_eq!(old.to_zone(), RigZone { key_hi: 59, ..RigZone::OPEN }, "a part saved before #276 plays every velocity, with a fixed split");
     }
 
     #[test]

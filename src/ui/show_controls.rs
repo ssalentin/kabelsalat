@@ -462,9 +462,6 @@ impl DemoApp {
         if moved(ShowAction::Tuner) % 2 == 1 {
             self.tuner_on = !self.tuner_on;
         }
-        if moved(ShowAction::Record) % 2 == 1 {
-            self.toggle_recording();
-        }
         if moved(ShowAction::ShowMode) % 2 == 1 {
             let next = self.show_mode.is_none();
             self.set_show_mode(next);
@@ -729,7 +726,7 @@ impl DemoApp {
         Self::settings_row(
             ui,
             "Song notes & charts",
-            "Shows each song's cues, lyrics, or ChordPro chart panel in Show mode.",
+            "Shows each song's lyrics or ChordPro chart panel in Show mode.",
             |ui| {
                 if theme::chip_button(ui, if show_notes { "On" } else { "Off" }, show_notes).clicked() {
                     actions.push(SettingsAction::ToggleShowNotes);
@@ -1461,9 +1458,6 @@ mod tests {
         assert!(s.app.tuner_on, "the tuner opens");
         s.tap(&press_of(idx(ShowAction::Tuner)));
         assert!(!s.app.tuner_on, "and closes");
-        s.sent.clear();
-        s.tap(&press_of(idx(ShowAction::Record)));
-        assert!(s.sent.iter().any(|c| matches!(c, Command::RecordStart)), "the app starts recording: {:?}", s.sent);
         assert!(s.app.show_mode.is_none());
         s.tap(&press_of(idx(ShowAction::ShowMode)));
         assert!(s.app.show_mode.is_some(), "ShowMode control opens Show mode");
@@ -1471,9 +1465,6 @@ mod tests {
         assert!(s.app.show_mode.is_none(), "second ShowMode press leaves Show mode");
         s.tap(&press_of(idx(ShowAction::BackingTrack)));
         assert_eq!(s.presses(ShowAction::BackingTrack), 1, "the backing track's press reached the engine");
-        for a in [ShowAction::NextMarker, ShowAction::PrevMarker, ShowAction::LoopSection, ShowAction::StopAtSection] {
-            s.tap(&press_of(idx(a)));
-        }
         for a in ShowAction::LEARNED {
             assert!(s.presses(a) >= 1, "{a:?} was never pressed");
         }
@@ -1562,19 +1553,19 @@ mod tests {
 
     #[test]
     fn the_show_control_tools_are_in_every_table_and_cover_program_devices() {
-        for name in ["get_show_controls", "set_show_control", "get_config", "set_config"] {
+        for name in ["inspect", "manage_setlist", "audio_settings"] {
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS miss {name}");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP misses {name}");
         }
         assert!(!UI_BRIDGE_TOOLS.contains(&"set_setlist_footswitch"), "one tool for every action");
         let mut app = DemoApp::new_with_sink(None);
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_control", &serde_json::json!({"action": "record", "note": 40, "device": 0}))).unwrap();
-        assert_eq!(v["actions"].as_array().unwrap().iter().find(|r| r["action"] == "record").unwrap()["control"]["note"], 40, "{v}");
+        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("manage_setlist", &serde_json::json!({"action": "set_show_control", "show_action": "master_mute", "note": 40, "device": 0}))).unwrap();
+        assert_eq!(v["actions"].as_array().unwrap().iter().find(|r| r["action"] == "master_mute").unwrap()["control"]["note"], 40, "{v}");
         app.exec_tool("set_show_control", &serde_json::json!({"action": "song_of_program", "device": 3}));
         assert!(app.effective_program_selects_song(3));
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("get_show_controls", &serde_json::json!({}))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect", &serde_json::json!({"what": "show_controls"}))).unwrap();
         assert!(v["song_of_program"].as_array().unwrap().iter().any(|r| r["device"] == 3 && r["on"] == true), "{v}");
-        assert!(app.exec_tool("set_show_control", &serde_json::json!({"action": "nope"})).starts_with("error"));
+        assert!(app.exec_tool("manage_setlist", &serde_json::json!({"action": "set_show_control", "show_action": "nope"})).starts_with("error"));
     }
 
     /// An Audio In unit whose tuner hears a steady 442 Hz sine (A4, +8 ¢),
@@ -1649,7 +1640,6 @@ mod tests {
                 (ShowAction::NextSong, 0, ShowMsg::Note(36)),
                 (ShowAction::Panic, 0, ShowMsg::Note(37)),
                 (ShowAction::Tuner, 1, ShowMsg::Program(9)),
-                (ShowAction::Record, 1, ShowMsg::Cc(85)),
                 (ShowAction::ShowMode, 1, ShowMsg::Cc(86)),
             ] {
                 app.persist_show_control(action, Some(dev), None, None, msg);
@@ -1833,7 +1823,6 @@ mod tests {
             "show_rig_meters": false,
             "start_in_show_mode": true,
             "reopen_last_session": true,
-            "record_sync": true,
             "ui_scale": 1.5,
             "cpu_overlay": true,
             "system_ime": true,
@@ -1846,7 +1835,6 @@ mod tests {
         assert_eq!(updated["show_mode"]["show_rig_meters"], false);
         assert_eq!(updated["show_mode"]["start_in_show_mode"], true);
         assert_eq!(updated["session"]["reopen_last_session"], true);
-        assert_eq!(updated["session"]["record_sync"], true);
         assert_eq!(updated["display"]["ui_scale"], 1.5);
         assert_eq!(updated["display"]["cpu_overlay"], true);
         assert_eq!(updated["display"]["system_ime"], true);
@@ -1892,7 +1880,6 @@ mod tests {
                 (ShowAction::NextSong, 0, None, ShowMsg::Note(36)),
                 (ShowAction::Panic, 0, Some(0), ShowMsg::Note(37)),
                 (ShowAction::Tuner, 1, None, ShowMsg::Program(9)),
-                (ShowAction::Record, 1, None, ShowMsg::Cc(85)),
                 (ShowAction::ShowMode, 1, None, ShowMsg::Cc(86)),
             ] {
                 app.persist_show_control(action, Some(dev), None, ch, msg);

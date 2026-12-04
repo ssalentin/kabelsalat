@@ -7,7 +7,7 @@
 //!   for Show actions (`NextPart`, `ShowMode`, `Panic`, …) and program-change
 //!   song-selection devices, keyed by stable MIDI port name (`midi_port_key`).
 //! - App startup & behavior preferences: `reopen_last_session`, `last_session`,
-//!   `record_sync`, `ui_scale`, `system_ime`, `plugin_sandbox`, and `midi_through`.
+//!   `ui_scale`, `system_ime`, `plugin_sandbox`, and `midi_through`.
 //!
 //! Rule 37: every `load_*()` / `save_*()` helper is a no-op returning defaults
 //! under `cfg(test)`, backed by `*_from` / `*_to` path helpers for isolated
@@ -24,9 +24,15 @@ use crate::show::{
     ShowAction, ShowControl, ShowControls, ShowMsg, MAX_PROGRAM_DEVICES, NO_SHOW_CONTROLS,
 };
 
+/// User home directory (`$HOME`, falling back to `.`).
+pub fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 pub fn config_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(home)
+    home_dir()
         .join(".config")
         .join("kabelsalat")
         .join("config.json")
@@ -364,7 +370,6 @@ pub const SHOW_MODE_FIELD: &str = "show_mode";
 pub const SHOW_CONTROLS_FIELD: &str = "show_controls";
 pub const REOPEN_LAST_SESSION_FIELD: &str = "reopen_last_session";
 pub const LAST_SESSION_FIELD: &str = "last_session";
-pub const RECORD_SYNC_FIELD: &str = "record_sync";
 pub const UI_SCALE_FIELD: &str = "ui_scale";
 pub const SYSTEM_IME_FIELD: &str = "system_ime";
 pub const PLUGIN_SANDBOX_FIELD: &str = "plugin_sandbox";
@@ -934,30 +939,6 @@ pub fn save_last_session(name: Option<&str>) -> std::io::Result<()> {
     save_last_session_to(&config_path(), name)
 }
 
-pub fn load_record_sync_from(path: &Path) -> bool {
-    load_config_value_from(path, RECORD_SYNC_FIELD)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
-
-pub fn save_record_sync_to(path: &Path, on: bool) -> std::io::Result<()> {
-    save_config_values_to(path, &[(RECORD_SYNC_FIELD, json!(on))])
-}
-
-pub fn load_record_sync() -> bool {
-    if cfg!(test) {
-        return false;
-    }
-    load_record_sync_from(&config_path())
-}
-
-pub fn save_record_sync(on: bool) -> std::io::Result<()> {
-    if cfg!(test) {
-        return Ok(());
-    }
-    save_record_sync_to(&config_path(), on)
-}
-
 pub fn valid_ui_scale(scale: f32) -> bool {
     scale.is_finite() && (MIN_UI_SCALE..=MAX_UI_SCALE).contains(&scale)
 }
@@ -1176,7 +1157,6 @@ mod tests {
         save_show_mode_to(&path, &show_mode).unwrap();
         save_reopen_last_session_to(&path, true).unwrap();
         save_last_session_to(&path, Some("Friday Gig")).unwrap();
-        save_record_sync_to(&path, true).unwrap();
         save_ui_scale_to(&path, Some(1.75)).unwrap();
         save_system_ime_to(&path, true).unwrap();
         save_plugin_sandbox_to(&path, false).unwrap();
@@ -1185,7 +1165,6 @@ mod tests {
         assert_eq!(load_show_mode_from(&path), show_mode);
         assert!(load_reopen_last_session_from(&path));
         assert_eq!(load_last_session_from(&path).as_deref(), Some("Friday Gig"));
-        assert!(load_record_sync_from(&path));
         assert_eq!(load_ui_scale_from(&path), Some(1.75));
         assert!(load_system_ime_from(&path));
         assert!(!load_plugin_sandbox_from(&path));

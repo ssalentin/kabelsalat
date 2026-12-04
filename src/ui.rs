@@ -38141,7 +38141,7 @@ mod stage_views_tests {
         app.toggle_stage(StageView::Sessions);
         let (bg, middle) = run_frame(&mut app, &ctx, size, vec![]);
         assert!(middle.is_empty(), "Sessions must not open a floating egui::Window: {middle:?}");
-        assert!(bg.iter().any(|t| t == "Cathedral Organ"), "Sessions renders templates in main stage: {bg:?}");
+        assert!(bg.iter().any(|t| t == "Factory Piano"), "Sessions renders templates in main stage: {bg:?}");
         assert!(bg.iter().any(|t| t == "Save current patch"), "Sessions save action painted");
         run_frame(&mut app, &ctx, size, key(Key::Escape));
         assert_eq!(app.stage_view, StageView::Rack, "Esc leaves the Sessions stage");
@@ -45026,7 +45026,28 @@ mod instrument_keyboard_tests {
     /// Keys → `kind` → Master, with the dock open and a note log
     /// (note, on?) of everything the dock sends.
     fn rack_with(kind: Option<NodeKind>) -> (DemoApp, Arc<Mutex<Vec<(u8, bool)>>>) {
+        rack_with_in(DemoApp::new_with_sink(None), kind)
+    }
+
+    /// A rack playing a CLAP plugin the background scan listed as `name`:
+    /// the type follows the scanned name, as it does in the app.
+    fn rack_with_plugin(id: &str, name: &str) -> (DemoApp, Arc<Mutex<Vec<(u8, bool)>>>) {
         let mut app = DemoApp::new_with_sink(None);
+        scanned(&mut app, id, name);
+        rack_with_in(app, Some(clap(id)))
+    }
+
+    /// List a CLAP instrument as the background plugin scan would.
+    fn scanned(app: &mut DemoApp, id: &str, name: &str) {
+        app.plugins_clap.push(ClapPluginInfo {
+            id: id.into(),
+            name: name.into(),
+            vendor: "Test".into(),
+            features: vec!["instrument".into()],
+        });
+    }
+
+    fn rack_with_in(mut app: DemoApp, kind: Option<NodeKind>) -> (DemoApp, Arc<Mutex<Vec<(u8, bool)>>>) {
         if let Some(kind) = kind {
             let mut g = crate::control::Graph::default();
             let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
@@ -45055,14 +45076,18 @@ mod instrument_keyboard_tests {
 
     #[test]
     fn the_dock_follows_the_rigs_instrument_type() {
-        for (kind, want, surface) in [
+        for (plugin, want, surface) in [
             (None, KeyboardType::Synth, Surface::Synth), // the default rig plays Surge XT
-            (Some(clap("com.punklabs.onetrick.keys")), KeyboardType::Piano, Surface::Piano),
-            (Some(clap("com.punklabs.onetrick.chonk")), KeyboardType::Bass, Surface::Bass),
-            (Some(clap("org.starbreath.starbreath")), KeyboardType::Wind, Surface::Wind),
-            (Some(clap("com.punklabs.onetrick.cryptid")), KeyboardType::Drums, Surface::Drums),
+            (Some(("test.piano", "Grand Piano")), KeyboardType::Piano, Surface::Piano),
+            (Some(("test.bass", "Bass Station")), KeyboardType::Bass, Surface::Bass),
+            (Some(("test.wind", "Flute")), KeyboardType::Wind, Surface::Wind),
+            (Some(("test.drums", "Drum Machine")), KeyboardType::Drums, Surface::Drums),
         ] {
-            let (app, _) = rack_with(kind.clone());
+            let kind = plugin;
+            let (app, _) = match plugin {
+                Some((id, name)) => rack_with_plugin(id, name),
+                None => rack_with(None),
+            };
             assert_eq!(app.rig_mark(0), None);
             assert_eq!(app.kb_type(), want, "{kind:?}");
             assert_eq!(app.kb_type().surface(), surface, "{kind:?}: each type has its own surface");
@@ -45099,7 +45124,7 @@ mod instrument_keyboard_tests {
     /// release of a click.
     #[test]
     fn a_drum_pad_sounds_when_it_is_pressed() {
-        let (mut app, log) = rack_with(Some(clap("com.punklabs.onetrick.cryptid")));
+        let (mut app, log) = rack_with_plugin("test.drums", "Drum Machine");
         let ctx = egui::Context::default();
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
         assert_eq!(app.kb_type(), KeyboardType::Drums);
@@ -45121,7 +45146,7 @@ mod instrument_keyboard_tests {
     /// and lets it go on release.
     #[test]
     fn the_bass_neck_plays_the_string_and_fret_pressed() {
-        let (mut app, log) = rack_with(Some(clap("com.punklabs.onetrick.chonk")));
+        let (mut app, log) = rack_with_plugin("test.bass", "Bass Station");
         let ctx = egui::Context::default();
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
         assert_eq!(app.kb_type(), KeyboardType::Bass);
@@ -45190,7 +45215,8 @@ mod instrument_keyboard_tests {
     #[test]
     fn marking_one_rig_leaves_the_other_on_its_own_type() {
         let (mut app, _) = rack_with(None);
-        app.edit_rigs_with(None, Some("Drums"), Some(("com.punklabs.onetrick.cryptid", "Cryptid")));
+        scanned(&mut app, "test.drums", "Drum Machine");
+        app.edit_rigs_with(None, Some("Drums"), Some(("test.drums", "Drum Machine")));
         assert_eq!(app.rig_count(), 2);
         assert_eq!(app.rig_type(0), Some(KeyboardType::Synth));
         assert_eq!(app.rig_type(1), Some(KeyboardType::Drums));
@@ -45566,9 +45592,9 @@ mod offline_shots {
         let clap = |id: &str| NodeKind::Clap { plugin_id: crate::control::ClapId::new(id) };
         let views: &[(&str, &dyn Fn(&mut DemoApp))] = &[
             ("electric-piano", &|a| a.rig_types = vec![Some(KeyboardType::ElectricPiano)]),
-            ("bass", &|a| { rig(a, clap("com.punklabs.onetrick.chonk"), "CHONK"); mains(a); a.octave = 2 }),
-            ("wind", &|a| { rig(a, clap("org.starbreath.starbreath"), "STARBREATH"); mains(a) }),
-            ("drums", &|a| { rig(a, clap("com.punklabs.onetrick.cryptid"), "CRYPTID"); mains(a) }),
+            ("bass", &|a| { rig(a, clap("test.bass"), "BASS"); mains(a); a.rig_types = vec![Some(KeyboardType::Bass)]; a.octave = 2 }),
+            ("wind", &|a| { rig(a, clap("test.wind"), "FLUTE"); mains(a); a.rig_types = vec![Some(KeyboardType::Wind)] }),
+            ("drums", &|a| { rig(a, clap("test.drums"), "DRUMS"); mains(a); a.rig_types = vec![Some(KeyboardType::Drums)] }),
             ("synth", &|a| mains(a)),
             ("piano", &|a| a.rig_types = vec![Some(KeyboardType::Piano)]),
             ("jazz-organ", &|a| a.rig_types = vec![Some(KeyboardType::JazzOrgan)]),

@@ -976,16 +976,9 @@ mod tests {
 
     #[test]
     fn setlist_file_tools_parity_and_exec() {
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["function"]["name"].as_str())
-            .collect();
         for t in ["save_setlist", "load_setlist", "list_setlists", "set_setlist_folder"] {
-            assert!(names.contains(&t), "assistant::tools() missing {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
+            assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
         }
         assert!(tool_is_read_only("list_setlists"));
         assert!(!tool_is_read_only("save_setlist") && tool_changes_only_system("save_setlist"));

@@ -367,7 +367,7 @@ pub fn global() -> Arc<ClockInControl> {
     CTL.get_or_init(|| {
         let c = ClockInControl::new();
         // Never read in tests (rule 37).
-        if let Some(saved) = crate::assistant::load_config_value("midi_clock_in")
+        if let Some(saved) = crate::config::load_config_value("midi_clock_in")
             .and_then(|v| serde_json::from_value::<ClockInSaved>(v).ok())
         {
             c.restore(saved);

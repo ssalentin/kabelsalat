@@ -39,7 +39,7 @@ impl Headless {
         let voice_ids = voices.iter().map(|(_, v)| v.voice_id()).collect();
         let (bus, drain) = crate::control::command_bus();
         let mut engine = GraphEngine::new(Graph::demo_patch(), drain, SR, voices);
-        let mut app = DemoApp::new_app(None, false, Assistant::new());
+        let mut app = DemoApp::new_app(None, false);
         engine.set_rig_snapshot(app.rig_snapshot.clone());
         let graph_pub = Arc::new(Mutex::new(crate::engine::GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
         engine.set_graph_pub(graph_pub.clone());

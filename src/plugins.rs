@@ -1133,7 +1133,7 @@ impl Shelf {
         if cfg!(test) {
             return Self::default();
         }
-        Self::load_from(&crate::assistant::config_path())
+        Self::load_from(&crate::config::config_path())
     }
 
     /// Read a config file's shelf. Anything that is not a list of strings
@@ -1163,11 +1163,11 @@ impl Shelf {
         if cfg!(test) {
             return Ok(());
         }
-        self.save_to(&crate::assistant::config_path())
+        self.save_to(&crate::config::config_path())
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        crate::assistant::save_config_values_to(
+        crate::config::save_config_values_to(
             path,
             &[
                 (Self::FAVORITES_FIELD, serde_json::json!(self.favorites)),

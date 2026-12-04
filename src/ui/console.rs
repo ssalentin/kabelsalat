@@ -130,8 +130,6 @@ impl DemoApp {
         self.dock_kb_rect = laid.bed;
         self.kb_deck_rect = laid.deck;
         self.kb_strip = laid.strip;
-        self.assistant_rect = Rect::NOTHING;
-        self.assistant_input_rect = Rect::NOTHING;
     }
 
     /// White-key width a keybed of width `w` gets (the dock's geometry).

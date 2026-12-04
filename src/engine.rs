@@ -2431,8 +2431,6 @@ pub struct GraphEngine {
     record_pending: Option<(bool, f64)>,
     // Preallocated scratch buffer for each rig's post-fader sum (RT-safe).
     rig_buf: Vec<f32>,
-    /// The audio judge's master tap (#35): pushes only while a listen records.
-    listen: Option<crate::listen::Tap>,
     // "Sync to transport": start recording on master Play, stop on Stop.
     record_sync: bool,
     // A synced take is armed but not started until the song clock reaches
@@ -2641,7 +2639,6 @@ impl GraphEngine {
             arm_rigs: [false; MAX_RIGS],
             record_pending: None,
             rig_buf: vec![0.0; 8192 * 2],
-            listen: None,
             record_sync: false,
             record_sync_pending: false,
             meter: MasterMeter::new(sample_rate),
@@ -3709,10 +3706,6 @@ impl GraphEngine {
                 }
             }
         }
-    }
-
-    pub fn set_listen_tap(&mut self, tap: crate::listen::Tap) {
-        self.listen = Some(tap);
     }
 
     fn record_mask(&self) -> u64 {
@@ -8583,9 +8576,6 @@ impl GraphEngine {
             // user hears. RT-safe — push never blocks; a full ring drops frames.
             if let Some(rec) = &mut self.recorder {
                 rec.push_stereo(data, ch);
-            }
-            if let Some(listen) = &mut self.listen {
-                listen.push_stereo(data, ch);
             }
             // Meter tap: loudness/true-peak/bands (Bravo 1) on the same final
             // output the user hears.

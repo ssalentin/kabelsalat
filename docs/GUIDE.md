@@ -57,8 +57,8 @@ every keyboard shortcut.
   - [Keep an eye on the engine](#keep-an-eye-on-the-engine)
   - [Diagnose latency and xruns with Audio Doctor](#diagnose-latency-and-xruns-with-audio-doctor)
   - [Raspberry Pi and headless racks (ARM64)](#raspberry-pi-and-headless-racks-arm64)
-- [The assistant and AI agents](#the-assistant-and-ai-agents)
-  - [Ask the assistant — or your own AI agent](#ask-the-assistant--or-your-own-ai-agent)
+- [AI agents (MCP)](#ai-agents-mcp)
+  - [Control kabelsalat from your AI agent (MCP)](#control-kabelsalat-from-your-ai-agent-mcp)
 
 ## Find your way around
 
@@ -321,7 +321,7 @@ on the way: the built-in **MIDI transpose**, or any installed LV2 MIDI plugin
 (note transposers, filters, arpeggiators — pick one in **Plugins** and press
 *Add MIDI strip*). The strip shows the plugin's own main controls, they can be
 learned from a hardware knob like any other, and a note released while you turn
-a knob never hangs. The assistant can add strips too (`list_midi_fx`, `add_node`
+a knob never hangs. MCP agents can add strips too (`list_midi_fx`, `add_node`
 with kind `midi_fx`).
 
 <p align="center"><img src="shots/midi-strip.png" width="85%" alt="The rack with a Transpose MIDI strip between Keys and the two Surge synths"/></p>
@@ -345,8 +345,8 @@ them on the back with **Tab**), both with no latency:
   (OUT 1 the left channel, OUT 2 the right). Put an effect on each output and
   cable both into the same unit to process the bands apart.
 
-The assistant adds them with `add_node` (`dsp` = `crossfade` or `split`) and
-wires the second input or output with `to_port` / `from_port` 1.
+MCP agents add them with `add_node` (`dsp` = `crossfade` or `split`) and
+wire the second input or output with `to_port` / `from_port` 1.
 
 ## Plugins
 
@@ -360,7 +360,7 @@ rather than by plugin format: **Instruments**, **Effects**, **MIDI FX**,
 (**Built-in**, **CLAP**, **VST3**, **LV2**). Add an instrument as a **New rack** alongside
 your existing racks or layer it into the active rack, insert any effect onto the
 active rack or straight onto the **Master FX** bus, and filter the mixer's
-**+ insert** picker by the same effect categories. The assistant and MCP agents
+**+ insert** picker by the same effect categories. MCP agents
 search the same taxonomy with `list_plugins`.
 
 <p align="center"><img src="shots/plugins.png" width="85%" alt="The Plugins view organized by type (Instruments, Effects, MIDI FX, Utilities) with effect subcategory and format filters"/></p>
@@ -386,7 +386,7 @@ remove it.
 
 The folders are kept in `~/.config/kabelsalat/config.json` under
 `plugin_dirs`, so sandboxed plugin workers, `kabelsalat mcp` and the
-self-tests search them too. The assistant and MCP agents read and change the
+self-tests search them too. MCP agents read and change the
 same lists with `list_plugin_folders`, `add_plugin_folder` and
 `remove_plugin_folder`.
 
@@ -523,7 +523,7 @@ the true peak is held under −1 dBTP. The column shows the loudness before,
 the loudness now, the true peak and the trim. **Match** measures what you
 played since and corrects the trim; if the limiter has no more to give, the
 readout says so and asks for more master VOLUME. The target is saved with
-the session. The assistant and MCP agents do the same with
+the session. MCP agents do the same with
 `set_master_target` and read the numbers with `get_master_target`.
 
 Parallel paths stay in phase. When a signal splits and meets again, and one
@@ -572,8 +572,8 @@ monitor, so mixing them into the master never feeds kabelsalat's own output
 back, whichever sound card is chosen. At **Master out** a menu lists your sound
 cards: pick your audio interface instead of the laptop speakers and the sound
 moves there at once, without a dropout. The choice is remembered for the next
-start, and **System default** hands the sound back to the system's output. The
-assistant and MCP agents do the same (`list_app_streams`, `set_app_stream`,
+start, and **System default** hands the sound back to the system's output. MCP
+agents do the same (`list_app_streams`, `set_app_stream`,
 `list_audio_outputs`, `set_audio_output`, `set_audio_backend`). System-audio
 strips and live sink moves use PipeWire's Pulse layer (`pactl`, `parec`).
 
@@ -591,7 +591,7 @@ cards besides the master's can play at once. The choice is saved with the
 session. While its card is unplugged a bus is silent and its menu reads **not
 available**; it never falls back to another output, and it plays again when
 the card returns. A second card runs on its own clock, so a bus there can
-arrive a few milliseconds apart from the master. The assistant and MCP agents
+arrive a few milliseconds apart from the master. MCP agents
 do the same (`set_bus_output`, `get_bus_outputs`). This needs PipeWire
 (`pw-cat`, `pactl`).
 
@@ -618,7 +618,7 @@ would without one (the master on 1–2, the rest in the master mix), its menu
 is outlined in amber, and the pre-show check warns, e.g. "The click is
 assigned to outputs 3–4, but this output has 2 channels: it plays in the
 master mix, so the audience hears it". Connect the stage interface and they
-apply again. The assistant and MCP agents do the same (`set_output_route`,
+apply again. MCP agents do the same (`set_output_route`,
 `get_output_routes`). This needs the PipeWire backend; on JACK, route the
 ports in the patchbay. `kabelsalat stage-out-test` checks it on two
 temporary PipeWire null sinks (4 and 2 channels), so nothing is heard.
@@ -667,8 +667,8 @@ and Akai EWI 5000 are built in; more are MIDI Guide CSV files in
 `~/.config/kabelsalat/instruments/`): the Nord's drawbars, rotary switch,
 percussion and drive move the organ, while an EWI forwards CC 2 breath as
 channel pressure alongside CC 2 so both breath-CC and aftertouch wind patches
-respond (and the EWI 5000 is matched automatically by its USB port name). The
-assistant and MCP agents do the same with `list_instrument_profiles` and
+respond (and the EWI 5000 is matched automatically by its USB port name). MCP
+agents do the same with `list_instrument_profiles` and
 `set_device_instrument`: "the Nord is on the second port".
 
 <p align="center"><img src="shots/mixer-midi-learn.png" width="85%" alt="The mixer with learned controls: rack bus faders showing CC 7 and CC 8 beside their dB readouts, and blue outlines on the learned faders, mute buttons and a pan field"/></p>
@@ -785,8 +785,7 @@ foot controller on, and its preset buttons pick songs: program change N jumps
 to song N+1 in the next audio block, and that device's program changes no
 longer reach its instruments (other devices' still do). **Add song from
 session** pulls a saved session into the gig as a new song (reusing matching
-hosted instruments by default), and the
-assistant and MCP agents can read, build and step the setlist.
+hosted instruments by default), and MCP agents can read, build and step the setlist.
 
 Save a complete show with **Save setlist…** / **Load setlist…** (as a
 standalone `<name>.ksalat-setlist` package storing songs, parts, sets, levels,
@@ -798,7 +797,7 @@ browse or load saved setlists anytime under **Library → Setlists** or the
 top-bar **Session** popover. You can also verify a saved setlist offline with
 `kabelsalat preshow-check <path.ksalat-setlist>`, and manage setlists via the
 `save_setlist`, `load_setlist`, `list_setlists` and `set_setlist_folder`
-assistant and MCP tools.
+MCP tools.
 
 <p align="center"><img src="shots/setlist.png" width="85%" alt="The Setlist view: songs with tempo and time signature on the left, parts with per-rig key ranges, transpose, level, velocity range and curve, floating split and knob capture on the right, and the song/part stepper in the top bar"/></p>
 
@@ -969,7 +968,7 @@ values when set. Agents read and change every option with `get_config`,
 
 ### Play along with a backing track
 
-Ask the assistant (or an MCP agent) to play a WAV file and it mixes into the
+Ask an MCP agent to play a WAV file and it mixes into the
 master like AUM's FilePlayer: **loop** restarts it seamlessly, **sync** plays it
 at the transport tempo from its original BPM (a "120 bpm" in the file name is
 picked up; speed changes, pitch follows, no time-stretch), **beats** sets the loop
@@ -1007,7 +1006,7 @@ sets where the next start begins. Every seam is a 5 ms crossfade.
 
 Learn the four actions on pedals like the other show controls (**Setlist →
 Show controls**: Next marker, Previous marker, Loop section, Stop at section
-end). The assistant and MCP agents use the `backing_markers` tool. Markers are
+end). MCP agents use the `backing_markers` tool. Markers are
 saved with the song. In Show mode the waveform, its markers, the playhead and
 the section name sit under the song title.
 
@@ -1045,7 +1044,7 @@ of every armed rack in memory. Right-click **REC** and choose **Save the last
 2:00**: it becomes a take folder like any recording, so the take you did not
 plan is not lost. Settings → Audio → **Keep the last** sets how far back (1 to
 10 minutes, or off); machines with under 3 GB of memory start with it off.
-The assistant and MCP agents save it with `record_save_last`.
+MCP agents save it with `record_save_last`.
 
 ### Record the gig and soundcheck it again later
 
@@ -1093,7 +1092,7 @@ UI thread.
 
 ![The Soundcheck view while a take plays](shots/soundcheck.png)
 
-The assistant and MCP agents do all of it: `list_takes`, `soundcheck_start`
+MCP agents do all of it: `list_takes`, `soundcheck_start`
 (take, marker, loop), `soundcheck_seek`, `soundcheck_loop`, `soundcheck_stop`,
 `soundcheck_status` and `export_take`. `kabelsalat gig-test` records a take
 with inputs, MIDI and two part switches, reads every file back, replays it
@@ -1151,8 +1150,8 @@ live CPU meter directly on every unit of the rack — front and back — with a
 hairline micro-bar and its share of the audio buffer budget (cream normal,
 amber above 15 %, red above 30 %). Adjust the audio **Buffer size** (64–2048 frames, default 256) live
 with **− / +** in Engine info or from **Settings → Audio** — smaller lowers latency,
-larger prevents xruns — and the choice is remembered across restarts. The
-assistant and MCP agents read and adjust the same engine settings
+larger prevents xruns — and the choice is remembered across restarts. MCP
+agents read and adjust the same engine settings
 (`get_engine_info`, `set_buffer_size`).
 
 ### Diagnose latency and xruns with Audio Doctor
@@ -1206,26 +1205,53 @@ monitor:
   and USB autosuspend for your audio interface and MIDI controllers; start with
   a 256-frame buffer (5.3 ms at 48 kHz) and raise it to 512 if xruns appear.
 
-## The assistant and AI agents
+## AI agents (MCP)
 
-### Ask the assistant — or your own AI agent
+### Control kabelsalat from your AI agent (MCP)
 
-Press **C** to open the built-in assistant (**F12** opens the Setlist; **Shift+R**
-resets the selected unit's or active rack's knobs on the rack). Bring your own
-[OpenRouter](https://openrouter.ai/keys)
-key (entered directly in the dock or under **Settings → Agent → API key**) and
-it can set things up for you:
-"add a reverb to this rack", "split the keys at C4", "load a warm pad". One key
-reaches every model: **Settings → Agent → Models** picks the chat model, the
-decisions model and the listening model, or takes any OpenRouter model id. While
-it works, the assistant says what it is doing ("Planning the next step · after
-Load sound"), and when it listens to your sound a bar shows how long it still
-records, in the dock, on the top bar's button and on the rack's hint line.
-Don't want it? Switch **Assistant** off on the same page (or click **Hide Assistant**)
-and it leaves the top bar and the dock. Everything an agent changes lights up in
-the rack, and **Ctrl+Z** undoes both agent turns and manual rack, setlist,
-template and mixer edits in one step. External AI agents (Claude, …) can drive the running app through
-the built-in MCP server; the top bar shows when one is connected and pauses it
-with one click.
+kabelsalat speaks [MCP (Model Context Protocol)](https://modelcontextprotocol.io)
+natively, so your own AI agent — **Claude Code**, **Claude Desktop**, **Cursor**,
+or any other MCP client — can inspect and build racks, patch cables, set up
+keyboard splits, load presets, balance the mixer and manage setlists directly.
 
-<p align="center"><img src="shots/assistant.png" width="85%" alt="The assistant panel at the bottom with quick starters, next to the rack"/></p>
+- **Attach to the running app:** run `kabelsalat mcp --attach` over the app's
+  Unix socket (`$XDG_RUNTIME_DIR/kabelsalat.sock`). Open **Settings → MCP** to
+  see the live connection status and socket path, pause or resume agent control
+  with one click, or copy ready-made setup snippets (**Copy JSON** for Claude
+  Desktop / Cursor / generic MCP clients, or **Copy command** for
+  `claude mcp add kabelsalat -- kabelsalat mcp --attach`).
+- **Headless mode:** run `kabelsalat mcp` without `--attach` to drive an offline
+  or headless engine over stdio (useful on a Raspberry Pi, over SSH or in
+  automated scripts).
+
+```json
+{
+  "mcpServers": {
+    "kabelsalat": {
+      "command": "kabelsalat",
+      "args": ["mcp", "--attach"]
+    }
+  }
+}
+```
+
+External agents get kabelsalat's full workflow automatically as soon as they
+connect:
+
+- **Server instructions & tool annotations:** the MCP server ships built-in
+  instructions explaining kabelsalat's racks, cables, splits, sends, mixer and
+  setlists, and marks every tool with MCP annotations (read-only, idempotent or
+  destructive) so clients know what is safe to run and when to ask first.
+- **Live MCP resources (`application/json`):** agents can read current state
+  directly from `kabelsalat://status`, `kabelsalat://graph`,
+  `kabelsalat://rigs`, `kabelsalat://setlist` and `kabelsalat://mixer`.
+- **Starter prompts:** ready-made musician workflows exposed directly in your
+  MCP client — `build-rig`, `setup-keyboard-split`, `mix-check`,
+  `setup-setlist` and `troubleshoot-audio`.
+- **Live feedback & safety:** every unit an agent touches highlights in the
+  rack, the top bar shows when an MCP client is connected and lets you pause it
+  with one click (synced with **Settings → MCP**), and **Ctrl+Z** undoes an
+  agent's edit burst — as well as manual rack, setlist, template and mixer
+  edits — in a single step.
+
+<p align="center"><img src="shots/settings-mcp.png" width="85%" alt="Settings → MCP showing live MCP bridge status, Pause/Resume control, Unix socket path, and one-click Copy JSON and Copy command snippets for connecting external AI agents"/></p>

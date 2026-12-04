@@ -359,8 +359,8 @@ mod tests {
         assert!(out.contains("plays on the master mix"), "{out}");
         assert_eq!(app.out_route_of(OutSource::Click), None);
         for t in ["set_output_route", "get_output_routes"] {
-            assert!(crate::assistant::tools().as_array().unwrap().iter().any(|x| x["function"]["name"] == t), "{t} is an assistant tool (rule 6)");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "{t} is served to attached agents (rule 66)");
+            assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP misses {t}");
         }
         assert!(tool_is_read_only("get_output_routes") && !tool_is_read_only("set_output_route"));
     }

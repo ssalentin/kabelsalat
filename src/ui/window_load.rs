@@ -857,14 +857,6 @@ mod tests {
     #[test]
     fn set_setlist_window_tool_parity_validation_readiness_and_unloaded_jump() {
         // Tool parity (rules 6, 23, 66).
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["function"]["name"].as_str())
-            .collect();
-        assert!(names.contains(&"set_setlist_window"));
         assert!(UI_BRIDGE_TOOLS.contains(&"set_setlist_window"));
         assert!(!tool_is_read_only("set_setlist_window"));
         assert!(include_str!("../mcp.rs").contains("#[tool(name = \"set_setlist_window\""));

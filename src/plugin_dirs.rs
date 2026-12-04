@@ -268,7 +268,7 @@ pub fn custom(format: Format) -> Vec<PathBuf> {
 /// else the config file.
 pub fn init() {
     let from_env = std::env::var(ENV).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let v = from_env.or_else(|| crate::assistant::load_config_value(CONFIG_FIELD));
+    let v = from_env.or_else(|| crate::config::load_config_value(CONFIG_FIELD));
     if let Some(v) = v {
         set(PluginDirs::from_json(&v));
     }
@@ -276,7 +276,7 @@ pub fn init() {
 
 /// Write the folders to `config.json` (a no-op in tests, rule 37).
 pub fn save(dirs: &PluginDirs) -> std::io::Result<()> {
-    crate::assistant::save_config_value(CONFIG_FIELD, dirs.to_json())
+    crate::config::save_config_value(CONFIG_FIELD, dirs.to_json())
 }
 
 /// What a child process gets in [`ENV`] to search the same folders.
@@ -321,8 +321,8 @@ pub fn lv2_bundles(standard: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// The tools that change the folders, for `assistant::tools()`, the app's
-/// `exec_tool` and headless MCP alike (rule 6).
+/// The tools that change the folders, for the app's `exec_tool` and
+/// headless MCP alike (rule 6).
 pub const EDIT_TOOLS: [&str; 2] = ["add_plugin_folder", "remove_plugin_folder"];
 pub const LIST_TOOL: &str = "list_plugin_folders";
 
@@ -501,7 +501,7 @@ mod tests {
         std::fs::write(&path, r#"{"buffer_frames": 128, "plugin_dirs": {"clap": ["/old"]}}"#).unwrap();
         let mut d = PluginDirs::default();
         d.add(Format::Lv2, "/opt/lv2").unwrap();
-        crate::assistant::save_config_values_to(&path, &[(CONFIG_FIELD, d.to_json())]).unwrap();
+        crate::config::save_config_values_to(&path, &[(CONFIG_FIELD, d.to_json())]).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["buffer_frames"], 128);
         assert_eq!(PluginDirs::from_json(&v[CONFIG_FIELD]), d);

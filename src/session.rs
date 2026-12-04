@@ -1729,11 +1729,11 @@ pub fn load_setlists_dir_from(config_path: &Path) -> Option<PathBuf> {
 /// Persist or clear the configured setlists folder in `config_path`.
 pub fn save_setlists_dir_to(config_path: &Path, dir: Option<&Path>) -> std::io::Result<()> {
     match dir {
-        Some(path) => crate::assistant::save_config_values_to(
+        Some(path) => crate::config::save_config_values_to(
             config_path,
             &[(SETLISTS_DIR_CONFIG_FIELD, serde_json::json!(path.to_string_lossy()))],
         ),
-        None => crate::assistant::remove_config_field_from(config_path, SETLISTS_DIR_CONFIG_FIELD),
+        None => crate::config::remove_config_field_from(config_path, SETLISTS_DIR_CONFIG_FIELD),
     }
 }
 
@@ -1748,7 +1748,7 @@ pub fn setlists_dir_configured() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    load_setlists_dir_from(&crate::assistant::config_path())
+    load_setlists_dir_from(&crate::config::config_path())
 }
 
 /// Active directory for saved setlists (isolated under `cfg(test)`).
@@ -1767,7 +1767,7 @@ pub fn save_setlists_dir(dir: Option<&Path>) -> std::io::Result<()> {
     if cfg!(test) {
         return Ok(());
     }
-    save_setlists_dir_to(&crate::assistant::config_path(), dir)
+    save_setlists_dir_to(&crate::config::config_path(), dir)
 }
 
 /// Sorted list of saved setlist names in `dir`.

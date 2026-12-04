@@ -127,7 +127,7 @@ struct Timing {
 
 fn run_scene(scene: &Scene, frames: usize) -> Timing {
     const WARMUP: usize = 60;
-    let mut app = DemoApp::new_app(None, false, Assistant::new());
+    let mut app = DemoApp::new_app(None, false);
     if let Some(g) = &scene.graph {
         app.build_rack(g, &[]);
     }
@@ -453,7 +453,7 @@ fn run_builtin_session_load(rounds: usize, print_human: bool) -> anyhow::Result<
 
     let (bus, drain) = crate::control::command_bus();
     let mut engine = GraphEngine::new(Graph::default(), drain, SR, Vec::new());
-    let mut app = DemoApp::new_app(None, false, Assistant::new());
+    let mut app = DemoApp::new_app(None, false);
     app.sessions_dir_override = Some(scratch.clone());
     app.build_rack(&Graph::default(), &[]);
     engine.set_rig_snapshot(app.rig_snapshot.clone());
@@ -554,6 +554,61 @@ fn run_builtin_session_load(rounds: usize, print_human: bool) -> anyhow::Result<
     Ok(SessionLoadReport { bench: "session-load-bench", mode: "builtin", rounds, targets: vec![row] })
 }
 
+struct BenchRig {
+    engine: GraphEngine,
+    app: DemoApp,
+    ctx: egui::Context,
+    buf: Vec<f32>,
+    started: std::time::Instant,
+}
+
+impl BenchRig {
+    fn new(lv2: Vec<Lv2PluginInfo>) -> anyhow::Result<Self> {
+        let sample_rate = 48000.0;
+        let (voices, mains) = startup_voices(sample_rate)?;
+        let controllers = voices.iter().map(|(_, v)| v.controller()).collect();
+        let voice_ids = voices.iter().map(|(_, v)| v.voice_id()).collect();
+        let (bus, drain) = crate::control::command_bus();
+        let mut engine = GraphEngine::new(Graph::demo_patch(), drain, sample_rate, voices);
+        let mut app = DemoApp::new_app(None, false);
+        engine.set_rig_snapshot(app.rig_snapshot.clone());
+        let graph_pub = Arc::new(Mutex::new(crate::engine::GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
+        engine.set_graph_pub(graph_pub.clone());
+        let (voice_tx, voice_rx) = rtrb::RingBuffer::new(VOICE_RING);
+        let (retire_tx, retire_rx) = rtrb::RingBuffer::new(VOICE_RING);
+        engine.set_voice_channels(voice_rx, retire_tx);
+        engine.spawn_lv2_loader();
+        app.lv2_loader_client = engine.lv2_loader_client();
+        app.graph_pub = Some(graph_pub);
+        app.attach_engine(mains, controllers, voice_ids, sample_rate, voice_tx, retire_rx, Arc::new(Mutex::new(bus)));
+        app.plugins_lv2 = lv2;
+        app.plugins_loaded = true;
+        Ok(Self {
+            engine,
+            app,
+            ctx: egui::Context::default(),
+            buf: vec![0.0; 256 * 2],
+            started: std::time::Instant::now(),
+        })
+    }
+
+    fn frame(&mut self) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
+        raw.time = Some(self.started.elapsed().as_secs_f64());
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
+        out.textures_delta.clear(); // rule 11
+        self.engine.render(&mut self.buf, 2);
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..8 {
+            self.frame();
+        }
+    }
+}
+
 pub fn run_session_load(args: &[String]) -> anyhow::Result<()> {
     let opts = parse_session_load_args(args)?;
     let print_human = !opts.json;
@@ -567,7 +622,7 @@ pub fn run_session_load(args: &[String]) -> anyhow::Result<()> {
     }
 
     let rounds = opts.rounds.unwrap_or(2);
-    let mut rig = EvalRig::new(Assistant::new(), &(Vec::new(), crate::lv2::discover()))?;
+    let mut rig = BenchRig::new(crate::lv2::discover())?;
     rig.settle();
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     let mut per_path: Vec<(String, usize, usize, usize, usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = Vec::new();
@@ -700,7 +755,7 @@ fn measure_startup(with_plugins: bool) -> anyhow::Result<StartupBenchReport> {
     let voice_ids: Vec<u64> = voices.iter().map(|(_, v)| v.voice_id()).collect();
     let (bus, drain) = crate::control::command_bus();
     let mut engine = GraphEngine::new(Graph::demo_patch(), drain, SR, voices);
-    let mut app = DemoApp::new_app(None, false, Assistant::new());
+    let mut app = DemoApp::new_app(None, false);
     engine.set_rig_snapshot(app.rig_snapshot.clone());
     let graph_pub = Arc::new(Mutex::new(crate::engine::GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
     engine.set_graph_pub(graph_pub.clone());

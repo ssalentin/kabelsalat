@@ -647,7 +647,7 @@ pub fn global() -> Arc<ClockControl> {
     CLOCK.get_or_init(|| {
         let c = ClockControl::new();
         // Never read in tests (rule 37): load_config_value is a no-op there.
-        if let Some(saved) = crate::assistant::load_config_value("midi_clock")
+        if let Some(saved) = crate::config::load_config_value("midi_clock")
             .and_then(|v| serde_json::from_value::<ClockSaved>(v).ok())
         {
             c.restore(saved);

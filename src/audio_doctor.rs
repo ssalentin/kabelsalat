@@ -1603,10 +1603,10 @@ pub fn measure_round_trip(
 
 pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let want_json = args.iter().any(|a| a == "--json");
-    let choice = audio_backend::effective_choice(crate::assistant::load_audio_backend());
-    let target = crate::assistant::load_config_str("audio_output");
+    let choice = audio_backend::effective_choice(crate::config::load_audio_backend());
+    let target = crate::config::load_config_str("audio_output");
     let rate = audio_backend::probe_sample_rate(choice, target.as_deref()).round() as u32;
-    let buf = crate::assistant::load_buffer_frames();
+    let buf = crate::config::load_buffer_frames();
     let t = Instant::now();
     let facts = gather_facts(EngineFacts {
         backend_choice: choice.as_str().to_string(),

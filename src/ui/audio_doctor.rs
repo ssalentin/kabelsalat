@@ -760,14 +760,8 @@ pub(super) mod tests {
 
     #[test]
     fn audio_doctor_tool_is_registered_read_only_and_returns_structured_json() {
-        let names: Vec<String> = crate::assistant::tools()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
-            .collect();
-        assert!(names.iter().any(|n| n == "audio_doctor"), "assistant::tools() missing audio_doctor");
         assert!(UI_BRIDGE_TOOLS.contains(&"audio_doctor"), "UI_BRIDGE_TOOLS missing audio_doctor");
+        assert!(include_str!("../mcp.rs").contains("#[tool(name = \"audio_doctor\""), "MCP missing audio_doctor");
         assert!(tool_is_read_only("audio_doctor"), "audio_doctor must be read-only");
         assert!(!crate::bridge::refused_while_paused(&serde_json::json!({
             "op": "ui",

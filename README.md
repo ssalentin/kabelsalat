@@ -212,14 +212,16 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
   cues per song and part** to lighting and gear.
   → [Follow](docs/GUIDE.md#follow-another-clock), [Cues](docs/GUIDE.md#send-lighting-lyric-and-gear-cues)
 
-**Engine and assistant**
+**Engine and MCP**
 - **See the load per unit** and fix crackles with **Audio Doctor**.
   → [Engine](docs/GUIDE.md#keep-an-eye-on-the-engine),
   [Audio Doctor](docs/GUIDE.md#diagnose-latency-and-xruns-with-audio-doctor)
-- **An optional assistant (C)** ("split the keys at C4", "add a reverb") and an
-  MCP server for your own AI agent, with **Ctrl+Z** undo for both agent and
-  manual edits. Off with one switch.
-  → [Assistant](docs/GUIDE.md#ask-the-assistant--or-your-own-ai-agent)
+- **Control kabelsalat from your AI agent (MCP):** built-in MCP server
+  (`kabelsalat mcp --attach` for the running app, `kabelsalat mcp` headless)
+  with setup snippets in **Settings → MCP**, live rack highlights, one-click
+  top-bar pause, and single-step **Ctrl+Z** undo for both agent and manual
+  edits.
+  → [Control kabelsalat from your AI agent (MCP)](docs/GUIDE.md#control-kabelsalat-from-your-ai-agent-mcp)
 
 ## Install
 

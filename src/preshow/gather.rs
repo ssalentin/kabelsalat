@@ -159,12 +159,12 @@ pub fn machine_facts(s: &Session) -> Facts {
     let mut facts = Facts {
         midi_ports: lists.0,
         outputs: lists.1,
-        chosen_output: crate::assistant::load_config_str("audio_output"),
+        chosen_output: crate::config::load_config_str("audio_output"),
         inputs: lists.2,
         plugins: Some(installed),
         ..Default::default()
     };
-    complete(&mut facts, s, crate::assistant::load_buffer_frames(), 48_000.0);
+    complete(&mut facts, s, crate::config::load_buffer_frames(), 48_000.0);
     facts
 }
 

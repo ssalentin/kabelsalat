@@ -14,7 +14,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use midir::os::unix::{VirtualInput, VirtualOutput};
 use midir::{Ignore, MidiInput, MidiOutput};
 
-use crate::assistant;
 use crate::host::{ClapVoice, ClapVoiceMain, VoiceController};
 
 const MAX_EVENTS: usize = 200;
@@ -58,10 +57,6 @@ struct PreviewApp {
     tone_busy: Arc<AtomicBool>,
     audio_info: String,
     ui_scale: f32,
-    assistant: assistant::Assistant,
-    key_input: String,
-    chat_input: String,
-    note_offs: Vec<(std::time::Instant, u8)>,
     surge_ctrl: Option<VoiceController>,
     // !Send: CLAP main-thread object, stays on the UI thread for state/GUI.
     _surge_main: Option<ClapVoiceMain>,
@@ -280,10 +275,6 @@ impl PreviewApp {
             tone_busy: Arc::new(AtomicBool::new(false)),
             audio_info,
             ui_scale,
-            assistant: assistant::Assistant::new(),
-            key_input: String::new(),
-            chat_input: String::new(),
-            note_offs: Vec::new(),
             surge_ctrl,
             _surge_main: surge_main,
         }
@@ -384,111 +375,6 @@ impl PreviewApp {
         } else if let Some(pos) = self.held_keys.iter().position(|(k, _)| *k == key) {
             let (_, note) = self.held_keys.remove(pos);
             self.note_event(note, false);
-        }
-    }
-
-    fn assistant_panel(&mut self, root: &mut egui::Ui) {
-        egui::Panel::right("assistant")
-            .default_size(340.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(10)))
-            .show(root, |ui| {
-                ui.heading("Assistant");
-                ui.label(egui::RichText::new("OpenRouter · bring your own key").small());
-                ui.add_space(6.0);
-                if !self.assistant.key_set {
-                    ui.label("Paste your OpenRouter API key:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.key_input)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("Save key").clicked() && !self.key_input.trim().is_empty() {
-                        let k = self.key_input.trim().to_string();
-                        match self.assistant.save_api_key(&k) {
-                            Ok(()) => self.key_input.clear(),
-                            Err(e) => self.assistant.history.push(assistant::ChatLine {
-                                role: "error".into(),
-                                text: format!("could not save key: {e}"),
-                            }),
-                        }
-                    }
-                    ui.label(
-                        egui::RichText::new(
-                            "Stored locally (~/.config/kabelsalat/config.json, 0600). Sent only to openrouter.ai.",
-                        )
-                        .small()
-                        .italics(),
-                    );
-                } else {
-                    let avail = ui.available_height();
-                    egui::ScrollArea::vertical()
-                        .max_height((avail - 90.0).max(100.0))
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.assistant.history {
-                                let (label, color) = match line.role.as_str() {
-                                    "user" => ("You", YELLOW),
-                                    "assistant" => ("Assistant", GREEN),
-                                    _ => ("Error", egui::Color32::from_rgb(0xf7, 0x76, 0x8e)),
-                                };
-                                ui.label(egui::RichText::new(label).small().strong().color(color));
-                                ui.label(&line.text);
-                                ui.add_space(6.0);
-                            }
-                            if self.assistant.busy {
-                                ui.label(egui::RichText::new("thinking…").italics().small());
-                            }
-                        });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.chat_input)
-                                .desired_width((ui.available_width() - 64.0).max(80.0))
-                                .hint_text("Ask or instruct…"),
-                        );
-                        let enter =
-                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.button("Send").clicked() || enter)
-                            && !self.chat_input.trim().is_empty()
-                            && !self.assistant.busy
-                        {
-                            let t = self.chat_input.trim().to_string();
-                            self.chat_input.clear();
-                            self.assistant.send_user(t);
-                        }
-                    });
-                }
-            });
-    }
-
-    fn exec_tool(&mut self, name: &str, args: &serde_json::Value) -> String {
-        match name {
-            "get_status" => serde_json::json!({
-                "audio": self.audio_info,
-                "synth": self.synth_status,
-                "midi_in": self.hw_status,
-                "midi_monitor": self.midi_status,
-                "ui_scale": self.ui_scale,
-                "octave": self.octave,
-                "recent_events": self.events.lock().map(|q| q.iter().rev().take(10).cloned().collect::<Vec<_>>()).unwrap_or_default(),
-            })
-            .to_string(),
-            "play_note" => {
-                let note = args.get("note").and_then(|v| v.as_u64()).unwrap_or(60).min(127) as u8;
-                let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(10000);
-                self.note_event(note, true);
-                self.note_offs.push((
-                    std::time::Instant::now() + std::time::Duration::from_millis(ms),
-                    note,
-                ));
-                format!("played note {note} for {ms} ms")
-            }
-            "set_octave" => {
-                let oct = args.get("octave").and_then(|v| v.as_u64()).unwrap_or(4).clamp(1, 7) as u8;
-                self.octave = oct;
-                format!("octave set to C{oct}")
-            }
-            _ => format!("unknown tool: {name}"),
         }
     }
 
@@ -650,23 +536,6 @@ impl eframe::App for PreviewApp {
                 self.handle_key(key, pressed, repeat);
             }
         }
-        // Scheduled note-offs (assistant play_note tool).
-        let now = std::time::Instant::now();
-        let mut i = 0;
-        while i < self.note_offs.len() {
-            if self.note_offs[i].0 <= now {
-                let (_, note) = self.note_offs.remove(i);
-                self.note_event(note, false);
-            } else {
-                i += 1;
-            }
-        }
-        // Assistant events (tool calls execute here, on the UI thread).
-        for batch in self.assistant.poll() {
-            let results = batch.iter().map(|call| self.exec_tool(&call.name, &call.args).into()).collect();
-            self.assistant.send_tool_results(results);
-        }
-        self.assistant_panel(root);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(16)))
             .show(root, |ui| {

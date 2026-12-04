@@ -741,7 +741,7 @@ const RETRO_MINUTES_FIELD: &str = "retro_minutes";
 /// is 2 minutes, or off on a machine with under 3 GiB of memory.
 pub fn retro_minutes_setting() -> u32 {
     let max = crate::retro::MINUTES_CHOICES.iter().copied().max().unwrap_or(0) as u64;
-    crate::assistant::load_config_value(RETRO_MINUTES_FIELD)
+    crate::config::load_config_value(RETRO_MINUTES_FIELD)
         .and_then(|v| v.as_u64())
         .map(|m| m.min(max) as u32)
         .unwrap_or_else(|| {
@@ -751,7 +751,7 @@ pub fn retro_minutes_setting() -> u32 {
 }
 
 pub fn save_retro_minutes(minutes: u32) -> std::io::Result<()> {
-    crate::assistant::save_config_value(RETRO_MINUTES_FIELD, serde_json::json!(minutes))
+    crate::config::save_config_value(RETRO_MINUTES_FIELD, serde_json::json!(minutes))
 }
 
 fn default_retro_minutes(mem_kib: Option<u64>) -> u32 {

@@ -20,10 +20,345 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::assistant::{config_path, save_config_values_to};
 use crate::show::{
     ShowAction, ShowControl, ShowControls, ShowMsg, MAX_PROGRAM_DEVICES, NO_SHOW_CONTROLS,
 };
+
+pub fn config_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home)
+        .join(".config")
+        .join("kabelsalat")
+        .join("config.json")
+}
+
+/// A string field of config.json (None in tests — they never read the
+/// user's config, rule 37).
+pub fn load_config_str(field: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get(field).and_then(|m| m.as_str()).map(str::to_string))
+        .filter(|m| !m.is_empty())
+}
+
+/// Any JSON field of config.json (None in tests, rule 37).
+pub fn load_config_value(field: &str) -> Option<Value> {
+    if cfg!(test) {
+        return None;
+    }
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|mut v| v.get_mut(field).map(Value::take))
+}
+
+/// Merge one JSON field into config.json (no-op in tests, rule 37).
+pub fn save_config_value(field: &str, value: Value) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_config_values_to(&config_path(), &[(field, value)])
+}
+
+/// Merge key/value pairs into a config JSON file (mode 0600), preserving
+/// unrelated fields.
+pub(crate) fn save_config_values_to(path: &Path, pairs: &[(&str, Value)]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut v: Value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    for (k, val) in pairs {
+        v[*k] = val.clone();
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Merge one string field into config.json (mode 0600) — never drops the
+/// other fields.
+pub fn save_config_field(field: &str, value: &str) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    } // tests never touch the user's real config
+    save_config_values_to(&config_path(), &[(field, json!(value))])
+}
+
+/// Remove one field from a config JSON file (mode 0600), preserving other fields.
+pub fn remove_config_field_from(path: &Path, field: &str) -> std::io::Result<()> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let mut v: Value = serde_json::from_str(&raw)
+        .ok()
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        if obj.remove(field).is_none() {
+            return Ok(());
+        }
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Remove one field from config.json (test-safe no-op under cfg(test), rule 37).
+pub fn remove_config_field(field: &str) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    remove_config_field_from(&config_path(), field)
+}
+
+/// Load persisted count-in `(enabled, bars)` from `path` (defaults: `(false, 1)`).
+pub fn load_count_in_from(path: &Path) -> (bool, u8) {
+    let v: Option<Value> =
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let enabled =
+        v.as_ref().and_then(|v| v.get("count_in_enabled")).and_then(Value::as_bool).unwrap_or(false);
+    let bars = v
+        .as_ref()
+        .and_then(|v| v.get("count_in_bars"))
+        .and_then(Value::as_u64)
+        .map(|b| b.clamp(1, crate::transport::MAX_COUNT_IN_BARS as u64) as u8)
+        .unwrap_or(1);
+    (enabled, bars)
+}
+
+pub fn save_count_in_to(path: &Path, enabled: bool, bars: u8) -> std::io::Result<()> {
+    let bars = bars.clamp(1, crate::transport::MAX_COUNT_IN_BARS);
+    save_config_values_to(path, &[("count_in_enabled", json!(enabled)), ("count_in_bars", json!(bars))])
+}
+
+/// Persisted count-in `(enabled, bars)` in config.json (test-safe no-op under cfg(test)).
+pub fn load_count_in() -> (bool, u8) {
+    if cfg!(test) {
+        return (false, 1);
+    }
+    load_count_in_from(&config_path())
+}
+
+pub fn save_count_in(enabled: bool, bars: u8) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_count_in_to(&config_path(), enabled, bars)
+}
+
+pub fn load_reduce_motion_from(path: &Path) -> bool {
+    let v: Option<Value> =
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok());
+    v.as_ref().and_then(|v| v.get("ui_reduce_motion")).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub fn save_reduce_motion_to(path: &Path, reduce: bool) -> std::io::Result<()> {
+    save_config_values_to(path, &[("ui_reduce_motion", json!(reduce))])
+}
+
+/// Persisted `ui_reduce_motion` flag in config.json (default false, test-safe no-op under cfg(test)).
+pub fn load_reduce_motion() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    load_reduce_motion_from(&config_path())
+}
+
+pub fn save_reduce_motion(reduce: bool) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_reduce_motion_to(&config_path(), reduce)
+}
+
+/// Persisted `session_autosave` flag in config.json (default on; off in
+/// tests, which never write the user's sessions, rule 37).
+pub fn load_session_autosave() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("session_autosave").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
+pub fn save_session_autosave(on: bool) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_config_values_to(&config_path(), &[("session_autosave", json!(on))])
+}
+
+/// Load persisted `audio_buffer_frames` from `path` (default `bridge::BUFFER_FRAMES`).
+pub fn load_buffer_frames_from(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("audio_buffer_frames").and_then(Value::as_u64))
+        .map(|n| n as u32)
+        .filter(|&n| crate::bridge::valid_buffer_frames(n))
+        .unwrap_or(crate::bridge::BUFFER_FRAMES)
+}
+
+pub fn save_buffer_frames_to(path: &Path, frames: u32) -> std::io::Result<()> {
+    let frames = if crate::bridge::valid_buffer_frames(frames) {
+        frames
+    } else {
+        crate::bridge::BUFFER_FRAMES
+    };
+    save_config_values_to(path, &[("audio_buffer_frames", json!(frames))])
+}
+
+/// Persisted `audio_buffer_frames` in config.json (default 256, test-safe under cfg(test), rule 37).
+pub fn load_buffer_frames() -> u32 {
+    if cfg!(test) {
+        return crate::bridge::BUFFER_FRAMES;
+    }
+    load_buffer_frames_from(&config_path())
+}
+
+pub fn save_buffer_frames(frames: u32) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_buffer_frames_to(&config_path(), frames)
+}
+
+/// Load persisted `audio_backend` from `path` (default `Auto`).
+pub fn load_audio_backend_from(path: &Path) -> crate::audio_backend::AudioBackendChoice {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("audio_backend").and_then(Value::as_str).map(str::to_string))
+        .and_then(|s| crate::audio_backend::AudioBackendChoice::parse(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_audio_backend_to(
+    path: &Path,
+    backend: crate::audio_backend::AudioBackendChoice,
+) -> std::io::Result<()> {
+    save_config_values_to(path, &[("audio_backend", json!(backend.as_str()))])
+}
+
+/// Persisted `audio_backend` in config.json (default `Auto`, test-safe under cfg(test), rule 37).
+pub fn load_audio_backend() -> crate::audio_backend::AudioBackendChoice {
+    if cfg!(test) {
+        return crate::audio_backend::AudioBackendChoice::Auto;
+    }
+    load_audio_backend_from(&config_path())
+}
+
+pub fn save_audio_backend(backend: crate::audio_backend::AudioBackendChoice) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_audio_backend_to(&config_path(), backend)
+}
+
+/// Cable visual opacity bounds (`0.3..=1.0`, default `1.0`).
+pub const MIN_CABLE_OPACITY: f32 = 0.3;
+pub const MAX_CABLE_OPACITY: f32 = 1.0;
+pub const DEFAULT_CABLE_OPACITY: f32 = 1.0;
+
+/// Cable tension bounds (`0.0..=1.0`, default `0.5`).
+pub const MIN_CABLE_TENSION: f32 = crate::rope::MIN_TENSION;
+pub const MAX_CABLE_TENSION: f32 = crate::rope::MAX_TENSION;
+pub const DEFAULT_CABLE_TENSION: f32 = crate::rope::DEFAULT_TENSION;
+
+pub fn clamp_cable_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(MIN_CABLE_OPACITY, MAX_CABLE_OPACITY)
+    } else {
+        DEFAULT_CABLE_OPACITY
+    }
+}
+
+pub fn clamp_cable_tension(tension: f32) -> f32 {
+    if tension.is_finite() {
+        tension.clamp(MIN_CABLE_TENSION, MAX_CABLE_TENSION)
+    } else {
+        DEFAULT_CABLE_TENSION
+    }
+}
+
+/// Load persisted `cable_opacity` from `path` (default `1.0`, clamped to `0.3..=1.0`).
+pub fn load_cable_opacity_from(path: &Path) -> f32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("cable_opacity").and_then(Value::as_f64))
+        .map(|v| clamp_cable_opacity(v as f32))
+        .unwrap_or(DEFAULT_CABLE_OPACITY)
+}
+
+pub fn save_cable_opacity_to(path: &Path, opacity: f32) -> std::io::Result<()> {
+    let clamped = (clamp_cable_opacity(opacity) * 100.0).round() / 100.0;
+    save_config_values_to(path, &[("cable_opacity", json!(clamped))])
+}
+
+/// Persisted `cable_opacity` in config.json (default `1.0`, test-safe under cfg(test), rule 37).
+pub fn load_cable_opacity() -> f32 {
+    if cfg!(test) {
+        return DEFAULT_CABLE_OPACITY;
+    }
+    load_cable_opacity_from(&config_path())
+}
+
+pub fn save_cable_opacity(opacity: f32) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_cable_opacity_to(&config_path(), opacity)
+}
+
+/// Load persisted `cable_tension` from `path` (default `0.5`, clamped to `0.0..=1.0`).
+pub fn load_cable_tension_from(path: &Path) -> f32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("cable_tension").and_then(Value::as_f64))
+        .map(|v| clamp_cable_tension(v as f32))
+        .unwrap_or(DEFAULT_CABLE_TENSION)
+}
+
+pub fn save_cable_tension_to(path: &Path, tension: f32) -> std::io::Result<()> {
+    let clamped = (clamp_cable_tension(tension) * 100.0).round() / 100.0;
+    save_config_values_to(path, &[("cable_tension", json!(clamped))])
+}
+
+/// Persisted `cable_tension` in config.json (default `0.5`, test-safe under cfg(test), rule 37).
+pub fn load_cable_tension() -> f32 {
+    if cfg!(test) {
+        return DEFAULT_CABLE_TENSION;
+    }
+    load_cable_tension_from(&config_path())
+}
+
+pub fn save_cable_tension(tension: f32) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_cable_tension_to(&config_path(), tension)
+}
 
 pub const SHOW_MODE_FIELD: &str = "show_mode";
 pub const SHOW_CONTROLS_FIELD: &str = "show_controls";
@@ -1035,5 +1370,109 @@ mod tests {
             .unwrap();
         assert!(other_sb);
         assert!(!other_mt);
+    }
+
+    #[test]
+    fn count_in_persists_in_config_json_preserving_other_fields() {
+        let dir = ScratchDir::new("count-in");
+        let p = dir.0.join("config.json");
+        std::fs::write(&p, r#"{"other_field":"keep-me"}"#).unwrap();
+
+        assert_eq!(load_count_in_from(&p), (false, 1));
+        save_count_in_to(&p, true, 2).unwrap();
+        assert_eq!(load_count_in_from(&p), (true, 2));
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["other_field"], json!("keep-me"));
+
+        save_count_in_to(&p, false, 9).unwrap();
+        assert_eq!(load_count_in_from(&p), (false, crate::transport::MAX_COUNT_IN_BARS));
+    }
+
+    #[test]
+    fn reduce_motion_persists_in_config_json_preserving_other_fields() {
+        let dir = ScratchDir::new("reduce-motion");
+        let p = dir.0.join("config.json");
+        std::fs::write(&p, r#"{"other_field":"keep-me"}"#).unwrap();
+
+        assert!(!load_reduce_motion_from(&p));
+        save_reduce_motion_to(&p, true).unwrap();
+        assert!(load_reduce_motion_from(&p));
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["other_field"], json!("keep-me"));
+        assert_eq!(raw["ui_reduce_motion"], json!(true));
+    }
+
+    #[test]
+    fn remove_config_field_removes_only_target_and_preserves_mode() {
+        let dir = ScratchDir::new("rm-field");
+        let p = dir.0.join("config.json");
+        std::fs::write(&p, r#"{"target_field":"gone","kept_field":"stay"}"#).unwrap();
+
+        remove_config_field_from(&p, "target_field").unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(raw.get("target_field").is_none());
+        assert_eq!(raw["kept_field"], json!("stay"));
+    }
+
+    #[test]
+    fn buffer_frames_persists_to_config_and_rejects_invalid_values() {
+        let dir = ScratchDir::new("buffer-frames");
+        let p = dir.0.join("config.json");
+
+        assert_eq!(load_buffer_frames_from(&p), crate::bridge::BUFFER_FRAMES);
+        save_buffer_frames_to(&p, 512).unwrap();
+        assert_eq!(load_buffer_frames_from(&p), 512);
+        save_buffer_frames_to(&p, 128).unwrap();
+        assert_eq!(load_buffer_frames_from(&p), 128);
+        // Invalid config values fall back to default.
+        std::fs::write(&p, r#"{"audio_buffer_frames": 300}"#).unwrap();
+        assert_eq!(load_buffer_frames_from(&p), crate::bridge::BUFFER_FRAMES);
+    }
+
+    #[test]
+    fn audio_backend_persists_to_config_and_rejects_invalid_values() {
+        use crate::audio_backend::AudioBackendChoice;
+        let dir = ScratchDir::new("audio-backend");
+        let p = dir.0.join("config.json");
+
+        assert_eq!(load_audio_backend_from(&p), AudioBackendChoice::Auto);
+        for c in [
+            AudioBackendChoice::PipeWire,
+            AudioBackendChoice::Jack,
+            AudioBackendChoice::Alsa,
+            AudioBackendChoice::Auto,
+        ] {
+            save_audio_backend_to(&p, c).unwrap();
+            assert_eq!(load_audio_backend_from(&p), c);
+        }
+        std::fs::write(&p, r#"{"audio_backend": "oss"}"#).unwrap();
+        assert_eq!(load_audio_backend_from(&p), AudioBackendChoice::Auto);
+    }
+
+    #[test]
+    fn cable_opacity_and_tension_persist_and_clamp_in_config() {
+        let dir = ScratchDir::new("cable-cfg");
+        let p = dir.0.join("config.json");
+
+        assert!((load_cable_opacity_from(&p) - DEFAULT_CABLE_OPACITY).abs() < 1e-6);
+        assert!((load_cable_tension_from(&p) - DEFAULT_CABLE_TENSION).abs() < 1e-6);
+
+        save_cable_opacity_to(&p, 0.65).unwrap();
+        save_cable_tension_to(&p, 0.85).unwrap();
+        assert!((load_cable_opacity_from(&p) - 0.65).abs() < 1e-3);
+        assert!((load_cable_tension_from(&p) - 0.85).abs() < 1e-3);
+
+        // Out-of-range values are clamped on both save and load.
+        save_cable_opacity_to(&p, 0.05).unwrap();
+        save_cable_tension_to(&p, 1.8).unwrap();
+        assert!((load_cable_opacity_from(&p) - MIN_CABLE_OPACITY).abs() < 1e-3);
+        assert!((load_cable_tension_from(&p) - MAX_CABLE_TENSION).abs() < 1e-3);
+
+        std::fs::write(&p, r#"{"cable_opacity": 0.1, "cable_tension": -0.4, "other": true}"#).unwrap();
+        assert!((load_cable_opacity_from(&p) - MIN_CABLE_OPACITY).abs() < 1e-6);
+        assert!((load_cable_tension_from(&p) - MIN_CABLE_TENSION).abs() < 1e-6);
+        save_cable_opacity_to(&p, 0.75).unwrap();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["other"], json!(true), "preserves unrelated config fields");
     }
 }

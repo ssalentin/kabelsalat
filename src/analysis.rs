@@ -296,6 +296,38 @@ pub fn presence(reference: &[f32], tap: &[f32], max_lag: usize) -> f32 {
     xcorr_peak(reference, tap, max_lag).r.abs()
 }
 
+/// Interleaved audio clip, mono or stereo, for offline test renders and WAV export.
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+impl Clip {
+    /// Encode the clip as 16-bit PCM WAV bytes.
+    pub fn wav(&self) -> Vec<u8> {
+        let data_len = (self.samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&self.channels.to_le_bytes());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.extend_from_slice(&(self.sample_rate * 2 * self.channels as u32).to_le_bytes());
+        out.extend_from_slice(&(2 * self.channels).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for s in &self.samples {
+            out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +430,17 @@ mod tests {
         assert!(peak(&w) <= 1.0 && peak(&p) < 1.0, "in range: {} {}", peak(&w), peak(&p));
         assert!(white(1).take(64).eq(white(1).take(64)) && !white(1).take(64).eq(white(2).take(64)));
         assert!(pink(3).take(64).eq(pink(3).take(64)));
+    }
+
+    #[test]
+    fn a_wav_holds_every_sample_with_a_valid_header() {
+        let clip = Clip { sample_rate: 48_000, channels: 2, samples: vec![0.0, 0.5, -0.5, 1.0, 2.0, -2.0] };
+        let wav = clip.wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize, wav.len() - 8);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 12);
+        let samples: Vec<i16> = wav[44..].chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(samples, vec![0, 16384, -16384, 32767, 32767, -32767]);
     }
 }

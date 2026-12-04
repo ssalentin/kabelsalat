@@ -358,7 +358,7 @@ fn save(dir: &Path, clips: &[Clip]) -> anyhow::Result<()> {
         let slug: String = c.listen.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '-' }).collect();
         let slug: String = slug.split('-').filter(|w| !w.is_empty()).take(10).collect::<Vec<_>>().join("-");
         let path = dir.join(format!("{}-{}--listen-for-{slug}.wav", i + 1, c.file));
-        let clip = crate::listen::Clip { sample_rate: SR as u32, channels: 2, samples: c.samples.clone() };
+        let clip = crate::analysis::Clip { sample_rate: SR as u32, channels: 2, samples: c.samples.clone() };
         std::fs::write(&path, clip.wav())?;
         let back = crate::player::load_file(&path)?;
         // 16-bit PCM: the writer scales by 32767, the reader by 32768.

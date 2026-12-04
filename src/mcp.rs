@@ -330,19 +330,10 @@ struct PluginFolderArgs {
     path: String,
 }
 
-/// Arguments for `install_instrument`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct InstallInstrumentArgs {
-    /// Catalog instrument id from list_instruments, e.g. setbfree, surge-xt, odin2.
-    id: String,
-    /// Must be true: installing changes the user's system.
-    confirm: bool,
-}
-
 /// Arguments for `load_template`.
 #[derive(Debug, Deserialize, JsonSchema)]
 struct LoadTemplateArgs {
-    /// Template name: cathedral_organ | jazz_organ | rock_organ | ambient_pad | synth_lead | guitar_rig | stage_sends (a singer's or guitarist's stage rig from built-in units: Audio In → Tone → Limiter → Master at show level, Hall and Echo aux buses, and a song whose Verse, Chorus and Solo each recall a send scene) | demo | multi_rig.
+    /// Template name: factory_piano | factory_epiano | ambient_pad | synth_lead | audio_input | demo | multi_rig.
     name: String,
 }
 
@@ -1060,7 +1051,7 @@ struct SetParamArgs {
     #[serde(default)]
     param: Option<u32>,
     /// Parameter name, main control name, face knob label, or musical alias
-    /// (e.g. "cutoff", "time", "pingpong", "8'", "leslie").
+    /// (e.g. "cutoff", "time", "pingpong", "drive").
     #[serde(default, alias = "knob")]
     name: Option<String>,
     /// Optional CLAP module filter when matching by `name` (requires `--attach` for CLAP).
@@ -1116,28 +1107,6 @@ struct SetNodePlayingArgs {
     node: NodeId,
     /// true = start this instrument, false = stop it.
     playing: bool,
-}
-
-/// Arguments for `list_sounds`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ListSoundsArgs {
-    /// Words matched against the sounds' names, e.g. "flute", "pad warm", "jazz".
-    query: String,
-    /// Rig index whose instrument is searched (default: the rig in view; headless: 0).
-    rig: Option<usize>,
-    /// Instrument node id, for a rig with several different instruments.
-    node: Option<NodeId>,
-}
-
-/// Arguments for `load_sound`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct LoadSoundArgs {
-    /// Sound query (words, or an entry of list_sounds).
-    query: String,
-    /// Rig index (default: the rig in view; headless: 0).
-    rig: Option<usize>,
-    /// Instrument node id, for a rig with several different instruments.
-    node: Option<NodeId>,
 }
 
 /// Arguments for `set_split`.
@@ -1675,8 +1644,6 @@ struct SetKeyboardModeArgs {
     rig: Option<usize>,
     /// Show (true) or hide (false) the virtual keyboard dock.
     open: Option<bool>,
-    /// Expand the keyboard dock to fullscreen performance mode (true) or return to bottom dock (false).
-    expanded: Option<bool>,
     /// Jazz Organ: stack Upper (Ch 1) and Lower (Ch 2) manuals.
     dual_manual: Option<bool>,
     /// Synth: fold the keybed to show only in-scale keys.
@@ -1802,9 +1769,9 @@ struct ListParamsArgs {
 /// Arguments for `inspect_plugin`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct InspectPluginArgs {
-    /// Plugin name, CLAP id, VST3 CID, LV2 URI, built-in DSP kind, or catalog id.
+    /// Plugin name, CLAP id, VST3 CID, LV2 URI, or built-in DSP kind.
     query: Option<String>,
-    /// Optional format filter: "all" | "builtin" | "clap" | "vst3" | "lv2" | "catalog".
+    /// Optional format filter: "all" | "builtin" | "clap" | "vst3" | "lv2".
     format: Option<String>,
     /// Optional live rack node id to inspect its active plugin and configuration.
     node: Option<NodeId>,
@@ -2216,7 +2183,6 @@ fn headless_keyboard_state(st: &State) -> Value {
     let a = &rigs[active];
     json!({
         "open": false,
-        "expanded": false,
         "rig": active,
         "auto": !a["marked"].as_bool().unwrap_or(false),
         "marked": a["marked"],
@@ -2238,40 +2204,6 @@ fn with_rig_types(mut data: Value, types: &[Value]) -> Value {
         }
     }
     data
-}
-
-fn sound_args(query: &str, rig: Option<usize>, node: Option<NodeId>) -> Value {
-    let mut a = json!({"query": query});
-    if let Some(r) = rig { a["rig"] = json!(r); }
-    if let Some(n) = node { a["node"] = json!(n); }
-    a
-}
-
-/// The instruments of a headless graph, as the sound tools address them.
-/// LV2 nodes count when their plugin declares itself an instrument.
-fn headless_instruments(graph: &Graph, lv2: &[crate::lv2::Lv2PluginInfo]) -> Vec<crate::sounds::Unit> {
-    graph.nodes.iter().filter_map(|n| {
-        let instrument = crate::sounds::Instrument::of(&n.kind)?;
-        if let crate::sounds::Instrument::Lv2(uri) = &instrument {
-            if !lv2.iter().any(|p| p.uri == *uri && p.is_instrument) { return None; }
-        }
-        Some(crate::sounds::Unit { node: n.id, rig: n.rig as usize, name: name_str(&n.name).to_string(), instrument, slot: None })
-    }).collect()
-}
-
-/// The instrument a headless sound tool means and its library, scanned in
-/// the caller (no UI thread here). A plugin's own preset list is only
-/// known to the running app.
-fn headless_sound_library(graph: &Graph, rig: Option<usize>, node: Option<NodeId>) -> Result<(crate::sounds::Unit, Arc<crate::sounds::Library>), String> {
-    static LIBRARIES: std::sync::OnceLock<crate::sounds::Libraries> = std::sync::OnceLock::new();
-    let has_lv2 = graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::Lv2 { .. }));
-    let lv2 = if has_lv2 { crate::lv2::discover() } else { Vec::new() };
-    let rig = rig.unwrap_or(0);
-    let unit = crate::sounds::pick_unit(&headless_instruments(graph, &lv2), rig, &format!("Rig {}", rig + 1), node)?;
-    match LIBRARIES.get_or_init(|| crate::sounds::Libraries::blocking(crate::sounds::scan).watching(crate::sounds::folder_stamp)).get(&unit.instrument) {
-        crate::sounds::Lookup::Ready(library) => Ok((unit, library)),
-        _ => Err(format!("{}'s presets are read from the live plugin: attach to the running app (kabelsalat mcp --attach)", unit.name)),
-    }
 }
 
 /// Headless mode hosts only its startup voices (the plugins' main thread
@@ -2806,7 +2738,7 @@ impl McpServer {
         ok_json(json!("reset: worst render time, late blocks, xruns and each unit's maximum start again from now"))
     }
 
-    #[tool(name = "get_keyboard_state", description = "Read the virtual software keyboard dock state: open, expanded (fullscreen mode), the active rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums), whether it is marked or follows its instrument (auto, marked), the detected type, rigs (every rig's index, name, type, detected type and marked), target instrument, octave, sustain, swell, dual_manual, scale_fold, y_touch and synth_drag.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "get_keyboard_state", description = "Read the virtual software keyboard dock state: open, the active rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums), whether it is marked or follows its instrument (auto, marked), the detected type, rigs (every rig's index, name, type, detected type and marked), target instrument, octave, sustain, swell, dual_manual, scale_fold, y_touch and synth_drag.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_keyboard_state(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -2815,7 +2747,7 @@ impl McpServer {
         ok_json(headless_keyboard_state(&st))
     }
 
-    #[tool(name = "set_keyboard_mode", description = "Configure the virtual software keyboard dock: open/close it, toggle expanded/fullscreen performance view, mark a rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums) or return it to auto (follow its instrument), or toggle surface options (dual_manual, scale_fold, y_touch, synth_drag: gliss|slide). rig is 0-based (rig 0 = the first rig, Rig A) and defaults to the active rig; the keyboard plays the active rig's type.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "set_keyboard_mode", description = "Configure the virtual software keyboard dock: open/close it, mark a rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums) or return it to auto (follow its instrument), or toggle surface options (dual_manual, scale_fold, y_touch, synth_drag: gliss|slide). rig is 0-based (rig 0 = the first rig, Rig A) and defaults to the active rig; the keyboard plays the active rig's type.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_keyboard_mode(&self, Parameters(args): Parameters<SetKeyboardModeArgs>) -> Result<CallToolResult, McpError> {
         let parsed_mode = match args.mode.as_deref() {
             Some(s) => match crate::keyboard::KeyboardMode::parse(s) {
@@ -2835,7 +2767,6 @@ impl McpServer {
                 "mode": args.mode,
                 "rig": args.rig,
                 "open": args.open,
-                "expanded": args.expanded,
                 "dual_manual": args.dual_manual,
                 "scale_fold": args.scale_fold,
                 "y_touch": args.y_touch,
@@ -2999,7 +2930,7 @@ impl McpServer {
     }
 
     /// Directly edit an internal synth/FX parameter or rack knob.
-    #[tool(name = "set_param", description = "Directly edit a node's internal parameter or rack knob live (CLAP synths/FX like Starbreath or Surge XT, LV2 plugins, setBfree organ, built-in DSP, Master, Arp, Audio In, or MIDI FX). Identify by param (id) or name (+ optional module for CLAP), using musical text (e.g. '300 ms', '1.2 kHz', '+4 dB', 'Ping-Pong', 'FAST', '6/8'), native value (min..max from list_params), or normalized (0..1). On CLAP nodes, target defaults to 'plugin' (requires --attach); pass target='knob' or name='LEVEL' for the rack LEVEL knob.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "set_param", description = "Directly edit a node's internal parameter or rack knob live (CLAP synths/FX like Starbreath or Surge XT, LV2 plugins, built-in DSP, Master, Arp, Audio In, or MIDI FX). Identify by param (id) or name (+ optional module for CLAP), using musical text (e.g. '300 ms', '1.2 kHz', '+4 dB', 'Ping-Pong', '6/8'), native value (min..max from list_params), or normalized (0..1). On CLAP nodes, target defaults to 'plugin' (requires --attach); pass target='knob' or name='LEVEL' for the rack LEVEL knob.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_param(&self, Parameters(args): Parameters<SetParamArgs>) -> Result<CallToolResult, McpError> {
         let remote = {
             let st = self.state.lock().unwrap();
@@ -3073,36 +3004,6 @@ impl McpServer {
                 };
                 let txt = crate::dsp::format_dsp_value(dk, spec.native_param, norm);
                 (spec.engine_param, spec.label.to_string(), norm as f64, norm as f64, txt)
-            }
-            nk if crate::organ::is_organ(nk) => {
-                let spec = if let Some(pid) = args.param {
-                    crate::organ::param_specs().iter().find(|s| s.param == pid)
-                } else {
-                    name_q.and_then(crate::organ::find_param)
-                };
-                let Some(spec) = spec else {
-                    if let Some(cc) = name_q.and_then(crate::matrix::parse_midi_cc_name) {
-                        return tool_err(format!("'{}' is MIDI CC {cc}, not a parameter — map a controller to it with set_cc_map", name_q.unwrap_or("")));
-                    }
-                    return tool_err("unknown setBfree organ control");
-                };
-                let norm = if let Some(t) = text_q {
-                    let Some(v) = crate::organ::parse_text_value(spec.param, t) else {
-                        return tool_err(format!("could not parse '{t}' for {}", spec.name));
-                    };
-                    v
-                } else if let Some(n) = args.normalized {
-                    n.clamp(0.0, 1.0) as f32
-                } else {
-                    let raw = args.value.unwrap() as f32;
-                    if spec.param < crate::organ::P_BASE + crate::organ::DRAWBARS as u32 && raw > 1.0 {
-                        crate::organ::drawbar_value(raw.round().clamp(0.0, 8.0) as u8)
-                    } else {
-                        raw.clamp(0.0, 1.0)
-                    }
-                };
-                let txt = crate::organ::format_value(spec.param, norm);
-                (spec.param, spec.name.to_string(), norm as f64, norm as f64, txt)
             }
             NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } => {
                 let infos = crate::lv2::control_infos_blocking(uri.as_str());
@@ -3574,7 +3475,7 @@ impl McpServer {
     }
 
     /// List instrument profiles and what each device has.
-    #[tool(name = "list_instrument_profiles", description = "List the instrument profiles (what every controller of a hardware instrument means, e.g. the Nord Electro 2: drawbars, rotary, percussion, drive) with the rack nodes each would drive and which CC lands on which parameter, and the hardware MIDI devices with the profile each has now. Attached: the app's ports (chosen_by: pick = set by hand or by an agent, port name = recognised from the port's name). Headless: no MIDI ports are open, so devices lists the indices a profile was set for.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "list_instrument_profiles", description = "List the instrument profiles (what every controller of a hardware instrument means, e.g. Akai EWI 4000s/5000 breath/glide/hold) with the rack nodes each would drive and which CC lands on which parameter, and the hardware MIDI devices with the profile each has now. Attached: the app's ports (chosen_by: pick = set by hand or by an agent, port name = recognised from the port's name). Headless: no MIDI ports are open, so devices lists the indices a profile was set for.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_instrument_profiles(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -3598,7 +3499,7 @@ impl McpServer {
     }
 
     /// Pick the instrument profile of a hardware device.
-    #[tool(name = "set_device_instrument", description = "Say which hardware instrument is on a MIDI port: device is the hardware device index (the N of source 'hw:N'), profile a profile id or name from list_instrument_profiles, or 'none' for no profile. The profile's controllers then drive the rack (all drawbars, rotary, percussion and drive of an organ the device plays) without a MIDI learn per knob; 'none' takes back exactly what the profile bound. Attached: the app remembers the choice for that port across sessions and keeps the bindings in step with the rack. Headless: the choice lasts for this server and the bindings are brought in step with the rack on each call of this tool or list_instrument_profiles.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "set_device_instrument", description = "Say which hardware instrument is on a MIDI port: device is the hardware device index (the N of source 'hw:N'), profile a profile id or name from list_instrument_profiles, or 'none' for no profile. The profile's supported controllers then drive matching nodes in the rack without a MIDI learn per knob; 'none' takes back what the profile bound. Attached: the app remembers the choice for that port across sessions and keeps the bindings in step with the rack. Headless: the choice lasts for this server and the bindings are brought in step with the rack on each call of this tool or list_instrument_profiles.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_device_instrument(&self, Parameters(args): Parameters<SetDeviceInstrumentArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4038,31 +3939,6 @@ impl McpServer {
                     .collect();
                 (specs.len(), list)
             }
-            nk if crate::organ::is_organ(nk) => {
-                let specs = crate::organ::param_specs();
-                let list: Vec<Value> = specs
-                    .iter()
-                    .filter(|s| {
-                        if words.is_empty() { return true; }
-                        let hay = format!("{} {} {}", s.name, s.range, s.description).to_lowercase();
-                        words.iter().all(|w| hay.contains(w))
-                    })
-                    .take(limit)
-                    .map(|s| json!({
-                        "id": s.param,
-                        "name": s.name,
-                        "value": s.default,
-                        "text": crate::organ::format_value(s.param, s.default),
-                        "default": s.default,
-                        "min": 0.0,
-                        "max": 1.0,
-                        "stepped": s.stepped,
-                        "range": s.range,
-                        "description": s.description,
-                    }))
-                    .collect();
-                (specs.len(), list)
-            }
             NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } => {
                 let infos = crate::lv2::control_infos_blocking(uri.as_str());
                 let list: Vec<Value> = infos
@@ -4163,7 +4039,7 @@ impl McpServer {
         }))
     }
 
-    /// Deep technical and musical inspection of any plugin (built-in DSP, CLAP, LV2, catalog, or live node).
+    /// Deep technical and musical inspection of any plugin (built-in DSP, CLAP, VST3, LV2, or live node).
     #[tool(name = "inspect_plugin", description = "Inspect any plugin's architecture, musical role, modules, and parameter specifications (ranges, defaults, units, scale points). Pass `query` (plugin name/id/URI/DSP kind) or `node` (live rack node id).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn inspect_plugin(&self, Parameters(args): Parameters<InspectPluginArgs>) -> Result<CallToolResult, McpError> {
         let remote = {
@@ -4195,11 +4071,7 @@ impl McpServer {
                 .iter()
                 .map(|s| json!({"kind": s.kind, "name": s.name, "category": s.category, "summary": s.summary, "param_count": s.params.len()}))
                 .collect();
-            let catalog: Vec<Value> = crate::catalog::CATALOG
-                .iter()
-                .map(|c| json!({"id": c.id, "name": c.name, "format": c.format.label(), "description": c.description}))
-                .collect();
-            return ok_json(json!({"builtin_dsp": builtins, "catalog": catalog}));
+            return ok_json(json!({"builtin_dsp": builtins}));
         }
         let mut matches: Vec<Value> = Vec::new();
         if matches!(format.as_str(), "all" | "builtin") {
@@ -4221,31 +4093,6 @@ impl McpServer {
                             "unit": p.unit, "range": p.range, "default": p.default, "description": p.description,
                         })).collect::<Vec<_>>(),
                     }));
-                }
-            }
-        }
-        if matches!(format.as_str(), "all" | "catalog" | "clap" | "lv2") {
-            for c in crate::catalog::CATALOG {
-                let hay = format!("{} {} {} {} {} {}", c.id, c.name, c.description, c.about, c.clap_id.unwrap_or(""), c.lv2_uris.join(" ")).to_lowercase();
-                if words.iter().all(|w| hay.contains(w)) {
-                    let mut entry = json!({
-                        "format": "catalog",
-                        "plugin_format": c.format.label(),
-                        "id": c.id,
-                        "name": c.name,
-                        "description": c.description,
-                        "about": c.about,
-                        "clap_id": c.clap_id,
-                        "lv2_uris": c.lv2_uris,
-                    });
-                    if c.lv2_uris.contains(&crate::organ::B_SYNTH) {
-                        entry["params"] = Value::Array(
-                            crate::organ::param_specs().iter().map(|p| json!({
-                                "id": p.param, "name": p.name, "range": p.range, "default": p.default, "stepped": p.stepped,
-                            })).collect()
-                        );
-                    }
-                    matches.push(entry);
                 }
             }
         }
@@ -4301,17 +4148,6 @@ impl McpServer {
                         return tool_err(e);
                     }
                     reset_names.push(spec.label.to_string());
-                }
-            }
-            nk if crate::organ::is_organ(nk) => {
-                for spec in crate::organ::param_specs() {
-                    if !words.is_empty() && !words.iter().all(|w| spec.name.to_lowercase().contains(w)) {
-                        continue;
-                    }
-                    if let Err(e) = send_cmd(&mut st, Command::SetParam { node: args.node, param: spec.param, value: spec.default as f64 }) {
-                        return tool_err(e);
-                    }
-                    reset_names.push(spec.name.to_string());
                 }
             }
             NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } => {
@@ -4442,7 +4278,7 @@ impl McpServer {
     }
 
     /// Add a standard rig to the running setup.
-    #[tool(name = "undo", description = "Undo the last agent job in the running app (needs kabelsalat mcp --attach): one step per burst of attached MCP calls served by the app (add_rig, load_sound, set_cc_map, ...). Restores graph, cables, knobs, synth sounds, matrix, rigs and mixer.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "undo", description = "Undo the last agent job in the running app (needs kabelsalat mcp --attach): one step per burst of attached MCP calls served by the app (add_rig, set_param, set_cc_map, ...). Restores graph, cables, knobs, synth sounds, matrix, rigs and mixer.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn undo(&self) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("undo", json!({}));
@@ -5198,7 +5034,7 @@ impl McpServer {
     }
 
     /// Load a starter template, replacing the patch.
-    #[tool(name = "load_template", description = "Load a starter template, replacing the current patch (Command::LoadGraph + its default knob values). name: cathedral_organ (Aeolus pipe organ, full stops, cathedral reverb) | jazz_organ (setBfree tonewheel 88 8000 000, percussion, slow Leslie) | rock_organ (setBfree through the Guitarix amp + cabinet) | ambient_pad (Surge → delay → reverb) | synth_lead (Surge → slap delay → reverb) | guitar_rig (Audio In → Scream → Delay → Reverb → Amp → Cabinet → Master: a live guitar/mic input with a tuner on the Audio In unit's face) | stage_sends (a singer's or guitarist's stage rig from built-in units: Audio In → Tone → Limiter → Master at show level, Hall and Echo aux buses, and a song whose Verse, Chorus and Solo each recall a send scene) | demo | multi_rig (the two demo patches exist in the running app only). The result lists any catalog plugins the template needs that are not installed (install them with install_instrument).", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "load_template", description = "Load a starter template, replacing the current patch (Command::LoadGraph + its default knob values). name: factory_piano (Built-in sampled Acoustic Piano) | factory_epiano (Built-in sampled Electric Piano) | ambient_pad (Surge → delay → reverb) | synth_lead (Surge → slap delay → reverb) | audio_input (Audio In → compressor/EQ → delay → reverb → Master) | demo | multi_rig (the two demo patches exist in the running app only).", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn load_template(&self, Parameters(args): Parameters<LoadTemplateArgs>) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("load_template", json!({"name": args.name}));
@@ -5219,8 +5055,6 @@ impl McpServer {
             let _ = send_cmd(&mut st, Command::SetParam { node: p.node, param: p.param, value: p.value });
         }
         st.graph = s.graph.clone();
-        // What the session holds beside the graph: its sends, and the
-        // setlist of a template that brings one (stage_sends, #415).
         for x in s.sends() {
             let _ = send_cmd(&mut st, Command::SetSend { from: x.from, bus: x.bus, level: Some(x.level), pre: Some(x.pre) });
         }
@@ -5237,15 +5071,6 @@ impl McpServer {
             "edges": s.graph.edges.len(),
         });
         note_silent_claps(&st, &mut result);
-        // Headless: the same on-disk bundle probe list_instruments uses.
-        let roots_raw = crate::catalog::plugin_roots(&crate::catalog::home_dir());
-        let roots: Vec<&std::path::Path> = roots_raw.iter().map(|p| p.as_path()).collect();
-        let scan = crate::catalog::ScanSet::default();
-        let missing = crate::catalog::missing(t.plugins(), |e| crate::catalog::installed(e, &scan, &roots));
-        if !missing.is_empty() {
-            result["missing_plugins"] = json!(missing.iter().map(|e| e.id).collect::<Vec<_>>());
-            result["install_hint"] = json!(crate::catalog::install_hint(&missing));
-        }
         ok_json(result)
     }
 
@@ -5279,44 +5104,6 @@ impl McpServer {
         }
         let presets = crate::session::list_rig_presets(&st.rig_presets_dir);
         ok_json(json!({"presets": presets}))
-    }
-
-    /// Search the sound library of a rig's instrument.
-    #[tool(name = "list_sounds", description = "Search the sound library of ONE instrument: Surge patches, Dexed DX7 cartridge voices, Aeolus organ registrations, Unsampled Piano CPU/room profiles (Full, Balanced, Light, Dry, Light Dry), an LV2 instrument's presets and MIDI programmes (setBfree's organ registrations, Vitalium's presets), or a plugin's own preset list (YANES). rig: whose instrument (default: the rig in view); node: the instrument's node id when a rig holds several different ones. Returns up to 25 sounds plus the instrument and the library they are from. A CLAP plugin's own preset list needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn list_sounds(&self, Parameters(args): Parameters<ListSoundsArgs>) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            return Self::ui_bridge_tool("list_sounds", sound_args(&args.query, args.rig, args.node));
-        }
-        match headless_sound_library(&st.graph, args.rig, args.node) {
-            Ok((unit, library)) => {
-                let answer = crate::sounds::list_answer(&unit, &library, &args.query);
-                serde_json::from_str::<Value>(&answer).map_or_else(|_| tool_err(answer), ok_json)
-            }
-            Err(e) => tool_err(e),
-        }
-    }
-
-    /// Load a sound into a rig's instrument.
-    #[tool(name = "load_sound", description = "Load a sound into a rig's instrument from that instrument's own library (see list_sounds): a Surge patch, a Dexed voice, an Aeolus registration, an Unsampled Piano CPU/room profile (e.g. 'light dry', 'light', 'balanced', 'dry', 'full'), an LV2 preset or MIDI programme, a plugin preset. query: words or an entry of list_sounds; rig: index (default: the rig in view); node: the instrument's node id when a rig holds several different ones. CLAP instruments (Surge, Dexed, Unsampled Piano, YANES) need the running app (kabelsalat mcp --attach): their plugins live on its UI thread.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn load_sound(&self, Parameters(args): Parameters<LoadSoundArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            return Self::ui_bridge_tool("load_sound", sound_args(&args.query, args.rig, args.node));
-        }
-        let (unit, library) = match headless_sound_library(&st.graph, args.rig, args.node) {
-            Ok(found) => found,
-            Err(e) => return tool_err(e),
-        };
-        let sound = match crate::sounds::find_or_explain(&unit, &library, &args.query) {
-            Ok(sound) => sound,
-            Err(e) => return tool_err(e),
-        };
-        let Backend::Local(bus) = &mut st.backend else { unreachable!("the remote backend returned above") };
-        match crate::sounds::load(sound, crate::sounds::Target { node: unit.node, clap: None, bus: Some(bus) }) {
-            Ok(()) => ok_json(json!(crate::sounds::loaded_answer(&unit, sound, &format!("Rig {}", unit.rig + 1)))),
-            Err(e) => tool_err(format!("load_sound failed: {e} — {} needs the running app (kabelsalat mcp --attach)", unit.name)),
-        }
     }
 
     #[tool(name = "get_rigs", description = "Query the multi-rig state: {rigs:[{name, midi_device, type, type_marked}], active}. type is the rig's instrument type (piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums; null for a rig without an instrument), type_marked whether the player or set_keyboard_mode marked it. Empty rigs means single-graph mode (a plain graph load clears it). midi_device null = any source; a number = only that hardware MIDI device.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
@@ -5423,40 +5210,6 @@ impl McpServer {
     #[tool(name = "remove_plugin_folder", description = "Take a custom plugin search folder (from list_plugin_folders) off the list of one format. Nothing on disk is deleted. Standard folders and the *_PATH environment variables cannot be removed. Attached mode rescans the app's plugins in the background.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn remove_plugin_folder(&self, Parameters(args): Parameters<PluginFolderArgs>) -> Result<CallToolResult, McpError> {
         self.edit_plugin_folders("remove_plugin_folder", args)
-    }
-
-    /// List the built-in instrument catalog with installed/running state.
-    #[tool(name = "list_instruments", description = "List the built-in instrument catalog: id, name, format (CLAP/LV2), description, about text, licence, homepage, source code URL, install route (distro package, build from source, or prebuilt GitHub release) and whether each is installed. Attached mode reports the live app's installed/running state; headless mode uses on-disk bundle detection.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn list_instruments(&self) -> Result<CallToolResult, McpError> {
-        let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
-        if remote {
-            return Self::ui_bridge_tool("list_instruments", json!({}));
-        }
-        // Headless: filesystem-only detection (a lilv/clack scan is heavy and
-        // this module must stay scannable without one — rules 48/57).
-        let home = crate::catalog::home_dir();
-        let roots_raw = crate::catalog::plugin_roots(&home);
-        let roots: Vec<&std::path::Path> = roots_raw.iter().map(|p| p.as_path()).collect();
-        let scan = crate::catalog::ScanSet::default();
-        let entries: Vec<Value> = crate::catalog::CATALOG
-            .iter()
-            .map(|e| crate::catalog::entry_json(e, crate::catalog::installed(e, &scan, &roots), false))
-            .collect();
-        ok_json(json!({"instruments": entries}))
-    }
-
-    /// Install a catalog instrument (destructive: requires confirm, and the
-    /// running app which owns the install worker + log + rescan).
-    #[tool(name = "install_instrument", description = "Install a catalog instrument (from list_instruments): a distro package via sudo pacman, a build from GitHub source, or a checksum-verified prebuilt GitHub release, into ~/.clap / ~/.lv2. DESTRUCTIVE: requires confirm=true after asking the user. Runs in the background in the GUI app (live log + plugin rescan), so it needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true))]
-    fn install_instrument(&self, Parameters(args): Parameters<InstallInstrumentArgs>) -> Result<CallToolResult, McpError> {
-        if !args.confirm {
-            return tool_err("not installed: pass confirm=true (ask the user first — installing changes the system)");
-        }
-        let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
-        if remote {
-            return Self::ui_bridge_tool("install_instrument", json!({"id": args.id, "confirm": true}));
-        }
-        tool_err("install_instrument needs the running app (kabelsalat mcp --attach) — installs run in the GUI app")
     }
 
     /// Press a key.
@@ -6461,9 +6214,9 @@ GraphEngine instance with the same tools and semantics.
 the organ rack), while tool arguments use 0-based `rig` indices (`rig=0` = Rack A / rack 1, \
 `rig=1` = Rack B / rack 2). Always refer to them as \"racks\" when speaking to the user. Every \
 rack sounds at once unless `select_rig(..., only=true)` or a setlist part gates them.
-- **Graph & cables:** Nodes are Keys, CLAP/VST3/LV2 instruments (Surge XT, Unsampled Piano, \
-Dexed, setBfree, Aeolus, Odin 2, Vitalium, YANES, …), built-in DSP units (delay, reverb, eq3, \
-filter, limiter, saturation, gain, pan, metronome, crossfade, split), CLAP/VST3/LV2 effects, \
+- **Graph & cables:** Nodes are Keys, CLAP/VST3/LV2 instruments (Surge XT, Dexed, Odin 2, YANES, …), \
+built-in sampled instruments (`factory.piano`, `factory.epiano`, `factory.drums`), built-in DSP units \
+(delay, reverb, eq3, filter, limiter, saturation, gain, pan, metronome, crossfade, split), CLAP/VST3/LV2 effects, \
 Audio In (live mic/guitar/interface with tuner), system audio capture, file player, aux buses, \
 and Master. Wire only nodes within the same rig. Call `get_graph` (or read `kabelsalat://graph`) \
 before wiring so you have authoritative node and cable IDs.
@@ -6477,28 +6230,21 @@ before wiring so you have authoritative node and cable IDs.
 parameter names. Pass `only_modified=true` to audit changes from defaults, `module=...` to slice \
 large CLAP synths (e.g. Surge XT Scene A/B Oscillators, Filters, AEG/FEG, LFOs, FX), and \
 `include_options=true` for stepped choices.
-- `set_param` works on CLAP/VST3 synths & FX, LV2 plugins, setBfree tonewheel organ, built-in DSP, \
+- `set_param` works on CLAP/VST3 synths & FX, LV2 plugins, built-in DSP, \
 Audio In, and Master — by param id OR name (+ optional module), accepting musical text \
-(e.g. \"300 ms\", \"1.2 kHz\", \"+4 dB\", \"Ping-Pong\", \"Highpass\", \"FAST\", \"6/8\"), \
+(e.g. \"300 ms\", \"1.2 kHz\", \"+4 dB\", \"Ping-Pong\", \"Highpass\", \"6/8\"), \
 native values, or normalized 0..1. Batch independent `set_param` calls together.
 - **Built-in DSP native controls:** Delay (`time` 50..2000 ms, `feedback` 0..95%, `mix`, \
 `pingpong` Stereo/Ping-Pong, `damping` 20 kHz..500 Hz), Reverb (`size`, `damping`, `mix`, `width`), \
 Eq3 (`low`/`mid`/`high` ±18 dB, frequencies, `mid_q`), Filter (`cutoff`, `resonance`, `mode` \
 Lowpass/Highpass/DJ Combo), Limiter (`ceiling`, `drive`, `release`), Saturation (`drive`, `mix`, `output`).
-- **setBfree organ:** 9 upper drawbars (`16'`..`1'`, positions 0..8), `Leslie` (STOP/SLOW/FAST), \
-`Percussion` (OFF/ON/SOFT), `Drive`, and `Reverb` — all addressable by name/footage in `set_param`.
 
-## Instruments vs. sound libraries
-- When the user asks for a specific instrument plugin (e.g. Unsampled Piano, Dexed, Odin 2, \
-setBfree, Aeolus, Vitalium, YANES), NEVER substitute a Surge patch. Check \
-`list_plugins(type=\"instrument\")` for its `plugin_id` (CLAP), `cid` (VST3), or `uri` (LV2), \
-or `list_instruments` if not installed (offer `install_instrument` with user confirmation).
-- Each instrument has its own sound library browsed with `list_sounds` and loaded with `load_sound`:
-  - **Dexed:** its factory default `'Say Again.'` is an octave-bouncing echo FX patch — whenever \
-adding a Dexed rack, ALWAYS load a playable DX7 voice (e.g. `'rhodes'`, `'e.piano'`, `'brass'`).
-  - **Unsampled Piano:** profiles (`Full`, `Balanced`, `Light`, `Dry`, `Light Dry`) trade CPU/room.
-  - **Surge XT:** ~3000 patches; a fresh Surge loads its init patch.
-  - **setBfree / Aeolus / Vitalium / YANES:** each uses its own organ registrations or preset library.
+## Instrument plugins
+- When the user asks for a specific instrument plugin (e.g. Dexed, Odin 2, YANES, Surge XT), \
+NEVER substitute another synth. Check `list_plugins(type=\"instrument\")` for its `plugin_id` \
+(CLAP), `cid` (VST3), or `uri` (LV2) and pass it to `add_rig` or `add_node`.
+- Built-in sampled instruments (`factory.piano`, `factory.epiano`, `factory.drums`) are ready \
+out of the box and also available via `load_template` (`factory_piano`, `factory_epiano`).
 
 ## MIDI routing, splits, layers & arps
 - Use `get_matrix`, `set_matrix_cell` (`keys`, `hw_all`, `hw:<index>`), `set_matrix_rule` \
@@ -6533,7 +6279,7 @@ song scope; `set_setlist_window` bounds RAM on large gigs.
 `set_show_mode` opens the locked stage screen; `set_rack_locked` prevents accidental rack edits; \
 `preshow_check` and `audio_doctor` diagnose readiness, PipeWire quantum, RT priority, and xruns.
 - **Sound & safety:** `play_note` and `note_on` produce immediate sound on the user's \
-speakers — only trigger them when the user asked to hear something. Destructive actions (`delete_rig`, `install_instrument`) require \
+speakers — only trigger them when the user asked to hear something. Destructive actions (`delete_rig`) require \
 `confirm: true` — always ask the user before passing `confirm: true`.";
 
 /// Unwrap a tool's `CallToolResult` text payload into a `serde_json::Value` for MCP resources.
@@ -6632,7 +6378,7 @@ impl McpServer {
                 Some("Build a new playable instrument and effect rack (rig) in kabelsalat"),
                 Some(vec![
                     PromptArgument::new("instrument")
-                        .with_description("Desired instrument or sound character (e.g. 'warm Rhodes', 'jazz organ', 'Unsampled Piano')")
+                        .with_description("Desired instrument or sound character (e.g. 'warm Rhodes', 'acoustic piano', 'analog pad')")
                         .with_required(false),
                     PromptArgument::new("effects")
                         .with_description("Optional effects chain (e.g. 'tape delay and hall reverb')")
@@ -6712,7 +6458,7 @@ impl McpServer {
                     "\nWorkflow:\n\
                      1. Read `kabelsalat://rigs` (or call `get_rigs`) and `list_plugins(type=\"instrument\")` to see installed plugins.\n\
                      2. If a specific plugin is requested and installed, use its `plugin_id`/`cid`/`uri` — never substitute Surge.\n\
-                     3. Create the rack with `add_rig` (and `rename_rig` if needed), then load a fitting sound with `load_sound` (for Dexed, never leave the factory default 'Say Again.').\n\
+                     3. Create the rack with `add_rig` (`plugin_id` / `cid`, or `add_node` for LV2/built-in instruments, and `rename_rig` if needed).\n\
                      4. Add any requested effects with `add_insert`, inspect their controls with `list_params`, and sculpt them with `set_param` using musical units.\n\
                      5. Verify wiring via `get_graph` and report the exact rack and unit names.",
                 );
@@ -6727,7 +6473,7 @@ impl McpServer {
                     "Configure a keyboard split in kabelsalat at {split}: lower zone = {low}, upper zone = {high}.\n\n\
                      Workflow:\n\
                      1. Inspect `kabelsalat://rigs`, `kabelsalat://graph`, and `get_matrix`.\n\
-                     2. Ensure both instrument racks/units exist and have appropriate sounds loaded (`add_rig`, `load_sound`).\n\
+                     2. Ensure both instrument racks/units exist (`add_rig`, `add_node`).\n\
                      3. Either split the Keys node with `set_split` (port 0 = LOW below split, port 1 = HIGH at/above; wire via `connect` from_port 0/1; set `low_octave: 1` when putting a bass sound on the LOW zone unless deep sub-bass was asked) OR configure per-rig zones via `set_matrix_rule` / `set_setlist_song` (if floating splits or velocity layers are needed).\n\
                      4. Confirm the resulting routing via `get_matrix` and summarize the split point, zones, and octave shifts."
                 );
@@ -6776,7 +6522,7 @@ impl McpServer {
                      1. Start with `get_status`, `get_engine_info`, `audio_doctor`, and `get_graph` (plus `get_matrix` if MIDI notes aren't reaching an instrument).\n\
                      2. Check DSP %, `late_blocks`, `xruns`, `buffer_frames`, PipeWire quantum/RT scheduling, and top CPU nodes.\n\
                      3. Check for missing MIDI/audio cables, muted/soloed strips or bypassed units, or buses routed to an unavailable output (`get_bus_outputs`, `get_output_routes`).\n\
-                     4. Explain the root cause concisely and propose concrete fixes (e.g. `set_buffer_size`, switching Unsampled Piano to `'light'`, bypassing heavy FX, or repairing cables)."
+                     4. Explain the root cause concisely and propose concrete fixes (e.g. `set_buffer_size`, bypassing heavy FX, or repairing cables)."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
                     .with_description("Diagnose audio crackles, xruns, latency, or silent routing"))
@@ -7260,22 +7006,6 @@ mod tests {
         (server, engine)
     }
 
-    #[test]
-    fn install_instrument_confirm_gate_refuses_without_confirm() {
-        let (server, _engine) = local_server();
-        let is_err = |res: Result<CallToolResult, McpError>| {
-            let v = serde_json::to_value(res.unwrap()).unwrap();
-            v.get("isError").and_then(Value::as_bool) == Some(true)
-        };
-        let args = |v: Value| -> InstallInstrumentArgs { serde_json::from_value(v).unwrap() };
-        assert!(is_err(server.install_instrument(Parameters(args(json!({"id": "setbfree", "confirm": false}))))),
-            "install without confirm is refused (rule 23)");
-        // Headless MCP has no running app; even a confirmed install is refused,
-        // never a local pacman/git subprocess on the server thread.
-        assert!(is_err(server.install_instrument(Parameters(args(json!({"id": "setbfree", "confirm": true}))))),
-            "headless install (no running app) is refused even with confirm");
-    }
-
     /// #19: headless knob names are the rack labels (long names as aliases),
     /// and headless list_params lists the knobs like the attached app does.
     #[test]
@@ -7592,27 +7322,6 @@ mod tests {
         assert!(is_err(server.set_node_playing(Parameters(SetNodePlayingArgs { node: 999, playing: true }))));
     }
 
-    /// Headless sound tools address the same units as the app's: CLAP
-    /// synths and LV2 plugins that declare themselves instruments.
-    #[test]
-    fn headless_sound_tools_see_instruments_not_effects() {
-        let mut g = Graph::default();
-        g.reserve(8, 8);
-        g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let surge = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, name_bytes("SURGE"));
-        let organ = g.add_node(NodeKind::Lv2 { uri: control::Lv2Uri::new("urn:test:organ") }, name_bytes("ORGAN"));
-        g.add_node(NodeKind::Lv2 { uri: control::Lv2Uri::new("urn:test:reverb") }, name_bytes("VERB"));
-        g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        let lv2 = |uri: &str, is_instrument| crate::lv2::Lv2PluginInfo { uri: uri.into(), name: uri.into(), num_ports: 4, is_instrument, ..Default::default() };
-        let units = headless_instruments(&g, &[lv2("urn:test:organ", true), lv2("urn:test:reverb", false)]);
-        assert_eq!(units.iter().map(|u| (u.node, u.name.as_str())).collect::<Vec<_>>(), [(surge, "SURGE"), (organ, "ORGAN")]);
-        assert_eq!(units[1].instrument, crate::sounds::Instrument::Lv2("urn:test:organ".into()));
-        let which = crate::sounds::pick_unit(&units, 0, "Rig 1", None).unwrap_err();
-        assert!(which.contains("2 different instruments"), "{which}");
-        assert_eq!(sound_args("jazz", Some(1), Some(organ)), json!({"query": "jazz", "rig": 1, "node": organ}));
-        assert_eq!(sound_args("jazz", None, None), json!({"query": "jazz"}));
-    }
-
     #[test]
     fn set_split_tool_targets_the_keys_node() {
         let (server, mut engine) = local_server();
@@ -7775,23 +7484,21 @@ mod tests {
         assert!(p.strips.iter().any(|s| s.node == 1 && s.mix.pan == -1.0), "the source strip is panned hard left");
     }
 
-    /// #56 headless: a profile set for a device index binds the organ in
-    /// the engine, raw controller bytes from that device land on the organ's
-    /// own steps, and "none" takes the bindings back.
+    /// #56 headless: a wind instrument profile binds breath CC 2 -> ChannelPressure
+    /// on hosted synths for that hardware device, and "none" takes the binding back.
     #[test]
-    fn a_device_instrument_profile_drives_the_organ_headless() {
-        let mut graph = Graph::demo_patch();
-        let organ = graph.add_node(NodeKind::Lv2 { uri: control::Lv2Uri::new(crate::organ::B_SYNTH) }, crate::control::name_bytes("ORGAN"));
+    fn a_device_instrument_profile_binds_wind_breath_headless() {
+        let graph = Graph::demo_patch();
+        let synth = 1;
+        let delay = 2;
         let (server, mut engine) = local_server();
         {
             let mut st = server.state.lock().unwrap();
             send_cmd(&mut st, Command::LoadGraph { graph: graph.clone() }).unwrap();
             st.graph = graph;
-            // Both ports play the organ (the routes its instance gets when
-            // it attaches, rule 153; no plugin is loaded here).
             for dev in [0, 1] {
                 send_cmd(&mut st, Command::MatrixRule {
-                    source: SourceId::Hardware(dev), dest: organ, channel: None, transpose: 0,
+                    source: SourceId::Hardware(dev), dest: synth, channel: None, transpose: 0,
                     key_lo: 0, key_hi: 127, vel_lo: 0, vel_hi: 127, enabled: true,
                 }).unwrap();
             }
@@ -7800,56 +7507,36 @@ mod tests {
         engine.render(&mut buf, 2);
 
         let list = tool_json(&server.list_instrument_profiles());
-        let electro = list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == "nord-electro-2").expect("the built-in profile");
-        assert_eq!(electro["drives"][0]["node"], json!(organ), "{electro}");
-        assert_eq!(electro["drives"][0]["controls"].as_array().unwrap().len(), 12);
+        let ewi = list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == "akai-ewi-4000s").expect("built-in wind profile");
+        let surge_drive = ewi["drives"].as_array().unwrap().iter().find(|d| d["node"] == json!(synth)).expect("profile drives Surge node");
+        assert!(surge_drive["controls"].as_array().unwrap().iter().any(|c| c["cc"] == json!(2)), "{ewi}");
         assert_eq!(list["devices"], json!([]), "nothing picked yet");
 
         let set = |device: u32, profile: &str| server.set_device_instrument(Parameters(SetDeviceInstrumentArgs { device, profile: profile.into() }));
-        let unknown = set(1, "nord-stage").unwrap();
-        assert!(unknown.is_error == Some(true) && format!("{unknown:?}").contains("nord-electro-2"), "{unknown:?}");
-        assert_eq!(set(99, "nord-electro-2").unwrap().is_error, Some(true));
+        let unknown = set(1, "akai-ewi-9000").unwrap();
+        assert!(unknown.is_error == Some(true) && format!("{unknown:?}").contains("akai-ewi-4000s"), "{unknown:?}");
+        assert_eq!(set(99, "akai-ewi-4000s").unwrap().is_error, Some(true));
 
-        let res = tool_json(&set(1, "Nord Electro 2"));
-        assert_eq!((&res["profile"], &res["source"]), (&json!("nord-electro-2"), &json!("hw:1")), "{res}");
-        assert_eq!(res["drives"], json!([{"node": organ, "name": "ORGAN", "controls": 12}]), "{res}");
-        let maps = tool_json(&server.list_cc_maps(Parameters(ListCcMapsArgs { node: Some(organ), source: Some("hw:1".into()) })));
-        assert_eq!(maps["cc_maps"][0]["bindings"].as_array().unwrap().len(), 12, "{maps}");
+        let res = tool_json(&set(1, "Akai EWI 4000s"));
+        assert_eq!((&res["profile"], &res["source"]), (&json!("akai-ewi-4000s"), &json!("hw:1")), "{res}");
+        let maps = tool_json(&server.list_cc_maps(Parameters(ListCcMapsArgs { node: Some(synth), source: Some("hw:1".into()) })));
+        let bindings = maps["cc_maps"][0]["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 1, "{maps}");
+        assert_eq!(bindings[0]["cc"], json!(2));
         let list = tool_json(&server.list_instrument_profiles());
-        assert_eq!((&list["devices"][0]["device"], &list["devices"][0]["profile"]), (&json!(1), &json!("nord-electro-2")), "{list}");
+        assert_eq!((&list["devices"][0]["device"], &list["devices"][0]["profile"]), (&json!(1), &json!("akai-ewi-4000s")), "{list}");
 
-        // The Nord's bytes: B0 12 56 (8' drawbar), B0 52 7F (rotary fast),
-        // B0 57 00 (percussion off); the same drawbar from another port.
-        {
-            let mut st = server.state.lock().unwrap();
-            for (dev, cc, value) in [(1u32, 0x12u8, 0x56u8), (1, 0x52, 0x7F), (1, 0x57, 0x00), (0, 0x12, 0x7F)] {
-                send_cmd(&mut st, Command::Cc { source: SourceId::Hardware(dev), channel: 0, cc, value }).unwrap();
-            }
-        }
-        engine.render(&mut buf, 2);
-        let log = engine.cc_log.clone();
-        let value_of = |param| log.iter().rev().find(|(n, p, _)| *n == organ && *p == param).map(|(_, _, v)| *v as f32);
-        assert_eq!(log.len(), 3, "only the profiled port's controllers reach the organ: {log:?}");
-        assert_eq!(value_of(crate::organ::drawbar_param(2)).map(crate::organ::drawbar_position), Some(6));
-        assert_eq!(value_of(crate::organ::P_LESLIE).and_then(|v| crate::organ::step_name(crate::organ::P_LESLIE, v)), Some("FAST"));
-        assert_eq!(value_of(crate::organ::P_PERC).and_then(|v| crate::organ::step_name(crate::organ::P_PERC, v)), Some("OFF"));
-
-        // A controller rebound by hand since stays; the rest goes with "none".
+        // A controller bound by hand stays; the profile's binding goes with "none".
         tool_json(&server.set_cc_map(Parameters(SetCcMapArgs {
-            node: organ, source: "hw:1".into(), cc: 111, param: Some(crate::organ::P_REVERB), target: Some("knob".into()), knob: None, mix: None, min: None, max: None, in_min: None, in_max: None,
+            node: delay, source: "hw:1".into(), cc: 111, param: None, target: Some("knob".into()), knob: Some("TIME".into()), mix: None, min: None, max: None, in_min: None, in_max: None,
         })));
         let off = tool_json(&set(1, "none"));
         assert_eq!((&off["profile"], &off["drives"]), (&Value::Null, &json!([])), "{off}");
-        let maps = tool_json(&server.list_cc_maps(Parameters(ListCcMapsArgs { node: Some(organ), source: Some("hw:1".into()) })));
-        let left: Vec<u64> = maps["cc_maps"][0]["bindings"].as_array().unwrap().iter().map(|b| b["cc"].as_u64().unwrap()).collect();
-        assert_eq!(left, [111], "{maps}");
-        {
-            let mut st = server.state.lock().unwrap();
-            send_cmd(&mut st, Command::Cc { source: SourceId::Hardware(1), channel: 0, cc: 0x12, value: 0 }).unwrap();
-        }
-        engine.cc_log.clear();
-        engine.render(&mut buf, 2);
-        assert!(engine.cc_log.is_empty(), "an unbound drawbar moves nothing: {:?}", engine.cc_log);
+        let synth_maps = tool_json(&server.list_cc_maps(Parameters(ListCcMapsArgs { node: Some(synth), source: Some("hw:1".into()) })));
+        assert_eq!(synth_maps["cc_maps"], json!([]), "profile binding cleared: {synth_maps}");
+        let delay_maps = tool_json(&server.list_cc_maps(Parameters(ListCcMapsArgs { node: Some(delay), source: Some("hw:1".into()) })));
+        let left: Vec<u64> = delay_maps["cc_maps"][0]["bindings"].as_array().unwrap().iter().map(|b| b["cc"].as_u64().unwrap()).collect();
+        assert_eq!(left, [111], "{delay_maps}");
     }
 
     #[test]
@@ -8444,7 +8131,11 @@ mod tests {
                 && !instructions.contains("set_master_target")
                 && !instructions.contains("measure_mix")
                 && !instructions.contains("play_demo")
-                && !instructions.contains("stop_demo"),
+                && !instructions.contains("stop_demo")
+                && !instructions.contains("install_instrument")
+                && !instructions.contains("list_instruments")
+                && !instructions.contains("list_sounds")
+                && !instructions.contains("load_sound"),
             "instructions should not reference removed tools"
         );
     }
@@ -8457,7 +8148,18 @@ mod tests {
         assert!(
             !tools.iter().any(|t| matches!(
                 t.name.as_ref(),
-                "listen" | "get_cues" | "set_cues" | "get_master_target" | "set_master_target" | "measure_mix" | "play_demo" | "stop_demo"
+                "listen"
+                    | "get_cues"
+                    | "set_cues"
+                    | "get_master_target"
+                    | "set_master_target"
+                    | "measure_mix"
+                    | "play_demo"
+                    | "stop_demo"
+                    | "install_instrument"
+                    | "list_instruments"
+                    | "list_sounds"
+                    | "load_sound"
             )),
             "removed tools must not be registered"
         );
@@ -8482,12 +8184,11 @@ mod tests {
             assert_eq!(a.read_only_hint, Some(true), "{ro} should be read_only");
             assert_eq!(a.destructive_hint, Some(false), "{ro} should not be destructive");
         }
-        for dest in ["remove_node", "delete_rig", "load_session", "reset_params", "load_template", "install_instrument"] {
+        for dest in ["remove_node", "delete_rig", "load_session", "reset_params", "load_template"] {
             let a = by_name(dest);
             assert_eq!(a.read_only_hint, Some(false), "{dest} should not be read_only");
             assert_eq!(a.destructive_hint, Some(true), "{dest} should be destructive");
         }
-        assert_eq!(by_name("install_instrument").open_world_hint, Some(true));
         for mut_safe in ["add_node", "set_param", "set_bpm", "save_session", "play_note", "select_rig"] {
             let a = by_name(mut_safe);
             assert_eq!(a.read_only_hint, Some(false), "{mut_safe} should not be read_only");
@@ -8578,12 +8279,12 @@ mod tests {
         }
 
         let mut args = JsonObject::new();
-        args.insert("instrument".into(), json!("Unsampled Piano"));
+        args.insert("instrument".into(), json!("Surge XT"));
         args.insert("effects".into(), json!("tape delay and hall reverb"));
-        args.insert("name".into(), json!("Main Piano"));
+        args.insert("name".into(), json!("Main Synth"));
         let res = McpServer::build_prompt("build-rig", Some(&args)).unwrap();
         let ContentBlock::Text(t) = &res.messages[0].content else { panic!("expected text"); };
-        assert!(t.text.contains("Unsampled Piano") && t.text.contains("Main Piano") && t.text.contains("tape delay"));
+        assert!(t.text.contains("Surge XT") && t.text.contains("Main Synth") && t.text.contains("tape delay"));
 
         let mut split_args = JsonObject::new();
         split_args.insert("low_sound".into(), json!("upright bass"));

@@ -99,9 +99,8 @@ const KNOB_SLOT_HALF: f32 = 26.0;
 const WHITE: Color32 = theme::ON_ACCENT; // #FFFBFA
 const BLACK: Color32 = theme::DARK_PANEL; // true dark for glyphs on teal/lit fills
 
-/// The reference CLAP instrument (docs/ARCHITECTURE.md §1). The engine's two voices are Surge,
-/// so it is the only CLAP plugin that can currently be added from the browser.
-use crate::sounds::{DEXED_ID, SURGE_ID};
+/// The reference CLAP instrument (docs/ARCHITECTURE.md §1).
+pub(super) const SURGE_ID: &str = "org.surge-synth-team.surge-xt";
 /// Ring slots between the voice host (this thread) and the audio thread:
 /// a session swap retires every rig's voice and adds the new ones.
 const VOICE_RING: usize = 4 * crate::control::MAX_RIGS;
@@ -179,7 +178,6 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 // alpha/mix live in the theme module (single source for the Signal palette).
 use crate::theme::{alpha, mix};
 
-mod console;
 mod levels;
 mod markers_ui;
 mod show_controls;
@@ -796,33 +794,6 @@ const MAX_PINS: usize = crate::main_controls::FACE_MAIN_CONTROLS;
 const KNOB_LABEL_W: f32 = KNOB_PITCH - 6.0;
 /// How often plugin knobs follow their plugin (values and renamed controls).
 const MAIN_POLL_SECS: f32 = 0.1;
-/// How often an Aeolus face re-reads which stops its plugin has drawn (the
-/// face's own clicks and sound loads update it at once).
-const AEOLUS_POLL_SECS: f32 = 1.0;
-
-/// An Aeolus unit's stop panel: what the plugin has drawn (None until read,
-/// or for an organ other than the default one) and the division shown.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct AeolusFace {
-    drawn: Option<[u32; 4]>,
-    division: usize,
-    tremulant: [bool; 4],
-    couplers: [u8; 4],
-}
-
-impl Default for AeolusFace {
-    /// Manual I, where the registration a fresh Aeolus starts with sits.
-    fn default() -> Self {
-        AeolusFace { drawn: None, division: 2, tremulant: [false; 4], couplers: [0; 4] }
-    }
-}
-
-/// Where an Aeolus face lays out its division tabs and the stops of the
-/// division it shows (rack-local).
-struct AeolusRects {
-    tabs: [Rect; 4],
-    stops: Vec<Rect>,
-}
 /// Readback pause after the UI or a CC moved a plugin knob.
 const READBACK_HOLD_SECS: f32 = 0.3;
 /// The warm shift an instrument's audio cable carries (the former TONE
@@ -1149,30 +1120,15 @@ impl SavedRule {
 
 /// `s` moved onto `graph`, every node id mapped by `remap` (None drops it):
 /// knobs, plugin states, matrix routes and mixer strips follow their node.
-/// Mark every plugin a starter template needs as installed, for tests and
-/// shots: a bundle dir per catalog entry under a private plugin root.
-#[cfg(test)]
-fn template_plugins_installed(app: &mut DemoApp) {
-    let root = std::env::temp_dir().join(format!("ksalat-tpl-plugins-{}", std::process::id()));
-    for t in Template::ALL {
-        for id in t.plugins() {
-            let _ = std::fs::create_dir_all(root.join(crate::catalog::find(id).unwrap().bundles[0]));
-        }
-    }
-    app.catalog_roots = Some(vec![root]);
-}
-
-/// A starter template's hotkey: F5–F7, then the same keys with Shift, then
-/// Shift+F8 (plain F8 is the demo patch).
+/// A starter template's hotkey: F5–F7, then Shift+F5–F6 (plain F8 is the
+/// demo patch).
 fn template_key(t: Template) -> (Key, bool) {
     match t {
-        Template::CathedralOrgan => (Key::F5, false),
-        Template::JazzOrgan => (Key::F6, false),
-        Template::RockOrgan => (Key::F7, false),
-        Template::GuitarRig => (Key::F5, true),
-        Template::AmbientPad => (Key::F6, true),
-        Template::SynthLead => (Key::F7, true),
-        Template::StageSends => (Key::F8, true),
+        Template::FactoryPiano => (Key::F5, false),
+        Template::FactoryEpiano => (Key::F6, false),
+        Template::AmbientPad => (Key::F7, false),
+        Template::SynthLead => (Key::F5, true),
+        Template::AudioInput => (Key::F6, true),
     }
 }
 
@@ -1584,7 +1540,6 @@ impl CcLearn {
 }
 
 /// The tools that read an instrument's sound library.
-const SOUND_TOOLS: &[&str] = &["list_sounds", "load_sound"];
 
 /// The knob context menu, keyed by what the knob drives — never unit/knob
 /// indices, which a rebuild can shift under an open menu (rule 10, #24).
@@ -1596,7 +1551,7 @@ struct KnobMenu {
     pos: Pos2,
     /// The view it was opened in; it closes when the view changes.
     stage: StageView,
-    /// Opened from the keyboard dock or expanded console (stays open as long
+    /// Opened from the keyboard dock (stays open as long
     /// as the keyboard dock is open, regardless of `stage_view` / `side`).
     from_dock: bool,
 }
@@ -1815,45 +1770,6 @@ fn audio_in_sub(device: Option<&str>, ch: AudioInChannel) -> String {
     format!("{dev} · {}", ch.label())
 }
 
-/// An Aeolus stop name ("Open Diapason\n8") on one line within `max_w`
-/// (screen px): the whole name, else organists' short forms ("Op. Diap.
-/// 16"), else letters off the end with "…". The footage always stays.
-fn fit_stop_label(painter: &egui::Painter, name: &str, font: FontId, max_w: f32) -> String {
-    // One line, footages as the drawbars print them (2⅔, not 2 2/3).
-    let full = name.replace('\n', " ").replace(" 2/3", "⅔").replace(" 1/3", "⅓").replace(" 3/5", "⅗");
-    let fits = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x <= max_w;
-    // Organists' own short forms, the gentler ones first; last, a double
-    // diapason loses its "open" ("Dbl. Diap. 16").
-    let shorten = |label: &str, words: &[(&str, &str)]| label.split(' ')
-        .filter_map(|w| match words.iter().find(|(long, _)| *long == w) {
-            Some((_, "")) => None,
-            Some((_, short)) => Some(*short),
-            None => Some(w),
-        })
-        .collect::<Vec<_>>().join(" ");
-    const SOFT: &[(&str, &str)] = &[
-        ("Diapason", "Diap."), ("Principal", "Princ."), ("Double", "Dbl."), ("Harmonic", "Harm."),
-        ("Chimney", "Chim."), ("Sesquialtera", "Sesq."), ("Fourniture", "Fourn."), ("Quintadena", "Quint."),
-        ("Violoncell", "Cello"), ("Cornopean", "Cornop."), ("Fifteenth", "15th"), ("Twelfth", "12th"),
-        ("Bombarde", "Bomb."), ("Trombone", "Tromb."), ("Larigot", "Lar."), ("Mixture", "Mixt."),
-    ];
-    const HARD: &[(&str, &str)] = &[("Open", "Op."), ("Flute", "Fl."), ("Stopt", "St."), ("Spitz", "Sp."),
-        ("Bassoon", "Bsn."), ("Trumpet", "Tpt."), ("Nazard", "Naz."), ("Humana", "Hum."), ("Gemshorn", "Gemsh.")];
-    let soft = shorten(&full, SOFT);
-    let hard = shorten(&soft, HARD);
-    let bare = shorten(&hard, &[("Op.", "")]);
-    for label in [full.as_str(), soft.as_str(), hard.as_str(), bare.as_str()] {
-        if fits(label) { return label.to_string(); }
-    }
-    // Letters off the name, never off the footage (the last word).
-    let (stem, foot) = bare.rsplit_once(' ').unwrap_or(("", bare.as_str()));
-    let chars: Vec<char> = stem.chars().collect();
-    for n in (1..chars.len()).rev() {
-        let t = format!("{}… {foot}", chars[..n].iter().collect::<String>().trim_end().trim_end_matches('.'));
-        if fits(&t) { return t; }
-    }
-    foot.to_string()
-}
 
 /// Sentence case for unit names (§4.3): "SURGE A" → "Surge A", "MASTER OUT"
 /// → "Master out". Single-letter words (rig tags A/B) stay uppercase.
@@ -2428,7 +2344,7 @@ fn make_unit(node: &Node) -> Unit {
             if k.steps > 1 && !k.hidden {
                 k2 = stepped_knob(k.label, k.default, k.param, k.steps);
             } else if k.steps > 1 {
-                // A hidden stepped knob (organ drawbars): snaps without a face.
+                // A hidden stepped knob: snaps without a face.
                 k2.steps = k.steps;
                 k2.set_immediate(k.default);
             }
@@ -2996,8 +2912,6 @@ enum PluginCategory {
     Effects,
     MidiFx,
     Utilities,
-    /// The curated installable plugin catalog (issue #10).
-    Install,
 }
 
 impl PluginCategory {
@@ -3016,7 +2930,7 @@ impl PluginCategory {
             PluginCategory::Effects => Some(PluginType::Effect),
             PluginCategory::MidiFx => Some(PluginType::MidiFx),
             PluginCategory::Utilities => Some(PluginType::Utility),
-            PluginCategory::All | PluginCategory::Install => None,
+            PluginCategory::All => None,
         }
     }
 }
@@ -3035,7 +2949,6 @@ enum BrowserAction {
     AddArp,
     AddMetronome,
     AddMidiFx(Option<String>, String),
-    Install(String),
     ShowType(PluginType),
     /// Star or unstar the plugin with this shelf key (#307).
     ToggleFavorite(String),
@@ -3134,21 +3047,6 @@ impl BrowserCard {
     }
 }
 
-/// One progress event from an install worker thread.
-enum InstallEvent {
-    Log(String),
-    Done(Result<(), String>),
-}
-
-/// State of the running (or last-finished) instrument install.
-struct InstallState {
-    id: String,
-    rx: Option<std::sync::mpsc::Receiver<InstallEvent>>,
-    log: Vec<String>,
-    running: bool,
-    error: Option<String>,
-}
-
 enum Drag {
     None,
     /// Incremental knob drag: `accum` tracks continuous travel (so stepped knobs
@@ -3166,8 +3064,6 @@ enum Drag {
     Split { unit: usize, start: u8, press: Pos2, cur: u8 },
     /// Dragging a metronome face's BPM readout (the one global tempo).
     Bpm { start: f32, press: Pos2 },
-    /// Pulling one of an organ face's drawbars (`bar` 0 = 16').
-    Drawbar { unit: usize, bar: usize },
 }
 
 /// Rack-local → screen transform for the flip (squash around the horizontal
@@ -3383,7 +3279,7 @@ fn sentence_first(s: &str) -> String {
 /// bridge (they need the app's UI-thread state). Every MCP tool that calls
 /// `ui_bridge_tool("…")` must be listed — `ui_bridge_tools_cover_mcp` checks.
 const UI_BRIDGE_TOOLS: &[&str] = &[
-    "load_sound", "list_sounds", "list_params", "set_param", "list_cc_maps", "set_cc_map", "clear_cc_map",
+    "list_params", "set_param", "list_cc_maps", "set_cc_map", "clear_cc_map",
     "list_macros", "set_macro", "delete_macro", "set_morph",
     "learn_cc", "get_matrix", "set_matrix_cell", "undo", "redo", "rename_rig", "select_rig", "flip_rack", "set_octave", "play_note",
     "save_session", "load_session", "list_sessions",
@@ -3391,7 +3287,7 @@ const UI_BRIDGE_TOOLS: &[&str] = &[
     "set_audio_output", "set_audio_backend", "list_app_streams", "set_app_stream", "add_rig", "clone_rig", "delete_rig",
     "save_rig", "load_rig", "list_rig_presets", "load_template",
     "save_fx_chain", "insert_fx_chain", "list_fx_chains",
-    "list_instruments", "install_instrument", "play_file", "stop_file", "backing_markers",
+    "play_file", "stop_file", "backing_markers",
     "set_scale", "set_arp",
     "set_strip_mix", "set_node_bypass", "duplicate_node", "reset_node_params", "randomize_node_params",
     "add_insert", "remove_insert",
@@ -3425,14 +3321,13 @@ fn tool_is_read_only(name: &str) -> bool {
         || matches!(name, "preshow_check" | "audio_doctor" | "undo" | "redo")
 }
 
-/// Tools that change the machine, not the patch: no agent undo snapshot (an
-/// install never touches the graph/session), but still a mutation for the
-/// agent-paused gate (the bridge treats them as changing, not read-only).
+/// Tools that change the machine, not the patch: no agent undo snapshot,
+/// but still a mutation for the agent-paused gate (the bridge treats them
+/// as changing, not read-only).
 fn tool_changes_only_system(name: &str) -> bool {
     matches!(
         name,
-        "install_instrument"
-            | "save_session"
+        "save_session"
             | "save_rig"
             | "save_fx_chain"
             | "save_setlist"
@@ -3749,18 +3644,7 @@ struct DemoApp {
     pending_chain_pick: Option<(u32, String)>,
     /// The quick-add picker over the rack (#307); None = closed.
     quick_add: Option<quick_add::QuickAdd>,
-    /// The Install view's instrument / effect filter.
-    plugin_catalog_type: Option<PluginType>,
     plugin_msg: String,
-    /// Instrument-browser install (issue #10): the running/last worker.
-    install: Option<InstallState>,
-    /// Test-only override of the bundle-probe roots (None = real home + system
-    /// dirs), so catalog "installed" assertions never depend on this machine.
-    catalog_roots: Option<Vec<std::path::PathBuf>>,
-    /// GitHub stars per catalog repo, fetched once per run on a background
-    /// thread when the Install tab first shows; empty offline.
-    catalog_stars: std::collections::HashMap<&'static str, u32>,
-    catalog_stars_rx: Option<std::sync::mpsc::Receiver<(&'static str, u32)>>,
     fps: f32,
     stats_timer: f32,
     stats_line: String,
@@ -3882,10 +3766,7 @@ struct DemoApp {
     /// Rack-local x and width of the middle (stacks and joint row).
     mid_span: (f32, f32),
     stack_tall_h: f32,
-    /// Every instrument's sound library, scanned off this thread (rule 46).
-    sounds: crate::sounds::Libraries,
-    /// Bridge/MCP sound-tool calls waiting for a background library scan to
-    /// finish (with a deadline inside the bridge's 5 s timeout).
+    /// Bridge/MCP UI-tool requests queued across frames.
     pending_ui_requests: Vec<(crate::bridge::UiRequest, std::time::Instant)>,
     /// True when `eframe::App::logic` already drained `frame_feeds` for this
     /// frame (so `frame_ui` / `show_frame` does not double-run it on visible
@@ -3894,8 +3775,8 @@ struct DemoApp {
     /// Current patch per synth voice slot (None = Surge's init patch).
     /// A slot table like `rig_sources`.
     patch_names: Vec<Option<String>>,
-    /// Sound browser search text (synth editor).
-    sound_filter: String,
+    /// LV2 preset search text (native editor).
+    preset_filter: String,
     /// Last frame's MIDI-matrix block width (table + legend), for centering.
     matrix_block_w: f32,
     matrix_block_h: f32,
@@ -3960,10 +3841,6 @@ struct DemoApp {
     /// Each rig's instrument-type mark by rig index (#198): `None` = the
     /// rig follows its instrument. Saved as `Session::rig_types`.
     rig_types: Vec<Option<crate::keyboard::KeyboardType>>,
-    kb_expanded: bool,
-    /// The expanded Jazz Organ's Leslie rotor: (angle, angular speed), so
-    /// it spins up and down like the real one.
-    kb_rotor: (f32, f32),
     kb_soft: bool,
     kb_y_touch: bool,
     kb_sustained: [bool; 128],
@@ -3974,17 +3851,8 @@ struct DemoApp {
     kb_y_breath: bool,
     kb_pad_vel: bool,
     kb_fret_drag: Option<usize>,
-    kb_dual_manual: bool,
     kb_scale_fold: bool,
     kb_synth_drag: crate::keyboard::SynthDragMode,
-    /// Preview state when viewing Jazz/Pipe Organ without a hosted setBfree/Aeolus unit.
-    kb_preview_drawbars: [u8; crate::organ::DRAWBARS],
-    kb_preview_leslie: usize,
-    kb_preview_perc: usize,
-    kb_preview_pipe_div: usize,
-    kb_preview_pipe_drawn: [u32; 4],
-    kb_preview_pipe_trem: [bool; 4],
-    kb_preview_pipe_couplers: [u8; 4],
     /// Currently held pointer note on the virtual keybed (press-and-hold / gliss).
     kb_drag_note: Option<usize>,
     kb_drag_start_x: f32,
@@ -3992,14 +3860,12 @@ struct DemoApp {
     kb_drag_ch: u8,
     kb_drag_since: std::time::Instant,
     /// Last frame's type chip rects, one per `KeyboardType::ALL` entry
-    /// (NOTHING while the header shows the compact type menu), and the
-    /// expand toggle rect (tests).
+    /// (NOTHING while the header shows the compact type menu).
     kb_mode_rects: [Rect; crate::keyboard::KeyboardType::ALL.len()],
     /// The compact header's type menu button (narrow windows).
     kb_type_menu_rect: Rect,
-    /// The bass neck the keyboard drew last (dock or console), for hit tests.
+    /// The bass neck the keyboard drew last, for hit tests.
     kb_fret_rect: Rect,
-    kb_expand_rect: Rect,
     kb_deck_rect: Rect,
     /// Per-hardware-device activity LEDs for the matrix row headers.
     hw_leds: Vec<f32>,
@@ -4022,7 +3888,7 @@ struct DemoApp {
     knob_menu_seed: Option<CcDest>,
     knob_menu_text: String,
     knob_menu_error: bool,
-    /// Learnable controls rendered in the keyboard dock / expanded console this frame.
+    /// Learnable controls rendered in the keyboard dock this frame.
     kb_learn_rects: Vec<(CcDest, Rect)>,
     /// The Keys-face scale picker (issue #90), open on a SCALE readout.
     scale_menu: Option<ScaleMenu>,
@@ -4450,11 +4316,6 @@ struct DemoApp {
     /// Latest outbound 7-bit CC feedback value per `(source, channel, cc)` for
     /// learned `PluginParam` bindings (#418; consumed by #218 hardware feedback).
     plugin_param_feedback: HashMap<(SourceId, u8, u8), u8>,
-    /// Aeolus faces by node id: the stops its plugin has drawn and the
-    /// division the face shows (aeolus.rs).
-    aeolus_faces: HashMap<u32, AeolusFace>,
-    /// `ui_time` of the last read of the Aeolus plugins' stops.
-    aeolus_poll_at: f32,
     /// LV2 main-control values waiting for their knobs, which appear only
     /// once the plugin's controls are resolved: a loaded session's values
     /// (sent to the engine) and the values carried over a rack rebuild (the
@@ -4580,12 +4441,7 @@ impl DemoApp {
             fx_chain_delete_armed: None,
             pending_chain_pick: None,
             quick_add: None,
-            plugin_catalog_type: None,
             plugin_msg: String::new(),
-            install: None,
-            catalog_roots: None,
-            catalog_stars: std::collections::HashMap::new(),
-            catalog_stars_rx: None,
             fps: 60.0,
             stats_timer: 0.0,
             stats_line: String::new(),
@@ -4649,12 +4505,10 @@ impl DemoApp {
             joint_top: None,
             mid_span: (0.0, 0.0),
             stack_tall_h: 0.0,
-            // Tests never scan the machine's patch folders.
-            sounds: if cfg!(test) { crate::sounds::Libraries::blocking(|_| Default::default()) } else { crate::sounds::Libraries::installed() },
             pending_ui_requests: Vec::new(),
             logic_ran: false,
             patch_names: Default::default(),
-            sound_filter: String::new(),
+            preset_filter: String::new(),
             matrix_block_w: 0.0,
             matrix_block_h: 0.0,
             stage_rect: Rect::NOTHING,
@@ -4688,8 +4542,6 @@ impl DemoApp {
             kb_sustain: false,
             kb_strip: [Rect::NOTHING; 4],
             rig_types: Vec::new(),
-            kb_expanded: false,
-            kb_rotor: (0.0, 0.0),
             kb_soft: false,
             kb_y_touch: true,
             kb_sustained: [false; 128],
@@ -4700,16 +4552,8 @@ impl DemoApp {
             kb_y_breath: true,
             kb_pad_vel: true,
             kb_fret_drag: None,
-            kb_dual_manual: false,
             kb_scale_fold: false,
             kb_synth_drag: crate::keyboard::SynthDragMode::Gliss,
-            kb_preview_drawbars: crate::organ::DEFAULT_DRAWBARS,
-            kb_preview_leslie: 1,
-            kb_preview_perc: 1,
-            kb_preview_pipe_div: 2,
-            kb_preview_pipe_drawn: [0, 0, 0b100_1010, 0],
-            kb_preview_pipe_trem: [false; 4],
-            kb_preview_pipe_couplers: [0; 4],
             kb_drag_note: None,
             kb_drag_start_x: 0.0,
             kb_drag_ch: 0,
@@ -4717,7 +4561,6 @@ impl DemoApp {
             kb_mode_rects: [Rect::NOTHING; crate::keyboard::KeyboardType::ALL.len()],
             kb_type_menu_rect: Rect::NOTHING,
             kb_fret_rect: Rect::NOTHING,
-            kb_expand_rect: Rect::NOTHING,
             kb_deck_rect: Rect::NOTHING,
             hw_leds: Vec::new(),
             load_fade: 1.0,
@@ -4967,8 +4810,6 @@ impl DemoApp {
             main_poll_at: 0.0,
             param_edit_poll_at: 0.0,
             plugin_param_feedback: HashMap::new(),
-            aeolus_faces: HashMap::new(),
-            aeolus_poll_at: f32::NEG_INFINITY,
             lv2_main_restore: Vec::new(),
             editor_filter: String::new(),
             editor_request: None,
@@ -5088,7 +4929,6 @@ impl DemoApp {
         let live_nodes: std::collections::HashSet<u32> = self.units.iter().map(|u| u.node_id).collect();
         self.nav_folded.retain(|id| live_nodes.contains(id));
         self.graph_sig.clear(); // force shared-graph re-mirror
-        self.prewarm_sound_libraries();
         // No load_fade reset here: build_rack also serves sync adoptions
         // (agent/MCP add_node/connect), which must appear without a flash.
         // Explicit loads call begin_load_fade().
@@ -5664,7 +5504,7 @@ impl DemoApp {
                 (&["F2"], "Show mode (locked stage screen)"),
                 (&["←", "→", "Shift"], "Show mode: part (Shift: song) · PgUp/Dn · ↑/↓ notes"),
                 (&["F4"], "multi-rack demo"),
-                (&["F5–F7", "Shift"], "starter templates (Shift: the second three)"),
+                (&["F5–F7", "Shift"], "starter templates (Shift: the second two)"),
                 (&["F8"], "demo patch"),
             ]),
             col("Patch & views", &[
@@ -5680,7 +5520,7 @@ impl DemoApp {
                 (&["M", "F10"], "mixer view (sources → rack bus → master)"),
                 (&["N", "F11"], "MIDI matrix view"),
                 (&["F12"], "setlist view"),
-                (&["V", "Shift", "V"], "keyboard dock (Shift+V expands)"),
+                (&["V"], "keyboard dock"),
                 (&["Q"], "left rail (racks, channels & session library)"),
                 (&["Ctrl", "O"], "quick session switcher & templates"),
                 (&["Ctrl", "S"], "save current session"),
@@ -7801,7 +7641,7 @@ impl DemoApp {
         let mut eligible: Vec<(usize, f32, f32)> = Vec::new();
         for ki in 0..n_knobs {
             let k = &self.units[ui].knobs[ki];
-            if k.hidden && !crate::organ::is_organ(&node_kind) {
+            if k.hidden {
                 continue;
             }
             if let Some((lo, hi)) = crate::engine::knob_random_bounds(&node_kind, &k.label, k.param, has_other) {
@@ -8318,9 +8158,6 @@ impl DemoApp {
     fn toggle_dock(&mut self, d: DockView) {
         self.release_kb_drag_note();
         self.dock = if self.dock == d { DockView::None } else { d };
-        if self.dock != DockView::Keyboard {
-            self.kb_expanded = false;
-        }
     }
 
     fn stage_sheet_rects(&self, rect: Rect, min_h: f32) -> (Rect, Rect) {
@@ -9433,43 +9270,6 @@ impl DemoApp {
         self.notify_patch(&msg);
     }
 
-    /// Catalog entries a template needs that this machine has not installed.
-    fn template_missing(&self, t: Template) -> Vec<&'static crate::catalog::CatalogEntry> {
-        crate::catalog::missing(t.plugins(), |e| self.catalog_installed(e))
-    }
-
-    /// Load a template the user picked (button or hotkey) — unless it needs
-    /// plugins that are missing: then say which, and where to get them.
-    fn try_load_template(&mut self, t: Template) {
-        let missing = self.template_missing(t);
-        if missing.is_empty() {
-            self.load_template(t);
-        } else {
-            let msg = format!("{}: {}", t.title(), crate::catalog::install_hint(&missing));
-            self.session_msg = msg.clone();
-            self.notify_patch(&msg);
-        }
-    }
-
-    /// Start a template row's Install button and show the Plugins view, where
-    /// the install log runs; the template unlocks after the rescan.
-    fn install_from_template(&mut self, id: &str) {
-        match self.start_install(id) {
-            Ok(()) => {
-                let msg = format!("Installing {id}…");
-                self.session_msg = msg.clone();
-                self.notify_patch(&msg);
-                self.plugin_category = PluginCategory::Install;
-                if self.stage_view != StageView::Plugins {
-                    self.toggle_stage(StageView::Plugins);
-                }
-            }
-            Err(e) => {
-                self.session_msg = e.clone();
-                self.notify_patch(&e);
-            }
-        }
-    }
 
     /// Reload the default two-stack demo patch.
     fn load_demo_patch(&mut self) {
@@ -10861,30 +10661,6 @@ impl DemoApp {
                 }
             }
             "list_plugin_folders" | "add_plugin_folder" | "remove_plugin_folder" => self.plugin_folder_tool(name, args),
-            "list_instruments" => {
-                let installing_id = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
-                let entries: Vec<serde_json::Value> = crate::catalog::CATALOG
-                    .iter()
-                    .map(|e| crate::catalog::entry_json(e, self.catalog_installed(e), installing_id.as_deref() == Some(e.id)))
-                    .collect();
-                serde_json::json!({ "instruments": entries }).to_string()
-            }
-            "install_instrument" => {
-                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if id.is_empty() {
-                    return "install_instrument needs 'id' (from list_instruments)".into();
-                }
-                if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
-                    return format!("not installed: installing '{id}' changes the system — ask the user first, then call install_instrument with confirm=true (id '{id}')");
-                }
-                match self.start_install(id) {
-                    Ok(()) => {
-                        self.plugin_msg = format!("Installing '{id}' — see the log below");
-                        format!("installing '{id}' (see the Plugins view for the live log)")
-                    }
-                    Err(e) => format!("install failed to start: {e}"),
-                }
-            }
             "transport_play" => {
                 if !self.playing {
                     self.playing = true;
@@ -11143,23 +10919,7 @@ impl DemoApp {
                     "multi_rig" | "rigs" => { self.load_multi_rig_demo(); Some("Loaded the multi-rack demo (2 racks) — switch with set_active_rig or 1–9".to_string()) }
                     _ => Template::from_name(&name).map(|t| {
                         self.load_template(t);
-                        let mut msg = format!("Loaded template '{}'", t.title());
-                        if t == Template::GuitarRig {
-                            msg.push_str(" — Audio In → Scream → Delay → Reverb → Amp → Cabinet → Master; pick the input device on the Audio In unit's face, the tuner is there too");
-                        }
-                        if t == Template::StageSends {
-                            msg.push_str(" — Audio In → Tone → Limiter → Master at show level, aux buses Hall and Echo, and a song with Verse, Chorus and Solo that each recall a send scene (select_setlist_part steps them; set_part_sends changes a part's scene); pick the input device on the Audio In unit's face");
-                        }
-                        let missing = self.template_missing(t);
-                        if !missing.is_empty() {
-                            let ids: Vec<&str> = missing.iter().map(|e| e.id).collect();
-                            msg.push_str(&format!(
-                                ". Not installed here, so those units stay silent: {} Offer the user install_instrument for {}.",
-                                crate::catalog::install_hint(&missing),
-                                ids.join(", ")
-                            ));
-                        }
-                        msg
+                        format!("Loaded template '{}'", t.title())
                     }),
                 };
                 match res {
@@ -11313,24 +11073,6 @@ impl DemoApp {
                 };
                 self.channels_json(filter).to_string()
             }
-            "list_sounds" => {
-                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                match self.sound_target(args).and_then(|unit| Ok((self.sound_library(&unit)?, unit))) {
-                    Ok((library, unit)) => crate::sounds::list_answer(&unit, &library, q),
-                    Err(e) => format!("list_sounds failed: {e}"),
-                }
-            }
-            "load_sound" => {
-                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                match self.sound_target(args).and_then(|unit| self.load_sound(&unit, q).map(|sound| (sound, unit))) {
-                    Ok((sound, unit)) => {
-                        self.agent_activity.touch_rig(unit.rig, now);
-                        self.agent_activity.record(origin, format!("Sound → {}", sound.label()), vec![unit.node], now);
-                        crate::sounds::loaded_answer(&unit, &sound, &self.rig_name(unit.rig))
-                    }
-                    Err(e) => format!("load_sound failed: {e}"),
-                }
-            }
             "add_rig" => {
                 let n = self.rig_count();
                 if n >= Self::MAX_RIGS { return format!("at most {} racks", Self::MAX_RIGS); }
@@ -11382,16 +11124,6 @@ impl DemoApp {
                 }
                 if self.rig_count() == n { return format!("add_rig failed: {}", self.session_msg); }
                 let new_rig = self.active_rig;
-                let sound = match args.get("sound").and_then(|v| v.as_str()) {
-                    Some(q) => match self.sound_instrument(Some(new_rig), None).and_then(|unit| self.load_sound(&unit, q)) {
-                        Ok(sound) => format!(" Sound: {}.", sound.label()),
-                        Err(e) => format!(" Sound not loaded: {e}."),
-                    },
-                    None if args.get("plugin_id").and_then(|v| v.as_str()) == Some(DEXED_ID) => {
-                        " Note: Dexed's default patch 'Say Again.' is an octave-echo FX patch — call list_sounds/load_sound for a playable DX7 voice.".into()
-                    }
-                    None => String::new(),
-                };
                 let nodes: Vec<u32> = self.units.iter()
                     .filter(|u| u.rig as usize == new_rig)
                     .map(|u| u.node_id)
@@ -11403,7 +11135,7 @@ impl DemoApp {
                 for eid in edges { self.agent_activity.touch_edge(eid, now); }
                 self.agent_activity.touch_rig(new_rig, now);
                 self.agent_activity.record(origin, format!("Add {}", self.rig_name(new_rig)), nodes, now);
-                format!("{} — now in view.{sound} {}", self.session_msg, self.rigs_json())
+                format!("{} — now in view. {}", self.session_msg, self.rigs_json())
             }
             "clone_rig" => {
                 let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize).unwrap_or(self.active_rig);
@@ -11632,14 +11364,11 @@ impl DemoApp {
         let plugin_id = pool_idx
             .and_then(|i| self.clap_plugin_ids.get(i))
             .map(|id| id.as_str());
-        if plugin_id == Some(SURGE_ID) || plugin_id == Some(crate::unsampled_piano::PLUGIN_ID) {
+        if plugin_id == Some(SURGE_ID) {
             if let Some(name) = pool_idx
                 .and_then(|i| self._surge_main.get_mut(i))
                 .and_then(|m| m.save_state().ok())
-                .and_then(|st| match plugin_id {
-                    Some(SURGE_ID) => crate::host::patch_name_from_state(&st),
-                    _ => crate::unsampled_piano::detect_profile(&st).map(|p| p.name.to_string()),
-                })
+                .and_then(|st| crate::host::patch_name_from_state(&st))
             {
                 if let Some(n) = self.patch_names.get_mut(rig) { *n = Some(name); }
             }
@@ -11668,7 +11397,7 @@ impl DemoApp {
         self.lv2_editor_presets = crate::lv2::discover_presets(uri);
         self.lv2_preset_name = None;
         self.editor_filter.clear();
-        self.sound_filter.clear();
+        self.preset_filter.clear();
         self.editor_open = true;
         self.editor_status.clear();
     }
@@ -11693,21 +11422,8 @@ impl DemoApp {
         if let Some(lv2_node) = self.lv2_editor_node {
             let mut open = self.editor_open;
             let mut chosen_preset: Option<crate::lv2::Lv2Preset> = None;
-            let mut chosen_patch: Option<crate::sounds::Sound> = None;
             let gui_state = self.unit_native_gui_state(lv2_node);
             let mut toggle_native_gui = false;
-            // Vital patches (`sounds::Source::VitalPatches`) list above the LV2
-            // presets; None while the library is scanned.
-            let patches: Option<Vec<crate::sounds::Sound>> = match self.base_graph.node(lv2_node).map(|n| &n.kind) {
-                Some(NodeKind::Lv2 { uri }) if uri.as_str() == crate::vital::URI => {
-                    match self.sounds.get(&crate::sounds::Instrument::Lv2(uri.as_str().to_string())) {
-                        crate::sounds::Lookup::Ready(library) => Some(library.sounds.iter()
-                            .filter(|s| matches!(s.load, crate::sounds::Load::VitalPatch(_))).cloned().collect()),
-                        _ => None,
-                    }
-                }
-                _ => Some(Vec::new()),
-            };
             let mut ctrl_changes: Vec<(usize, f32, f32)> = Vec::new();
             let max_ed = (ctx.content_rect().size() - Vec2::splat(32.0)).clamp(Vec2::new(280.0, 240.0), Vec2::new(480.0, 700.0));
             egui::Window::new(egui::RichText::new(format!("{} — presets & parameters", self.lv2_editor_name))
@@ -11733,22 +11449,10 @@ impl DemoApp {
                     let current = self.lv2_preset_name.clone().unwrap_or_else(|| "Default".into());
                     ui.label(egui::RichText::new(current).font(theme::medium_font(15.0)).color(theme::INK));
                     let filter_w = (ui.available_width() - 18.0).max(120.0);
-                    Self::recessed_input(ui, &mut self.sound_filter, filter_w, "search presets…");
-                    let words: Vec<String> = self.sound_filter.to_lowercase().split_whitespace().map(str::to_string).collect();
+                    Self::recessed_input(ui, &mut self.preset_filter, filter_w, "search presets…");
+                    let words: Vec<String> = self.preset_filter.to_lowercase().split_whitespace().map(str::to_string).collect();
                     egui::ScrollArea::vertical().id_salt("lv2_preset_list").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
                         let mut shown = 0usize;
-                        match &patches {
-                            None => { ui.label(egui::RichText::new("scanning Vital patches…").size(12.0).color(theme::INK_2)); }
-                            Some(patches) => for s in patches {
-                                let text = if s.category.is_empty() { s.name.clone() } else { format!("{} · {}", s.category, s.name) };
-                                if !words.iter().all(|w| text.to_lowercase().contains(w.as_str())) { continue; }
-                                shown += 1;
-                                let selected = self.lv2_preset_name.as_deref() == Some(s.name.as_str());
-                                if ui.selectable_label(selected, egui::RichText::new(text).size(12.5).color(theme::CREAM)).clicked() {
-                                    chosen_patch = Some(s.clone());
-                                }
-                            },
-                        }
                         for p in &self.lv2_editor_presets {
                             let hay = p.name.to_lowercase();
                             if !words.iter().all(|w| hay.contains(w.as_str())) {
@@ -11813,13 +11517,6 @@ impl DemoApp {
             if !open {
                 self.lv2_editor_node = None;
             }
-            if let Some(patch) = chosen_patch {
-                let unit = self.instrument_units().into_iter().find(|u| u.node == lv2_node);
-                self.editor_status = match unit.ok_or_else(|| "that unit is not an instrument".to_string()).and_then(|u| self.load_sound_into(&u, &patch)) {
-                    Ok(()) => format!("loaded {}", patch.label()),
-                    Err(e) => format!("sound failed: {e}"),
-                };
-            }
             if let Some(preset) = chosen_preset {
                 if let Some(bus) = &self.bus {
                     bus.lock().unwrap().send(Command::LoadLv2Preset { node: lv2_node, preset_uri: preset.uri.clone() });
@@ -11871,7 +11568,7 @@ impl DemoApp {
         let mut changes: Vec<(u32, f64)> = Vec::new();
         let mut pin_req: Option<crate::host::ParamDesc> = None;
         let max_ed = (ctx.content_rect().size() - Vec2::splat(32.0)).clamp(Vec2::new(280.0, 240.0), Vec2::new(480.0, 700.0));
-        egui::Window::new(egui::RichText::new(format!("{name} — sound & parameters"))
+        egui::Window::new(egui::RichText::new(format!("{name} — parameters"))
                 .font(theme::medium_font(16.0)).color(theme::INK))
             .id(egui::Id::new("param_editor_window"))
             .open(&mut open)
@@ -11897,73 +11594,6 @@ impl DemoApp {
                         }
                         ui.add_space(6.0);
                     }
-                }
-                let plugin_id: Option<String> = pool_idx
-                    .and_then(|i| self.clap_plugin_ids.get(i))
-                    .cloned()
-                    .or_else(|| {
-                        let node_id = self.clap_rigs().into_iter().find(|(s, _)| *s == rig).map(|(_, n)| n)?;
-                        match &self.base_graph.node(node_id)?.kind {
-                            NodeKind::Clap { plugin_id } => Some(plugin_id.as_str().to_string()),
-                            _ => None,
-                        }
-                    });
-                // Sound: exchange the instrument (patch) of THIS synth.
-                let browser = match plugin_id.as_deref() {
-                    Some(SURGE_ID) => Some(("Init (Surge default)", "search sounds… e.g. flute, warm pad, bass", "sound_list")),
-                    Some(DEXED_ID) => Some(("Say Again. (Dexed default)", "search DX7 sounds… e.g. piano, bass, brass", "dexed_sound_list")),
-                    Some(id) if id == crate::unsampled_piano::PLUGIN_ID => Some((
-                        "Full (default)",
-                        "search CPU profiles… e.g. light, balanced, dry, full",
-                        "unsampled_piano_sound_list",
-                    )),
-                    _ => None,
-                };
-                if let (Some((init, hint, list_id)), Some(id)) = (browser, plugin_id) {
-                    theme::section_label(ui, "Sound");
-                    let current = self.patch_names.get(rig).cloned().flatten().unwrap_or_else(|| init.into());
-                    ui.label(egui::RichText::new(current).font(theme::medium_font(15.0)).color(theme::INK));
-                    ui.add_sized([ui.available_width(), 20.0],
-                        egui::TextEdit::singleline(&mut self.sound_filter).hint_text(hint));
-                    let words: Vec<String> = self.sound_filter.to_lowercase().split_whitespace().map(str::to_string).collect();
-                    let library = match self.sounds.get(&crate::sounds::Instrument::Clap(id)) {
-                        crate::sounds::Lookup::Ready(library) => Some(library),
-                        _ => None,
-                    };
-                    let mut chosen: Option<crate::sounds::Sound> = None;
-                    egui::ScrollArea::vertical().id_salt(list_id).max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-                        let Some(library) = &library else {
-                            ui.label(egui::RichText::new("scanning sounds…").size(12.0).color(theme::INK_2));
-                            return;
-                        };
-                        let mut shown = 0;
-                        for s in library.sounds.iter().filter(|s| {
-                            let f = s.label().to_lowercase();
-                            words.iter().all(|w| f.contains(w.as_str()))
-                        }) {
-                            if shown >= 150 { ui.label(egui::RichText::new("… refine the search").size(11.0).color(theme::INK_2)); break; }
-                            shown += 1;
-                            // A cartridge lists its voices by their slot number.
-                            let text = match &s.load {
-                                crate::sounds::Load::DexedVoice { program, .. } => format!("{} · {:02} {}", s.category, program + 1, s.name),
-                                _ => format!("{} · {}", s.category, s.name),
-                            };
-                            let mut resp = ui.selectable_label(false, egui::RichText::new(text).size(12.5).color(theme::CREAM));
-                            if let crate::sounds::Load::UnsampledPianoProfile(profile) = &s.load {
-                                resp = resp.on_hover_text(profile.summary);
-                            }
-                            if resp.clicked() { chosen = Some(s.clone()); }
-                        }
-                        if shown == 0 { ui.label(egui::RichText::new("no matching sound").size(12.0).color(theme::INK_2)); }
-                    });
-                    if let Some(s) = chosen {
-                        let unit = self.instrument_units().into_iter().find(|u| u.slot == Some(rig));
-                        self.editor_status = match unit.ok_or_else(|| "that synth has no voice slot".to_string()).and_then(|u| self.load_sound_into(&u, &s)) {
-                            Ok(()) => format!("loaded {}", s.label()),
-                            Err(e) => format!("sound failed: {e}"),
-                        };
-                    }
-                    ui.separator();
                 }
                 theme::section_label(ui, "Parameters");
                 ui.horizontal(|ui| {
@@ -12266,7 +11896,7 @@ impl DemoApp {
                     if menu.item(current.is_some_and(|c| c.id == p.id), &p.title()) { pick = Some(p.id.clone()); }
                 }
             })
-            .on_hover_text("The instrument on this port: its knobs, drawbars and switches drive the rack's units");
+            .on_hover_text("The instrument on this port: its knobs and switches drive the rack's units");
         if current.is_some() {
             let src = SourceId::Hardware(d);
             let mut dests: Vec<u32> = self.instrument_bound.iter().filter(|(s, _, _)| *s == src).map(|(_, n, _)| *n).collect();
@@ -12950,16 +12580,13 @@ impl DemoApp {
             NodeKind::Clap { plugin_id } => {
                 let pid = plugin_id.as_str();
                 let info = self.plugins_clap.iter().find(|p| p.id == pid);
-                let cat = crate::catalog::CATALOG.iter().find(|c| c.clap_id == Some(pid));
                 serde_json::json!({
-                    "name": info.map(|p| p.name.as_str()).or_else(|| cat.map(|c| c.name)).unwrap_or(unit_name.as_str()),
+                    "name": info.map(|p| p.name.as_str()).unwrap_or(unit_name.as_str()),
                     "unit": unit_name,
                     "format": "clap",
                     "plugin_id": pid,
                     "vendor": info.map(|p| p.vendor.as_str()),
                     "features": info.map(|p| p.features.clone()).unwrap_or_default(),
-                    "summary": cat.map(|c| c.description),
-                    "about": cat.map(|c| c.about),
                 })
             }
             NodeKind::Vst3 { plugin_id } => {
@@ -12979,18 +12606,14 @@ impl DemoApp {
             NodeKind::Lv2 { uri } => {
                 let u = uri.as_str();
                 let info = self.plugins_lv2.iter().find(|p| p.uri == u);
-                let cat = crate::catalog::CATALOG.iter().find(|c| c.lv2_uris.contains(&u));
                 serde_json::json!({
-                    "name": info.map(|p| p.name.as_str()).or_else(|| cat.map(|c| c.name)).unwrap_or(unit_name.as_str()),
+                    "name": info.map(|p| p.name.as_str()).unwrap_or(unit_name.as_str()),
                     "unit": unit_name,
                     "format": "lv2",
                     "uri": u,
                     "author": info.map(|p| p.author.as_str()),
                     "lv2_class": info.map(|p| p.lv2_class.as_str()),
-                    "is_instrument": info.map(|p| p.is_instrument).unwrap_or_else(|| crate::organ::is_organ(&n.kind)),
-                    "is_organ": crate::organ::is_organ(&n.kind),
-                    "summary": cat.map(|c| c.description),
-                    "about": cat.map(|c| c.about),
+                    "is_instrument": info.map(|p| p.is_instrument).unwrap_or(false),
                 })
             }
             NodeKind::MasterOut => serde_json::json!({
@@ -13228,58 +12851,7 @@ impl DemoApp {
                     }
                 }
             }
-            Some(ref nk @ NodeKind::Lv2 { ref uri }) if crate::organ::is_organ(nk) => {
-                let _ = uri;
-                let specs = crate::organ::param_specs();
-                total = specs.len();
-                for spec in specs {
-                    let cur = self.current_node_param(node, spec.param, spec.default);
-                    let modified = (cur - spec.default).abs() > 1e-3;
-                    if modified {
-                        total_modified += 1;
-                    }
-                    if only_modified && !modified {
-                        continue;
-                    }
-                    if !words.is_empty() {
-                        let hay = format!("{} {} {}", spec.name, spec.range, spec.description).to_lowercase();
-                        if !words.iter().all(|w| hay.contains(w)) {
-                            continue;
-                        }
-                    }
-                    let mut obj = serde_json::json!({
-                        "id": spec.param,
-                        "name": spec.name,
-                        "value": cur,
-                        "text": crate::organ::format_value(spec.param, cur),
-                        "default": spec.default,
-                        "default_text": crate::organ::format_value(spec.param, spec.default),
-                        "min": 0.0,
-                        "max": 1.0,
-                        "stepped": spec.stepped,
-                        "range": spec.range,
-                        "description": spec.description,
-                        "modified": modified,
-                    });
-                    if include_options && spec.param == crate::organ::P_LESLIE {
-                        obj["options"] = serde_json::json!([
-                            {"value": 0.0, "label": "STOP"},
-                            {"value": 0.5, "label": "SLOW"},
-                            {"value": 1.0, "label": "FAST"}
-                        ]);
-                    } else if include_options && spec.param == crate::organ::P_PERC {
-                        obj["options"] = serde_json::json!([
-                            {"value": 0.0, "label": "OFF"},
-                            {"value": 0.5, "label": "ON"},
-                            {"value": 1.0, "label": "SOFT"}
-                        ]);
-                    }
-                    params_json.push(obj);
-                    if params_json.len() >= limit {
-                        break;
-                    }
-                }
-            }
+
             Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
                 let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_else(|| {
                     crate::lv2::control_descs_cached(uri.as_str())
@@ -13440,20 +13012,8 @@ impl DemoApp {
                     "summary": s.summary, "param_count": s.params.len(),
                 }))
                 .collect();
-            let catalog: Vec<_> = crate::catalog::CATALOG
-                .iter()
-                .map(|c| {
-                    let installed = c.clap_id.is_some_and(|id| self.plugins_clap.iter().any(|p| p.id == id))
-                        || c.lv2_uris.iter().any(|u| self.plugins_lv2.iter().any(|p| p.uri == *u));
-                    serde_json::json!({
-                        "id": c.id, "name": c.name, "format": c.format.label(),
-                        "description": c.description, "installed": installed,
-                    })
-                })
-                .collect();
             return serde_json::json!({
                 "builtin_dsp": builtins,
-                "catalog": catalog,
                 "installed_counts": {
                     "clap": self.plugins_clap.len(),
                     "vst3": self.plugins_vst3.len(),
@@ -13492,50 +13052,6 @@ impl DemoApp {
                         "add_with": {"tool": "add_node", "kind": "dsp", "dsp": spec.kind},
                         "params": params,
                     }));
-                }
-            }
-        }
-
-        // 2. Catalog entries
-        if matches!(format.as_str(), "all" | "catalog" | "clap" | "lv2") {
-            for c in crate::catalog::CATALOG {
-                if format == "clap" && !matches!(c.format, crate::catalog::Format::Clap) { continue; }
-                if format == "lv2" && !matches!(c.format, crate::catalog::Format::Lv2) { continue; }
-                let hay = format!(
-                    "{} {} {} {} {} {}",
-                    c.id,
-                    c.name,
-                    c.description,
-                    c.about,
-                    c.clap_id.unwrap_or(""),
-                    c.lv2_uris.join(" ")
-                ).to_lowercase();
-                if words.iter().all(|w| hay.contains(w)) {
-                    let installed = c.clap_id.is_some_and(|id| self.plugins_clap.iter().any(|p| p.id == id))
-                        || c.lv2_uris.iter().any(|u| self.plugins_lv2.iter().any(|p| p.uri == *u));
-                    let mut entry = serde_json::json!({
-                        "format": "catalog",
-                        "plugin_format": c.format.label(),
-                        "id": c.id,
-                        "name": c.name,
-                        "description": c.description,
-                        "about": c.about,
-                        "installed": installed,
-                        "clap_id": c.clap_id,
-                        "lv2_uris": c.lv2_uris,
-                    });
-                    if c.lv2_uris.contains(&crate::organ::B_SYNTH) {
-                        entry["params"] = serde_json::Value::Array(
-                            crate::organ::param_specs()
-                                .iter()
-                                .map(|p| serde_json::json!({
-                                    "id": p.param, "name": p.name, "range": p.range,
-                                    "default": p.default, "stepped": p.stepped, "description": p.description,
-                                }))
-                                .collect(),
-                        );
-                    }
-                    matches.push(entry);
                 }
             }
         }
@@ -13594,17 +13110,7 @@ impl DemoApp {
                         "is_midi_fx": p.is_midi_fx,
                         "num_ports": p.num_ports,
                     });
-                    if p.uri == crate::organ::B_SYNTH {
-                        entry["params"] = serde_json::Value::Array(
-                            crate::organ::param_specs()
-                                .iter()
-                                .map(|s| serde_json::json!({
-                                    "id": s.param, "name": s.name, "range": s.range,
-                                    "default": s.default, "stepped": s.stepped, "description": s.description,
-                                }))
-                                .collect(),
-                        );
-                    } else if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {
+                    if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {                    } else if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {
                         entry["param_count"] = serde_json::json!(infos.len());
                         entry["params"] = serde_json::Value::Array(
                             infos
@@ -13941,54 +13447,7 @@ impl DemoApp {
                     "target": "knob",
                 }).to_string()
             }
-            Some(ref nk @ NodeKind::Lv2 { .. }) if crate::organ::is_organ(nk) => {
-                let spec = if let Some(pid) = param_id {
-                    crate::organ::param_specs().iter().find(|s| s.param == pid)
-                } else {
-                    param_name.and_then(crate::organ::find_param)
-                };
-                let Some(spec) = spec else {
-                    if let Some(cc) = param_name.and_then(crate::matrix::parse_midi_cc_name) {
-                        return format!("error: '{}' is MIDI CC {cc}, not a parameter of {unit_name} — map a controller to it with set_cc_map", param_name.unwrap_or(""));
-                    }
-                    return format!("error: unknown setBfree organ control on {unit_name}; use drawbar footages (16'..1'), Leslie, Percussion, Drive, or Reverb");
-                };
-                let new_norm = if let Some(txt) = text_arg {
-                    let Some(v) = crate::organ::parse_text_value(spec.param, txt) else {
-                        return format!("error: could not parse '{txt}' for {} ({})", spec.name, spec.range);
-                    };
-                    v
-                } else if let Some(n) = norm_arg {
-                    n.clamp(0.0, 1.0) as f32
-                } else {
-                    let raw = val_arg.unwrap() as f32;
-                    if spec.param < crate::organ::P_BASE + crate::organ::DRAWBARS as u32 && raw > 1.0 {
-                        crate::organ::drawbar_value(raw.round().clamp(0.0, 8.0) as u8)
-                    } else {
-                        raw.clamp(0.0, 1.0)
-                    }
-                };
-                let before = self.current_node_param(node, spec.param, spec.default);
-                let before_text = crate::organ::format_value(spec.param, before);
-                self.send_node_engine_param(node, spec.param, new_norm);
-                let after_text = crate::organ::format_value(spec.param, new_norm);
-                if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
-                self.agent_activity.touch_node(node, now);
-                self.agent_activity.record(origin, format!("{unit_name} · {} → {after_text}", spec.name), vec![node], now);
-                serde_json::json!({
-                    "ok": true,
-                    "node": node,
-                    "unit": unit_name,
-                    "param": spec.param,
-                    "name": spec.name,
-                    "before": before,
-                    "before_text": before_text,
-                    "value": new_norm,
-                    "text": after_text,
-                    "default": spec.default,
-                    "target": "knob",
-                }).to_string()
-            }
+
             Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
                 let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_default();
                 let found = if let Some(pid) = param_id {
@@ -14311,15 +13770,7 @@ impl DemoApp {
                     reset_names.push(spec.label.to_string());
                 }
             }
-            Some(ref nk @ NodeKind::Lv2 { .. }) if crate::organ::is_organ(nk) => {
-                for spec in crate::organ::param_specs() {
-                    if !words.is_empty() && !words.iter().all(|w| spec.name.to_lowercase().contains(w)) {
-                        continue;
-                    }
-                    self.send_node_engine_param(node, spec.param, spec.default);
-                    reset_names.push(spec.name.to_string());
-                }
-            }
+
             Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
                 let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_default();
                 for info in &infos {
@@ -14507,8 +13958,7 @@ impl DemoApp {
         p.galley(Pos2::new(pill.center().x - galley.size().x * 0.5, pill.center().y - galley.size().y * 0.5), galley, theme::DARK_PANEL);
     }
 
-    /// One instrument-interface control's part in MIDI learn (keyboard dock
-    /// and expanded console): right-click arms learn or opens the menu, and
+    /// One instrument-interface control's part in MIDI learn (keyboard dock): right-click arms learn or opens the menu, and
     /// `mark` shows the pulsing learn ring / bound "CC n" badge.
     pub(super) fn instrument_learn_ui(&mut self, ui: &egui::Ui, resp: &egui::Response, mark: Rect, dest: Option<CcDest>) {
         let Some(dest) = dest else { return };
@@ -14658,7 +14108,7 @@ impl DemoApp {
             return Ok((c.id, target));
         }
         // Standard instrument MIDI CCs (swell, sustain/damper, soft, mod wheel).
-        if matches!(u.node_kind, UnitKind::Clap) || u.lv2_inst || self.is_organ_unit(unit) {
+        if matches!(u.node_kind, UnitKind::Clap) || u.lv2_inst {
             if let Some(cc) = crate::matrix::parse_midi_cc_name(knob) {
                 return Ok((cc, crate::matrix::CcTarget::MidiCc));
             }
@@ -14858,11 +14308,7 @@ impl DemoApp {
         // CC 11, sustain pedal on CC 64, soft pedal on CC 67, or mod wheel on
         // CC 1) also sync to the instrument interface when transparently routed.
         if !synced_kb_target && matches!(cc, 1 | 11 | 64 | 67) {
-            if let (Some(tu), Some(dest)) = (kb_target, kb_target_node) {
-                // On setBfree, CC 1 is Leslie speed, not a synth mod wheel.
-                if cc == 1 && self.is_organ_unit(tu) {
-                    return;
-                }
+            if let (Some(_tu), Some(dest)) = (kb_target, kb_target_node) {
                 let transparent = match self.rule_edits.get(&(src, dest)) {
                     Some(e) => e.enabled && !e.cc_only && e.cc_map.is_empty() && e.channel.is_none_or(|c| c == ch),
                     None => match self.graph_pub.as_ref().and_then(|p| p.lock().ok()) {
@@ -16012,13 +15458,8 @@ impl DemoApp {
         let mut delete_rig_preset: Option<String> = None;
         let mut open_save_rig_preset = false;
         let mut load_tpl: Option<Template> = None;
-        let mut install_req: Option<&'static str> = None;
         let mut load_demo = false;
         let mut load_multi = false;
-
-        let tpl_missing: Vec<(Template, Vec<&'static crate::catalog::CatalogEntry>)> =
-            Template::ALL.iter().map(|&t| (t, self.template_missing(t))).collect();
-        let installing = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
 
         let rig_count = self.rig_count();
         let active_rig = self.active_rig;
@@ -16790,34 +16231,10 @@ impl DemoApp {
                                                     ui.add_space(5.0);
                                                     clicked
                                                 };
-                                                for (idx, (t, missing)) in tpl_missing.iter().enumerate() {
+                                                for (idx, &t) in Template::ALL.iter().enumerate() {
                                                     if idx > 0 { Self::stage_hairline(ui); }
-                                                    let desc = format!("{} · {}", t.blurb(), template_key_hint(*t));
-                                                    if missing.is_empty() {
-                                                        if tpl_row(ui, t.title(), &desc) { load_tpl = Some(*t); }
-                                                        continue;
-                                                    }
-                                                    let first = missing[0];
-                                                    let busy = installing.as_deref() == Some(first.id);
-                                                    ui.add_space(5.0);
-                                                    ui.vertical(|ui| {
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        ui.add(egui::Label::new(egui::RichText::new(t.title()).font(theme::medium_font(12.0)).color(theme::INK_2)).truncate());
-                                                        ui.add(egui::Label::new(egui::RichText::new(&desc).size(10.0).color(theme::INK_2)).wrap());
-                                                        ui.add(egui::Label::new(egui::RichText::new(crate::catalog::install_hint(missing)).size(10.0).color(theme::AGENT_TEXT)).wrap());
-                                                        ui.add_space(2.0);
-                                                        let label = if busy { "Installing…".to_string() } else { format!("Install {}", first.name) };
-                                                        let how = crate::catalog::local_route(first)
-                                                            .map_or_else(|| format!("no Linux build for {}", std::env::consts::ARCH), |r| r.summary());
-                                                        if theme::primary_button(ui, &label)
-                                                            .on_hover_text(format!("install {} ({how}) — progress shows in Plugins", first.name))
-                                                            .clicked()
-                                                            && !busy
-                                                        {
-                                                            install_req = Some(first.id);
-                                                        }
-                                                    });
-                                                    ui.add_space(5.0);
+                                                    let desc = format!("{} · {}", t.blurb(), template_key_hint(t));
+                                                    if tpl_row(ui, t.title(), &desc) { load_tpl = Some(t); }
                                                 }
                                                 Self::stage_hairline(ui);
                                                 if tpl_row(ui, "Demo patch", "2 Surge stacks · F8") { load_demo = true; }
@@ -16946,12 +16363,11 @@ impl DemoApp {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else {
-                if let Some(t) = load_tpl { self.try_load_template(t); }
+                if let Some(t) = load_tpl { self.load_template(t); }
                 if load_demo { self.load_demo_patch(); }
                 if load_multi { self.load_multi_rig_demo(); }
             }
         }
-        if let Some(id) = install_req { self.install_from_template(id); }
     }
 
     /// Floating per-rig `⋯` action menu in the Left Rail: Rename, Save preset,
@@ -17080,13 +16496,8 @@ impl DemoApp {
         let setlists = crate::session::list_setlists(&setlists_dir);
         let open_setlist = self.open_setlist.clone();
         let mut load_tpl: Option<Template> = None;
-        let mut install_req: Option<&'static str> = None;
         let mut load_demo = false;
         let mut load_multi = false;
-
-        let tpl_missing: Vec<(Template, Vec<&'static crate::catalog::CatalogEntry>)> =
-            Template::ALL.iter().map(|&t| (t, self.template_missing(t))).collect();
-        let installing = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
         let mut open_in_rail = false;
 
         let area = egui::Area::new(egui::Id::unique("session_popover"))
@@ -17243,34 +16654,10 @@ impl DemoApp {
                                         ui.add_space(4.0);
                                         clicked
                                     };
-                                    for (idx, (t, missing)) in tpl_missing.iter().enumerate() {
+                                    for (idx, &t) in Template::ALL.iter().enumerate() {
                                         if idx > 0 { Self::stage_hairline(ui); }
-                                        let desc = format!("{} · {}", t.blurb(), template_key_hint(*t));
-                                        if missing.is_empty() {
-                                            if tpl_row(ui, t.title(), &desc) { load_tpl = Some(*t); }
-                                            continue;
-                                        }
-                                        let first = missing[0];
-                                        let busy = installing.as_deref() == Some(first.id);
-                                        ui.add_space(4.0);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.label(egui::RichText::new(t.title()).font(theme::medium_font(12.5)).color(theme::INK_2));
-                                            ui.add(egui::Label::new(egui::RichText::new(&desc).size(10.5).color(theme::INK_2)).wrap());
-                                            ui.add(egui::Label::new(egui::RichText::new(crate::catalog::install_hint(missing)).size(10.5).color(theme::AGENT_TEXT)).wrap());
-                                            ui.add_space(2.0);
-                                            let label = if busy { "Installing…".to_string() } else { format!("Install {}", first.name) };
-                                            let how = crate::catalog::local_route(first)
-                                                .map_or_else(|| format!("no Linux build for {}", std::env::consts::ARCH), |r| r.summary());
-                                            if theme::primary_button(ui, &label)
-                                                .on_hover_text(format!("install {} ({how}) — progress shows in Plugins", first.name))
-                                                .clicked()
-                                                && !busy
-                                            {
-                                                install_req = Some(first.id);
-                                            }
-                                        });
-                                        ui.add_space(4.0);
+                                        let desc = format!("{} · {}", t.blurb(), template_key_hint(t));
+                                        if tpl_row(ui, t.title(), &desc) { load_tpl = Some(t); }
                                     }
                                     Self::stage_hairline(ui);
                                     if tpl_row(ui, "Demo patch (2 stacks)", "2 Surge + Delay stacks · F8") { load_demo = true; }
@@ -17435,12 +16822,11 @@ impl DemoApp {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else {
-                if let Some(t) = load_tpl { self.try_load_template(t); self.session_popover_open = false; }
+                if let Some(t) = load_tpl { self.load_template(t); self.session_popover_open = false; }
                 if load_demo { self.load_demo_patch(); self.session_popover_open = false; }
                 if load_multi { self.load_multi_rig_demo(); self.session_popover_open = false; }
             }
         }
-        if let Some(id) = install_req { self.install_from_template(id); self.session_popover_open = false; }
         if open_in_rail {
             self.session_popover_open = false;
             self.nav_open = true;
@@ -17486,10 +16872,8 @@ impl DemoApp {
         }
     }
 
-    /// Answer bridge/MCP requests for UI-owned tools (load_sound, …) with the
-    /// SAME exec_tool the in-app agent uses (rule 6 parity). Sound tools whose
-    /// library is being scanned in the background (e.g. after `vital-import`)
-    /// wait across frames until the scan lands instead of answering "try again".
+    /// Answer bridge/MCP requests for UI-owned tools with the SAME exec_tool
+    /// the in-app agent uses (rule 6 parity).
     fn serve_ui_inbox(&mut self) {
         if self.bus.is_none() { return; }
         crate::bridge::UI_ATTACHED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -17502,11 +16886,7 @@ impl DemoApp {
         let fresh_deadline = now + std::time::Duration::from_secs(4);
         let mut reqs = std::mem::take(&mut self.pending_ui_requests);
         reqs.extend(incoming.into_iter().map(|r| (r, fresh_deadline)));
-        for ((tool, args, reply), deadline) in reqs {
-            if SOUND_TOOLS.contains(&tool.as_str()) && now < deadline && self.sound_scan_running(&args) {
-                self.pending_ui_requests.push(((tool, args, reply), deadline));
-                continue;
-            }
+        for ((tool, args, reply), _deadline) in reqs {
             // Answered by the check thread, seconds later (#278).
             if tool == "preshow_check" {
                 self.preshow_request(&args, reply);
@@ -17528,125 +16908,14 @@ impl DemoApp {
         }
     }
 
-    /// The rack's instruments (CLAP synths and LV2 instruments), in unit order.
-    fn instrument_units(&self) -> Vec<crate::sounds::Unit> {
-        let multi = self.rig_count() > 1;
-        let mut slot = 0;
-        self.units.iter().filter_map(|u| {
-            let clap = matches!(u.node_kind, UnitKind::Clap);
-            let this_slot = clap.then(|| { slot += 1; slot - 1 });
-            if (!clap || u.clap_fx) && !u.lv2_inst { return None; }
-            let instrument = crate::sounds::Instrument::of(&self.base_graph.node(u.node_id)?.kind)?;
-            Some(crate::sounds::Unit { node: u.node_id, rig: if multi { u.rig as usize } else { 0 }, name: sentence_case(&u.name), instrument, slot: this_slot })
-        }).collect()
-    }
 
-    /// The instrument a sound tool means (`sounds::pick_unit`; the rig
-    /// defaults to the one in view).
-    fn sound_instrument(&self, rig: Option<usize>, node: Option<u32>) -> Result<crate::sounds::Unit, String> {
-        let rig = rig.unwrap_or(self.active_rig);
-        if node.is_none() && rig >= self.rig_count() { return Err(format!("no rack {rig}")); }
-        crate::sounds::pick_unit(&self.instrument_units(), rig, &self.rig_name(rig), node)
-    }
-
-    /// `sound_instrument` for a tool call's `rig` / `node` arguments.
-    fn sound_target(&self, args: &serde_json::Value) -> Result<crate::sounds::Unit, String> {
-        let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize);
-        let node = args.get("node").and_then(|v| v.as_u64()).map(|n| n as u32);
-        self.sound_instrument(rig, node)
-    }
-
-    /// Is the library a sound tool call needs still being scanned? Asking
-    /// starts the scan.
-    fn sound_scan_running(&self, args: &serde_json::Value) -> bool {
-        self.sound_target(args)
-            .is_ok_and(|unit| matches!(self.sounds.get(&unit.instrument), crate::sounds::Lookup::Scanning))
-    }
-
-    /// Start scanning the libraries of the rack's instruments, so they are
-    /// there when somebody asks.
-    fn prewarm_sound_libraries(&self) {
-        for unit in self.instrument_units() {
-            let _ = self.sounds.get(&unit.instrument);
-        }
-    }
-
-    /// The sound library of one instrument unit.
-    fn sound_library(&mut self, unit: &crate::sounds::Unit) -> Result<Arc<crate::sounds::Library>, String> {
-        match self.sounds.get(&unit.instrument) {
-            crate::sounds::Lookup::Ready(library) => Ok(library),
-            crate::sounds::Lookup::Scanning => Err(format!("still scanning {}'s sounds in the background: call again in a moment", unit.name)),
-            // CLAP reads parameter texts on the plugin's main thread: this one.
-            crate::sounds::Lookup::AskPlugin => {
-                let main = unit.slot.and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-                    .ok_or_else(|| format!("{} is not running (no audio engine): its presets are read from the live plugin", unit.name))?;
-                let params = main.param_list();
-                let library = crate::sounds::preset_param_library(&params, |id, value| main.param_text(id, value));
-                Ok(self.sounds.insert(unit.instrument.clone(), library))
-            }
-        }
-    }
-
-    /// Load the sound `query` means into an instrument unit.
-    fn load_sound(&mut self, unit: &crate::sounds::Unit, query: &str) -> Result<crate::sounds::Sound, String> {
-        let library = self.sound_library(unit)?;
-        let sound = crate::sounds::find_or_explain(unit, &library, query)?;
-        self.load_sound_into(unit, sound)?;
-        Ok(sound.clone())
-    }
-
-    /// Load one sound into an instrument unit (the agent tools and the
-    /// synth editor's Sound browser share this) and note it as the unit's
-    /// current sound.
-    fn load_sound_into(&mut self, unit: &crate::sounds::Unit, sound: &crate::sounds::Sound) -> Result<(), String> {
-        let pool = unit.slot.and_then(|s| self.clap_pool_idx(s));
-        let clap = pool.and_then(|i| Some((self._surge_main.get_mut(i)?, self.surge_controllers.get(i)?)));
-        if let crate::sounds::Load::VitalPatch(path) = &sound.load {
-            let state = std::fs::read(path).map_err(|e| format!("reading patch: {e}"))?;
-            crate::vital::check_patch(&state)?;
-            self.restore_lv2_state(unit.node, state)?;
-        } else {
-            let mut bus = self.bus.as_ref().map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
-            crate::sounds::load(sound, crate::sounds::Target { node: unit.node, clap, bus: bus.as_deref_mut() })?;
-        }
-        if let crate::sounds::Load::MidiProgram(p) = sound.load {
-            self.adopt_program_drawbars(unit.node, p);
-        }
-        // An Aeolus registration changed the stops: the face reads them now.
-        if let crate::sounds::Load::AeolusRegistration(_) = sound.load { self.aeolus_poll_at = f32::NEG_INFINITY; }
-        match unit.slot {
-            Some(slot) => {
-                if let Some(n) = self.patch_names.get_mut(slot) { *n = Some(sound.name.clone()); }
-                if let Some(idx) = self.clap_pool_idx(slot) {
-                    if let Some(m) = self._surge_main.get_mut(idx) {
-                        if let Ok(blob) = m.save_state() {
-                            let pid = self
-                                .clap_plugin_ids
-                                .get(idx)
-                                .cloned()
-                                .unwrap_or_else(|| SURGE_ID.to_string());
-                            self.setlist_window.clap_states.insert(unit.node, (pid, blob));
-                        }
-                    }
-                }
-                if self.editor_open && self.lv2_editor_node.is_none() && self.editor_rig == slot { self.refresh_editor_params(); }
-            }
-            None if self.lv2_editor_node == Some(unit.node) => self.lv2_preset_name = Some(sound.name.clone()),
-            None => {}
-        }
-        Ok(())
-    }
-
-    /// A dropped Vital bank or patch is imported; other dropped files are
-    /// not for the app.
+    /// Dropped `.wav` files in the Setlist view attach as the edited song's backing track.
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if [".vital", ".vitalbank", ".vitalbank.zip"].iter().any(|x| name.ends_with(x)) {
-                self.import_vital(path);
-            } else if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
+            if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
                 if let Some(si) = self.setlist_edit_song {
                     let abs = path.to_string_lossy().into_owned();
                     if let Ok(Some(checked)) = crate::setlist::backing_path(Some(&abs)) {
@@ -17661,18 +16930,6 @@ impl DemoApp {
                 }
             }
         }
-    }
-
-    /// Import a dropped Vital bank or patch where Vitalium reads presets,
-    /// and list it: the library is read again on its next use.
-    fn import_vital(&mut self, path: &std::path::Path) {
-        self.session_msg = match crate::vital::import(path, &crate::vital::data_dir()) {
-            Ok(added) => {
-                self.sounds.forget(&crate::sounds::Instrument::Lv2(crate::vital::URI.to_string()));
-                format!("{added}: Vitalium's sound list has them")
-            }
-            Err(e) => format!("not imported: {e}"),
-        };
     }
 
     /// Every rig for the agent: index, name, device, units (node ids), mix.
@@ -20498,14 +19755,9 @@ impl DemoApp {
                 let mut load_demo = false;
                 let mut load_multi = false;
 
-                let tpl_missing: Vec<(Template, Vec<&'static crate::catalog::CatalogEntry>)> =
-                    Template::ALL.iter().map(|&t| (t, self.template_missing(t))).collect();
-                let installing = self.install.as_ref().filter(|i| i.running).map(|i| i.id.clone());
-                let mut install_req: Option<&'static str> = None;
                 let draw_left = |ui: &mut egui::Ui,
                                  session_name: &mut String,
                                  do_save: &mut bool,
-                                 install_req: &mut Option<&'static str>,
                                  load_tpl: &mut Option<Template>,
                                  load_demo: &mut bool,
                                  load_multi: &mut bool| {
@@ -20547,46 +19799,16 @@ impl DemoApp {
                         clicked
                     };
 
-                    for (idx, (t, missing)) in tpl_missing.iter().enumerate() {
+                    for (idx, &t) in Template::ALL.iter().enumerate() {
                         if idx > 0 {
                             ui.add_space(6.0);
                             Self::stage_hairline(ui);
                             ui.add_space(6.0);
                         }
-                        let desc = format!("{} · {}", t.blurb(), template_key_hint(*t));
-                        if missing.is_empty() {
-                            if template_row(ui, t.title(), &desc, "load a playable pre-wired rack") {
-                                *load_tpl = Some(*t);
-                            }
-                            continue;
+                        let desc = format!("{} · {}", t.blurb(), template_key_hint(t));
+                        if template_row(ui, t.title(), &desc, "load a playable pre-wired rack") {
+                            *load_tpl = Some(t);
                         }
-                        // Greyed out: the rig needs plugins this machine lacks.
-                        // The row says which and installs the first one.
-                        let first = missing[0];
-                        let busy = installing.as_deref() == Some(first.id);
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(t.title()).font(theme::medium_font(13.5)).color(theme::INK_2));
-                            ui.add(egui::Label::new(egui::RichText::new(&desc).size(11.5).color(theme::INK_2)).wrap());
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(crate::catalog::install_hint(missing))
-                                        .size(11.5)
-                                        .color(theme::AGENT_TEXT),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(4.0);
-                            let label = if busy { "Installing…".to_string() } else { format!("Install {}", first.name) };
-                            let how = crate::catalog::local_route(first)
-                                .map_or_else(|| format!("no Linux build for {}", std::env::consts::ARCH), |r| r.summary());
-                            if theme::primary_button(ui, &label)
-                                .on_hover_text(format!("install {} ({how}) — progress shows in Plugins", first.name))
-                                .clicked()
-                                && !busy
-                            {
-                                *install_req = Some(first.id);
-                            }
-                        });
                     }
                     ui.add_space(6.0);
                     Self::stage_hairline(ui);
@@ -20741,7 +19963,6 @@ impl DemoApp {
                                             ui,
                                             &mut self.session_name,
                                             &mut do_save,
-                                            &mut install_req,
                                             &mut load_tpl,
                                             &mut load_demo,
                                             &mut load_multi,
@@ -20782,7 +20003,6 @@ impl DemoApp {
                                 ui,
                                 &mut self.session_name,
                                 &mut do_save,
-                                &mut install_req,
                                 &mut load_tpl,
                                 &mut load_demo,
                                 &mut load_multi,
@@ -20806,10 +20026,7 @@ impl DemoApp {
                     self.save_current_session(dir);
                 }
                 if let Some(t) = load_tpl {
-                    self.try_load_template(t);
-                }
-                if let Some(id) = install_req {
-                    self.install_from_template(id);
+                    self.load_template(t);
                 }
                 if load_demo {
                     self.load_demo_patch();
@@ -20956,111 +20173,6 @@ impl DemoApp {
                 }
                 _ => {}
             }
-        }
-    }
-
-    /// Distill the installed-plugin scan into the catalog's `ScanSet` (owned,
-    /// so `catalog` stays free of `host`/`lv2` types).
-    fn catalog_scan(&self) -> crate::catalog::ScanSet {
-        crate::catalog::ScanSet {
-            clap_ids: self.plugins_clap.iter().map(|p| p.id.clone()).collect(),
-            lv2_uris: self.plugins_lv2.iter().map(|p| p.uri.clone()).collect(),
-        }
-    }
-
-    /// Bundle-probe roots: the test override when set, else the real home +
-    /// system dirs.
-    fn catalog_root_paths(&self) -> Vec<std::path::PathBuf> {
-        self.catalog_roots.clone()
-            .unwrap_or_else(|| crate::catalog::plugin_roots(&crate::catalog::home_dir()))
-    }
-
-    /// Is a catalog entry installed (scan evidence OR a bundle path on disk)?
-    fn catalog_installed(&self, entry: &crate::catalog::CatalogEntry) -> bool {
-        let roots = self.catalog_root_paths();
-        let root_refs: Vec<&std::path::Path> = roots.iter().map(|p| p.as_path()).collect();
-        crate::catalog::installed(entry, &self.catalog_scan(), &root_refs)
-    }
-
-    /// Start installing a catalog instrument on a worker thread (rule 46:
-    /// never pacman/git/cmake on the UI thread). Streams a log the Plugins
-    /// view shows; a finished install triggers a plugin rescan.
-    fn start_install(&mut self, id: &str) -> Result<(), String> {
-        let entry = crate::catalog::find(id).ok_or_else(|| format!("no catalog instrument '{id}' (see list_instruments)"))?;
-        if let Some(inst) = &self.install {
-            if inst.running {
-                return Err(format!("'{}' is already installing — wait for it to finish", inst.id));
-            }
-        }
-        let cache = crate::catalog::cache_root();
-        let home = crate::catalog::home_dir();
-        if cfg!(test) {
-            // Tests never run subprocesses (rules 37/48): record the request.
-            // `poll_install` then deactivates it, so a later frame is idle.
-            self.install = Some(InstallState {
-                id: id.to_string(),
-                rx: None,
-                log: vec![format!("(test) would install '{}' — no subprocess runs here", id)],
-                running: true,
-                error: None,
-            });
-            return Ok(());
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let thread_id = id.to_string();
-        std::thread::Builder::new()
-            .name(format!("kabelsalat-install-{thread_id}"))
-            .spawn(move || {
-                let mut log = |line: String| { let _ = tx.send(InstallEvent::Log(line)); };
-                let res = crate::catalog::run_install(entry, &cache, &home, &mut log);
-                let _ = tx.send(InstallEvent::Done(res));
-            })
-            .map_err(|e| format!("spawn install: {e}"))?;
-        self.install = Some(InstallState {
-            id: id.to_string(),
-            rx: Some(rx),
-            log: Vec::new(),
-            running: true,
-            error: None,
-        });
-        Ok(())
-    }
-
-    /// Adopt install-worker progress (cheap; called every frame). On success or
-    /// failure the worker is dropped and a plugin rescan picks up new bundles.
-    fn poll_install(&mut self) {
-        let Some(inst) = &mut self.install else { return };
-        let mut done: Option<Result<(), String>> = None;
-        if let Some(rx) = &inst.rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(InstallEvent::Log(line)) => inst.log.push(line),
-                    Ok(InstallEvent::Done(res)) => { done = Some(res); break; }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        done = Some(Err("install worker stopped without a result".into()));
-                        break;
-                    }
-                }
-            }
-        } else if inst.running && cfg!(test) {
-            // The test-stub install finishes on the next poll.
-            done = Some(Ok(()));
-        }
-        if let Some(res) = done {
-            inst.rx = None;
-            inst.running = false;
-            match res {
-                Ok(()) => {}
-                Err(e) => inst.error = Some(e),
-            }
-            let keep = 64;
-            if inst.log.len() > keep {
-                let drain = inst.log.len() - keep;
-                inst.log.drain(..drain);
-            }
-            // Rule 46: rescan off-thread so a fresh setBfree/YANES shows up.
-            self.start_plugin_scan(true);
         }
     }
 
@@ -21476,61 +20588,10 @@ impl DemoApp {
             });
     }
 
-    /// Starts the star fetch on first call, then adopts what has arrived.
-    /// Tests never reach the network (rule 37).
-    fn poll_catalog_stars(&mut self, ctx: &egui::Context) {
-        if self.catalog_stars_rx.is_none() && !cfg!(test) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ctx = ctx.clone();
-            std::thread::Builder::new()
-                .name("catalog-stars".into())
-                .spawn(move || {
-                    let Ok(client) = crate::catalog::client_builder().timeout(std::time::Duration::from_secs(8)).build() else {
-                        return;
-                    };
-                    for repo in crate::catalog::CATALOG.iter().filter_map(|e| e.source.github()) {
-                        if let Some(n) = crate::catalog::fetch_stars(&client, repo) {
-                            if tx.send((repo, n)).is_err() {
-                                return;
-                            }
-                            ctx.request_repaint();
-                        }
-                    }
-                })
-                .ok();
-            self.catalog_stars_rx = Some(rx);
-        }
-        if let Some(rx) = &self.catalog_stars_rx {
-            self.catalog_stars.extend(rx.try_iter());
-        }
-    }
-
-    /// A [`plugin_card`] for catalog entries, sized to the tallest card in its
-    /// row (`min_inner_h`) so every card and band in a row lines up.
-    fn catalog_card(ui: &mut egui::Ui, width: f32, min_inner_h: f32, body: impl FnOnce(&mut egui::Ui, f32)) {
-        let inner_w = Self::browser_card_inner_w(width);
-        egui::Frame::new()
-            .fill(theme::DARK_PANEL_HI)
-            .stroke(Stroke::new(1.0, theme::HAIRLINE))
-            .corner_radius(4.0)
-            .inner_margin(egui::Margin::symmetric(Self::BROWSER_CARD_PAD_X, Self::BROWSER_CARD_PAD_Y))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(inner_w, min_inner_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.set_width(inner_w);
-                        ui.set_min_height(min_inner_h);
-                        body(ui, inner_w);
-                    },
-                );
-            });
-    }
 
     /// Main-stage plugin browser (one-window rule, F9 / B / Plugins chip),
     /// grouped by type (Instruments, Effects, MIDI FX, Utilities) and
-    /// subcategory, with a format filter and the install catalog.
+    /// subcategory, with a format filter.
     fn plugins_stage(&mut self, ui: &mut egui::Ui) {
 
         let rect = ui.available_rect_before_wrap();
@@ -21624,14 +20685,10 @@ impl DemoApp {
                     for (ty, n) in PluginType::ALL.into_iter().zip(type_counts) {
                         cats.push((PluginCategory::of_type(ty), format!("{} ({n})", ty.label())));
                     }
-                    cats.push((PluginCategory::Install, format!("Install ({})", crate::catalog::CATALOG.len())));
                     for (cat, label) in cats {
                         if theme::wrapped_nav_filter_chip(ui, &label, self.plugin_category == cat).clicked() && self.plugin_category != cat {
                             self.plugin_category = cat;
                             self.plugin_subtype = None;
-                            if cat == PluginCategory::Install {
-                                self.plugin_shelf_view = None;
-                            }
                         }
                     }
                     nav_separator(ui);
@@ -21643,9 +20700,6 @@ impl DemoApp {
                         let on = self.plugin_shelf_view == Some(view);
                         if theme::wrapped_live_toggle_chip(ui, &label, on).on_hover_text(tip).clicked() {
                             self.plugin_shelf_view = if on { None } else { Some(view) };
-                            if self.plugin_category == PluginCategory::Install {
-                                self.plugin_category = PluginCategory::All;
-                            }
                         }
                     }
                     let n_chains = crate::session::list_fx_chains(&self.fx_chains_dir).len();
@@ -21667,48 +20721,31 @@ impl DemoApp {
                 }
 
                 ui.add_space(4.0);
-                if self.plugin_category == PluginCategory::Install {
+                if sub_counts.len() > 1 {
                     chip_row(ui, &mut |ui| {
-                        let n_of = |ty| crate::catalog::CATALOG.iter().filter(|e| e.plugin_type == ty).count();
-                        if theme::wrapped_quiet_filter_chip(ui, "All catalog", self.plugin_catalog_type.is_none()).clicked() {
-                            self.plugin_catalog_type = None;
+                        if theme::wrapped_quiet_filter_chip(ui, "All", self.plugin_subtype.is_none()).clicked() {
+                            self.plugin_subtype = None;
                         }
-                        for ty in [PluginType::Instrument, PluginType::Effect, PluginType::MidiFx] {
-                            let cnt = n_of(ty);
-                            if cnt == 0 { continue; }
-                            let on = self.plugin_catalog_type == Some(ty);
-                            if theme::wrapped_quiet_filter_chip(ui, &format!("{} ({cnt})", ty.label()), on).clicked() {
-                                self.plugin_catalog_type = if on { None } else { Some(ty) };
+                        for &(sub, n) in &sub_counts {
+                            let on = self.plugin_subtype == Some(sub);
+                            if theme::wrapped_quiet_filter_chip(ui, &format!("{} ({n})", sub.label()), on).clicked() {
+                                self.plugin_subtype = if on { None } else { Some(sub) };
                             }
                         }
                     });
-                } else {
-                    if sub_counts.len() > 1 {
-                        chip_row(ui, &mut |ui| {
-                            if theme::wrapped_quiet_filter_chip(ui, "All", self.plugin_subtype.is_none()).clicked() {
-                                self.plugin_subtype = None;
-                            }
-                            for &(sub, n) in &sub_counts {
-                                let on = self.plugin_subtype == Some(sub);
-                                if theme::wrapped_quiet_filter_chip(ui, &format!("{} ({n})", sub.label()), on).clicked() {
-                                    self.plugin_subtype = if on { None } else { Some(sub) };
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-                    chip_row(ui, &mut |ui| {
-                        if theme::wrapped_quiet_filter_chip(ui, "All formats", self.plugin_format.is_none()).clicked() {
-                            self.plugin_format = None;
-                        }
-                        for fmt in PluginFormat::ALL {
-                            let on = self.plugin_format == Some(fmt);
-                            if theme::wrapped_quiet_filter_chip(ui, fmt.label(), on).clicked() {
-                                self.plugin_format = if on { None } else { Some(fmt) };
-                            }
-                        }
-                    });
+                    ui.add_space(4.0);
                 }
+                chip_row(ui, &mut |ui| {
+                    if theme::wrapped_quiet_filter_chip(ui, "All formats", self.plugin_format.is_none()).clicked() {
+                        self.plugin_format = None;
+                    }
+                    for fmt in PluginFormat::ALL {
+                        let on = self.plugin_format == Some(fmt);
+                        if theme::wrapped_quiet_filter_chip(ui, fmt.label(), on).clicked() {
+                            self.plugin_format = if on { None } else { Some(fmt) };
+                        }
+                    }
+                });
 
                 if self.plugin_scan.is_some() {
                     ui.add_space(4.0);
@@ -21735,364 +20772,6 @@ impl DemoApp {
 
                         if self.plugin_chains_view {
                             self.fx_chain_rows(ui, &filter);
-                            return;
-                        }
-                        if self.plugin_category == PluginCategory::Install {
-                            self.poll_catalog_stars(ui.ctx());
-                            let roots_raw = self.catalog_root_paths();
-                            let roots: Vec<&std::path::Path> = roots_raw.iter().map(|p| p.as_path()).collect();
-                            let scan = self.catalog_scan();
-                            let matches: Vec<&crate::catalog::CatalogEntry> = crate::catalog::CATALOG
-                                .iter()
-                                .filter(|e| {
-                                    self.plugin_catalog_type.is_none_or(|t| e.plugin_type == t)
-                                        && matches_query(
-                                            &[e.name, e.description, e.id, &e.source.url().unwrap_or_default(), e.format.label(), e.plugin_type.label()],
-                                            &filter,
-                                        )
-                                })
-                                .collect();
-
-                            theme::section_label(ui, &format!("Install from the catalog ({})", matches.len()));
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new("Hand-picked instruments and tools: a distro package where one exists, else a prebuilt release or a source build into ~/.clap or ~/.lv2")
-                                    .size(12.0)
-                                    .color(theme::INK_2),
-                            );
-                            ui.add_space(10.0);
-
-                            if let Some(inst) = &self.install {
-                                if !inst.log.is_empty() {
-                                    Self::stage_hairline(ui);
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        theme::section_label(ui, "Install log");
-                                        if let Some(err) = &inst.error {
-                                            ui.add_space(8.0);
-                                            ui.label(egui::RichText::new(err).size(11.5).color(theme::CLIP_BRIGHT));
-                                        } else if inst.running {
-                                            ui.add_space(8.0);
-                                            ui.label(egui::RichText::new("running…").size(11.5).color(theme::AGENT_COLOR));
-                                        } else {
-                                            ui.add_space(8.0);
-                                            ui.label(egui::RichText::new("done — plugins rescanned").size(11.5).color(theme::LIVE_TEAL));
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    let tail = inst.log.iter().rev().take(10).rev().cloned().collect::<Vec<_>>();
-                                    let body = if tail.is_empty() { "…".to_string() } else { tail.join("\n") };
-                                    ui.label(egui::RichText::new(body).size(11.0).monospace().color(theme::INK_2));
-                                    ui.add_space(10.0);
-                                }
-                            }
-
-                            if matches.is_empty() {
-                                ui.add_space(12.0);
-                                ui.label(egui::RichText::new("No catalog entries match.").size(13.0).color(theme::INK_2));
-                                return;
-                            }
-
-                            enum CatalogAction<'a> {
-                                Status { text: &'static str, color: Color32, hover: Option<&'a str> },
-                                Install { id: &'static str, hover: String },
-                                ShowType { ty: PluginType },
-                                OpenUrl { label: &'static str, url: String },
-                            }
-                            struct PreparedCatalogCard<'a> {
-                                entry: &'static crate::catalog::CatalogEntry,
-                                badge: String,
-                                badge_col: Color32,
-                                desc_galley: std::sync::Arc<egui::Galley>,
-                                desc_elided: bool,
-                                about_galley: std::sync::Arc<egui::Galley>,
-                                meta_galley: std::sync::Arc<egui::Galley>,
-                                action_lines: Vec<Vec<CatalogAction<'a>>>,
-                                actions_h: f32,
-                            }
-
-                            let inner_w = Self::browser_card_inner_w(card_w);
-                            let header_h = ui
-                                .fonts_mut(|f| {
-                                    f.row_height(&theme::medium_font(14.0))
-                                        .max(f.row_height(&FontId::proportional(9.5)))
-                                })
-                                .max(ui.spacing().interact_size.y)
-                                .ceil();
-                            let primary_btn_h = (egui::WidgetText::from(egui::RichText::new("Install"))
-                                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
-                                .size()
-                                .y
-                                + 10.0)
-                                .max(26.0);
-                            let chip_btn_h = (egui::WidgetText::from(egui::RichText::new("Source code").size(12.5))
-                                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
-                                .size()
-                                .y
-                                + 10.0)
-                                .max(26.0);
-                            let action_line_h = primary_btn_h.max(chip_btn_h).ceil();
-                            const ACTION_GAP_X: f32 = 6.0;
-                            const ACTION_GAP_Y: f32 = 6.0;
-                            let row_gap_y = (gap - ui.spacing().item_spacing.y).max(0.0);
-
-                            let status_width = |ui: &egui::Ui, text: &str| -> f32 {
-                                egui::WidgetText::from(egui::RichText::new(text).size(12.0))
-                                    .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
-                                    .size()
-                                    .x
-                            };
-
-                            for (row_idx, row) in matches.chunks(cols).enumerate() {
-                                if row_idx > 0 {
-                                    ui.add_space(row_gap_y);
-                                }
-                                let prepared: Vec<PreparedCatalogCard<'_>> = row
-                                    .iter()
-                                    .map(|&e| {
-                                        let is_inst = crate::catalog::installed(e, &scan, &roots);
-                                        let active = self.install.as_ref().filter(|i| i.id == e.id);
-                                        let running = active.is_some_and(|i| i.running);
-                                        let failed = active.and_then(|i| i.error.as_deref());
-                                        let badge = format!(
-                                            "{} · {}",
-                                            e.format.label(),
-                                            match e.instrument {
-                                                Some(t) => t.badge(),
-                                                None if e.plugin_type == PluginType::Instrument => "INST",
-                                                None => "FX",
-                                            }
-                                        );
-                                        let badge_col = if e.plugin_type == PluginType::Instrument {
-                                            theme::ACCENT_BRIGHT
-                                        } else {
-                                            theme::LIVE_TEAL
-                                        };
-                                        let desc_galley = egui::WidgetText::from(
-                                            egui::RichText::new(e.description).size(12.5).color(theme::INK),
-                                        )
-                                        .into_galley(ui, Some(egui::TextWrapMode::Truncate), inner_w, egui::TextStyle::Body);
-                                        let desc_elided = desc_galley.elided;
-                                        let about_galley = egui::WidgetText::from(
-                                            egui::RichText::new(e.about).size(12.0).color(theme::INK_2),
-                                        )
-                                        .into_galley(ui, Some(egui::TextWrapMode::Wrap), inner_w, egui::TextStyle::Body);
-                                        let route = crate::catalog::local_route(e);
-                                        let how = route.map_or_else(
-                                            || format!("No Linux build for {}", std::env::consts::ARCH),
-                                            |r| r.summary(),
-                                        );
-                                        let stars = e
-                                            .source
-                                            .github()
-                                            .and_then(|repo| self.catalog_stars.get(repo))
-                                            .map(|&n| format!("★ {} · ", crate::catalog::stars_label(n)))
-                                            .unwrap_or_default();
-                                        let meta_galley = egui::WidgetText::from(
-                                            egui::RichText::new(format!("{stars}License {} · {how}", e.license))
-                                                .size(11.5)
-                                                .color(theme::CREAM_DIM),
-                                        )
-                                        .into_galley(ui, Some(egui::TextWrapMode::Wrap), inner_w, egui::TextStyle::Body);
-
-                                        let mut raw_actions: Vec<(f32, CatalogAction<'_>)> = Vec::new();
-                                        if is_inst {
-                                            raw_actions.push((
-                                                status_width(ui, "Installed"),
-                                                CatalogAction::Status { text: "Installed", color: theme::LIVE_TEAL, hover: None },
-                                            ));
-                                            raw_actions.push((
-                                                theme::chip_button_width(ui, "Plugins →"),
-                                                CatalogAction::ShowType { ty: e.plugin_type },
-                                            ));
-                                        } else if running {
-                                            raw_actions.push((
-                                                status_width(ui, "Installing…"),
-                                                CatalogAction::Status { text: "Installing…", color: theme::AGENT_COLOR, hover: None },
-                                            ));
-                                        } else if let Some(err) = failed {
-                                            raw_actions.push((
-                                                status_width(ui, "Install failed"),
-                                                CatalogAction::Status {
-                                                    text: "Install failed",
-                                                    color: theme::CLIP_BRIGHT,
-                                                    hover: Some(err),
-                                                },
-                                            ));
-                                        } else if route.is_some() {
-                                            raw_actions.push((
-                                                theme::primary_button_width(ui, "Install"),
-                                                CatalogAction::Install { id: e.id, hover: how },
-                                            ));
-                                        }
-                                        if let Some(source) = e.source.url() {
-                                            raw_actions.push((
-                                                theme::chip_button_width(ui, "Source code"),
-                                                CatalogAction::OpenUrl { label: "Source code", url: source },
-                                            ));
-                                        }
-                                        if let Some(site) = e.homepage {
-                                            raw_actions.push((
-                                                theme::chip_button_width(ui, "Website"),
-                                                CatalogAction::OpenUrl { label: "Website", url: site.to_string() },
-                                            ));
-                                        }
-
-                                        let mut action_lines: Vec<Vec<CatalogAction<'_>>> = Vec::new();
-                                        let mut cur_line: Vec<CatalogAction<'_>> = Vec::new();
-                                        let mut cur_w = 0.0f32;
-                                        for (w, act) in raw_actions {
-                                            let item_w = w + 1.0;
-                                            if !cur_line.is_empty() && cur_w + ACTION_GAP_X + item_w > inner_w {
-                                                action_lines.push(cur_line);
-                                                cur_line = vec![act];
-                                                cur_w = item_w;
-                                            } else {
-                                                if !cur_line.is_empty() {
-                                                    cur_w += ACTION_GAP_X;
-                                                }
-                                                cur_line.push(act);
-                                                cur_w += item_w;
-                                            }
-                                        }
-                                        if !cur_line.is_empty() {
-                                            action_lines.push(cur_line);
-                                        }
-                                        let n_lines = action_lines.len().max(1);
-                                        let actions_h = n_lines as f32 * action_line_h + (n_lines - 1) as f32 * ACTION_GAP_Y;
-
-                                        PreparedCatalogCard {
-                                            entry: e,
-                                            badge,
-                                            badge_col,
-                                            desc_galley,
-                                            desc_elided,
-                                            about_galley,
-                                            meta_galley,
-                                            action_lines,
-                                            actions_h,
-                                        }
-                                    })
-                                    .collect();
-
-                                let row_desc_h = prepared.iter().map(|c| c.desc_galley.size().y).fold(0.0f32, f32::max);
-                                let row_meta_h = prepared.iter().map(|c| c.meta_galley.size().y).fold(0.0f32, f32::max);
-                                let row_actions_h = prepared.iter().map(|c| c.actions_h).fold(action_line_h, f32::max);
-                                let fixed_h = header_h + 4.0 + row_desc_h + 4.0 + 8.0 + row_meta_h + 10.0 + row_actions_h;
-                                let row_about_h = prepared
-                                    .iter()
-                                    .map(|c| c.about_galley.size().y)
-                                    .fold(0.0f32, f32::max)
-                                    .max((118.0 - fixed_h).max(0.0));
-                                let row_inner_h = fixed_h + row_about_h;
-
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for card in prepared {
-                                        let e = card.entry;
-                                        Self::catalog_card(ui, card_w, row_inner_h, |ui, iw| {
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, header_h),
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.set_min_size(egui::vec2(iw, header_h));
-                                                    theme::tracked_label(ui, &card.badge, 9.5, 0.12, card.badge_col);
-                                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(e.name)
-                                                                    .font(theme::medium_font(14.0))
-                                                                    .color(theme::INK),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    });
-                                                },
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_desc_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_desc_h));
-                                                    let resp = ui.add(egui::Label::new(card.desc_galley));
-                                                    if card.desc_elided {
-                                                        resp.on_hover_text(e.description);
-                                                    }
-                                                },
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_about_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_about_h));
-                                                    ui.add(egui::Label::new(card.about_galley));
-                                                },
-                                            );
-                                            ui.add_space(8.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_meta_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_meta_h));
-                                                    ui.add(egui::Label::new(card.meta_galley));
-                                                },
-                                            );
-                                            ui.add_space(10.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(iw, row_actions_h),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                                    ui.set_min_size(egui::vec2(iw, row_actions_h));
-                                                    for (li, line) in card.action_lines.into_iter().enumerate() {
-                                                        if li > 0 {
-                                                            ui.add_space(ACTION_GAP_Y);
-                                                        }
-                                                        ui.horizontal(|ui| {
-                                                            // Set row height before placing a label (rule 117).
-                                                            ui.set_min_height(action_line_h);
-                                                            ui.spacing_mut().item_spacing.x = ACTION_GAP_X;
-                                                            for act in line {
-                                                                match act {
-                                                                    CatalogAction::Status { text, color, hover } => {
-                                                                        let resp = ui.label(egui::RichText::new(text).size(12.0).color(color));
-                                                                        if let Some(h) = hover {
-                                                                            resp.on_hover_text(h);
-                                                                        }
-                                                                    }
-                                                                    CatalogAction::Install { id, hover } => {
-                                                                        if theme::primary_button(ui, "Install").on_hover_text(&hover).clicked() {
-                                                                            action = Some((BrowserAction::Install(id.to_string()), None));
-                                                                        }
-                                                                    }
-                                                                    CatalogAction::ShowType { ty } => {
-                                                                        if theme::chip_button(ui, "Plugins →", false)
-                                                                            .on_hover_text("switch to the installed plugins tab filtered to this plugin")
-                                                                            .clicked()
-                                                                        {
-                                                                            action = Some((BrowserAction::ShowType(ty), None));
-                                                                        }
-                                                                    }
-                                                                    CatalogAction::OpenUrl { label, url } => {
-                                                                        if theme::chip_button(ui, label, false).on_hover_text(&url).clicked() {
-                                                                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        });
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
-                            }
                             return;
                         }
 
@@ -22129,16 +20808,7 @@ impl DemoApp {
                                 (true, None) => "No plugins found in this category.".to_string(),
                                 (false, _) => format!("No plugins match '{filter}'."),
                             };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new(empty).size(13.0).color(theme::INK_2));
-                                if !filter.is_empty()
-                                    && theme::wrapped_chip_button(ui, "Search Install catalog →", false).clicked()
-                                {
-                                    self.plugin_category = PluginCategory::Install;
-                                    self.plugin_catalog_type = None;
-                                }
-                            });
+                            ui.label(egui::RichText::new(empty).size(13.0).color(theme::INK_2));
                             return;
                         }
 
@@ -23386,15 +22056,22 @@ impl DemoApp {
     /// press-and-hold (NoteOn on pointer-down, NoteOff on pointer-up), the
     /// piano reads velocity from the hit's Y position, organs glissando across
     /// the waterfall, and the synth bends or slides per its DRAG mode. Every
-    /// control is a thin view over the control plane: the Keys unit's VEL,
-    /// the organ's `P_BASE` params, Aeolus's own state, the plugin's main
-    /// controls — nothing here keeps a shadow copy of engine state.
+    fn kb_vgrad(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
+        if !r.is_positive() { return; }
+        let mut m = egui::epaint::Mesh::default();
+        m.colored_vertex(r.left_top(), top);
+        m.colored_vertex(r.right_top(), top);
+        m.colored_vertex(r.right_bottom(), bottom);
+        m.colored_vertex(r.left_bottom(), bottom);
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(0, 2, 3);
+        p.add(egui::Shape::mesh(m));
+    }
+
+    /// control is a thin view over the control plane: the Keys unit's VEL and
+    /// the plugin's main controls — nothing here keeps a shadow copy of engine state.
     fn keyboard_panel_ui(&mut self, root: &mut egui::Ui) {
         use crate::keyboard::Surface;
-        if self.kb_expanded {
-            // Expanded: the instrument's own console fills the window.
-            return self.keyboard_console_ui(root);
-        }
         let win_h = root.ctx().content_rect().height();
         // Docked: header + keys as `keyboard_dock_h` sizes them, then the
         // instrument's deck on top of that, never out of the keys (#164),
@@ -23407,13 +22084,9 @@ impl DemoApp {
         let ty = self.kb_type();
         let surface = ty.surface();
         let target = self.kb_target_unit();
-        let organ_unit = target.filter(|&u| self.is_organ_unit(u));
-        let aeolus_unit = target.filter(|&u| self.is_aeolus_unit(u));
-        // The full deck (drawbars, X/Y pad, bass neck) from the default 200 px dock up.
         let deck_h = match surface {
-            Surface::PipeOrgan => 58.0,
             Surface::Drums => 44.0,
-            Surface::Piano | Surface::ElectricPiano | Surface::JazzOrgan | Surface::Synth | Surface::Bass | Surface::Wind => {
+            Surface::Piano | Surface::ElectricPiano | Surface::JazzOrgan | Surface::PipeOrgan | Surface::Synth | Surface::Bass | Surface::Wind => {
                 if keys_h >= 196.0 { 64.0 } else { 40.0 }
             }
         };
@@ -23421,8 +22094,7 @@ impl DemoApp {
         let cheek_w = match surface {
             Surface::Piano | Surface::Drums => 46.0,
             Surface::ElectricPiano => 56.0,
-            Surface::JazzOrgan => 96.0,
-            Surface::PipeOrgan => 44.0,
+            Surface::JazzOrgan | Surface::PipeOrgan => 44.0,
             Surface::Wind => 52.0,
             Surface::Synth | Surface::Bass => 80.0,
         };
@@ -23441,7 +22113,7 @@ impl DemoApp {
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(root, |ui| {
-                self.kb_header(ui, ty, target, false);
+                self.kb_header(ui, ty, target);
                 ui.add_space(4.0);
                 // --- the surface's control deck ------------------------------
                 deck_rect = ui.allocate_ui_with_layout(
@@ -23449,10 +22121,8 @@ impl DemoApp {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         match surface {
-                            Surface::Piano => self.kb_deck_piano(ui, target, deck_h, &mut strip),
+                            Surface::Piano | Surface::JazzOrgan | Surface::PipeOrgan => self.kb_deck_piano(ui, target, deck_h, &mut strip),
                             Surface::ElectricPiano => self.kb_deck_epiano(ui, target, deck_h, &mut strip),
-                            Surface::JazzOrgan => self.kb_deck_jazz(ui, organ_unit, deck_h),
-                            Surface::PipeOrgan => self.kb_deck_pipe(ui, aeolus_unit, deck_h),
                             Surface::Synth => self.kb_deck_synth(ui, target, deck_h, &mut strip),
                             Surface::Bass => self.kb_deck_bass(ui, target, deck_h, &mut strip),
                             Surface::Wind => self.kb_deck_wind(ui, target, deck_h, &mut strip),
@@ -23471,8 +22141,7 @@ impl DemoApp {
                             match surface {
                                 Surface::Piano | Surface::Drums => self.kb_cheek_piano(ui, bed_h),
                                 Surface::ElectricPiano => self.kb_cheek_epiano(ui, bed_h, &mut strip),
-                                Surface::JazzOrgan => self.kb_cheek_jazz(ui, bed_h),
-                                Surface::PipeOrgan => self.kb_cheek_swell(ui, bed_h),
+                                Surface::JazzOrgan | Surface::PipeOrgan => self.kb_cheek_swell(ui, bed_h),
                                 Surface::Wind => self.kb_cheek_wind(ui, bed_h),
                                 Surface::Synth | Surface::Bass => self.kb_cheek_synth(ui, bed_h, &mut strip),
                             }
@@ -23495,9 +22164,8 @@ impl DemoApp {
 
     /// The keyboard's header row: the active rig's type (AUTO + one chip
     /// per type, or one menu in a narrow window), the rig badge, octave,
-    /// chord readout, EXPAND/DOCK and close. The dock and the expanded
-    /// console share it.
-    fn kb_header(&mut self, ui: &mut egui::Ui, ty: crate::keyboard::KeyboardType, target: Option<usize>, expanded: bool) {
+    /// chord readout, and close.
+    fn kb_header(&mut self, ui: &mut egui::Ui, ty: crate::keyboard::KeyboardType, target: Option<usize>) {
         use crate::keyboard::KeyboardType;
         let octave = self.octave;
         let chord = crate::keyboard::detect_chord(&self.held_note_list());
@@ -23505,7 +22173,7 @@ impl DemoApp {
         let mark = self.rig_mark(rig);
         // Chips, short chips or one menu, decided from the window (rule 64):
         // what is left beside the title, AUTO and the right-hand controls.
-        let room = ui.ctx().content_rect().width() - if expanded { 640.0 } else { 520.0 };
+        let room = ui.ctx().content_rect().width() - 520.0;
         let row_w = |short: bool| -> f32 {
             KeyboardType::ALL.iter()
                 .map(|t| theme::chip_button_width(ui, if short { t.short_label() } else { t.label() }) + 2.0 + ui.spacing().item_spacing.x)
@@ -23518,15 +22186,8 @@ impl DemoApp {
             egui::vec2(ui.available_width(), 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                if expanded {
-                    // The console names what it plays.
-                    let title = target.map(|t| sentence_case(&self.units[t].name)).unwrap_or_else(|| ty.label().to_string());
-                    ui.label(egui::RichText::new(title).font(theme::medium_font(16.0)).color(theme::INK));
-                    ui.add_space(14.0);
-                } else {
-                    ui.label(egui::RichText::new("Keyboard").font(theme::medium_font(13.5)).color(theme::INK));
-                    ui.add_space(6.0);
-                }
+                ui.label(egui::RichText::new("Keyboard").font(theme::medium_font(13.5)).color(theme::INK));
+                ui.add_space(6.0);
                 let mut pick: Option<Option<KeyboardType>> = None;
                 match chips {
                     Some(short) => {
@@ -23563,18 +22224,11 @@ impl DemoApp {
                     if theme::chip_button(ui, "×", false).on_hover_text("hide the keyboard (V)").clicked() {
                         self.release_kb_drag_note();
                         self.dock = DockView::None;
-                        self.kb_expanded = false;
-                    }
-                    ui.add_space(4.0);
-                    let exp = theme::chip_button(ui, if expanded { "DOCK" } else { "EXPAND" }, expanded);
-                    self.kb_expand_rect = exp.rect;
-                    if exp.on_hover_text("fullscreen performance view (Shift+V; Esc returns)").clicked() {
-                        self.kb_expanded = !self.kb_expanded;
                     }
                     ui.add_space(8.0);
                     let chord_txt = chord.clone().unwrap_or_else(|| "—".into());
                     ui.label(egui::RichText::new(chord_txt)
-                        .font(theme::medium_font(if expanded { 16.0 } else { 12.5 }))
+                        .font(theme::medium_font(12.5))
                         .color(if chord.is_some() { theme::LIVE_TEAL } else { theme::MUTED }));
                     ui.add_space(8.0);
                     if theme::chip_button(ui, "+", false).on_hover_text("octave up").clicked() {
@@ -23598,10 +22252,9 @@ impl DemoApp {
         );
     }
 
-    /// One keybed (two stacked manuals for a dual Jazz Organ) painted into
-    /// `area` and played: press-and-hold, glissando, SLIDE bends. The dock
-    /// and the expanded console share it; returns the (upper) bed.
-    fn kb_keybed(&mut self, ui: &mut egui::Ui, area: Rect, surface: crate::keyboard::Surface, gap: f32) -> Rect {
+    /// One keybed painted into `area` and played: press-and-hold, glissando,
+    /// SLIDE bends.
+    fn kb_keybed(&mut self, ui: &mut egui::Ui, area: Rect, surface: crate::keyboard::Surface, _gap: f32) -> Rect {
         use crate::keyboard::{Surface, SynthDragMode};
         let note_leds = self.note_leds;
         let sustained = self.kb_sustained;
@@ -23609,17 +22262,7 @@ impl DemoApp {
         let base = 12 * (self.octave as usize + 1); // the laptop keys' lowest note
         let scale = self.keys_unit.and_then(|k| self.keys_scale(k));
         let bed_resp = ui.interact(area, egui::Id::NULL.with("kb_bed"), egui::Sense::click_and_drag());
-        // Dual manual: two stacked waterfall keybeds, Upper on
-        // channel 0 and Lower on channel 1 (setBfree's manuals).
-        let dual = surface == Surface::JazzOrgan && self.kb_dual_manual && area.height() >= 130.0;
-        let (bed, lower) = if dual {
-            let uh = ((area.height() - gap) * 0.5).round();
-            let up = Rect::from_min_size(area.min, egui::vec2(area.width(), uh));
-            let lo = Rect::from_min_max(Pos2::new(area.left(), area.top() + uh + gap), area.max);
-            (up, Some(lo))
-        } else {
-            (area, None)
-        };
+        let (bed, lower): (Rect, Option<Rect>) = (area, None);
         let scale_surface = matches!(surface, Surface::Synth | Surface::Bass | Surface::Wind);
         let folded = scale_surface && self.kb_scale_fold && scale.is_some();
         let fold_keys: Vec<crate::keyboard::FoldedKey> = if folded {
@@ -23708,9 +22351,9 @@ impl DemoApp {
                 if kr.height() >= Self::KB_SHADED_KEY_H {
                     let face = kr.shrink(1.0);
                     let near = face.height() * 0.3;
-                    console::vgrad(p, Rect::from_min_max(face.min, Pos2::new(face.right(), face.top() + face.height() * 0.22)),
+                    Self::kb_vgrad(p, Rect::from_min_max(face.min, Pos2::new(face.right(), face.top() + face.height() * 0.22)),
                         theme::alpha(Color32::BLACK, 0.16), theme::alpha(Color32::BLACK, 0.0));
-                    console::vgrad(p, Rect::from_min_max(Pos2::new(face.left(), face.bottom() - near), face.max),
+                    Self::kb_vgrad(p, Rect::from_min_max(Pos2::new(face.left(), face.bottom() - near), face.max),
                         theme::alpha(Color32::WHITE, 0.0), theme::alpha(Color32::WHITE, if lit(semi) || sus(semi) { 0.2 } else { 0.1 }));
                 }
                 p.rect_stroke(kr, radius, Stroke::new(1.0, BLACK), egui::StrokeKind::Inside);
@@ -23750,7 +22393,7 @@ impl DemoApp {
                         // Its top face slopes down to the front edge.
                         let front = (kr.height() * 0.1).clamp(5.0, 14.0);
                         let top = Rect::from_min_max(Pos2::new(kr.left() + 2.0, kr.top()), Pos2::new(kr.right() - 2.0, kr.bottom() - front));
-                        console::vgrad(p, top, mix(fill, BLACK, 0.12), mix(fill, theme::CREAM, 0.13));
+                        Self::kb_vgrad(p, top, mix(fill, BLACK, 0.12), mix(fill, theme::CREAM, 0.13));
                         p.line_segment([top.left_bottom(), top.right_bottom()], Stroke::new(1.0, theme::alpha(theme::CREAM, 0.3)));
                         p.rect_filled(Rect::from_min_max(Pos2::new(kr.left() + 1.0, top.bottom() + 0.5), kr.max - egui::vec2(1.0, 1.0)), 1.0, mix(fill, Color32::BLACK, 0.45));
                     }
@@ -23917,7 +22560,6 @@ impl DemoApp {
 
     fn is_instrument_unit(&self, u: &Unit) -> bool {
         (matches!(u.node_kind, UnitKind::Clap) && !u.clap_fx) || u.lv2_inst
-            || self.base_graph.node(u.node_id).is_some_and(|n| crate::organ::is_organ(&n.kind))
     }
 
     /// The instrument unit the dock follows: the first playable instrument
@@ -23928,7 +22570,7 @@ impl DemoApp {
             .or_else(|| self.units.iter().position(|u| self.is_instrument_unit(u)))
     }
 
-    /// What instrument unit `ti` is (#198): the catalog's dedicated type,
+    /// What instrument unit `ti` is (#198): the dedicated type if known,
     /// then the loaded patch, the plugin's name, its CLAP features.
     fn unit_detected_type(&self, ti: usize) -> crate::keyboard::KeyboardType {
         use crate::keyboard::KeyboardType;
@@ -24069,132 +22711,6 @@ impl DemoApp {
         }
     }
 
-    /// One organ parameter's current value: the hosted setBfree unit's knob
-    /// when there is one, else the dock's preview state.
-    fn kb_organ_value(&self, param: u32) -> f32 {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_organ_unit(u)) {
-            if let Some(k) = self.units[u].knobs.iter().find(|k| k.param == Some(param)) {
-                return k.display_value;
-            }
-        }
-        match crate::organ::index(param) {
-            Some(i) if i < crate::organ::DRAWBARS => crate::organ::drawbar_value(self.kb_preview_drawbars[i]),
-            Some(9) => self.kb_preview_leslie as f32 / 2.0,
-            Some(10) => self.kb_preview_perc as f32 / 2.0,
-            _ => 0.0,
-        }
-    }
-
-    /// Set one organ parameter: the hosted unit's knob (publish_patch sends
-    /// the SetParam the engine turns into CCs), else preview state + the
-    /// standard B3 CCs out as the Keys source.
-    fn kb_set_organ_param(&mut self, param: u32, v: f32) {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_organ_unit(u)) {
-            if let Some(k) = self.units[u].knobs.iter_mut().find(|k| k.param == Some(param)) {
-                k.set_immediate(v);
-                return;
-            }
-        }
-        match crate::organ::index(param) {
-            Some(i) if i < crate::organ::DRAWBARS => self.kb_preview_drawbars[i] = crate::organ::drawbar_position(v),
-            Some(9) => self.kb_preview_leslie = crate::organ::step(v, 3),
-            Some(10) => self.kb_preview_perc = crate::organ::step(v, 3),
-            _ => {}
-        }
-        if let Some((ccs, n)) = crate::organ::ccs(param, v) {
-            for &(cc, val) in &ccs[..n] {
-                self.kb_cc(cc, val);
-            }
-        }
-    }
-
-    /// The Pipe Organ console's state: the hosted Aeolus unit's face when
-    /// there is one, else the dock's preview (a console to explore before
-    /// the plugin is loaded).
-    fn kb_pipe_div(&self) -> usize {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).copied().unwrap_or_default().division;
-        }
-        self.kb_preview_pipe_div
-    }
-
-    fn kb_pipe_drawn(&self) -> [u32; 4] {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).and_then(|f| f.drawn).unwrap_or([0; 4]);
-        }
-        self.kb_preview_pipe_drawn
-    }
-
-    fn kb_pipe_trem(&self, div: usize) -> bool {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).map(|f| f.tremulant[div]).unwrap_or(false);
-        }
-        self.kb_preview_pipe_trem[div]
-    }
-
-    fn kb_pipe_couplers(&self) -> [u8; 4] {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            return self.aeolus_faces.get(&node).map(|f| f.couplers).unwrap_or([0; 4]);
-        }
-        self.kb_preview_pipe_couplers
-    }
-
-    fn kb_pipe_set_div(&mut self, div: usize) {
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            self.aeolus_faces.entry(node).or_default().division = div;
-        } else {
-            self.kb_preview_pipe_div = div;
-        }
-    }
-
-    /// Draw or push in stop `stop` of division `div` (which becomes the
-    /// shown division, on the rack face too).
-    fn kb_pipe_toggle_stop(&mut self, div: usize, stop: usize) {
-        self.kb_pipe_set_div(div);
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.toggle_aeolus_stop(node, stop) { self.plugin_msg = e; }
-        } else {
-            let div = self.kb_preview_pipe_div;
-            self.kb_preview_pipe_drawn[div] ^= 1 << stop;
-        }
-    }
-
-    fn kb_pipe_piston(&mut self, i: usize) {
-        let Some(reg) = crate::keyboard::pipe_piston_registration(i) else { return };
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.load_aeolus_registration(node, reg) { self.plugin_msg = e; }
-        } else if let Some(d) = crate::aeolus::drawn(&crate::aeolus::state(reg)) {
-            self.kb_preview_pipe_drawn = d;
-            self.kb_preview_pipe_trem = [reg.tremulant; 4];
-        }
-    }
-
-    fn kb_pipe_trem_toggle(&mut self, div: usize) {
-        self.kb_pipe_set_div(div);
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.toggle_aeolus_tremulant(node, div) { self.plugin_msg = e; }
-        } else {
-            self.kb_preview_pipe_trem[div] = !self.kb_preview_pipe_trem[div];
-        }
-    }
-
-    fn kb_pipe_coupler_toggle(&mut self, div: usize, link: usize) {
-        self.kb_pipe_set_div(div);
-        if let Some(u) = self.kb_target_unit().filter(|&u| self.is_aeolus_unit(u)) {
-            let node = self.units[u].node_id;
-            if let Err(e) = self.toggle_aeolus_coupler(node, div, link) { self.plugin_msg = e; }
-        } else {
-            self.kb_preview_pipe_couplers[div] ^= 1 << link;
-        }
-    }
 
     /// The dock's VEL slider: one source of truth — the Keys unit's VEL knob
     /// (found by label, rule 92), which laptop keys and clicks scale by too.
@@ -24239,13 +22755,9 @@ impl DemoApp {
         track
     }
 
-    /// Target node id for keyboard-dock / console MIDI learn helpers.
+    /// Target node id for keyboard-dock MIDI learn helpers.
     pub(super) fn kb_target_node(&self) -> Option<u32> {
         self.kb_target_unit().map(|u| self.units[u].node_id)
-    }
-
-    pub(super) fn kb_organ_node(&self) -> Option<u32> {
-        self.kb_target_unit().filter(|&u| self.is_organ_unit(u)).map(|u| self.units[u].node_id)
     }
 
     pub(super) fn kb_midi_cc_dest(&self, cc: u8) -> Option<CcDest> {
@@ -24256,6 +22768,31 @@ impl DemoApp {
         self.units.iter()
             .find(|u| u.rig == self.active_rig as u8 && matches!(u.node_kind, UnitKind::Arp))
             .map(|u| (u.node_id, crate::arp::P_ARP_MODE, CcTarget::Knob))
+    }
+
+    /// ARP state of the active rig: None without an Arp unit, else whether
+    /// it runs a pattern (off = CHORD mode).
+    pub(super) fn kb_arp_on(&self) -> Option<bool> {
+        let a = self.units.iter().position(|u| u.rig == self.active_rig as u8 && matches!(u.node_kind, UnitKind::Arp))?;
+        let mode_idx = self.units[a].knobs.iter().find(|k| k.param == Some(crate::arp::P_ARP_MODE))
+            .map(|k| crate::arp::step_index(k.value as f64, crate::arp::ArpMode::ALL.len()))
+            .unwrap_or(0);
+        Some(crate::arp::ArpMode::ALL[mode_idx] != crate::arp::ArpMode::Chord)
+    }
+
+    pub(super) fn kb_arp_toggle(&mut self) {
+        let Some(on) = self.kb_arp_on() else {
+            let msg = "No Arp unit in this rack — add one from the Plugins view or ask the agent.";
+            self.plugin_msg = msg.into();
+            self.notify_patch(msg);
+            return;
+        };
+        let a = self.units.iter().position(|u| u.rig == self.active_rig as u8 && matches!(u.node_kind, UnitKind::Arp));
+        let next = if on { crate::arp::ArpMode::Chord } else { crate::arp::ArpMode::Up };
+        let v = crate::arp::step_value(crate::arp::ArpMode::ALL.iter().position(|m| *m == next).unwrap_or(0), crate::arp::ArpMode::ALL.len());
+        if let Some(k) = a.and_then(|a| self.units[a].knobs.iter_mut().find(|k| k.param == Some(crate::arp::P_ARP_MODE))) {
+            k.set_immediate(v);
+        }
     }
 
     pub(super) fn kb_main_dest(&self, target: Option<usize>, label: &str) -> Option<CcDest> {
@@ -24293,37 +22830,6 @@ impl DemoApp {
         out
     }
 
-    /// One dock drawbar: footage label above a track the bar is pulled down
-    /// in (0 = pushed in at the top, 8 = pulled out at the bottom).
-    fn kb_drawbar(&mut self, ui: &mut egui::Ui, w: f32, h: f32, footage: &str, pos: u8, bar: usize, dest: Option<CcDest>) -> Option<u8> {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
-        let track = Rect::from_min_max(rect.min + egui::vec2(0.0, 15.0), rect.max - egui::vec2(0.0, 2.0));
-        let mut out = None;
-        if resp.dragged() || resp.clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                out = Some((((p.y - track.top()) / track.height()) * 8.0).round().clamp(0.0, 8.0) as u8);
-            }
-        }
-        let p = ui.painter();
-        p.text(Pos2::new(rect.center().x, rect.top() + 6.0), egui::Align2::CENTER_CENTER,
-            footage, FontId::proportional(8.5), theme::INK_2);
-        p.rect_filled(track, 2.0, theme::PAPER_SINK);
-        p.rect_stroke(track, 2.0, Stroke::new(1.0, if resp.hovered() { theme::CREAM_DIM } else { theme::HAIRLINE }), egui::StrokeKind::Inside);
-        let (cap, ink) = match bar {
-            0 | 1 => (theme::DRAWBAR_BROWN, theme::CREAM),
-            4 | 6 | 7 => (theme::MUTED, theme::CREAM),
-            _ => (theme::CREAM, theme::DARK_PANEL),
-        };
-        let len = (track.height() - 4.0) * pos as f32 / 8.0;
-        let bar_r = Rect::from_min_size(track.min + egui::vec2(2.0, 2.0), egui::vec2(track.width() - 4.0, len.max(3.0)));
-        p.rect_filled(bar_r, 1.5, if pos == 0 { alpha(cap, 0.35) } else { cap });
-        if pos > 0 && bar_r.height() >= 14.0 {
-            p.text(Pos2::new(bar_r.center().x, bar_r.bottom() - 7.0), egui::Align2::CENTER_CENTER,
-                pos.to_string(), theme::medium_font(10.0), ink);
-        }
-        self.instrument_learn_ui(ui, &resp, track, dest);
-        out
-    }
 
     /// A vertical fader at an explicit rect (SWELL): top = 1, bottom = 0.
     fn kb_fader_at(&mut self, ui: &mut egui::Ui, rect: Rect, value: f32, dest: Option<CcDest>) -> Option<f32> {
@@ -24359,51 +22865,6 @@ impl DemoApp {
         p.text(Pos2::new(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER, "PP", FontId::proportional(8.5), theme::INK_2);
     }
 
-    /// Jazz Organ cheekblock: the Leslie 3-way rocker (STOP / SLOW / FAST)
-    /// and the SWELL fader (CC 11).
-    fn kb_cheek_jazz(&mut self, ui: &mut egui::Ui, h: f32) {
-        let leslie = crate::organ::step(self.kb_organ_value(crate::organ::P_LESLIE), 3);
-        let leslie_dest = self.kb_organ_node().map(|n| (n, crate::organ::P_LESLIE, CcTarget::Knob));
-        let swell_dest = self.kb_midi_cc_dest(11);
-        // Three switches + the label fit the bed's height: a short dock
-        // (dual manual at the default window) shrinks the switches.
-        let btn_h = ((h - 24.0 - 9.0) / 3.0).clamp(14.0, 20.0).floor();
-        let mut leslie_resps: Vec<egui::Response> = Vec::with_capacity(3);
-        let mut leslie_group = Rect::NOTHING;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(((h - 3.0 * btn_h - 9.0 - 14.0) * 0.5).max(0.0));
-            for (i, name) in ["STOP", "SLOW", "FAST"].iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(46.0, btn_h), egui::Sense::click());
-                leslie_group = leslie_group.union(r);
-                let on = leslie == i;
-                let p = ui.painter();
-                let fill = if on { theme::CREAM } else if resp.hovered() { theme::DARK_PANEL_HI } else { theme::PAPER_SINK };
-                p.rect_filled(r, 2.0, fill);
-                p.rect_stroke(r, 2.0, Stroke::new(1.0, if on { theme::CREAM } else { theme::HAIRLINE }), egui::StrokeKind::Inside);
-                p.text(r.center(), egui::Align2::CENTER_CENTER, *name, theme::medium_font(9.0), if on { theme::DARK_PANEL } else { theme::INK_2 });
-                if resp.clicked() {
-                    self.kb_set_organ_param(crate::organ::P_LESLIE, i as f32 / 2.0);
-                    self.kb_strip_pulse(0.5);
-                }
-                leslie_resps.push(resp);
-                ui.add_space(3.0);
-            }
-            ui.label(egui::RichText::new("LESLIE").size(8.5).color(theme::CREAM_DIM));
-        });
-        let resp_refs: Vec<&egui::Response> = leslie_resps.iter().collect();
-        self.instrument_learn_group(ui, &resp_refs, leslie_group, leslie_dest);
-        ui.add_space(6.0);
-        let (frect, _) = ui.allocate_exact_size(egui::vec2(24.0, h - 4.0), egui::Sense::hover());
-        let track = Rect::from_min_max(frect.min + egui::vec2(0.0, 6.0), frect.max - egui::vec2(0.0, 14.0));
-        if let Some(v) = self.kb_fader_at(ui, track, self.kb_swell, swell_dest) {
-            self.kb_swell = v;
-            self.kb_cc(11, (v * 127.0).round() as u8);
-            self.kb_strip_pulse(0.3 + v * 0.4);
-        }
-        let p = ui.painter();
-        p.text(Pos2::new(frect.center().x, frect.bottom() - 6.0), egui::Align2::CENTER_CENTER, "SWELL", FontId::proportional(8.0), theme::CREAM_DIM);
-    }
 
     /// Pipe Organ cheekblock: SWELL (CC 11), the expression pedal.
     fn kb_cheek_swell(&mut self, ui: &mut egui::Ui, h: f32) {
@@ -24690,195 +23151,6 @@ impl DemoApp {
         }
     }
 
-    /// One instant registration: all nine drawbars at once.
-    fn kb_jazz_preset(&mut self, preset: &crate::keyboard::OrganPreset) {
-        for (i, &pos) in preset.drawbars.iter().enumerate() {
-            self.kb_set_organ_param(crate::organ::drawbar_param(i), crate::organ::drawbar_value(pos));
-        }
-        self.kb_strip_pulse(0.7);
-    }
-
-    /// Jazz Organ deck: four instant registrations, PERC, DUAL MANUAL, the
-    /// nine drawbars (when the dock is tall enough) and DRIVE / REVERB.
-    fn kb_deck_jazz(&mut self, ui: &mut egui::Ui, organ_unit: Option<usize>, deck_h: f32) {
-        let organ_node = organ_unit.map(|u| self.units[u].node_id);
-        for preset in crate::keyboard::JAZZ_ORGAN_PRESETS {
-            if theme::chip_button(ui, preset.short, false).on_hover_text(preset.label).clicked() {
-                self.kb_jazz_preset(&preset);
-            }
-            ui.add_space(4.0);
-        }
-        ui.add_space(4.0);
-        let perc = crate::organ::step(self.kb_organ_value(crate::organ::P_PERC), 3);
-        let perc_resp = theme::chip_button(ui, &format!("PERC {}", ["OFF", "ON", "SOFT"][perc]), perc > 0)
-            .on_hover_text("percussion (CC 80): off / normal / soft · right-click for MIDI learn");
-        if perc_resp.clicked() {
-            self.kb_set_organ_param(crate::organ::P_PERC, ((perc + 1) % 3) as f32 / 2.0);
-        }
-        self.instrument_learn_ui(ui, &perc_resp, perc_resp.rect, organ_node.map(|n| (n, crate::organ::P_PERC, CcTarget::Knob)));
-        ui.add_space(4.0);
-        let dual_tip = if organ_unit.is_some() { "stack Upper (CH 1) and Lower (CH 2) manuals" } else { "stack two manuals (a hosted setBfree plays CH 1 / CH 2)" };
-        if theme::chip_button(ui, "DUAL", self.kb_dual_manual).on_hover_text(dual_tip).clicked() {
-            self.kb_dual_manual = !self.kb_dual_manual;
-        }
-        if deck_h >= 60.0 {
-            ui.add_space(10.0);
-            for i in 0..crate::organ::DRAWBARS {
-                let param = crate::organ::drawbar_param(i);
-                let pos = crate::organ::drawbar_position(self.kb_organ_value(param));
-                let bar_w = (deck_h * 0.16).clamp(22.0, 36.0);
-                let dest = organ_node.map(|n| (n, param, CcTarget::Knob));
-                if let Some(np) = self.kb_drawbar(ui, bar_w, deck_h, crate::organ::FOOTAGES[i], pos, i, dest) {
-                    self.kb_set_organ_param(param, crate::organ::drawbar_value(np));
-                }
-                ui.add_space(3.0);
-            }
-            if ui.available_width() > 110.0 {
-                for (param, label) in [(crate::organ::P_DRIVE, "DRIVE"), (crate::organ::P_REVERB, "REVERB")] {
-                    let v = self.kb_organ_value(param);
-                    let dest = organ_node.map(|n| (n, param, CcTarget::Knob));
-                    if let Some(nv) = self.kb_mini_knob(ui, (deck_h * 0.4).clamp(36.0, 72.0), (deck_h - 4.0).min(96.0), label, v, dest) {
-                        self.kb_set_organ_param(param, nv);
-                    }
-                    ui.add_space(4.0);
-                }
-            }
-        }
-    }
-
-    /// Pipe Organ deck, like a console's stop jamb: division tabs, thumb
-    /// pistons (instant registrations), TREMULANT and couplers above the
-    /// shown division's stops. With a hosted Aeolus every toggle goes into
-    /// the plugin's own state; without one the console is a preview.
-    fn kb_deck_pipe(&mut self, ui: &mut egui::Ui, aeolus_unit: Option<usize>, deck_h: f32) {
-        let div = self.kb_pipe_div();
-        let drawn = self.kb_pipe_drawn();
-        let couplers = self.kb_pipe_couplers();
-        ui.vertical(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 26.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    for d in 0..4 {
-                        let on = d == div;
-                        let tip = crate::aeolus::DIVISIONS[d].name;
-                        if theme::chip_button(ui, crate::aeolus::division_tab(d), on).on_hover_text(tip).clicked() {
-                            self.kb_pipe_set_div(d);
-                        }
-                        ui.add_space(2.0);
-                    }
-                    ui.add_space(8.0);
-                    for (i, (short, name)) in crate::keyboard::PIPE_ORGAN_PISTONS.iter().enumerate() {
-                        let num: String = short.chars().take(1).collect();
-                        if theme::chip_button(ui, &num, false).on_hover_text(format!("piston {name}")).clicked() {
-                            self.kb_pipe_piston(i);
-                            self.kb_strip_pulse(0.7);
-                        }
-                        ui.add_space(2.0);
-                    }
-                    ui.add_space(8.0);
-                    if theme::chip_button(ui, "TREM", self.kb_pipe_trem(div))
-                        .on_hover_text(format!("tremulant of {}", crate::aeolus::DIVISIONS[div].name))
-                        .clicked()
-                    {
-                        self.kb_pipe_trem_toggle(div);
-                    }
-                    for (link, target_name) in crate::aeolus::DIVISIONS[div].links.iter().enumerate() {
-                        ui.add_space(4.0);
-                        let short = target_name.trim_start_matches("Manual ");
-                        let short = if short == "Pedal" { "P" } else { short };
-                        let on = (couplers[div] >> link) & 1 == 1;
-                        // Console convention: "II/I" couples Manual II to
-                        // Manual I (II's stops sound from the I keys).
-                        let tab = crate::aeolus::division_tab(div);
-                        if theme::chip_button(ui, &format!("{short}/{tab}"), on)
-                            .on_hover_text(format!("coupler {short}/{tab}: {target_name} sounds from {}", crate::aeolus::DIVISIONS[div].name))
-                            .clicked()
-                        {
-                            self.kb_pipe_coupler_toggle(div, link);
-                        }
-                    }
-                    if aeolus_unit.is_none() {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("preview — load Aeolus to play it").size(10.0).color(theme::CREAM_DIM));
-                    }
-                },
-            );
-            ui.add_space(3.0);
-            // The stop jamb: LED + name per stop, wrapped into as many rows
-            // as the deck holds (the rest are a count away on the rack face
-            // or in the expanded view).
-            let stops = crate::aeolus::DIVISIONS[div].stops;
-            let area_h = (deck_h - 31.0).max(18.0);
-            let big = area_h >= 80.0;
-            let line_h = if big { 34.0 } else { 26.0 };
-            let rows = ((area_h / line_h).floor() as usize).max(1);
-            let cell_h = if rows == 1 { area_h } else { line_h - 4.0 };
-            let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), area_h), egui::Sense::hover());
-            let p = ui.painter().clone();
-            let font = FontId::proportional(if big { 12.5 } else { 10.0 });
-            // Expanded: a jamb of equal stop tabs, rows filled evenly
-            // (at most 4 rows, at most 56 px tall), the whole deck used.
-            let grid = big.then(|| {
-                let n = stops.len().max(1);
-                let rows = rows.min(4).min(n);
-                let per_row = n.div_ceil(rows);
-                let w = (area.width() / per_row as f32).floor();
-                let h = (area_h / rows as f32 - 6.0).clamp(24.0, 56.0);
-                (per_row, w, h)
-            });
-            let (mut x, mut row) = (area.left(), 0usize);
-            let mut shown = 0usize;
-            for (i, name) in stops.iter().enumerate() {
-                let label = name.replace('\n', " ");
-                let cell = if let Some((per_row, w, h)) = grid {
-                    let (r, c) = (i / per_row, i % per_row);
-                    Rect::from_min_size(Pos2::new(area.left() + c as f32 * w, area.top() + r as f32 * (h + 6.0)), egui::vec2(w - 6.0, h))
-                } else {
-                    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme::CREAM)).size().x;
-                    let cell_w = tw + 26.0;
-                    if x + cell_w > area.right() - 30.0 {
-                        if row + 1 >= rows { break; }
-                        row += 1;
-                        x = area.left();
-                    }
-                    let top = area.top() + row as f32 * line_h;
-                    let cell = Rect::from_min_size(Pos2::new(x, top), egui::vec2(cell_w - 3.0, cell_h));
-                    x += cell_w;
-                    cell
-                };
-                let on = (drawn[div] >> i) & 1 == 1;
-                let resp = ui.interact(cell, ui.id().with(("kb_stop", div, i)), egui::Sense::click());
-                if big {
-                    // Expanded: each stop is a stop-tab plate, lit when drawn.
-                    p.rect_filled(cell, 3.0, if on { alpha(theme::LIVE_TEAL, 0.12) } else { theme::PAPER_SINK });
-                    p.rect_stroke(cell, 3.0, Stroke::new(1.0, if on { alpha(theme::LIVE_TEAL, 0.6) } else { theme::HAIRLINE }), egui::StrokeKind::Inside);
-                }
-                if resp.hovered() {
-                    p.rect_filled(cell, 2.0, alpha(theme::CREAM, 0.06));
-                }
-                let pad = if big { 6.0 } else { 0.0 };
-                let led = Pos2::new(cell.left() + 8.0 + pad, cell.center().y);
-                if on {
-                    p.circle_filled(led, 5.5, alpha(theme::LIVE_TEAL, 0.18));
-                    p.circle_filled(led, 3.0, theme::LIVE_TEAL);
-                } else {
-                    p.circle_stroke(led, 3.0, Stroke::new(1.0, if resp.hovered() { theme::CREAM_DIM } else { theme::MUTED }));
-                }
-                p.text(Pos2::new(cell.left() + 16.0 + pad * 1.5, cell.center().y), egui::Align2::LEFT_CENTER,
-                    &label, font.clone(), if on { theme::CREAM } else { theme::CREAM_DIM });
-                if resp.clicked() {
-                    self.kb_pipe_toggle_stop(div, i);
-                }
-                shown += 1;
-            }
-            if shown < stops.len() {
-                let last = Rect::from_min_size(Pos2::new(area.left(), area.top() + row as f32 * line_h), egui::vec2(area.width(), cell_h));
-                p.text(Pos2::new(last.right() - 4.0, last.center().y), egui::Align2::RIGHT_CENTER,
-                    format!("+{}", stops.len() - shown), FontId::proportional(9.5), theme::CREAM_DIM);
-            }
-        });
-    }
 
     /// Synth deck: the plugin's main controls as macros, the X/Y morph pad
     /// (first two macros), SCALE / FOLD / ARP / DRAG, SUSTAIN and VEL.
@@ -25178,7 +23450,6 @@ impl DemoApp {
         let rigs: Vec<serde_json::Value> = (0..self.rig_count()).map(|r| self.rig_type_json(r)).collect();
         serde_json::json!({
             "open": self.dock == DockView::Keyboard,
-            "expanded": self.kb_expanded,
             "auto": mark.is_none(),
             "marked": mark.is_some(),
             "mode": self.kb_type().as_str(),
@@ -25195,8 +23466,6 @@ impl DemoApp {
             "breath_target": self.kb_breath_target.as_str(),
             "y_breath": self.kb_y_breath,
             "pad_vel": self.kb_pad_vel,
-            "leslie": crate::organ::step_name(crate::organ::P_LESLIE, self.kb_organ_value(crate::organ::P_LESLIE)),
-            "dual_manual": self.kb_dual_manual,
             "scale_fold": self.kb_scale_fold,
             "y_touch": self.kb_y_touch,
             "synth_drag": self.kb_synth_drag.as_str(),
@@ -25245,14 +23514,8 @@ impl DemoApp {
             } else if self.dock == DockView::Keyboard {
                 self.release_kb_drag_note();
                 self.dock = DockView::None;
-                self.kb_expanded = false;
             }
         }
-        if let Some(exp) = args.get("expanded").and_then(|v| v.as_bool()) {
-            if exp { self.dock = DockView::Keyboard; }
-            self.kb_expanded = exp && self.dock == DockView::Keyboard;
-        }
-        if let Some(v) = args.get("dual_manual").and_then(|v| v.as_bool()) { self.kb_dual_manual = v; }
         if let Some(v) = args.get("scale_fold").and_then(|v| v.as_bool()) { self.kb_scale_fold = v; }
         if let Some(v) = args.get("y_touch").and_then(|v| v.as_bool()) { self.kb_y_touch = v; }
         Ok(self.keyboard_state_json())
@@ -26324,193 +24587,6 @@ impl DemoApp {
         Some((chip, readout))
     }
 
-    /// Is this unit setBfree (an organ face: drawbars + CC knobs)?
-    fn is_organ_unit(&self, unit: usize) -> bool {
-        self.units.get(unit)
-            .and_then(|u| self.base_graph.node(u.node_id))
-            .is_some_and(|n| crate::organ::is_organ(&n.kind))
-    }
-
-    /// Is this unit Aeolus (a stop panel on its face)?
-    fn is_aeolus_unit(&self, unit: usize) -> bool {
-        self.units.get(unit)
-            .and_then(|u| self.base_graph.node(u.node_id))
-            .is_some_and(|n| matches!(&n.kind, NodeKind::Clap { plugin_id } if plugin_id.as_str() == crate::aeolus::AEOLUS_ID))
-    }
-
-    /// The division an Aeolus unit's face shows.
-    fn aeolus_division(&self, unit: usize) -> usize {
-        self.units.get(unit).and_then(|u| self.aeolus_faces.get(&u.node_id)).copied().unwrap_or_default().division
-    }
-
-    /// An Aeolus face, between the header and the knob row: a column of
-    /// division tabs on the left (III, II, I, P, top to bottom as on the
-    /// console), and the shown division's stops in columns right of it.
-    /// None when the stops do not fit at a readable size (never squeeze,
-    /// rule 22).
-    fn aeolus_rects(&self, unit: usize) -> Option<AeolusRects> {
-        if !self.is_aeolus_unit(unit) { return None; }
-        let r = *self.unit_rects.get(unit)?;
-        if !(r.width() > 0.0) { return None; }
-        let (left, right) = (r.left() + FACE_X, r.right() - FACE_PAD_R);
-        let (top, bottom) = (r.top() + 64.0, self.knob_row_y(unit) - KNOB_R - 14.0);
-        let (tab_w, cell_h, row_gap, col_gap, min_cell_w) = (28.0, 17.0, 3.0, 4.0, 52.0);
-        let fit_rows = ((bottom - top + row_gap) / (cell_h + row_gap)).floor().max(0.0) as usize;
-        if fit_rows < 4 { return None; }
-        let tabs: [Rect; 4] = std::array::from_fn(|i|
-            Rect::from_min_size(Pos2::new(left, top + i as f32 * (cell_h + row_gap)), Vec2::new(tab_w, cell_h)));
-        let n = crate::aeolus::DIVISIONS[self.aeolus_division(unit)].stops.len();
-        let rows = fit_rows.min(n);
-        let cols = n.div_ceil(rows);
-        let grid_left = left + tab_w + 2.0 * col_gap;
-        let cell_w = (right - grid_left - (cols - 1) as f32 * col_gap) / cols as f32;
-        if cell_w < min_cell_w { return None; }
-        // Fill column by column, like the stop jambs of a console.
-        let stops = (0..n).map(|i| {
-            let (c, row) = (i / rows, i % rows);
-            Rect::from_min_size(Pos2::new(grid_left + c as f32 * (cell_w + col_gap), top + row as f32 * (cell_h + row_gap)), Vec2::new(cell_w, cell_h))
-        }).collect();
-        Some(AeolusRects { tabs, stops })
-    }
-
-    /// Draw or push in stop `stop` of the division an Aeolus face shows: the
-    /// plugin's own state with that one stop changed goes back into it (its
-    /// stops are no parameters, aeolus.rs), and the face reads the result.
-    fn toggle_aeolus_stop(&mut self, node: u32, stop: usize) -> Result<(), String> {
-        let face = self.aeolus_faces.get(&node).copied().unwrap_or_default();
-        let on = face.drawn.map_or(true, |d| d[face.division] >> stop & 1 == 0);
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running: no stop to draw")?;
-        let state = main.save_state().map_err(|e| format!("Aeolus state: {e}"))?;
-        let next = crate::aeolus::with_stop(&state, face.division, stop, on)
-            .ok_or("this Aeolus has its own organ: its stops are not on the face")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus stop: {e}"))?;
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn toggle_aeolus_tremulant(&mut self, node: u32, division: usize) -> Result<(), String> {
-        let face = self.aeolus_faces.get(&node).copied().unwrap_or_default();
-        let on = !face.tremulant.get(division).copied().unwrap_or(false);
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running")?;
-        let state = main.save_state().map_err(|e| format!("Aeolus state: {e}"))?;
-        let next = crate::aeolus::with_tremulant(&state, division, on)
-            .ok_or("division has no tremulant")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus tremulant: {e}"))?;
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn toggle_aeolus_coupler(&mut self, node: u32, division: usize, link: usize) -> Result<(), String> {
-        let face = self.aeolus_faces.get(&node).copied().unwrap_or_default();
-        let on = (face.couplers.get(division).copied().unwrap_or(0) >> link) & 1 == 0;
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running")?;
-        let state = main.save_state().map_err(|e| format!("Aeolus state: {e}"))?;
-        let next = crate::aeolus::with_coupler(&state, division, link, on)
-            .ok_or("coupler not available")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus coupler: {e}"))?;
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn load_aeolus_registration(&mut self, node: u32, reg: &'static crate::aeolus::Registration) -> Result<(), String> {
-        let next = crate::aeolus::state(reg);
-        let main = self.voice_slot_of_node(node).and_then(|s| self.clap_pool_idx(s)).and_then(|i| self._surge_main.get_mut(i))
-            .ok_or("Aeolus is not running")?;
-        main.load_state(&next).map_err(|e| format!("Aeolus registration: {e}"))?;
-        if let Some(slot) = self.voice_slot_of_node(node) {
-            if let Some(p) = self.patch_names.get_mut(slot) {
-                *p = Some(reg.name.to_string());
-            }
-        }
-        self.update_aeolus_face_from_state(node, &next);
-        Ok(())
-    }
-
-    fn update_aeolus_face_from_state(&mut self, node: u32, state: &[u8]) {
-        let entry = self.aeolus_faces.entry(node).or_default();
-        entry.drawn = crate::aeolus::drawn(state);
-        for d in 0..4 {
-            if let Some(t) = crate::aeolus::tremulant(state, d) {
-                entry.tremulant[d] = t;
-            }
-        }
-        if let Some(c) = crate::aeolus::couplers(state) {
-            entry.couplers = c;
-        }
-    }
-
-    /// Keep each Aeolus face's stops in step with its plugin (a sound load,
-    /// a session load or a new voice changes them): read every
-    /// `AEOLUS_POLL_SECS`, and forget faces whose unit is gone.
-    fn sync_aeolus_faces(&mut self) {
-        let aeolus: Vec<(usize, u32)> = (0..self.units.len()).filter(|&u| self.is_aeolus_unit(u)).map(|u| (u, self.units[u].node_id)).collect();
-        self.aeolus_faces.retain(|n, _| aeolus.iter().any(|(_, a)| a == n));
-        if aeolus.is_empty() || self.ui_time - self.aeolus_poll_at < AEOLUS_POLL_SECS { return; }
-        self.aeolus_poll_at = self.ui_time;
-        for (_, node) in aeolus {
-            let state = self.voice_slot_of_node(node)
-                .and_then(|s| self.clap_pool_idx(s))
-                .and_then(|i| self._surge_main.get_mut(i))
-                .and_then(|main| main.save_state().ok());
-            if let Some(s) = state {
-                self.update_aeolus_face_from_state(node, &s);
-            } else {
-                self.aeolus_faces.entry(node).or_default().drawn = None;
-            }
-        }
-    }
-
-    /// An organ face's nine drawbar slots (rack-local), left to right from
-    /// 16': each a footage label above a track the bar is pulled down in.
-    /// Between the header and the knob row; None when there is not room for
-    /// a usable fader (never squeeze, rule 22).
-    fn drawbar_rects(&self, unit: usize) -> Option<[Rect; crate::organ::DRAWBARS]> {
-        if !self.is_organ_unit(unit) { return None; }
-        let r = *self.unit_rects.get(unit)?;
-        if !(r.width() > 0.0) { return None; }
-        let top = r.top() + 82.0;
-        let bottom = self.knob_row_y(unit) - KNOB_R - 16.0;
-        let (left, right) = (r.left() + FACE_X, r.right() - FACE_PAD_R);
-        let gap = 6.0;
-        let w = ((right - left - 8.0 * gap) / 9.0).min(26.0);
-        if w < 14.0 || bottom - top < 64.0 { return None; }
-        Some(std::array::from_fn(|i| Rect::from_min_max(
-            Pos2::new(left + i as f32 * (w + gap), top), Pos2::new(left + i as f32 * (w + gap) + w, bottom))))
-    }
-
-    /// The part of a drawbar slot the bar travels in (below its label).
-    fn drawbar_track(slot: Rect) -> Rect {
-        Rect::from_min_max(slot.min + Vec2::new(0.0, 16.0), slot.max)
-    }
-
-    /// Pull drawbar `bar` of an organ unit to the position under rack-local `y`.
-    fn set_drawbar_at(&mut self, unit: usize, bar: usize, y: f32) {
-        let Some(slots) = self.drawbar_rects(unit) else { return };
-        let t = Self::drawbar_track(slots[bar]);
-        let pos = (((y - t.top()) / t.height()) * 8.0).round().clamp(0.0, 8.0) as u8;
-        let param = crate::organ::drawbar_param(bar);
-        if let Some(k) = self.units[unit].knobs.iter_mut().find(|k| k.param == Some(param)) {
-            k.set_immediate(crate::organ::drawbar_value(pos));
-        }
-    }
-
-    /// After a programme loads into an organ, show the registration it set
-    /// (setBfree reports nothing back; its programme file says what it is).
-    /// The organ has these values already: nothing is re-sent.
-    fn adopt_program_drawbars(&mut self, node: u32, program: u8) {
-        let Some(bars) = crate::organ::program_drawbars(program) else { return };
-        let Some(u) = self.units.iter_mut().find(|u| u.node_id == node) else { return };
-        for (i, pos) in bars.iter().enumerate() {
-            let param = crate::organ::drawbar_param(i);
-            if let Some(k) = u.knobs.iter_mut().find(|k| k.param == Some(param)) {
-                k.set_immediate(crate::organ::drawbar_value(*pos));
-                k.sent = Some(k.value);
-            }
-        }
-    }
 
     /// Octave steppers of a split Keys face, `[LOW, HIGH]` (rack-local): a
     /// row under the SPLIT control, right-aligned with it; HIGH stacks above
@@ -26772,7 +24848,6 @@ impl DemoApp {
         let split = self.units.get(unit).map_or(false, |u| u.split.is_some())
             && self.split_rects(unit).map_or(false, |(_, r)| r.contains(lp));
         split || self.bpm_rects(unit).map_or(false, |b| b.value.contains(lp))
-            || self.drawbar_rects(unit).is_some_and(|b| b.iter().any(|r| r.contains(lp)))
     }
 
     /// Set the metronome tempo, clamped to the engine's 20..=300 range, and
@@ -27449,7 +25524,6 @@ impl DemoApp {
         {
             return;
         }
-        let expanded_console = self.dock == DockView::Keyboard && self.kb_expanded;
         let mut toggle_play = false;
         let mut tap_tempo = false;
         let mut flip = false;
@@ -27466,7 +25540,7 @@ impl DemoApp {
         // Pan an overflowing rack with the wheel / trackpad — only over the
         // bare stage (never over a panel or window that scrolls itself).
         let ov = self.rack_overflow;
-        if !self.show_help && !expanded_console && self.stage_view == StageView::Rack {
+        if !self.show_help && self.stage_view == StageView::Rack {
             let over_stage = ctx.pointer_hover_pos().filter(|&p| self.stage_rect.contains(p)
                 && ctx.layer_id_at(p).map_or(true, |l| l.order == egui::Order::Background));
             // Ctrl+scroll (and a trackpad pinch) zooms about the pointer (#309).
@@ -27498,9 +25572,6 @@ impl DemoApp {
             if i.consume_key(Modifiers::NONE, Key::PageDown) { setlist_step = Some("next_part"); }
             if i.consume_key(Modifiers::NONE, Key::Questionmark) || i.consume_key(Modifiers::NONE, Key::F1) {
                 self.show_help = !self.show_help;
-            }
-            if expanded_console {
-                return;
             }
             if i.consume_key(Modifiers::NONE, Key::Tab) { flip = true; }
             // Rack viewport zoom (#309). Ctrl+Shift+F before any later
@@ -27697,7 +25768,7 @@ impl DemoApp {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else {
-                if let Some(t) = load_tpl { self.try_load_template(t); }
+                if let Some(t) = load_tpl { self.load_template(t); }
                 if load_demo { self.load_demo_patch(); }
                 if load_multi { self.load_multi_rig_demo(); }
             }
@@ -27839,19 +25910,6 @@ impl DemoApp {
             return;
         }
 
-        // Expanded console covers the whole window: never hit-test the hidden
-        // rack underneath, only let a primary click outside dismiss knob_menu.
-        if self.dock == DockView::Keyboard && self.kb_expanded {
-            if self.knob_menu.is_some() && self.knob_menu_rect.contains(s) {
-                self.hover = Some(Hit::Background);
-                return;
-            }
-            if pressed && self.knob_menu.is_some() {
-                self.knob_menu = None;
-            }
-            self.hover = Some(Hit::Background);
-            return;
-        }
 
         if right_clicked && !self.dock_rect.contains(s) {
             if self.rack_locked {
@@ -27879,19 +25937,12 @@ impl DemoApp {
                         }
                     }
                     Hit::Unit(ui) => {
-                        let lp = self.xf.inv(s).to_pos2();
-                        if let Some(bar) = self.drawbar_rects(ui).and_then(|b| b.iter().position(|r| r.contains(lp))) {
-                            self.unit_menu = None;
-                            let node_id = self.units[ui].node_id;
-                            self.cc_right_click((node_id, crate::organ::drawbar_param(bar), CcTarget::Knob), s);
-                        } else {
-                            self.knob_menu = None;
-                            self.scale_menu = None;
-                            self.cc_learn = None;
-                            let node_id = self.units[ui].node_id;
-                            self.selected_unit = Some(node_id);
-                            self.unit_menu = Some(UnitMenu { node: node_id, pos: s, side: self.side });
-                        }
+                        self.knob_menu = None;
+                        self.scale_menu = None;
+                        self.cc_learn = None;
+                        let node_id = self.units[ui].node_id;
+                        self.selected_unit = Some(node_id);
+                        self.unit_menu = Some(UnitMenu { node: node_id, pos: s, side: self.side });
                     }
                     hit => {
                         // Empty rack space: the quick-add picker (#307),
@@ -28054,10 +26105,6 @@ impl DemoApp {
                             if self.bpm_rects(ui).map_or(false, |b| b.value.contains(lp)) {
                                 self.drag = Drag::Bpm { start: self.bpm, press: s };
                             }
-                            if let Some(bar) = self.drawbar_rects(ui).and_then(|b| b.iter().position(|r| r.contains(lp))) {
-                                self.drag = Drag::Drawbar { unit: ui, bar };
-                                self.set_drawbar_at(ui, bar, lp.y);
-                            }
                         }
                         _ => {}
                     }
@@ -28130,7 +26177,6 @@ impl DemoApp {
                         self.set_keys_split(unit, Some(p));
                     }
                 }
-                Drag::Drawbar { unit, bar } => self.set_drawbar_at(unit, bar, l.y),
                 Drag::Bpm { start, press } => {
                     // Up/right = faster: one BPM per 3px, whole BPMs only.
                     let d = ((press.y - s.y) + (s.x - press.x)) / 3.0;
@@ -28214,14 +26260,6 @@ impl DemoApp {
                             self.set_node_playing(node, !playing);
                         }
                         Some(Hit::Unit(ui)) if self.side == Side::Front
-                            && self.aeolus_rects(ui).is_some_and(|a| a.tabs.iter().any(|r| r.contains(l.to_pos2()))) => {
-                            let a = self.aeolus_rects(ui).unwrap();
-                            let node = self.units[ui].node_id;
-                            if let Some(d) = a.tabs.iter().position(|r| r.contains(l.to_pos2())) {
-                                self.aeolus_faces.entry(node).or_default().division = d;
-                            }
-                        }
-                        Some(Hit::Unit(ui)) if self.side == Side::Front
                             && self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
                             self.dismiss_strip_notice(ui);
                         }
@@ -28238,7 +26276,6 @@ impl DemoApp {
                                 || self.audio_in_monitor_rect(ui).map_or(false, |c| c.contains(l.to_pos2()))
                                 || self.audio_in_channel_rect(ui).map_or(false, |c| c.contains(l.to_pos2()))
                                 || self.audio_in_device_rect(ui).map_or(false, |c| c.contains(l.to_pos2()))
-                                || self.aeolus_rects(ui).is_some_and(|a| a.stops.iter().any(|r| r.contains(l.to_pos2())))
                                 || self.bypass_badge_rect(ui).is_some_and(|b| b.contains(l.to_pos2()))) => {
                             self.notify_rack_locked();
                         }
@@ -28392,17 +26429,6 @@ impl DemoApp {
                         self.cycle_audio_in_device(ui);
                     }
                     Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.aeolus_rects(ui).is_some_and(|a| a.tabs.iter().chain(&a.stops).any(|r| r.contains(l.to_pos2()))) => {
-                        // Aeolus face: a division tab shows that division, a stop toggles.
-                        let a = self.aeolus_rects(ui).unwrap();
-                        let node = self.units[ui].node_id;
-                        if let Some(d) = a.tabs.iter().position(|r| r.contains(l.to_pos2())) {
-                            self.aeolus_faces.entry(node).or_default().division = d;
-                        } else if let Some(stop) = a.stops.iter().position(|r| r.contains(l.to_pos2())) {
-                            if let Err(e) = self.toggle_aeolus_stop(node, stop) { self.plugin_msg = e; }
-                        }
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
                         && self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
                         self.dismiss_strip_notice(ui);
                     }
@@ -28479,7 +26505,7 @@ impl DemoApp {
                 CursorIcon::Grabbing
             } else if ctrl && matches!(self.hover, Some(Hit::Unit(_))) {
                 CursorIcon::Grab
-            } else if on_field || matches!(self.drag, Drag::Split { .. } | Drag::Bpm { .. } | Drag::Drawbar { .. }) {
+            } else if on_field || matches!(self.drag, Drag::Split { .. } | Drag::Bpm { .. }) {
                 CursorIcon::ResizeVertical
             } else {
                 match self.hover {
@@ -30573,13 +28599,9 @@ impl DemoApp {
                     self.draw_zone_octaves(painter, ui);
                 }
                 UnitKind::Clap if u.clap_fx => self.draw_dsp_display(painter, ui),
-                UnitKind::Clap => {
-                    self.draw_surge_display(painter, ui);
-                    self.draw_aeolus_face(painter, ui);
-                }
+                UnitKind::Clap => self.draw_surge_display(painter, ui),
                 UnitKind::Dsp(DspKind::Delay) => self.draw_delay_display(painter, ui),
                 UnitKind::Dsp(_) if u.transport => self.draw_transport_face(painter, ui),
-                UnitKind::Dsp(_) if self.is_organ_unit(ui) => self.draw_organ_face(painter, ui),
                 UnitKind::Dsp(_) => self.draw_dsp_display(painter, ui),
                 UnitKind::Master => self.draw_meter(painter, ui),
                 UnitKind::AudioIn => self.draw_audio_in_face(painter, ui),
@@ -30842,104 +28864,6 @@ impl DemoApp {
         self.face_text(painter, field.center(), &text, theme::medium_font(11.5), TEXT);
     }
 
-    /// Organ face: nine drawbars, pulled down out of their tracks like a
-    /// tonewheel organ's (brown sub-octaves, cream foundation and octaves,
-    /// dark mutations), with the position on each bar's cap.
-    fn draw_organ_face(&self, painter: &egui::Painter, unit: usize) {
-        let Some(slots) = self.drawbar_rects(unit) else { return };
-        let u = &self.units[unit];
-        let xf = &self.xf;
-        for (i, slot) in slots.iter().enumerate() {
-            let param = crate::organ::drawbar_param(i);
-            let pos = u.knobs.iter().find(|k| k.param == Some(param))
-                .map_or(0, |k| crate::organ::drawbar_position(k.display_value));
-            let dragging = matches!(self.drag, Drag::Drawbar { unit: du, bar } if du == unit && bar == i);
-            let hov = dragging || self.face_hovered(painter, unit, *slot);
-            self.face_text(painter, Pos2::new(slot.center().x, slot.top() + 6.0), crate::organ::FOOTAGES[i],
-                FontId::proportional(10.0), if hov { TEXT } else { SUBTEXT });
-            let track = Self::drawbar_track(*slot);
-            let learning = self.cc_learn.as_ref().is_some_and(|l| l.dest == u.node_id && l.param == param && l.target == CcTarget::Knob);
-            let bound = self.knob_cc_binding(u.node_id, param, CcTarget::Knob);
-            painter.rect_filled(xf.rect(track), 2.0, CHASSIS);
-            let border = if learning {
-                let pulse = 0.5 + 0.5 * (self.ui_time * 6.0).sin();
-                Stroke::new(2.0, alpha(mix(theme::MIDI_BLUE, theme::CABLE_CYAN, pulse), 0.75 + 0.25 * pulse))
-            } else if bound.is_some() {
-                Stroke::new(1.5, theme::MIDI_BLUE)
-            } else if hov {
-                Stroke::new(1.0, theme::CREAM_DIM)
-            } else {
-                Stroke::new(1.0, theme::HAIRLINE)
-            };
-            painter.rect_stroke(xf.rect(track), 2.0, border, egui::StrokeKind::Inside);
-            let (cap, ink) = match i {
-                0 | 1 => (theme::DRAWBAR_BROWN, theme::CREAM),
-                // Mutations: black caps on an organ; mid-grey here so they
-                // read on the dark track (DARK_PANEL_HI vanished into it).
-                4 | 6 | 7 => (theme::MUTED, theme::CREAM),
-                _ => (theme::CREAM, theme::DARK_PANEL),
-            };
-            // The bar shows from the track top down to its position; at 0 a
-            // stub stays visible so a pushed-in bar can still be grabbed.
-            let len = (track.height() - 4.0) * pos as f32 / 8.0;
-            let bar = Rect::from_min_size(track.min + Vec2::new(2.0, 2.0), Vec2::new(track.width() - 4.0, len.max(3.0)));
-            let fill = if pos == 0 { alpha(cap, 0.35) } else { cap };
-            painter.rect_filled(xf.rect(bar), 1.5, fill);
-            if pos > 0 && bar.height() >= 16.0 {
-                self.face_text(painter, Pos2::new(bar.center().x, bar.bottom() - 8.0), &pos.to_string(), theme::medium_font(11.0), ink);
-            }
-        }
-    }
-
-    /// Aeolus face, drawn like a console's stop jamb rather than a grid of
-    /// buttons: each stop is its name beside an indicator light (live teal
-    /// when drawn, an unlit ring when not), no box. The division tabs are
-    /// plain labels; the shown one is cream with an accent bar (selection),
-    /// and a small teal dot marks a division with stops drawn. A hairline
-    /// parts tabs from stops. Hover lifts a row onto a faint plate.
-    fn draw_aeolus_face(&self, painter: &egui::Painter, unit: usize) {
-        let Some(a) = self.aeolus_rects(unit) else { return };
-        let face = self.units.get(unit).and_then(|u| self.aeolus_faces.get(&u.node_id)).copied().unwrap_or_default();
-        let hover_plate = |rect: Rect| painter.rect_filled(self.xf.rect(rect), 2.0, alpha(theme::CREAM, 0.06));
-        let tab_font = theme::medium_font(11.0);
-        for (d, tab) in a.tabs.iter().enumerate() {
-            let hov = self.face_hovered(painter, unit, *tab);
-            let shown = d == face.division;
-            if hov && !shown { hover_plate(*tab); }
-            if shown {
-                let bar = Rect::from_min_size(tab.min + Vec2::new(0.0, 2.0), Vec2::new(2.0, tab.height() - 4.0));
-                painter.rect_filled(self.xf.rect(bar), 1.0, theme::ACCENT);
-            }
-            let ink = if shown || hov { theme::CREAM } else { theme::CREAM_DIM };
-            self.face_text(painter, Pos2::new(tab.left() + 13.0, tab.center().y), crate::aeolus::division_tab(d), tab_font.clone(), ink);
-            if face.drawn.is_some_and(|b| b[d] != 0) {
-                self.ell(painter, Vec2::new(tab.right() - 3.5, tab.center().y), 2.0, theme::LIVE_TEAL, Stroke::NONE);
-            }
-        }
-        // The rule between the tab column and the stops.
-        let x = a.tabs[0].right() + 4.0;
-        painter.line_segment([self.xf.p(Vec2::new(x, a.tabs[0].top() + 1.0)), self.xf.p(Vec2::new(x, a.tabs[3].bottom() - 1.0))],
-            Stroke::new(1.0, theme::HAIRLINE));
-
-        let font = FontId::proportional(10.5);
-        let stops = crate::aeolus::DIVISIONS[face.division].stops;
-        for (i, (rect, name)) in a.stops.iter().zip(stops).enumerate() {
-            let on = face.drawn.is_some_and(|b| b[face.division] >> i & 1 == 1);
-            let hov = self.face_hovered(painter, unit, *rect);
-            if hov { hover_plate(*rect); }
-            let led = Vec2::new(rect.left() + 5.0, rect.center().y);
-            if on {
-                self.ell(painter, led, 6.0, alpha(theme::LIVE_TEAL, 0.18), Stroke::NONE);
-                self.ell(painter, led, 3.2, theme::LIVE_TEAL, Stroke::NONE);
-            } else {
-                self.ell(painter, led, 3.0, Color32::TRANSPARENT, Stroke::new(1.0, if hov { theme::CREAM_DIM } else { theme::MUTED }));
-            }
-            let ink = if on { theme::CREAM } else if hov { theme::CREAM_META } else { theme::CREAM_DIM };
-            let text_left = rect.left() + 12.0;
-            let label = fit_stop_label(painter, name, font.clone(), (rect.right() - text_left - 2.0) * self.xf.sx);
-            self.face_text_left(painter, Pos2::new(text_left, rect.center().y), &label, font.clone(), ink);
-        }
-    }
 
     /// Single-line face text starting at rack-local `left_center` (its left
     /// edge, vertically centred), faded with the flip like `face_text`.
@@ -31579,13 +29503,6 @@ impl DemoApp {
                 if let Some((chip, readout)) = self.split_rects(unit) { obs.push(chip.union(readout)); }
                 if let Some((chip, readout)) = self.scale_rects(unit) { obs.push(chip.union(readout)); }
                 if let Some(f) = self.arp_status_rect(unit) { obs.push(f); }
-                if let Some(b) = self.drawbar_rects(unit) {
-                    obs.push(b[0].union(b[crate::organ::DRAWBARS - 1]));
-                }
-                if let Some(a) = self.aeolus_rects(unit) {
-                    obs.push(a.tabs[0].union(a.tabs[3]));
-                    obs.push(a.stops.iter().fold(Rect::NOTHING, |acc, rr| acc.union(*rr)));
-                }
                 if let Some(z) = self.zone_rects(unit) {
                     obs.push(z[0].all());
                     obs.push(z[1].all());
@@ -32394,13 +30311,11 @@ impl DemoApp {
         if let Some(pin) = k.clap {
             return KnobFormat::PlainRange { min: pin.min, max: pin.max };
         }
-        // LV2 non-organ control ports carry min..max metadata in the cached scan.
+        // LV2 control ports carry min..max metadata in the cached scan.
         if let Some(NodeKind::Lv2 { uri }) = self.base_graph.node(u.node_id).map(|n| &n.kind) {
-            if !crate::organ::is_organ(&NodeKind::Lv2 { uri: uri.clone() }) {
-                if let (Some(p), Some(descs)) = (k.param, crate::lv2::control_descs_cached(uri.as_str())) {
-                    if let Some(d) = descs.iter().find(|d| d.index as u32 == p) {
-                        return KnobFormat::PlainRange { min: d.min as f64, max: d.max as f64 };
-                    }
+            if let (Some(p), Some(descs)) = (k.param, crate::lv2::control_descs_cached(uri.as_str())) {
+                if let Some(d) = descs.iter().find(|d| d.index as u32 == p) {
+                    return KnobFormat::PlainRange { min: d.min as f64, max: d.max as f64 };
                 }
             }
         }
@@ -32414,13 +30329,6 @@ impl DemoApp {
             }
         }
         let param = k.param;
-        if self.is_organ_unit(unit) {
-            return match param {
-                Some(crate::organ::P_LESLIE) => KnobFormat::OrganLeslie,
-                Some(crate::organ::P_PERC) => KnobFormat::OrganPerc,
-                _ => KnobFormat::Percent { lo: 0.0, hi: 100.0, clamp_min: None },
-            };
-        }
         match &u.node_kind {
             UnitKind::Master => match param {
                 Some(P_VOL) => KnobFormat::LinearDb,
@@ -32492,12 +30400,12 @@ impl DemoApp {
     }
 
     /// Resolve cached LV2 control metadata (including units and scale points) for
-    /// non-organ LV2 knobs without touching lilv on the UI thread (rule 127).
+    /// LV2 knobs without touching lilv on the UI thread (rule 127).
     fn knob_lv2_info(&self, unit: usize, ki: usize) -> Option<crate::lv2::Lv2ControlInfo> {
         let u = self.units.get(unit)?;
         let p = u.knobs.get(ki)?.param?;
         let uri = match self.base_graph.node(u.node_id).map(|n| &n.kind) {
-            Some(k @ NodeKind::Lv2 { uri }) if !crate::organ::is_organ(k) => uri.as_str(),
+            Some(NodeKind::Lv2 { uri }) => uri.as_str(),
             Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => uri.as_str(),
             _ => return None,
         };
@@ -33054,7 +30962,7 @@ impl DemoApp {
             app.unit_menu_rect = Rect::NOTHING;
             app.unit_menu_row_rects.clear();
         };
-        if self.stage_view != StageView::Rack || self.side != menu.side || (self.dock == DockView::Keyboard && self.kb_expanded) {
+        if self.stage_view != StageView::Rack || self.side != menu.side {
             return close(self);
         }
         let Some(ui_idx) = self.units.iter().position(|u| u.node_id == menu.node) else {
@@ -33071,7 +30979,7 @@ impl DemoApp {
         let can_randomize = self.base_graph.node(node_id).is_some_and(|n| {
             let has_other = self.units[ui_idx].knobs.iter().filter(|k| !k.hidden).count() > 1;
             self.units[ui_idx].knobs.iter().any(|k| {
-                (!k.hidden || crate::organ::is_organ(&n.kind))
+                !k.hidden
                     && crate::engine::knob_random_bounds(&n.kind, &k.label, k.param, has_other).is_some()
             })
         });
@@ -33738,39 +31646,6 @@ impl DemoApp {
             .map(|(m, _)| m.as_str())
     }
 
-    fn draw_stage_toast(&self, ctx: &egui::Context) {
-        if !(self.dock == DockView::Keyboard && self.kb_expanded) || self.show_mode.is_some() {
-            return;
-        }
-        let Some(msg) = self.active_patch_notice() else { return };
-        let screen = ctx.content_rect();
-        egui::Area::new(egui::Id::new("stage_toast"))
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::DARK_PANEL)
-                    .stroke(Stroke::new(1.0, theme::HAIRLINE))
-                    .corner_radius(theme::RADIUS_CARD)
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .shadow(egui::Shadow {
-                        offset: [0, 6],
-                        blur: 16,
-                        spread: 0,
-                        color: Color32::from_black_alpha(130),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen.width() - 48.0).max(160.0));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(msg).size(12.5).color(theme::ACCENT_BRIGHT),
-                            )
-                            .wrap(),
-                        );
-                    });
-            });
-    }
 
     /// Build tooltip data for jack `(unit, jack)` on the back panel (#303).
     fn jack_tooltip_info(&self, unit: usize, jack: usize) -> Option<JackTooltip> {
@@ -33879,7 +31754,6 @@ impl DemoApp {
             || !matches!(self.drag, Drag::None)
             || self.cable_menu.is_some()
             || self.show_help
-            || (self.dock == DockView::Keyboard && self.kb_expanded)
         {
             return;
         }
@@ -34442,10 +32316,6 @@ enum KnobFormat {
     ArpOctaves,
     /// Stepped Arp CHORD (`MAJ`, `MIN`, `SUS2`, `SUS4`, `7`, `MAJ7`, `MIN7`, `5`).
     ArpChord,
-    /// Stepped Organ LESLIE (`STOP`, `SLOW`, `FAST`).
-    OrganLeslie,
-    /// Stepped Organ PERC (`OFF`, `ON`, `SOFT`).
-    OrganPerc,
     /// Linear plain range (CLAP fallback without live voice / LV2 controls).
     PlainRange { min: f64, max: f64 },
 }
@@ -34554,8 +32424,6 @@ impl KnobFormat {
             KnobFormat::ArpChord => {
                 crate::arp::ChordShape::ALL[crate::arp::step_index(v as f64, crate::arp::ChordShape::ALL.len())].label().into()
             }
-            KnobFormat::OrganLeslie => crate::organ::step_name(crate::organ::P_LESLIE, v).unwrap_or("SLOW").into(),
-            KnobFormat::OrganPerc => crate::organ::step_name(crate::organ::P_PERC, v).unwrap_or("OFF").into(),
             KnobFormat::PlainRange { min, max } => {
                 if (min - 0.0).abs() < 1e-6 && (max - 1.0).abs() < 1e-6 {
                     format!("{}%", (v * 100.0).round() as i32)
@@ -34728,18 +32596,6 @@ impl KnobFormat {
                 let idx = crate::arp::ChordShape::ALL.iter().position(|&x| x == c)?;
                 Some(crate::arp::step_value(idx, crate::arp::ChordShape::ALL.len()))
             }
-            KnobFormat::OrganLeslie => match lower.as_str() {
-                "stop" | "0" => Some(0.0),
-                "slow" | "1" => Some(0.5),
-                "fast" | "2" => Some(1.0),
-                _ => None,
-            },
-            KnobFormat::OrganPerc => match lower.as_str() {
-                "off" | "0" => Some(0.0),
-                "on" | "normal" | "1" => Some(0.5),
-                "soft" | "2" => Some(1.0),
-                _ => None,
-            },
             KnobFormat::PlainRange { min, max } => {
                 if let Some(p) = parse_pct() {
                     return Some(p);
@@ -35369,35 +33225,8 @@ impl DemoApp {
         }
         // Letter shortcuts yield to a focused text field (rule 12).
         if !typing(&ctx) {
-            if self.dock == DockView::Keyboard && self.kb_expanded
-                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T))
-            {
-                self.tuner_on = !self.tuner_on;
-            }
-            // Shift+V before plain V (rule 143): expand/fullscreen the keyboard dock.
-            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::V)) {
-                if self.dock != DockView::Keyboard {
-                    self.dock = DockView::Keyboard;
-                    self.kb_expanded = true;
-                } else {
-                    self.kb_expanded = !self.kb_expanded;
-                }
-            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
                 self.toggle_dock(DockView::Keyboard);
-            }
-            if self.dock == DockView::Keyboard && self.kb_expanded
-                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-            {
-                if self.show_help {
-                    self.show_help = false;
-                } else if self.knob_menu.is_some() {
-                    self.knob_menu = None;
-                } else if self.cc_learn.is_some() {
-                    self.cc_learn = None;
-                } else {
-                    self.kb_expanded = false;
-                }
             }
             // Rack edit lock toggle (Ctrl+L, #363).
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
@@ -35424,16 +33253,9 @@ impl DemoApp {
         self.take_dropped_files(&ctx);
 
         // Single adaptive top bar, then bottom dock, then unified Left Rail.
-        // Expanded keyboard: the instrument's console is the whole window
-        // (no top bar, no rail, no rack).
-        if self.dock == DockView::Keyboard && self.kb_expanded {
-            self.rig_chip_rects.clear();
-            self.dock_panel_ui(ui);
-        } else {
-            self.rig_inputs_panel(ui);
-            self.dock_panel_ui(ui);
-            self.navigator_panel_ui(ui);
-        }
+        self.rig_inputs_panel(ui);
+        self.dock_panel_ui(ui);
+        self.navigator_panel_ui(ui);
 
         // Native rig editor (task-26): handle open/close requests from unit
         // double-clicks. No X11 — the editor is a plain egui window drawn below.
@@ -35474,7 +33296,6 @@ impl DemoApp {
 
         self.sync_main_knobs();
         self.sync_midi_knobs();
-        self.sync_aeolus_faces();
         if self.step_rack_zoom(dt) { ctx.request_repaint(); }
         self.layout(rect);
         if let Some(node) = self.nav_pan_target.take() {
@@ -35507,36 +33328,21 @@ impl DemoApp {
         self.refresh_knob_readouts();
 
         self.tessellate();
-        if !self.show_help || (self.dock == DockView::Keyboard && self.kb_expanded) {
+        if !self.show_help {
             self.help_card_rect = Rect::NOTHING;
         }
-        if !(self.dock == DockView::Keyboard && self.kb_expanded) {
-            if self.stage_view != StageView::Rack {
-                self.back_controls_rect = Rect::NOTHING;
-                self.rack_file_rect = Rect::NOTHING;
-            }
-            match self.stage_view {
-                StageView::Rack => self.draw(ui),
-                StageView::Matrix => self.matrix_stage(ui),
-                StageView::Mixer => self.mixer_stage(ui),
-                StageView::Setlist => self.setlist_stage(ui),
-                StageView::Sessions => self.sessions_stage(ui),
-                StageView::Plugins => self.plugins_stage(ui),
-                StageView::Settings => self.settings_stage(ui),
-            }
-        } else {
+        if self.stage_view != StageView::Rack {
             self.back_controls_rect = Rect::NOTHING;
             self.rack_file_rect = Rect::NOTHING;
-            if self.show_help {
-                let r = ctx.content_rect();
-                egui::Area::new(egui::Id::new("expanded_help"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(r.min)
-                    .show(&ctx, |ui| {
-                        ui.set_min_size(r.size());
-                        self.draw_help(ui, r);
-                    });
-            }
+        }
+        match self.stage_view {
+            StageView::Rack => self.draw(ui),
+            StageView::Matrix => self.matrix_stage(ui),
+            StageView::Mixer => self.mixer_stage(ui),
+            StageView::Setlist => self.setlist_stage(ui),
+            StageView::Sessions => self.sessions_stage(ui),
+            StageView::Plugins => self.plugins_stage(ui),
+            StageView::Settings => self.settings_stage(ui),
         }
         self.knob_menu_ui(&ctx);
         self.scale_menu_ui(&ctx);
@@ -35556,7 +33362,6 @@ impl DemoApp {
         self.load_setlist_modal(&ctx);
         self.param_editor_window(&ctx);
         self.tuner_panel(&ctx);
-        self.draw_stage_toast(&ctx);
 
         self.frame_end(&ctx);
     }
@@ -35586,9 +33391,7 @@ impl DemoApp {
         self.follow_output_channels();
         self.sync_instrument_maps();
         self.poll_plugin_scan();
-        self.poll_install();
         if self.plugin_scan.is_some()
-            || self.install.as_ref().is_some_and(|i| i.running)
             || self.setlist_window.is_active_work()
             || self.audio_doctor.is_busy()
         {
@@ -35709,7 +33512,6 @@ impl DemoApp {
         self.frame_feeds(ctx);
         self.sync_main_knobs();
         self.sync_midi_knobs();
-        self.sync_aeolus_faces();
         self.publish_patch();
         self.publish_focus();
         self.publish_macros();
@@ -37685,20 +35487,6 @@ mod rig_switch_tests {
     }
 
     #[test]
-    fn add_rig_for_dexed_without_sound_warns_about_say_again_default() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.plugins_clap = vec![
-            ClapPluginInfo { id: DEXED_ID.into(), name: "Dexed".into(), vendor: "Digital Suburban".into(), features: vec!["instrument".into()] },
-            ClapPluginInfo { id: "org.example.synth".into(), name: "Example".into(), vendor: "V".into(), features: vec!["instrument".into()] },
-        ];
-        app.plugins_loaded = true;
-        let dexed = app.exec_tool("add_rig", &serde_json::json!({"plugin_id": DEXED_ID, "name": "DX7"}));
-        assert!(dexed.contains("Say Again.") && dexed.contains("load_sound"), "{dexed}");
-        let other = app.exec_tool("add_rig", &serde_json::json!({"plugin_id": "org.example.synth"}));
-        assert!(!other.contains("Say Again."), "{other}");
-    }
-
-    #[test]
     fn a_saved_multi_rig_session_loads_as_rigs() {
         let mut app = DemoApp::new_with_sink(None);
         app.load_multi_rig_demo();
@@ -37976,7 +35764,6 @@ mod rig_switch_tests {
         // is asked for after F5 loads the F5 template instead.
         let ctx = egui::Context::default();
         let mut app = DemoApp::new_with_sink(None);
-        template_plugins_installed(&mut app);
         for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
         let press = |key: Key, shift: bool| {
             let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
@@ -37987,18 +35774,6 @@ mod rig_switch_tests {
             frame(&mut app, &ctx, press(key, shift));
             assert_eq!(app.session_msg, format!("Loaded template '{}'", t.title()), "{} on {}", t.title(), template_key_hint(t));
         }
-    }
-
-    #[test]
-    fn a_template_hotkey_whose_plugins_are_missing_says_what_to_install() {
-        let ctx = egui::Context::default();
-        let mut app = DemoApp::new_with_sink(None);
-        app.catalog_roots = Some(vec![]); // nothing installed
-        for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
-        let before: Vec<String> = app.units.iter().map(|u| u.name.clone()).collect();
-        frame(&mut app, &ctx, key(Key::F7)); // Rock Organ: setBfree + Guitarix
-        assert_eq!(app.session_msg, "Rock Organ: Needs setBfree and Guitarix — install them from Plugins (F9).");
-        assert_eq!(app.units.iter().map(|u| u.name.clone()).collect::<Vec<_>>(), before, "the rack is untouched");
     }
 
     #[test]
@@ -38237,82 +36012,6 @@ mod rig_switch_tests {
         }
     }
 
-    #[test]
-    fn unsampled_piano_sound_browser_lists_cpu_profiles() {
-        let setup = || {
-            let mut app = DemoApp::new_with_sink(None);
-            app.sounds = crate::sounds::Libraries::blocking(crate::sounds::scan);
-            let mut g = crate::control::Graph::default();
-            let keys = g.add_node(NodeKind::Keys, crate::control::name_bytes("KEYS"));
-            let inst = g.add_node(
-                NodeKind::Clap {
-                    plugin_id: crate::control::ClapId::new(crate::unsampled_piano::PLUGIN_ID),
-                },
-                crate::control::name_bytes("UNSAMPLED PIANO"),
-            );
-            let master = g.add_node(NodeKind::MasterOut, crate::control::name_bytes("MASTER"));
-            g.connect_with_id(
-                1,
-                crate::control::PortRef { node: keys, port: 0 },
-                crate::control::PortRef { node: inst, port: 0 },
-                crate::control::PortKind::Midi,
-            );
-            g.connect_with_id(
-                2,
-                crate::control::PortRef { node: inst, port: 0 },
-                crate::control::PortRef { node: master, port: 0 },
-                crate::control::PortKind::Audio,
-            );
-            app.build_rack(&g, &[]);
-            app.editor_open = true;
-            app.editor_rig = 0;
-            app.lv2_editor_node = None;
-            app
-        };
-        let mut app = setup();
-        let ctx = egui::Context::default();
-        let mut texts = Vec::new();
-        for _ in 0..2 {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
-            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-            texts.clear();
-            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
-                match shape {
-                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
-                    egui::Shape::Vec(v) => for s in v { walk(s, out); },
-                    _ => {}
-                }
-            }
-            for cs in &out.shapes {
-                walk(&cs.shape, &mut texts);
-            }
-            out.textures_delta.clear(); // rule 11
-        }
-        assert!(texts.iter().any(|t| t == "Full (default)"), "expected default profile label, got: {texts:?}");
-        for label in [
-            "CPU · Full",
-            "CPU · Balanced",
-            "CPU · Light",
-            "CPU · Dry",
-            "CPU · Light Dry",
-        ] {
-            assert!(
-                texts.iter().any(|t| t == label),
-                "expected {label:?} in Unsampled Piano Sound browser, got: {texts:?}"
-            );
-        }
-        if let Ok(dir) = std::env::var("KABELSALAT_SHOTS_DIR") {
-            let _ = std::fs::create_dir_all(&dir);
-            let mut shot_app = setup();
-            super::offline_shots::shot(
-                &mut shot_app,
-                Vec2::new(1280.0, 800.0),
-                &std::path::Path::new(&dir).join("unsampled-piano-cpu-profiles.png"),
-            );
-        }
-    }
 
     #[test]
     fn dragging_a_unit_previews_the_layout_and_release_commits_it() {
@@ -38447,23 +36146,6 @@ mod rig_switch_tests {
         for n in extra { app.send_rig_source(n); }
     }
 
-    /// Live report "the agent throws errors when searching for patches":
-    /// `list_sounds` used the rig in view as a voice slot, so with two synths
-    /// in rig A the second rig searched the third slot's library (Dexed for a
-    /// Surge rig) and the following load failed. Sound tools resolve the
-    /// rig's own unit, and its slot comes from the unit.
-    #[test]
-    fn sound_tools_resolve_the_rigs_own_instrument_not_slot_by_rig_number() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.edit_rigs(None); // demo rack (Surge A + Surge B) becomes rig A; rig B gets a Surge
-        let units = app.instrument_units();
-        let rig1: Vec<_> = units.iter().filter(|u| u.rig == 1).collect();
-        assert!(!rig1.is_empty(), "rack B has an instrument: {:?}", units.iter().map(|u| (u.rig, u.slot)).collect::<Vec<_>>());
-        let picked = app.sound_instrument(Some(1), None).expect("rack B's instrument");
-        assert_eq!(picked.rig, 1);
-        assert_eq!(picked.node, rig1[0].node, "the unit in rack B, whatever its slot");
-        assert_eq!(picked.slot, Some(2), "rack A holds two synths, so rack B's synth is slot 2, not 1");
-    }
 
     #[test]
     fn deleting_a_rig_keeps_the_survivor_patch_knobs_and_mix() {
@@ -39622,481 +37304,6 @@ mod split_bpm_tests {
         app.units[keys(app)].jacks.iter().filter(|j| j.dir == Dir::Out).map(|j| j.label).collect()
     }
 
-    #[test]
-    fn instrument_catalog_parity_and_confirm_gate() {
-        // Rule 6/23: both tools exist in MCP, UI_BRIDGE_TOOLS AND exec_tool; installing is
-        // confirm-gated and surfaces through list_instruments.
-        for name in ["list_instruments", "install_instrument"] {
-            assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
-            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
-        }
-
-        let (mut app, _ctx) = demo();
-        app.plugins_loaded = true;
-        app.plugins_clap = vec![ClapPluginInfo {
-            id: SURGE_ID.into(), name: "Surge XT".into(), vendor: "Surge Synth Team".into(), features: vec!["instrument".into()],
-        }];
-        app.catalog_roots = Some(vec![]); // machine-independent: only scan evidence
-
-        assert!(app.catalog_installed(crate::catalog::find("surge-xt").unwrap()), "surge-xt detected from the CLAP scan");
-        assert!(!app.catalog_installed(crate::catalog::find("setbfree").unwrap()), "empty roots + no scan URI = not installed");
-
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("list_instruments", &serde_json::json!({}))).unwrap();
-        let instruments = v["instruments"].as_array().unwrap();
-        assert_eq!(instruments.len(), crate::catalog::CATALOG.len());
-        let surge = instruments.iter().find(|e| e["id"] == "surge-xt").unwrap();
-        assert_eq!(surge["installed"], serde_json::json!(true));
-        assert_eq!(surge["format"], serde_json::json!("CLAP"));
-        let yanes = instruments.iter().find(|e| e["id"] == "yanes").unwrap();
-        assert_eq!(yanes["route"], serde_json::json!("source"));
-        assert_eq!(yanes["source_url"], serde_json::json!("https://github.com/andrewfader/yanes"));
-        assert_eq!(yanes["license"], serde_json::json!("Source-available"));
-
-        // Refused without confirm, nothing starts.
-        let r = app.exec_tool("install_instrument", &serde_json::json!({"id": "setbfree"}));
-        assert!(r.starts_with("not installed"), "{r}");
-        assert!(app.install.is_none(), "refused install starts nothing");
-        // Accepted with confirm.
-        let r = app.exec_tool("install_instrument", &serde_json::json!({"id": "setbfree", "confirm": true}));
-        assert!(r.contains("installing 'setbfree'"), "{r}");
-        assert!(app.install.as_ref().unwrap().running, "test-stub install runs");
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("list_instruments", &serde_json::json!({}))).unwrap();
-        assert_eq!(v["instruments"].as_array().unwrap().iter().find(|e| e["id"] == "setbfree").unwrap()["installing"], serde_json::json!(true));
-        // A second install is refused while one runs; an unknown id errors.
-        assert!(app.exec_tool("install_instrument", &serde_json::json!({"id": "yanes", "confirm": true})).contains("already installing"));
-        assert!(app.exec_tool("install_instrument", &serde_json::json!({"id": "nope", "confirm": true})).contains("no catalog instrument"));
-
-        // #392: once poll_install finishes, self.install remains populated for the
-        // Plugins log view, but list_instruments must report installing: false.
-        app.poll_install();
-        assert!(app.install.is_some() && !app.install.as_ref().unwrap().running);
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("list_instruments", &serde_json::json!({}))).unwrap();
-        assert_eq!(
-            v["instruments"].as_array().unwrap().iter().find(|e| e["id"] == "setbfree").unwrap()["installing"],
-            serde_json::json!(false)
-        );
-    }
-
-    #[test]
-    fn instrument_catalog_renders_install_cards_in_stage() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.plugins_loaded = true;
-        app.plugins_clap = vec![ClapPluginInfo {
-            id: SURGE_ID.into(), name: "Surge XT".into(), vendor: "Surge Synth Team".into(), features: vec!["instrument".into()],
-        }];
-        app.catalog_roots = Some(vec![]); // only Surge XT reads as installed
-        app.stage_view = StageView::Plugins;
-        app.plugin_category = PluginCategory::Install;
-        let ctx = egui::Context::default();
-        for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
-        let texts = frame(&mut app, &ctx, vec![]);
-        let n = crate::catalog::CATALOG.len();
-        assert!(texts.iter().any(|t| *t == format!("Install ({n})")), "the tab counts every card: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Install"), "an Install button is painted: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Installed"), "installed entries show an Installed badge: {texts:?}");
-        // The "★ Favorites" shelf tab is not a star count.
-        let star_counts = |texts: &[String]| texts.iter().filter(|t| t.contains('★') && !t.starts_with("★ Favorites")).count();
-        assert_eq!(star_counts(&texts), 0, "no stars without a fetched count: {texts:?}");
-        app.catalog_stars.insert("pantherb/setBfree", 235);
-        app.catalog_stars.insert("surge-synthesizer/surge", 3870);
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|t| t.starts_with("★ 235 · License ")), "setBfree's card shows its stars: {texts:?}");
-        assert!(texts.iter().any(|t| t.starts_with("★ 3.9k · License ")), "Surge's card shows its stars: {texts:?}");
-        assert_eq!(star_counts(&texts), 2, "only fetched repos show stars: {texts:?}");
-
-        // The list scrolls past the window: every card is found by its name.
-        for e in crate::catalog::CATALOG {
-            app.plugin_filter = e.name.to_string();
-            let texts = frame(&mut app, &ctx, vec![]);
-            assert!(texts.iter().any(|t| t == e.name), "a search finds {}: {texts:?}", e.name);
-            assert!(texts.iter().any(|t| t == e.about), "{}'s card shows its about text", e.name);
-            assert!(texts.iter().any(|t| t.contains(&format!("License {} · ", e.license))), "{}'s card names its licence: {texts:?}", e.name);
-            let source_button = texts.iter().any(|t| t == "Source code");
-            assert_eq!(source_button, e.source.url().is_some(), "{} has a Source code button iff its source is published", e.name);
-        }
-    }
-
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat catalog_shots -- --ignored`:
-    /// the Install tab, whole, scrolled and searched, one fresh app per image (rule 148).
-    #[test]
-    #[ignore]
-    fn catalog_shots() {
-        let Ok(dir) = std::env::var("KABELSALAT_SHOTS") else { return };
-        let seed_app = |filter: &str| {
-            let mut app = DemoApp::new_with_sink(None);
-            app.plugins_loaded = true;
-            app.plugins_clap = vec![
-                ClapPluginInfo {
-                    id: SURGE_ID.into(),
-                    name: "Surge XT".into(),
-                    vendor: "Surge Synth Team".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: crate::sounds::ODIN_ID.into(),
-                    name: "Odin2".into(),
-                    vendor: "TheWaveWarden".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: "fr.mgth.unsampled-piano".into(),
-                    name: "Unsampled Piano".into(),
-                    vendor: "mgth".into(),
-                    features: vec!["instrument".into()],
-                },
-            ];
-            app.plugins_lv2 = vec![Lv2PluginInfo {
-                uri: "http://gareus.org/oss/lv2/b_synth".into(),
-                name: "setBfree DSP Tonewheel Organ".into(),
-                author: "Robin Gareus".into(),
-                lv2_class: "InstrumentPlugin".into(),
-                num_ports: 4,
-                is_instrument: true,
-                is_midi_fx: false,
-                ..Default::default()
-            }];
-            app.catalog_roots = Some(vec![]);
-            app.stage_view = StageView::Plugins;
-            app.plugin_category = PluginCategory::Install;
-            app.plugin_filter = filter.to_string();
-            app.catalog_stars.insert("pantherb/setBfree", 235);
-            app.catalog_stars.insert("surge-synthesizer/surge", 4147);
-            app.catalog_stars.insert("kayrockscreenprinting/ultramaster_kr106", 205);
-            app.catalog_stars.insert("baconpaul/six-sines", 317);
-            app.catalog_stars.insert("DISTRHO/Cardinal", 3300);
-            app.catalog_stars.insert("mgth/unsampled-piano", 6);
-            app
-        };
-        for (name, filter, size) in [
-            ("catalog", "", Vec2::new(1280.0, 800.0)),
-            ("catalog-1600x1000", "", Vec2::new(1600.0, 1000.0)),
-            ("catalog-781x950", "", Vec2::new(781.0, 950.0)),
-            ("catalog-onetrick", "OneTrick", Vec2::new(1280.0, 800.0)),
-            ("catalog-starbreath", "Starbreath", Vec2::new(1280.0, 800.0)),
-            ("catalog-drums", "drum", Vec2::new(1280.0, 800.0)),
-        ] {
-            let mut app = seed_app(filter);
-            super::offline_shots::shot(&mut app, size, &std::path::Path::new(&dir).join(format!("{name}.png")));
-        }
-        let mut app = seed_app("");
-        super::offline_shots::shot_with(
-            &mut app,
-            Vec2::new(1600.0, 1000.0),
-            &std::path::Path::new(&dir).join("catalog-1600x1000-scrolled.png"),
-            |_, i| match i {
-                2 => vec![egui::Event::PointerMoved(Pos2::new(800.0, 500.0))],
-                3 => vec![egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, -420.0),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                    modifiers: Modifiers::NONE,
-                }],
-                _ => Vec::new(),
-            },
-        );
-    }
-
-    #[test]
-    fn catalog_cards_align_per_row_and_stay_within_columns() {
-        let make_app = |nav_open: bool| {
-            let mut app = DemoApp::new_with_sink(None);
-            app.plugins_loaded = true;
-            app.plugins_clap = vec![
-                ClapPluginInfo {
-                    id: SURGE_ID.into(),
-                    name: "Surge XT".into(),
-                    vendor: "Surge Synth Team".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: crate::sounds::ODIN_ID.into(),
-                    name: "Odin2".into(),
-                    vendor: "TheWaveWarden".into(),
-                    features: vec!["instrument".into()],
-                },
-                ClapPluginInfo {
-                    id: "fr.mgth.unsampled-piano".into(),
-                    name: "Unsampled Piano".into(),
-                    vendor: "mgth".into(),
-                    features: vec!["instrument".into()],
-                },
-            ];
-            app.plugins_lv2 = vec![Lv2PluginInfo {
-                uri: "http://gareus.org/oss/lv2/b_synth".into(),
-                name: "setBfree DSP Tonewheel Organ".into(),
-                author: "Robin Gareus".into(),
-                lv2_class: "InstrumentPlugin".into(),
-                num_ports: 4,
-                is_instrument: true,
-                is_midi_fx: false,
-                ..Default::default()
-            }];
-            app.catalog_roots = Some(vec![]);
-            app.stage_view = StageView::Plugins;
-            app.plugin_category = PluginCategory::Install;
-            app.nav_open = nav_open;
-            app.catalog_stars.insert("pantherb/setBfree", 235);
-            app.catalog_stars.insert("surge-synthesizer/surge", 4147);
-            app.catalog_stars.insert("kayrockscreenprinting/ultramaster_kr106", 205);
-            app.catalog_stars.insert("baconpaul/six-sines", 317);
-            app.catalog_stars.insert("DISTRHO/Cardinal", 3300);
-            app.catalog_stars.insert("mgth/unsampled-piano", 6);
-            app
-        };
-
-        let walk_shapes = |app: &DemoApp, shapes: &[egui::epaint::ClippedShape]| {
-            fn walk(
-                app: &DemoApp,
-                shape: &Shape,
-                clip: Rect,
-                cards: &mut Vec<(Rect, Rect)>,
-                texts: &mut Vec<(String, Rect, Rect)>,
-            ) {
-                match shape {
-                    Shape::Rect(r)
-                        if r.fill == theme::DARK_PANEL_HI
-                            && (r.stroke.width - 1.0).abs() < 0.1
-                            && r.rect.width() >= 180.0
-                            && r.rect.height() >= 100.0
-                            && (!app.nav_open || !app.nav_panel_rect.intersects(r.rect.shrink(1.0))) =>
-                    {
-                        cards.push((r.rect, clip));
-                    }
-                    Shape::Text(t) if !t.galley.text().trim().is_empty() => {
-                        texts.push((
-                            t.galley.text().to_owned(),
-                            t.visual_bounding_rect(),
-                            t.galley.rect.translate(t.pos.to_vec2()),
-                        ));
-                    }
-                    Shape::Vec(v) => {
-                        for s in v {
-                            walk(app, s, clip, cards, texts);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut cards = Vec::new();
-            let mut texts = Vec::new();
-            for cs in shapes {
-                walk(app, &cs.shape, cs.clip_rect, &mut cards, &mut texts);
-            }
-            (cards, texts)
-        };
-
-        let assert_aligned = |tag: &str, size: Vec2, nav_open: bool, scroll_dy: f32| {
-            let mut app = make_app(nav_open);
-            let ctx = egui::Context::default();
-            theme::install_fonts(&ctx);
-            let mut last_shapes = Vec::new();
-            for i in 0..6 {
-                let mut raw = egui::RawInput::default();
-                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-                raw.time = Some(i as f64 * 0.1);
-                raw.focused = true;
-                if scroll_dy != 0.0 && i == 3 {
-                    raw.events = vec![
-                        egui::Event::PointerMoved(Pos2::new(size.x * 0.5, size.y * 0.5)),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: Vec2::new(0.0, scroll_dy),
-                            phase: egui::TouchPhase::Move,
-                            source: egui::MouseWheelSource::Unknown,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ];
-                }
-                eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-                let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-                out.textures_delta.clear(); // rule 11
-                last_shapes = out.shapes;
-            }
-            let (cards, texts) = walk_shapes(&app, &last_shapes);
-            assert!(!cards.is_empty(), "{tag}: expected catalog cards");
-
-            // Group cards into visual rows by top coordinate.
-            let mut sorted = cards;
-            sorted.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()).then(a.0.left().total_cmp(&b.0.left())));
-            let mut rows: Vec<Vec<(Rect, Rect)>> = Vec::new();
-            for item in sorted {
-                if let Some(last) = rows.last_mut() {
-                    if (last[0].0.top() - item.0.top()).abs() <= 1.0 {
-                        last.push(item);
-                        continue;
-                    }
-                }
-                rows.push(vec![item]);
-            }
-            for row in &mut rows {
-                row.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
-            }
-            let cols = rows[0].len();
-            assert!(cols >= 1, "{tag}: expected at least 1 column");
-
-            for (r_idx, row) in rows.iter().enumerate() {
-                assert!(row.len() <= cols, "{tag}: row {r_idx} has {} cards > cols {cols}", row.len());
-                let row_top = row[0].0.top();
-                let row_bottom = row[0].0.bottom();
-                let col_w = row[0].0.width();
-                for (c_idx, &(card, clip)) in row.iter().enumerate() {
-                    assert!(
-                        (card.top() - row_top).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: top {} != {}",
-                        card.top(),
-                        row_top
-                    );
-                    assert!(
-                        (card.bottom() - row_bottom).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: bottom {} != {} (height {} vs {})",
-                        card.bottom(),
-                        row_bottom,
-                        card.height(),
-                        row[0].0.height()
-                    );
-                    assert!(
-                        (card.width() - col_w).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: width {} != {}",
-                        card.width(),
-                        col_w
-                    );
-                    assert!(
-                        (card.left() - rows[0][c_idx].0.left()).abs() < 0.5
-                            && (card.right() - rows[0][c_idx].0.right()).abs() < 0.5,
-                        "{tag} row {r_idx} col {c_idx}: {:?} misaligned with col 0 {:?}",
-                        card,
-                        rows[0][c_idx].0
-                    );
-                    if c_idx > 0 {
-                        let gap_x = card.left() - row[c_idx - 1].0.right();
-                        assert!((gap_x - 12.0).abs() < 1.0, "{tag} row {r_idx}: horizontal gap {gap_x}");
-                    }
-                    assert!(
-                        card.left() >= -0.5 && card.right() <= size.x + 0.5,
-                        "{tag} row {r_idx} col {c_idx}: card {card:?} escapes window {size:?}"
-                    );
-
-                    // Inside any fully unclipped card, text must stay inside card bounds.
-                    if clip.expand(0.5).contains_rect(card) {
-                        for (txt, tr, _) in &texts {
-                            if card.expand(0.5).contains(tr.center()) {
-                                assert!(
-                                    tr.left() >= card.left() - 0.5 && tr.right() <= card.right() + 0.5,
-                                    "{tag} row {r_idx} col {c_idx}: text {txt:?} {tr:?} overflows card {card:?}"
-                                );
-                            }
-                        }
-                    }
-                }
-                if r_idx > 0 {
-                    let gap_y = row_top - rows[r_idx - 1][0].0.bottom();
-                    assert!((gap_y - 12.0).abs() < 1.0, "{tag} row {r_idx}: vertical gap {gap_y}");
-                }
-
-                // If every card in this row is completely inside the scroll clip rect,
-                // verify metadata top Y and first-line action galley center Y match across the row.
-                let row_visible = row.iter().all(|&(card, clip)| clip.expand(0.5).contains_rect(card));
-                if row_visible && row.len() > 1 {
-                    let mut meta_tops = Vec::new();
-                    let mut action_line0_centers = Vec::new();
-                    for &(card, _) in row {
-                        let card_texts: Vec<(&str, Rect)> = texts
-                            .iter()
-                            .filter(|(_, ink, _)| card.expand(0.5).contains(ink.center()))
-                            .map(|(s, _, box_rect)| (s.as_str(), *box_rect))
-                            .collect();
-                        let meta = card_texts
-                            .iter()
-                            .find(|(s, _)| s.starts_with("★ ") || s.starts_with("License "))
-                            .unwrap_or_else(|| panic!("{tag} row {r_idx}: missing metadata line in {card_texts:?}"));
-                        meta_tops.push(meta.1.top());
-
-                        let mut actions: Vec<(&str, Rect)> = card_texts
-                            .iter()
-                            .copied()
-                            .filter(|(s, _)| matches!(*s, "Install" | "Installed" | "Installing…" | "Install failed" | "Plugins →" | "Source code" | "Website"))
-                            .collect();
-                        actions.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
-                        assert!(!actions.is_empty(), "{tag} row {r_idx}: missing action items");
-                        let line0_top = actions[0].1.top();
-                        let line0_cy = actions[0].1.center().y;
-                        for (lbl, ar) in &actions {
-                            if (ar.top() - line0_top).abs() <= 8.0 {
-                                assert!(
-                                    (ar.center().y - line0_cy).abs() < 1.5,
-                                    "{tag} row {r_idx}: {lbl:?} center.y {} != {} on same action line",
-                                    ar.center().y,
-                                    line0_cy
-                                );
-                            }
-                        }
-                        action_line0_centers.push(line0_cy);
-                    }
-                    for w in meta_tops.windows(2) {
-                        assert!(
-                            (w[0] - w[1]).abs() < 1.0,
-                            "{tag} row {r_idx}: metadata tops misaligned across row: {meta_tops:?}"
-                        );
-                    }
-                    for w in action_line0_centers.windows(2) {
-                        assert!(
-                            (w[0] - w[1]).abs() < 1.5,
-                            "{tag} row {r_idx}: action row center Y misaligned across row: {action_line0_centers:?}"
-                        );
-                    }
-                }
-            }
-        };
-
-        assert_aligned("1600x1000", Vec2::new(1600.0, 1000.0), false, 0.0);
-        assert_aligned("1600x1000-scrolled", Vec2::new(1600.0, 1000.0), false, -420.0);
-        assert_aligned("1280x800", Vec2::new(1280.0, 800.0), false, 0.0);
-        assert_aligned("1280x800-nav", Vec2::new(1280.0, 800.0), true, 0.0);
-        assert_aligned("781x950", Vec2::new(781.0, 950.0), false, 0.0);
-        assert_aligned("760x520", Vec2::new(760.0, 520.0), false, 0.0);
-    }
-
-    #[test]
-    fn a_catalog_source_code_button_opens_the_repo() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.plugins_loaded = true;
-        app.plugins_clap = vec![ClapPluginInfo {
-            id: crate::sounds::ODIN_ID.into(), name: "Odin2".into(), vendor: "TheWaveWarden".into(), features: vec!["instrument".into()],
-        }];
-        app.catalog_roots = Some(vec![]);
-        app.stage_view = StageView::Plugins;
-        app.plugin_category = PluginCategory::Install;
-        app.plugin_filter = "odin".into();
-        let ctx = egui::Context::default();
-        let run = |app: &mut DemoApp, events: Vec<egui::Event>| {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
-            raw.events = events;
-            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-            out.textures_delta.clear(); // rule 11
-            let mut texts = Vec::new();
-            for cs in &out.shapes {
-                if let Shape::Text(t) = &cs.shape {
-                    texts.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
-                }
-            }
-            (texts, out.platform_output.commands)
-        };
-        for _ in 0..2 { run(&mut app, vec![]); }
-        let (texts, _) = run(&mut app, vec![]);
-        let center = |label: &str| texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no '{label}'")).1.center();
-        let at = center("Source code");
-        assert!((center("Installed").y - at.y).abs() < 1.0, "the status sits on the buttons' line: {} vs {}", center("Installed").y, at.y);
-        run(&mut app, vec![egui::Event::PointerMoved(at)]);
-        run(&mut app, vec![ptr(at, true)]);
-        let (_, commands) = run(&mut app, vec![ptr(at, false)]);
-        let urls: Vec<&str> = commands
-            .iter()
-            .filter_map(|c| match c { egui::OutputCommand::OpenUrl(u) => Some(u.url.as_str()), _ => None })
-            .collect();
-        assert_eq!(urls, ["https://github.com/TheWaveWarden/odin2"]);
-    }
 
     #[test]
     fn keys_face_shows_one_or_two_midi_outs() {
@@ -40413,34 +37620,6 @@ mod split_bpm_tests {
         }
     }
 
-    /// Vitalium's editor lists its Vital patches by bank above its LV2 presets.
-    #[test]
-    fn vitaliums_editor_lists_its_vital_patches() {
-        fn library(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-            use crate::sounds::{Load, Sound};
-            let patch = |bank: &str, name: &str| Sound { category: bank.into(), name: name.into(), preferred: false, load: Load::VitalPatch(format!("/nowhere/{name}.vital").into()) };
-            match instrument {
-                crate::sounds::Instrument::Lv2(uri) if uri == crate::vital::URI => crate::sounds::Library {
-                    kind: "Vital patches".into(),
-                    sounds: vec![patch("ElectrowindsVol1", "Woody"), patch("ElectrowindsVol1_Dry", "Woody_Dry")],
-                    params: vec![],
-                },
-                _ => Default::default(),
-            }
-        }
-        let mut g = Graph::default();
-        g.reserve(4, 4);
-        let vital = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, name_bytes("VITALIUM"));
-        let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(library);
-        app.build_rack(&g, &[]);
-        app.toggle_lv2_editor(vital, crate::vital::URI, "VITALIUM");
-        let ctx = egui::Context::default();
-        let texts = (0..3).map(|_| frame(&mut app, &ctx, vec![])).last().unwrap();
-        for listed in ["ElectrowindsVol1 · Woody", "ElectrowindsVol1_Dry · Woody_Dry"] {
-            assert!(texts.iter().any(|t| t == listed), "{listed} is listed: {texts:?}");
-        }
-    }
 
     #[test]
     fn vitalium_and_dexed_editor_support() {
@@ -40463,7 +37642,6 @@ mod split_bpm_tests {
         assert!(!app.lv2_editor_controls.is_empty(), "Vitalium controls should populate");
         assert!(!app.lv2_editor_presets.is_empty(), "Vitalium presets should populate");
         frame(&mut app, &ctx, vec![]);
-        assert!(!crate::host::discover_dexed_patches().is_empty() || !crate::host::list_clap_plugins().iter().any(|p| p.id == DEXED_ID));
     }
 
     /// Rule 127: a session load classifies LV2 units from the background
@@ -42106,35 +39284,6 @@ mod stage_views_tests {
         stage_frame(app, ctx, dir, vec![b(false)]);
     }
 
-    #[test]
-    fn the_sessions_stage_greys_out_templates_with_missing_plugins_and_installs_them() {
-        let mut app = DemoApp::new_with_sink(None);
-        let dir = session_dir("tpl-missing");
-        // Only Aeolus is installed: the Cathedral Organ loads, the tonewheel
-        // organs name their plugins and offer to install the first one.
-        let root = dir.join("plugins");
-        std::fs::create_dir_all(root.join("Aeolus.clap")).unwrap();
-        app.catalog_roots = Some(vec![root]);
-        app.stage_view = StageView::Sessions;
-        let ctx = egui::Context::default();
-        let texts: Vec<String> = stage_frame(&mut app, &ctx, &dir, vec![]).into_iter().map(|(t, _)| t).collect();
-        for t in [Template::CathedralOrgan, Template::JazzOrgan, Template::RockOrgan] {
-            assert!(texts.iter().any(|x| x == t.title()), "{} listed: {texts:?}", t.title());
-        }
-        assert!(!texts.iter().any(|t| t.contains("Aeolus")), "Aeolus is installed: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Load"), "the Cathedral Organ loads: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Needs setBfree — install it from Plugins (F9)."), "{texts:?}");
-        assert!(texts.iter().any(|t| t.starts_with("Needs setBfree and Guitarix")), "{texts:?}");
-        assert_eq!(texts.iter().filter(|t| *t == "Install setBfree").count(), 2, "jazz + rock organ: {texts:?}");
-
-        click_text(&mut app, &ctx, &dir, "Load");
-        assert_eq!(app.session_msg, "Loaded template 'Cathedral Organ'");
-        app.stage_view = StageView::Sessions;
-        click_text(&mut app, &ctx, &dir, "Install setBfree");
-        assert_eq!(app.install.as_ref().map(|i| i.id.as_str()), Some("setbfree"), "the row starts the install");
-        assert_eq!(app.stage_view, StageView::Plugins, "and shows the install log");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn overwrite_in_the_sessions_list_replaces_that_session_after_a_confirm() {
@@ -42281,196 +39430,6 @@ mod ui_polish_agent_tests {
     const TEST_ORGAN: &str = "urn:test:organ";
     const TEST_OSC: &str = "urn:test:osc";
 
-    /// What the test instruments hold: a Surge of two patches, an organ of
-    /// one preset and two programmes, an oscillator without sounds.
-    fn test_sounds(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-        use crate::sounds::{Instrument, Library, Load, Sound};
-        let sound = |category: &str, name: &str, load| Sound { category: category.into(), name: name.into(), preferred: true, load };
-        match instrument {
-            Instrument::Clap(_) | Instrument::Vst3(_) => Library {
-                kind: "Surge patches".into(),
-                sounds: vec![sound("Basses", "Deep Bass", Load::SurgePatch("/nowhere/Deep Bass.fxp".into())), sound("Pads", "Warm Pad", Load::SurgePatch("/nowhere/Warm Pad.fxp".into()))],
-                params: vec![],
-            },
-            Instrument::Lv2(uri) if uri == TEST_ORGAN => Library {
-                kind: "LV2 presets and MIDI programmes".into(),
-                sounds: vec![sound("", "Full Organ", Load::Lv2Preset("urn:test:organ#full".into())), sound("", "Jazz 1 all", Load::MidiProgram(0)), sound("", "Jimmy Smith", Load::MidiProgram(103))],
-                params: vec![],
-            },
-            Instrument::Lv2(_) => Library { kind: "LV2 presets".into(), sounds: vec![], params: vec!["Frequency".into(), "Waveform".into()] },
-        }
-    }
-
-    fn vital_test_patch() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("ksalat-ui-vital-{}", std::process::id())).join("Woody.vital")
-    }
-
-    fn vital_sounds(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-        use crate::sounds::{Instrument, Library, Load, Sound};
-        match instrument {
-            Instrument::Lv2(uri) if uri == crate::vital::URI => Library {
-                kind: "Vital patches".into(),
-                sounds: vec![Sound { category: "Winds".into(), name: "Woody".into(), preferred: false, load: Load::VitalPatch(vital_test_patch()) }],
-                params: vec![],
-            },
-            other => test_sounds(other),
-        }
-    }
-
-    /// A Vital patch is Vitalium's state: loading one sends it to the engine,
-    /// and it stays with its unit through a session save and load and a rig
-    /// edit that renumbers the unit, each of which loads new LV2 instances.
-    #[test]
-    fn a_loaded_vital_patch_survives_sessions_and_rig_edits() {
-        let patch = serde_json::json!({"synth_version": "1.0.7", "settings": {"modulations": [], "sample": {}, "wavetables": [], "lfos": []}}).to_string().into_bytes();
-        std::fs::create_dir_all(vital_test_patch().parent().unwrap()).unwrap();
-        std::fs::write(vital_test_patch(), &patch).unwrap();
-        let vital = (NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, "VITALIUM");
-        let rigs = vec![
-            instrument_rig("Rack A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
-            instrument_rig("Winds", &[vital]),
-        ];
-        let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(vital_sounds);
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        for u in app.units.iter_mut().filter(|u| u.name == "VITALIUM") { u.lv2_inst = true; }
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        let node = node_named(&app, 1, "VITALIUM");
-
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "woody", "rig": 1}));
-        assert_eq!(out, format!("loaded 'Winds/Woody' into Vitalium (node {node}), rig 1 'Rack B'"));
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        assert!(sent.iter().any(|c| matches!(c, Command::LoadLv2State { node: n, state } if *n == node && *state == patch)), "{sent:?}");
-
-        let saved = app.capture_session("Winds").unwrap();
-        assert_eq!(saved.plugin_state(node).map(|s| (s.plugin_id.as_str(), &s.data)), Some((crate::vital::URI, &patch)));
-        let dir = vital_test_patch().parent().unwrap().join("session");
-        saved.save(&dir).expect("a session with a Vital patch saves");
-        let loaded = crate::session::Session::load(&dir).unwrap();
-        app.apply_session(&loaded).unwrap();
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        let load = sent.iter().position(|c| matches!(c, Command::LoadRigs { .. } | Command::LoadGraph { .. })).expect("the graph is loaded");
-        let state = sent.iter().position(|c| matches!(c, Command::LoadLv2State { node: n, state } if *n == node && *state == patch)).expect("the patch is restored");
-        assert!(load < state, "the patch follows the graph load that builds the node's instance: {sent:?}");
-
-        // Deleting rig A renumbers the Vitalium node.
-        app.edit_rigs(Some(0));
-        let moved = node_named(&app, 0, "VITALIUM");
-        assert_ne!(moved, node);
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        assert!(sent.iter().any(|c| matches!(c, Command::LoadLv2State { node: n, state } if *n == moved && *state == patch)), "{sent:?}");
-        assert_eq!(app.capture_session("after").unwrap().plugin_state(moved).map(|s| &s.data), Some(&patch));
-        let _ = std::fs::remove_dir_all(vital_test_patch().parent().unwrap());
-    }
-
-    fn cli_import_data_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("ksalat-ui-vital-cli-{}", std::process::id())).join("data")
-    }
-
-    fn cli_import_sounds(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-        match instrument {
-            crate::sounds::Instrument::Lv2(uri) if uri == crate::vital::URI => crate::sounds::Library {
-                kind: "Vital patches".into(),
-                sounds: crate::vital::patches(&cli_import_data_dir()),
-                params: vec![],
-            },
-            other => test_sounds(other),
-        }
-    }
-
-    /// `kabelsalat vital-import` runs in another process and tells the app
-    /// nothing (#136): the running app's next `list_sounds` and `load_sound`
-    /// still have the imported patches.
-    #[test]
-    fn patches_imported_by_the_cli_reach_the_running_apps_sound_tools() {
-        let data = cli_import_data_dir();
-        let _ = std::fs::remove_dir_all(data.parent().unwrap());
-        std::fs::create_dir_all(data.join("Factory/Presets")).unwrap();
-        let patch = serde_json::json!({"synth_version": "1.0.7", "settings": {"modulations": [], "sample": {}, "wavetables": [], "lfos": []}}).to_string();
-        std::fs::write(data.join("Factory/Presets/Init.vital"), &patch).unwrap();
-        let bank = data.parent().unwrap().join("Electrowinds.vitalbank");
-        {
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&bank).unwrap());
-            for name in ["Electrowinds/Presets/Woody.vital", "Electrowinds/Presets/Brass/Horn.vital"] {
-                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-                std::io::Write::write_all(&mut zip, patch.as_bytes()).unwrap();
-            }
-            zip.finish().unwrap();
-        }
-
-        let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(cli_import_sounds)
-            .watching(|_| crate::sounds::dirs_stamp(&cli_import_data_dir()));
-        let rigs = vec![instrument_rig("Winds", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, "VITALIUM")])];
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        for u in app.units.iter_mut().filter(|u| u.name == "VITALIUM") { u.lv2_inst = true; }
-        let (bus, mut drain) = command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-
-        let before = app.exec_tool("list_sounds", &serde_json::json!({"rig": 0}));
-        assert!(before.contains("Factory/Init") && !before.contains("Woody"), "{before}");
-
-        // The CLI's whole effect: `vital::import` into the data folder.
-        crate::vital::import(&bank, &data).unwrap();
-
-        let after = app.exec_tool("list_sounds", &serde_json::json!({"rig": 0}));
-        assert!(after.contains("Electrowinds/Woody") && after.contains("Electrowinds/Brass/Horn") && after.contains("Factory/Init"), "{after}");
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "horn", "rig": 0}));
-        assert!(out.starts_with("loaded 'Electrowinds/Brass/Horn' into Vitalium"), "{out}");
-        let sent: Vec<Command> = std::iter::from_fn(|| drain.pop()).collect();
-        assert!(sent.iter().any(|c| matches!(c, Command::LoadLv2State { state, .. } if *state == patch.as_bytes())), "{sent:?}");
-
-        // The real running-app path: background-scanned library + MCP UI bridge
-        // (`serve_ui_inbox`). Even the very first `list_sounds` after a CLI
-        // import waits for the background rescan and returns the new patches.
-        app.sounds = crate::sounds::Libraries::background(cli_import_sounds)
-            .watching(|_| crate::sounds::dirs_stamp(&cli_import_data_dir()));
-        let bridge_call = |app: &mut DemoApp, tool: &str, args: serde_json::Value| -> String {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut first = vec![(tool.into(), args, tx)];
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                app.serve_ui_requests(std::mem::take(&mut first));
-                if let Ok(reply) = rx.try_recv() {
-                    return reply;
-                }
-                assert!(std::time::Instant::now() < deadline, "bridge {tool} never answered");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        let first = bridge_call(&mut app, "list_sounds", serde_json::json!({"rig": 0}));
-        assert!(first.contains("Electrowinds/Woody") && !first.contains("Flute"), "{first}");
-        std::fs::write(data.join("Electrowinds/Presets/Flute.vital"), &patch).unwrap();
-        let refreshed = bridge_call(&mut app, "list_sounds", serde_json::json!({"rig": 0}));
-        assert!(refreshed.contains("Electrowinds/Flute") && refreshed.contains("Electrowinds/Woody"), "{refreshed}");
-
-        let _ = std::fs::remove_dir_all(data.parent().unwrap());
-    }
-
-    /// A Vital bank dropped on the window lands where Vitalium reads presets.
-    #[test]
-    fn a_dropped_vital_bank_is_imported_not_attached() {
-        let dir = std::env::temp_dir().join(format!("ksalat-ui-vitalbank-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let bank = dir.join("Winds.vitalbank");
-        {
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&bank).unwrap());
-            zip.start_file("Winds/Presets/Woody.vital", zip::write::SimpleFileOptions::default()).unwrap();
-            let patch = serde_json::json!({"synth_version": "1.0.7", "settings": {"modulations": [], "sample": {}, "wavetables": [], "lfos": []}});
-            std::io::Write::write_all(&mut zip, patch.to_string().as_bytes()).unwrap();
-            zip.finish().unwrap();
-        }
-        // SAFETY: only this test reads XDG_DATA_HOME (vital::data_dir).
-        unsafe { std::env::set_var("XDG_DATA_HOME", dir.join("data")) };
-        let mut app = DemoApp::new_with_sink(None);
-        app.import_vital(&bank);
-        unsafe { std::env::remove_var("XDG_DATA_HOME") };
-        assert_eq!(app.session_msg, "added 1 Vital patches (Winds): Vitalium's sound list has them");
-        assert!(dir.join("data/Vitalium/Winds/Presets/Woody.vital").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     fn instrument_rig(name: &str, instruments: &[(NodeKind, &str)]) -> crate::control::Rig {
         let mut g = Graph::default();
@@ -42496,7 +39455,6 @@ mod ui_polish_agent_tests {
             instrument_rig("Rack C", &[surge(), lv2(TEST_ORGAN, "ORGAN"), lv2(TEST_OSC, "OSC")]),
         ];
         let mut app = DemoApp::new_with_sink(None);
-        app.sounds = crate::sounds::Libraries::blocking(test_sounds);
         app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
         // The test plugins are not installed, so the scan cannot class them.
         for u in app.units.iter_mut().filter(|u| u.name == "ORGAN" || u.name == "OSC") { u.lv2_inst = true; }
@@ -42539,75 +39497,6 @@ mod ui_polish_agent_tests {
         app.units.iter().find(|u| u.rig == rig && u.name == name).map(|u| u.node_id).expect("that unit")
     }
 
-    /// A Nord Electro 2 behind a MIDI interface: the port name does not say
-    /// what is plugged in, so the user picks the profile. Its drawbars,
-    /// rotary, percussion and drive then drive the organ face, a session
-    /// load that drops the bindings gets them back, and "No profile" takes
-    /// back exactly what the profile bound.
-    #[test]
-    fn a_picked_nord_electro_2_profile_binds_the_organ_and_unbinds_cleanly() {
-        let rigs = vec![instrument_rig("Organ", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "ORGAN")])];
-        let mut app = DemoApp::new_with_sink(None);
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        let ctx = egui::Context::default();
-        *app.hw_midi.devices.lock().unwrap() = vec![
-            ("U6MIDI Pro:U6MIDI Pro MIDI 1 32:0".into(), true),
-            ("ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 28:0".into(), true),
-        ];
-        app.hw_midi.rev.fetch_add(1, Ordering::Release);
-        let organ = node_named(&app, 0, "ORGAN");
-        let nord = SourceId::Hardware(1);
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        assert!(app.device_profile(1).is_none(), "an interface's name says nothing about the instrument");
-        while drain.pop().is_some() {}
-
-        app.pick_device_profile(1, "nord-electro-2");
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let mut sent = Vec::new();
-        drain.drain(|c| sent.push(c));
-        let bound: Vec<u8> = sent.iter().filter_map(|c| match c {
-            Command::MatrixCcMap { source, dest, cc, param: Some(_), target: crate::matrix::CcTarget::Knob, .. }
-                if *source == nord && *dest == organ => Some(*cc),
-            _ => None,
-        }).collect();
-        let mut bound = bound;
-        bound.sort();
-        assert_eq!(bound, [16, 17, 18, 19, 20, 21, 22, 23, 24, 82, 87, 111], "nine drawbars, rotary, percussion, overdrive");
-        assert!(!sent.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(0), .. })), "the other port keeps its CCs");
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let mut resent = Vec::new();
-        drain.drain(|c| if matches!(c, Command::MatrixCcMap { .. }) { resent.push(c); });
-        assert!(resent.is_empty(), "nothing is resent once the bindings are in place: {resent:?}");
-
-        // The Nord moves: 8' drawbar to position 6, rotary fast, percussion on.
-        let u = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let knob = |app: &DemoApp, param| app.units[u].knobs.iter().find(|k| k.param == Some(param)).unwrap().display_value;
-        for (cc, v) in [(18u8, 86u8), (82, 127), (87, 100)] {
-            app.hw_cc_queue.lock().unwrap().push_back((nord, 0, cc, v));
-        }
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        assert_eq!(crate::organ::drawbar_position(knob(&app, crate::organ::drawbar_param(2))), 6);
-        assert_eq!(crate::organ::step_name(crate::organ::P_LESLIE, knob(&app, crate::organ::P_LESLIE)), Some("FAST"));
-        assert_eq!(crate::organ::step_name(crate::organ::P_PERC, knob(&app, crate::organ::P_PERC)), Some("ON"));
-
-        // A load without the bindings: the next frame binds them again.
-        app.rule_edits.clear();
-        while drain.pop().is_some() {}
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let mut again = 0;
-        drain.drain(|c| if matches!(c, Command::MatrixCcMap { param: Some(_), .. }) { again += 1; });
-        assert_eq!(again, 12);
-
-        // A hand-made binding on the profile's controller survives the unpick.
-        app.set_cc_binding(nord, organ, 111, Some(crate::organ::P_REVERB), crate::matrix::CcTarget::Knob);
-        app.pick_device_profile(1, "");
-        while drain.pop().is_some() {}
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        let cc_map: Vec<(u8, u32)> = app.rule_edits.get(&(nord, organ)).map_or(vec![], |e| e.cc_map.iter().map(|m| (m.cc, m.param)).collect());
-        assert_eq!(cc_map, vec![(111, crate::organ::P_REVERB)], "the profile's bindings are gone, the hand-made one stays");
-    }
 
     #[test]
     fn ewi_5000_auto_matches_usb_port_and_ewi_4000s_picks_on_din_interface() {
@@ -42678,8 +39567,8 @@ mod ui_polish_agent_tests {
 
     /// #56: an agent lists the profiles and picks one per port, and that is
     /// the matrix picker's own state: the same profile shows there, the same
-    /// bindings go to the engine and into the saved session, the instrument's
-    /// raw controllers move the organ face, and "none" takes them back.
+    /// bindings go to the engine and into the saved session, and "none" takes
+    /// them back.
     #[test]
     fn an_agent_picks_a_devices_instrument_profile_like_the_matrix_picker() {
         for t in ["list_instrument_profiles", "set_device_instrument"] {
@@ -42690,7 +39579,7 @@ mod ui_polish_agent_tests {
         assert!(!tool_is_read_only("set_device_instrument") && tool_changes_only_system("set_device_instrument"),
             "a port's instrument is the machine's setup (config.json), not an undo step of the patch");
 
-        let rigs = vec![instrument_rig("Organ", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "ORGAN")])];
+        let rigs = vec![instrument_rig("Synth", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")])];
         let mut app = DemoApp::new_with_sink(None);
         app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
         let (bus, mut drain) = command_bus();
@@ -42701,8 +39590,8 @@ mod ui_polish_agent_tests {
             ("ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 28:0".into(), true),
         ];
         app.hw_midi.rev.fetch_add(1, Ordering::Release);
-        let organ = node_named(&app, 0, "ORGAN");
-        let nord = SourceId::Hardware(1);
+        let surge = node_named(&app, 0, "SURGE");
+        let din = SourceId::Hardware(1);
         let size = Vec2::new(1600.0, 1000.0);
         super::face_layout_tests::frame_at(&mut app, &ctx, size);
         while drain.pop().is_some() {}
@@ -42710,40 +39599,35 @@ mod ui_polish_agent_tests {
 
         // The list: the profile, what it would drive here, and the ports.
         let list = json(app.exec_tool("list_instrument_profiles", &serde_json::json!({})));
-        let electro = list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == "nord-electro-2").expect("the built-in profile");
-        assert_eq!((&electro["name"], &electro["controllers"]), (&serde_json::json!("Nord Electro 2"), &serde_json::json!(59)));
-        let drives = electro["drives"].as_array().unwrap();
-        assert_eq!((drives.len(), &drives[0]["node"], &drives[0]["name"]), (1, &serde_json::json!(organ), &serde_json::json!("ORGAN")), "{electro}");
-        let controls = drives[0]["controls"].as_array().unwrap();
-        assert_eq!(controls.len(), 12);
-        assert!(controls.iter().any(|c| c["cc"] == 18 && c["control"] == "8' upper drawbar" && c["param"] == crate::organ::drawbar_param(2)), "{controls:?}");
+        let ewi = list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == "akai-ewi-4000s").expect("the built-in EWI profile");
+        assert_eq!(ewi["name"], "Akai EWI 4000s");
+        let drives = ewi["drives"].as_array().unwrap();
+        assert_eq!((drives.len(), &drives[0]["node"], &drives[0]["name"]), (1, &serde_json::json!(surge), &serde_json::json!("SURGE")), "{ewi}");
         let devices = list["devices"].as_array().unwrap();
         assert_eq!(devices.len(), 2);
         assert_eq!((&devices[1]["device"], &devices[1]["source"], &devices[1]["profile"]), (&serde_json::json!(1), &serde_json::json!("hw:1"), &serde_json::Value::Null), "{devices:?}");
         assert!(devices[1]["name"].as_str().unwrap().contains("ESI MIDIMATE eX"), "{devices:?}");
 
         // Refusals change nothing and say what would work.
-        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "nord-stage"}));
-        assert!(bad.contains("no instrument profile 'nord-stage'") && bad.contains("nord-electro-2"), "{bad}");
-        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 7, "profile": "nord-electro-2"}));
+        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "no-such-profile"}));
+        assert!(bad.contains("no instrument profile 'no-such-profile'") && bad.contains("akai-ewi-4000s"), "{bad}");
+        let bad = app.exec_tool("set_device_instrument", &serde_json::json!({"device": 7, "profile": "akai-ewi-4000s"}));
         assert!(bad.contains("no hardware MIDI device 7"), "{bad}");
         assert!(app.device_profile(1).is_none() && app.rule_edits.is_empty());
 
         // Picked by its name, as a user would say it.
-        let set = json(app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "Nord Electro 2"})));
-        assert_eq!(set["profile"], "nord-electro-2", "{set}");
-        assert_eq!(set["drives"], serde_json::json!([{"node": organ, "name": "ORGAN", "controls": 12}]), "{set}");
-        assert_eq!(app.device_profile(1).map(|p| p.title()).as_deref(), Some("Nord Electro 2"), "the matrix picker shows the agent's pick");
+        let set = json(app.exec_tool("set_device_instrument", &serde_json::json!({"device": 1, "profile": "Akai EWI 4000s"})));
+        assert_eq!(set["profile"], "akai-ewi-4000s", "{set}");
+        assert_eq!(set["drives"], serde_json::json!([{"node": surge, "name": "SURGE", "controls": 1}]), "{set}");
+        assert_eq!(app.device_profile(1).map(|p| p.title()).as_deref(), Some("Akai EWI 4000s"), "the matrix picker shows the agent's pick");
         assert!(app.device_profile(0).is_none(), "the other port has none");
         let mut sent = Vec::new();
         drain.drain(|c| sent.push(c));
-        let mut bound: Vec<u8> = sent.iter().filter_map(|c| match c {
-            Command::MatrixCcMap { source, dest, cc, param: Some(_), target: crate::matrix::CcTarget::Knob, .. }
-                if *source == nord && *dest == organ => Some(*cc),
-            _ => None,
-        }).collect();
-        bound.sort();
-        assert_eq!(bound, [16, 17, 18, 19, 20, 21, 22, 23, 24, 82, 87, 111], "the engine got the bindings in the tool call itself");
+        assert!(sent.iter().any(|c| matches!(
+            c,
+            Command::MatrixCcMap { source, dest, cc: 2, param: Some(0), target: crate::matrix::CcTarget::ChannelPressure, .. }
+                if *source == din && *dest == surge
+        )), "the engine got the breath binding in the tool call itself");
         super::face_layout_tests::frame_at(&mut app, &ctx, size);
         let mut resent = 0;
         drain.drain(|c| if matches!(c, Command::MatrixCcMap { .. }) { resent += 1; });
@@ -42751,26 +39635,16 @@ mod ui_polish_agent_tests {
 
         // What the UI and the other tools show.
         let list = json(app.exec_tool("list_instrument_profiles", &serde_json::json!({})));
-        assert_eq!((&list["devices"][1]["profile"], &list["devices"][1]["chosen_by"]), (&serde_json::json!("nord-electro-2"), &serde_json::json!("pick")), "{list}");
-        assert_eq!(list["devices"][1]["drives"][0]["controls"], 12);
-        let maps = app.exec_tool("list_cc_maps", &serde_json::json!({"node": organ, "source": "hw:1"}));
-        assert!(maps.contains("\"cc\":18"), "list_cc_maps shows the profile's bindings: {maps}");
+        assert_eq!((&list["devices"][1]["profile"], &list["devices"][1]["chosen_by"]), (&serde_json::json!("akai-ewi-4000s"), &serde_json::json!("pick")), "{list}");
+        assert_eq!(list["devices"][1]["drives"][0]["controls"], 1);
+        let maps = app.exec_tool("list_cc_maps", &serde_json::json!({"node": surge, "source": "hw:1"}));
+        assert!(maps.contains("\"cc\":2"), "list_cc_maps shows the profile's binding: {maps}");
 
-        // The session saves them.
-        let saved = app.capture_session("nord").unwrap();
+        // The session saves it.
+        let saved = app.capture_session("ewi").unwrap();
         let rules = saved.matrix().expect("the session holds the matrix").as_array().unwrap().clone();
-        let rule = rules.iter().find(|r| r["dest"] == organ && r["source"] == serde_json::json!({"Hardware": 1})).unwrap_or_else(|| panic!("{rules:?}"));
-        assert_eq!(rule["cc_map"].as_array().unwrap().len(), 12, "{rule}");
-
-        // Raw controllers from that port: 8' drawbar to 6, rotary fast.
-        let u = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let knob = |app: &DemoApp, param| app.units[u].knobs.iter().find(|k| k.param == Some(param)).unwrap().display_value;
-        for (cc, v) in [(18u8, 86u8), (82, 127)] {
-            app.hw_cc_queue.lock().unwrap().push_back((nord, 0, cc, v));
-        }
-        super::face_layout_tests::frame_at(&mut app, &ctx, size);
-        assert_eq!(crate::organ::drawbar_position(knob(&app, crate::organ::drawbar_param(2))), 6);
-        assert_eq!(crate::organ::step_name(crate::organ::P_LESLIE, knob(&app, crate::organ::P_LESLIE)), Some("FAST"));
+        let rule = rules.iter().find(|r| r["dest"] == surge && r["source"] == serde_json::json!({"Hardware": 1})).unwrap_or_else(|| panic!("{rules:?}"));
+        assert_eq!(rule["cc_map"].as_array().unwrap().len(), 1, "{rule}");
 
         // "none" takes back what the profile bound, at once and for good.
         while drain.pop().is_some() {}
@@ -42778,142 +39652,11 @@ mod ui_polish_agent_tests {
         assert_eq!((&off["profile"], &off["drives"]), (&serde_json::Value::Null, &serde_json::json!([])), "{off}");
         let mut unbound = 0;
         drain.drain(|c| if matches!(c, Command::MatrixCcMap { param: None, .. }) { unbound += 1; });
-        assert_eq!(unbound, 12);
+        assert_eq!(unbound, 1);
         super::face_layout_tests::frame_at(&mut app, &ctx, size);
         assert!(app.device_profile(1).is_none() && app.rule_edits.is_empty(), "{:?}", app.rule_edits.keys());
     }
 
-    /// setBfree's face: drawbars and four CC knobs, all ordinary knob
-    /// parameters (organ.rs). Pulling a drawbar sends its parameter; a
-    /// loaded programme shows its registration without sending it back.
-    #[test]
-    fn the_organ_face_pulls_drawbars_and_shows_a_programmes_registration() {
-        let rigs = vec![
-            instrument_rig("Rack A", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")]),
-            instrument_rig("Organ", &[(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "ORGAN")]),
-        ];
-        let mut app = DemoApp::new_with_sink(None);
-        app.build_rack(&crate::control::merge_rigs(&rigs), &[]);
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        let ctx = egui::Context::default();
-        let organ = node_named(&app, 1, "ORGAN");
-        let ui = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let labels: Vec<&str> = app.units[ui].knobs.iter().filter(|k| !k.hidden).map(|k| k.label.as_str()).collect();
-        assert_eq!(labels, ["LESLIE", "PERC", "DRIVE", "REVERB"]);
-        assert_eq!(app.units[ui].knobs.iter().filter(|k| k.hidden).count(), crate::organ::DRAWBARS);
-        app.set_active_rig(1);
-        super::face_layout_tests::frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0));
-        while drain.pop().is_some() {}
-        // Pull the 4' bar (index 3) all the way out: drag to the track bottom.
-        let slots = app.drawbar_rects(ui).expect("drawbars on the organ face");
-        let t = DemoApp::drawbar_track(slots[3]);
-        app.drag = Drag::Drawbar { unit: ui, bar: 3 };
-        app.set_drawbar_at(ui, 3, t.bottom());
-        app.publish_patch();
-        let mut sent = Vec::new();
-        while let Some(c) = drain.pop() { sent.push(c); }
-        assert!(sent.iter().any(|c| matches!(c, Command::SetParam { node, param, value }
-            if *node == organ && *param == crate::organ::drawbar_param(3) && (*value - 1.0).abs() < 1e-6)), "{sent:?}");
-        // Halfway up the track = position 4.
-        app.set_drawbar_at(ui, 3, t.top() + t.height() / 2.0);
-        let k = app.units[ui].knobs.iter().find(|k| k.param == Some(crate::organ::drawbar_param(3))).unwrap();
-        assert_eq!(crate::organ::drawbar_position(k.value), 4);
-        app.drag = Drag::None;
-        app.publish_patch();
-        while drain.pop().is_some() {}
-        // A programme load shows its drawbars and sends none of them.
-        app.adopt_program_drawbars(organ, 1); // display 2, "Fredriks tfn 1" = 75 8757 200 (when installed)
-        if let Some(bars) = crate::organ::program_drawbars(1) {
-            let shown: Vec<u8> = (0..9).map(|i| crate::organ::drawbar_position(
-                app.units[ui].knobs.iter().find(|k| k.param == Some(crate::organ::drawbar_param(i))).unwrap().value)).collect();
-            assert_eq!(shown, bars.to_vec());
-            app.publish_patch();
-            let mut resent = Vec::new();
-            while let Some(c) = drain.pop() {
-                if let Command::SetParam { param, .. } = c { if crate::organ::index(param).is_some() { resent.push(param); } }
-            }
-            assert!(resent.is_empty(), "the organ has the programme's values already: {resent:?}");
-        }
-    }
-
-    #[test]
-    fn sounds_are_searched_in_the_library_of_the_rig_asked() {
-        let (mut app, _drain) = app_of_instruments();
-        let json = |out: String| serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|_| panic!("not a hit list: {out}"));
-        let in_view = json(app.exec_tool("list_sounds", &serde_json::json!({"query": "pad"})));
-        assert_eq!(in_view["instrument"], "Surge");
-        assert_eq!(in_view["library"], "Surge patches");
-        assert_eq!(in_view["sounds"], serde_json::json!(["Pads/Warm Pad"]));
-
-        let organ = json(app.exec_tool("list_sounds", &serde_json::json!({"query": "jazz drawbar", "rig": 1})));
-        assert_eq!(organ["instrument"], "Organ");
-        assert_eq!(organ["node"], node_named(&app, 1, "ORGAN"));
-        assert_eq!(organ["library"], "LV2 presets and MIDI programmes");
-        assert_eq!(organ["sounds"], serde_json::json!(["Jazz 1 all"]));
-        assert_eq!(organ["words_no_sound_has"], serde_json::json!(["drawbar"]));
-
-        let miss = app.exec_tool("list_sounds", &serde_json::json!({"query": "pad", "rig": 1}));
-        assert!(miss.starts_with("no LV2 presets and MIDI programmes of Organ match 'pad' (3 in its library"), "a Surge pad is not offered to the organ: {miss}");
-    }
-
-    #[test]
-    fn a_sound_is_loaded_into_the_rigs_instrument_along_its_own_path() {
-        let (mut app, mut drain) = app_of_instruments();
-        while drain.pop().is_some() {}
-        let organ = node_named(&app, 1, "ORGAN");
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "jimmy smith", "rig": 1}));
-        assert_eq!(out, format!("loaded 'Jimmy Smith' into Organ (node {organ}), rig 1 'Rack B'"));
-        assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 103 }) if node == organ));
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "Full Organ", "rig": 1}));
-        assert!(out.starts_with("loaded 'Full Organ'"), "{out}");
-        assert!(matches!(drain.pop(), Some(Command::LoadLv2Preset { node, preset_uri }) if node == organ && preset_uri == "urn:test:organ#full"));
-        let done = app.agent_activity.log.iter().find(|a| a.summary.starts_with("Sound → Full")).expect("the load is on the activity log");
-        assert_eq!(done.summary, "Sound → Full Organ");
-
-        // No sound of another instrument, and nothing sent for a miss.
-        let miss = app.exec_tool("load_sound", &serde_json::json!({"query": "warm pad", "rig": 1}));
-        assert!(miss.starts_with("load_sound failed: no LV2 presets and MIDI programmes of Organ match 'warm pad'"), "{miss}");
-        // A Surge patch is read from its file (none here): nothing is sent.
-        let headless = app.exec_tool("load_sound", &serde_json::json!({"query": "warm pad", "rig": 0}));
-        assert_eq!(headless, "load_sound failed: reading patch: No such file or directory (os error 2)");
-        assert!(drain.pop().is_none());
-    }
-
-    #[test]
-    fn a_rig_of_different_instruments_asks_which_one() {
-        let (mut app, mut drain) = app_of_instruments();
-        while drain.pop().is_some() {}
-        let (surge, organ, osc) = (node_named(&app, 2, "SURGE"), node_named(&app, 2, "ORGAN"), node_named(&app, 2, "OSC"));
-        for tool in ["list_sounds", "load_sound"] {
-            let which = app.exec_tool(tool, &serde_json::json!({"query": "jazz", "rig": 2}));
-            assert_eq!(which, format!("{tool} failed: rig 2 'Rack C' has 3 different instruments: Surge (node {surge}), Organ (node {organ}), Osc (node {osc}). Say which one with node=<id>"));
-        }
-        assert!(drain.pop().is_none(), "nothing is loaded on a guess");
-        let out = app.exec_tool("load_sound", &serde_json::json!({"query": "jazz", "node": organ}));
-        assert_eq!(out, format!("loaded 'Jazz 1 all' into Organ (node {organ}), rig 2 'Rack C'"));
-        assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 0 }) if node == organ));
-
-        let nothing = app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "node": osc}));
-        assert_eq!(nothing, format!("Osc has no sounds to browse (it has no LV2 presets). It is shaped by its parameters (Frequency, Waveform): see list_params(node={osc})"));
-        let not_one = app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "node": 0}));
-        assert!(not_one.starts_with("list_sounds failed: node 0 is not an instrument (instruments: Surge (node "), "{not_one}");
-        assert_eq!(app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "rig": 9})), "list_sounds failed: no rack 9");
-    }
-
-    /// A library is scanned off the UI thread; direct exec_tool reports the
-    /// running scan cleanly.
-    #[test]
-    fn a_sound_tool_reports_a_running_library_scan() {
-        fn slow(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            test_sounds(instrument)
-        }
-        let mut live = Live::new();
-        live.app.sounds = crate::sounds::Libraries::background(slow);
-        let busy = live.app.exec_tool("list_sounds", &serde_json::json!({"query": "pad"}));
-        assert_eq!(busy, "list_sounds failed: still scanning Surge A's sounds in the background: call again in a moment");
-    }
 
     /// The Plugins browser's buttons reach the engine, not only the rack:
     /// "Add to rig" wires an instrument Keys → it → Master L/R in the active
@@ -43797,13 +40540,6 @@ mod face_layout_tests {
         if let Some((chip, readout)) = app.split_rects(ui) { v.push(("split".into(), chip.union(readout))); }
         if let Some((chip, readout)) = app.scale_rects(ui) { v.push(("scale".into(), chip.union(readout))); }
         if let Some(f) = app.arp_status_rect(ui) { v.push(("arp status".into(), f)); }
-        if let Some(b) = app.drawbar_rects(ui) {
-            v.push(("drawbars".into(), b[0].union(b[crate::organ::DRAWBARS - 1])));
-        }
-        if let Some(a) = app.aeolus_rects(ui) {
-            v.push(("aeolus tabs".into(), a.tabs[0].union(a.tabs[3])));
-            v.push(("aeolus stops".into(), a.stops.iter().fold(Rect::NOTHING, |u, r| u.union(*r))));
-        }
         if let Some(z) = app.zone_rects(ui) {
             v.push(("zone low".into(), z[0].all()));
             v.push(("zone high".into(), z[1].all()));
@@ -43979,167 +40715,6 @@ mod face_layout_tests {
         }
     }
 
-    #[test]
-    fn organ_faces_with_drawbars_are_padded_and_clear() {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = crate::control::Graph::default();
-        let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let organ = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
-        let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: organ, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        app.build_rack(&g, &[]);
-        check(app, "organ");
-    }
-
-    /// The reported shape (#58): a synth+delay stack next to a setBfree organ
-    /// column, seen at the default window size — the organ column used to be
-    /// as narrow as every other mid column (200 px), which put the LESLIE
-    /// knob over the neighbouring unit and hid the drawbars.
-    #[test]
-    fn organ_next_to_a_synth_stack_fits_at_the_default_window_size() {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = crate::control::Graph::default();
-        let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let surge = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, name_bytes("SURGE"));
-        let delay = g.add_node(NodeKind::Dsp(crate::control::DspKind::Delay), name_bytes("DELAY"));
-        let organ = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
-        let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: surge, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: surge, port: 0 }, PortRef { node: delay, port: 0 }, CPortKind::Audio);
-        g.connect_with_id(3, PortRef { node: delay, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        g.connect_with_id(4, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        app.build_rack(&g, &[]);
-        let organ_ui = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        let ctx = egui::Context::default();
-        for size in [Vec2::new(781.0, 950.0), Vec2::new(1280.0, 800.0), Vec2::new(1600.0, 1000.0), Vec2::new(2560.0, 1440.0)] {
-            for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-            let bad = audit(&app);
-            assert!(bad.is_empty(), "face layout violations at {}x{}:\n{}", size.x, size.y, bad.join("\n"));
-            assert!(app.drawbar_rects(organ_ui).is_some(),
-                "drawbars hidden at {}x{}", size.x, size.y);
-        }
-    }
-
-    /// Keys → Aeolus → Master, its unit with the main knobs a real Aeolus has.
-    fn aeolus_rack() -> (DemoApp, usize) {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = crate::control::Graph::default();
-        let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let organ = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) }, name_bytes("AEOLUS"));
-        let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: organ, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        app.build_rack(&g, &[]);
-        super::main_control_tests::give_clap_units_main_knobs(&mut app);
-        let ui = app.units.iter().position(|u| u.node_id == organ).unwrap();
-        (app, ui)
-    }
-
-    #[test]
-    fn aeolus_faces_with_stops_are_padded_and_clear() {
-        let (app, _) = aeolus_rack();
-        check(app, "aeolus");
-        // Every division fits, the longest (Manual III, 15 stops) too.
-        let (mut app, ui) = aeolus_rack();
-        let ctx = egui::Context::default();
-        for size in [Vec2::new(1280.0, 800.0), Vec2::new(1600.0, 1000.0)] {
-            for d in 0..4 {
-                app.aeolus_faces.entry(app.units[ui].node_id).or_default().division = d;
-                for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-                let a = app.aeolus_rects(ui).unwrap_or_else(|| panic!("no stop panel at {size:?} for division {d}"));
-                assert_eq!(a.stops.len(), crate::aeolus::DIVISIONS[d].stops.len());
-                assert!(audit(&app).is_empty(), "{:?}", audit(&app));
-            }
-        }
-        // The default rack with both Surges swapped for Aeolus: two short
-        // units stacked over their delays (the real app's first look).
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = app.base_graph.clone();
-        for n in g.nodes.iter_mut() {
-            if let NodeKind::Clap { plugin_id } = &mut n.kind {
-                *plugin_id = crate::control::ClapId::new(crate::aeolus::AEOLUS_ID);
-                n.name = name_bytes(&format!("AEOLUS {}", n.id));
-            }
-        }
-        app.build_rack(&g, &[]);
-        super::main_control_tests::give_clap_units_main_knobs(&mut app);
-        for size in [Vec2::new(1280.0, 800.0), Vec2::new(1600.0, 1000.0)] {
-            for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-            for u in (0..app.units.len()).filter(|&u| app.is_aeolus_unit(u)) {
-                assert!(app.aeolus_rects(u).is_some(), "no stop panel on a stacked Aeolus at {size:?} ({:?})", app.unit_rects[u]);
-            }
-            assert!(audit(&app).is_empty(), "{:?}", audit(&app));
-        }
-        // Other plugins have no stop panel.
-        let mut app = DemoApp::new_with_sink(None);
-        for _ in 0..3 { frame_at(&mut app, &ctx, Vec2::new(1600.0, 1000.0)); }
-        assert!((0..app.units.len()).all(|u| app.aeolus_rects(u).is_none()));
-    }
-
-    /// In the stacked default rack at 1600x1000 (this laptop's window) every
-    /// stop of every division reads in whole words: short forms, never
-    /// letters cut off with "…". At 1280x800 the chips are ~38 px inside and
-    /// some names are cut; the panel still shows (see above).
-    #[test]
-    fn aeolus_stop_labels_fit_without_cutting_words() {
-        let mut app = DemoApp::new_with_sink(None);
-        let mut g = app.base_graph.clone();
-        for n in g.nodes.iter_mut() {
-            if let NodeKind::Clap { plugin_id } = &mut n.kind { *plugin_id = crate::control::ClapId::new(crate::aeolus::AEOLUS_ID); }
-        }
-        app.build_rack(&g, &[]);
-        super::main_control_tests::give_clap_units_main_knobs(&mut app);
-        let ctx = egui::Context::default();
-        let ui = (0..app.units.len()).find(|&u| app.is_aeolus_unit(u)).unwrap();
-        for size in [Vec2::new(1600.0, 1000.0)] {
-            let mut all = Vec::new();
-            for d in 0..4 {
-                app.aeolus_faces.entry(app.units[ui].node_id).or_default().division = d;
-                for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-                let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
-                let a = app.aeolus_rects(ui).unwrap();
-                for (r, name) in a.stops.iter().zip(crate::aeolus::DIVISIONS[d].stops) {
-                    // The width draw_aeolus_face gives the text.
-                    all.push(fit_stop_label(&painter, name, FontId::proportional(10.5), (r.width() - 14.0) * app.xf.sx));
-                }
-            }
-            println!("{size:?}: {all:?}");
-            assert!(all.iter().all(|l| !l.contains('…')), "{size:?}: {all:?}");
-        }
-    }
-
-    /// A division tab shows that division; a stop click with no plugin
-    /// running says so and changes nothing (the plugin's state is the truth).
-    #[test]
-    fn aeolus_tabs_switch_the_division_shown() {
-        let (mut app, ui) = aeolus_rack();
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        let click = |app: &mut DemoApp, local: Pos2| {
-            let pos = app.xf.p(local.to_vec2());
-            for ev in [egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }] {
-                let mut raw = egui::RawInput::default();
-                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-                raw.events = vec![ev];
-                eframe::App::raw_input_hook(app, &ctx, &mut raw);
-                let mut out = ctx.run_ui(raw, |u| app.frame_ui(u));
-                out.textures_delta.clear();
-            }
-        };
-        for _ in 0..3 { frame_at(&mut app, &ctx, size); }
-        assert_eq!(app.aeolus_division(ui), 2, "a fresh face shows Manual I");
-        let pedal = app.aeolus_rects(ui).unwrap().tabs[3];
-        click(&mut app, pedal.center());
-        assert_eq!(app.aeolus_division(ui), 3);
-        assert_eq!(app.aeolus_rects(ui).unwrap().stops.len(), 12, "the pedal's twelve stops");
-        let stop = app.aeolus_rects(ui).unwrap().stops[1];
-        click(&mut app, stop.center());
-        assert!(app.plugin_msg.contains("not running"), "{}", app.plugin_msg);
-        assert_eq!(app.aeolus_faces[&app.units[ui].node_id].drawn, None);
-    }
 
     #[test]
     fn multi_rig_faces_are_padded_and_clear() {
@@ -47891,19 +44466,19 @@ mod mixer_midi_learn_tests {
 #[cfg(test)]
 mod instrument_midi_learn_tests {
     use super::*;
-    use crate::control::{Graph, Lv2Uri, NodeKind};
+    use crate::control::PortKind as CPortKind;
     use crate::matrix::{CcTarget, SourceId};
 
     const SIZE: Vec2 = Vec2 { x: 1400.0, y: 900.0 };
 
-    fn organ_graph() -> (Graph, u32) {
+    fn swell_graph() -> (Graph, u32) {
         let mut g = Graph::default();
         let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-        let organ = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
+        let synth = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new("urn:test:organ") }, name_bytes("ORGAN"));
         let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: organ, port: 0 }, CPortKind::Midi);
-        g.connect_with_id(2, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-        (g, organ)
+        g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: synth, port: 0 }, CPortKind::Midi);
+        g.connect_with_id(2, PortRef { node: synth, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
+        (g, synth)
     }
 
     fn frame(app: &mut DemoApp, ctx: &egui::Context, events: Vec<egui::Event>) {
@@ -47929,17 +44504,18 @@ mod instrument_midi_learn_tests {
         frame(app, ctx, vec![]);
     }
 
-    fn organ_console_app() -> (DemoApp, egui::Context, crate::control::CommandDrain, u32) {
+    fn swell_dock_app() -> (DemoApp, egui::Context, crate::control::CommandDrain, u32) {
         let mut app = DemoApp::new_with_sink(None);
         let (bus_tx, drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(bus_tx)));
-        let (g, organ) = organ_graph();
+        let (g, inst) = swell_graph();
         app.build_rack(&g, &[]);
+        for u in app.units.iter_mut().filter(|u| u.node_id == inst) { u.lv2_inst = true; }
         app.dock = DockView::Keyboard;
-        app.kb_expanded = true;
+        app.set_rig_mark(0, Some(crate::keyboard::KeyboardType::JazzOrgan));
         let ctx = egui::Context::default();
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        (app, ctx, drain, organ)
+        (app, ctx, drain, inst)
     }
 
     /// Continuous learns keep listening until the controller is still for
@@ -47957,70 +44533,45 @@ mod instrument_midi_learn_tests {
     }
 
     #[test]
-    fn organ_console_swell_and_buttons_learn_and_sync_from_hardware() {
-        let (mut app, ctx, mut drain, organ) = organ_console_app();
+    fn dock_swell_learns_and_syncs_from_hardware() {
+        let (mut app, ctx, mut drain, inst) = swell_dock_app();
         while drain.pop().is_some() {}
 
-        // 1. Right-click SWELL shoe → arms MIDI learn for (organ, 11, MidiCc).
-        let swell_dest = (organ, 11, CcTarget::MidiCc);
+        let swell_dest = (inst, 11, CcTarget::MidiCc);
         let swell_r = rect_for(&app, swell_dest);
         rclick(&mut app, &ctx, swell_r.center());
         assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == swell_dest),
             "right-click on SWELL arms MIDI learn: {:?}", app.cc_learn.as_ref().map(|l| (l.dest, l.param, l.target)));
 
-        // Hardware CC 74 completes learn, sends MatrixCcMap + catch-up CC, and moves kb_swell.
         cc(&mut app, &ctx, 1, 74, 32);
         settle_learn(&mut app, &ctx);
         assert!((app.kb_swell - 32.0 / 127.0).abs() < 1e-4, "kb_swell synced immediately: {}", app.kb_swell);
         let mut cmds = Vec::new();
         while let Some(c) = drain.pop() { cmds.push(c); }
-        assert!(cmds.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(1), dest, cc: 74, param: Some(11), target: CcTarget::MidiCc, .. } if *dest == organ)),
+        assert!(cmds.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(1), dest, cc: 74, param: Some(11), target: CcTarget::MidiCc, .. } if *dest == inst)),
             "sent MatrixCcMap for SWELL: {cmds:?}");
         assert!(cmds.iter().any(|c| matches!(c, Command::Cc { source: SourceId::Hardware(1), cc: 74, value: 32, .. })),
             "rule 51 catch-up CC sent: {cmds:?}");
 
-        // Subsequent hardware CC 74 moves kb_swell smoothly.
         cc(&mut app, &ctx, 1, 74, 127);
         assert!((app.kb_swell - 1.0).abs() < 1e-4, "kb_swell followed CC 74 to 1.0");
 
-        // Second right-click on bound SWELL opens KnobMenu and stays open on the expanded console.
         rclick(&mut app, &ctx, swell_r.center());
         assert!(app.knob_menu.as_ref().is_some_and(|m| m.from_dock && m.target == CcTarget::MidiCc && m.param == 11),
-            "KnobMenu opened on expanded console");
+            "KnobMenu opened on dock");
         assert_eq!(app.cc_dest_title(swell_dest).as_deref(), Some("Organ · Swell"));
 
-        // Escape closes KnobMenu without collapsing the expanded console.
         frame(&mut app, &ctx, vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
-        assert!(app.knob_menu.is_none() && app.kb_expanded, "Esc closed menu while keeping console expanded");
-
-        // 2. Right-click ROTARY (Leslie) button group → arms learn, hardware CC 82 syncs Leslie.
-        let leslie_dest = (organ, crate::organ::P_LESLIE, CcTarget::Knob);
-        let leslie_r = rect_for(&app, leslie_dest);
-        rclick(&mut app, &ctx, leslie_r.center());
-        assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == leslie_dest));
-        cc(&mut app, &ctx, 1, 82, 127);
-        settle_learn(&mut app, &ctx);
-        assert_eq!(crate::organ::step_name(crate::organ::P_LESLIE, app.kb_organ_value(crate::organ::P_LESLIE)), Some("FAST"),
-            "hardware CC synced Leslie buttons to FAST");
-
-        // 3. Right-click a drawbar → arms learn, hardware CC 18 syncs drawbar.
-        let bar_dest = (organ, crate::organ::drawbar_param(2), CcTarget::Knob);
-        let bar_r = rect_for(&app, bar_dest);
-        rclick(&mut app, &ctx, bar_r.center());
-        assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == bar_dest));
-        cc(&mut app, &ctx, 1, 18, 64);
-        settle_learn(&mut app, &ctx);
-        assert_eq!(crate::organ::drawbar_position(app.kb_organ_value(crate::organ::drawbar_param(2))), 4,
-            "hardware CC synced 8' drawbar to position 4");
+        assert!(app.knob_menu.is_none(), "Esc closed menu");
     }
 
     #[test]
     fn set_param_never_sends_a_pedal_name_as_a_parameter_id() {
-        let (mut app, _ctx, mut drain, organ) = organ_console_app();
+        let (mut app, _ctx, mut drain, inst) = swell_dock_app();
         while drain.pop().is_some() {}
-        let out = app.exec_tool("set_param", &serde_json::json!({"node": organ, "name": "swell", "normalized": 0.5}));
+        let out = app.exec_tool("set_param", &serde_json::json!({"node": inst, "name": "swell", "normalized": 0.5}));
         assert!(out.starts_with("error:") && out.contains("MIDI CC 11") && out.contains("set_cc_map"), "{out}");
-        let out = app.exec_tool("set_param", &serde_json::json!({"node": organ, "param": 11, "target": "cc", "normalized": 0.5}));
+        let out = app.exec_tool("set_param", &serde_json::json!({"node": inst, "param": 11, "target": "cc", "normalized": 0.5}));
         assert!(out.starts_with("error:"), "{out}");
         let mut cmds = Vec::new();
         while let Some(c) = drain.pop() { cmds.push(c); }
@@ -48029,11 +44580,11 @@ mod instrument_midi_learn_tests {
 
     #[test]
     fn a_learned_sustain_pedal_is_a_switch_and_binds_on_the_first_cc() {
-        let (mut app, ctx, _drain, organ) = organ_console_app();
-        app.cc_learn = Some(CcLearn::new(SourceId::Keys, organ, 64, CcTarget::MidiCc, true));
+        let (mut app, ctx, _drain, inst) = swell_dock_app();
+        app.cc_learn = Some(CcLearn::new(SourceId::Keys, inst, 64, CcTarget::MidiCc, true));
         app.feed_cc_learn(SourceId::Hardware(1), 66, 127);
         assert!(app.cc_learn.is_none(), "a pedal learn finishes on its first CC, no range capture");
-        let e = app.rule_edits.get(&(SourceId::Hardware(1), organ)).expect("binding stored");
+        let e = app.rule_edits.get(&(SourceId::Hardware(1), inst)).expect("binding stored");
         assert!(e.cc_map.iter().any(|m| m.cc == 66 && m.param == 64 && m.target == CcTarget::MidiCc
             && m.scale == crate::matrix::CcScale::IDENTITY), "{:?}", e.cc_map);
         frame(&mut app, &ctx, vec![]);
@@ -48041,11 +44592,9 @@ mod instrument_midi_learn_tests {
 
     #[test]
     fn unmapped_hardware_pedals_and_wheels_sync_to_interface() {
-        let (mut app, ctx, _drain, _organ) = organ_console_app();
-        // Transparent hardware CC 11 moves kb_swell without any MIDI learn binding.
+        let (mut app, ctx, _drain, _inst) = swell_dock_app();
         cc(&mut app, &ctx, 0, 11, 0);
         assert!(app.kb_swell.abs() < 1e-4, "passthrough CC 11 closed swell: {}", app.kb_swell);
-        // Transparent hardware CC 64 presses SUSTAIN, CC 67 presses SOFT.
         cc(&mut app, &ctx, 0, 64, 127);
         assert!(app.kb_sustain, "passthrough CC 64 engaged sustain");
         cc(&mut app, &ctx, 0, 64, 0);
@@ -48055,59 +44604,14 @@ mod instrument_midi_learn_tests {
     }
 
     #[test]
-    fn organ_console_midi_learn_works_via_agent_tools() {
-        let (mut app, ctx, _drain, organ) = organ_console_app();
-        let out = app.exec_tool("set_cc_map", &serde_json::json!({"node": organ, "source": "hw:2", "cc": 4, "knob": "swell", "min": 0.25, "max": 0.75}));
+    fn dock_midi_learn_works_via_agent_tools() {
+        let (mut app, ctx, _drain, inst) = swell_dock_app();
+        let out = app.exec_tool("set_cc_map", &serde_json::json!({"node": inst, "source": "hw:2", "cc": 4, "knob": "swell", "min": 0.25, "max": 0.75}));
         assert!(out.contains("\"target\":\"cc\"") && out.contains("\"param\":11"), "{out}");
         cc(&mut app, &ctx, 2, 4, 127);
         assert!((app.kb_swell - 95.0 / 127.0).abs() < 1e-3, "max=0.75 caps swell: {}", app.kb_swell);
         let listed = app.exec_tool("list_cc_maps", &serde_json::json!({}));
         assert!(listed.contains("Swell (MIDI CC)"), "{listed}");
-    }
-
-    /// Screenshots of the Organ console with MIDI-learned controls & active learn state:
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat instrument_midi_learn_shots -- --ignored`
-    #[test]
-    #[ignore = "writes PNGs"]
-    fn instrument_midi_learn_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dev = SourceId::Hardware(0);
-
-        // 1. Jazz Organ expanded console: SWELL bound to CC 11, ROTARY to CC 82,
-        //    8' drawbar learning, DRIVE to CC 111.
-        let mut app = DemoApp::new_with_sink(None);
-        let (g, organ) = organ_graph();
-        app.build_rack(&g, &[]);
-        app.dock = DockView::Keyboard;
-        app.kb_expanded = true;
-        app.set_cc_binding(dev, organ, 11, Some(11), CcTarget::MidiCc);
-        app.set_cc_binding(dev, organ, 82, Some(crate::organ::P_LESLIE), CcTarget::Knob);
-        app.set_cc_binding(dev, organ, 111, Some(crate::organ::P_DRIVE), CcTarget::Knob);
-        app.apply_cc_to_knobs(dev, 0, 11, 88, false);
-        app.apply_cc_to_knobs(dev, 0, 82, 127, false);
-        app.apply_cc_to_knobs(dev, 0, 111, 76, false);
-        app.cc_learn = Some(CcLearn {
-            source: SourceId::Keys,
-            dest: organ,
-            param: crate::organ::drawbar_param(2),
-            target: CcTarget::Knob,
-            replace_existing: true,
-            capture: None,
-        });
-        super::offline_shots::shot(&mut app, SIZE, &dir.join("organ-console-midi-learn.png"));
-
-        // 2. Jazz Organ dock (non-expanded) with SWELL & LESLIE bound.
-        let mut app2 = DemoApp::new_with_sink(None);
-        let (g2, organ2) = organ_graph();
-        app2.build_rack(&g2, &[]);
-        app2.dock = DockView::Keyboard;
-        app2.set_cc_binding(dev, organ2, 11, Some(11), CcTarget::MidiCc);
-        app2.set_cc_binding(dev, organ2, 82, Some(crate::organ::P_LESLIE), CcTarget::Knob);
-        app2.set_cc_binding(dev, organ2, 18, Some(crate::organ::drawbar_param(2)), CcTarget::Knob);
-        app2.apply_cc_to_knobs(dev, 0, 11, 96, false);
-        app2.apply_cc_to_knobs(dev, 0, 82, 127, false);
-        super::offline_shots::shot(&mut app2, SIZE, &dir.join("organ-dock-midi-learn.png"));
     }
 }
 
@@ -49357,7 +45861,7 @@ mod window_size_layout_tests {
         assert!(bad.is_empty(), "{} layout defects:\n{}", bad.len(), bad.join("\n"));
     }
 
-    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 47] = [
+    const VIEWS: &[(&str, &dyn Fn(&mut DemoApp))] = &[
             ("rack", &|_| {}),
             ("rack back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -49417,30 +45921,7 @@ mod window_size_layout_tests {
                 a.clock.set_wired("MIDIMATE eX:MIDIMATE eX MIDI 1", true);
             }),
             ("plugins", &|a| a.stage_view = StageView::Plugins),
-            ("plugins-install", &|a| {
-                a.stage_view = StageView::Plugins;
-                a.plugin_category = PluginCategory::Install;
-                a.plugins_loaded = true;
-                a.catalog_roots = Some(vec![]);
-                a.plugins_clap = vec![
-                    ClapPluginInfo {
-                        id: SURGE_ID.into(),
-                        name: "Surge XT".into(),
-                        vendor: "Surge Synth Team".into(),
-                        features: vec!["instrument".into()],
-                    },
-                    ClapPluginInfo {
-                        id: crate::sounds::ODIN_ID.into(),
-                        name: "Odin2".into(),
-                        vendor: "TheWaveWarden".into(),
-                        features: vec!["instrument".into()],
-                    },
-                ];
-                a.catalog_stars.insert("surge-synthesizer/surge", 4147);
-                a.catalog_stars.insert("pantherb/setBfree", 235);
-            }),
             ("sessions", &|a| a.stage_view = StageView::Sessions),
-            ("sessions-installed", &|a| { a.stage_view = StageView::Sessions; template_plugins_installed(a) }),
             ("settings", &|a| a.stage_view = StageView::Settings),
             ("settings-audio-doctor", &|a| {
                 a.stage_view = StageView::Settings;
@@ -49448,21 +45929,12 @@ mod window_size_layout_tests {
                 a.audio_doctor = super::audio_doctor::tests::sample_state();
             }),
             ("piano keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Piano)]),
-            ("jazz organ keyboard", &|a| { a.rig_types = vec![Some(crate::keyboard::KeyboardType::JazzOrgan)]; a.kb_dual_manual = true }),
+            ("jazz organ keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::JazzOrgan)]),
             ("pipe organ keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::PipeOrgan)]),
-            ("piano console", &|a| { a.kb_expanded = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::Piano)] }),
-            ("jazz organ console", &|a| { a.kb_expanded = true; a.kb_dual_manual = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::JazzOrgan)] }),
-            ("pipe organ console", &|a| { a.kb_expanded = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::PipeOrgan)] }),
-            ("synth console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Synth)] }),
-            // #198: every type's header, docked and expanded.
             ("e-piano keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::ElectricPiano)]),
             ("bass keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Bass)]),
             ("wind keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Wind)]),
             ("drums keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Drums)]),
-            ("e-piano console", &|a| { a.kb_expanded = true; a.rig_types = vec![Some(crate::keyboard::KeyboardType::ElectricPiano)] }),
-            ("bass console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Bass)] }),
-            ("wind console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Wind)] }),
-            ("drums console", &|a| { a.kb_expanded = true; super::main_control_tests::give_clap_units_main_knobs(a); a.rig_types = vec![Some(crate::keyboard::KeyboardType::Drums)] }),
             ("settings-session", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Session }),
             ("settings-show", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Show }),
             ("settings-display", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Display }),
@@ -49584,8 +46056,7 @@ mod instrument_keyboard_tests {
         (app, log)
     }
 
-    fn organ() -> NodeKind { NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) } }
-    fn aeolus() -> NodeKind { NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) } }
+
 
     /// A point low on white key `wi`, clear of the black keys.
     fn white_key(app: &DemoApp, wi: usize) -> Pos2 {
@@ -49599,8 +46070,6 @@ mod instrument_keyboard_tests {
     fn the_dock_follows_the_rigs_instrument_type() {
         for (kind, want, surface) in [
             (None, KeyboardType::Synth, Surface::Synth), // the default rig plays Surge XT
-            (Some(organ()), KeyboardType::JazzOrgan, Surface::JazzOrgan),
-            (Some(aeolus()), KeyboardType::PipeOrgan, Surface::PipeOrgan),
             (Some(clap("com.punklabs.onetrick.keys")), KeyboardType::Piano, Surface::Piano),
             (Some(clap("com.punklabs.onetrick.chonk")), KeyboardType::Bass, Surface::Bass),
             (Some(clap("org.starbreath.starbreath")), KeyboardType::Wind, Surface::Wind),
@@ -49734,16 +46203,16 @@ mod instrument_keyboard_tests {
     #[test]
     fn marking_one_rig_leaves_the_other_on_its_own_type() {
         let (mut app, _) = rack_with(None);
-        app.edit_rigs_with(None, Some("Church"), Some((crate::aeolus::AEOLUS_ID, "Aeolus")));
+        app.edit_rigs_with(None, Some("Drums"), Some(("com.punklabs.onetrick.cryptid", "Cryptid")));
         assert_eq!(app.rig_count(), 2);
         assert_eq!(app.rig_type(0), Some(KeyboardType::Synth));
-        assert_eq!(app.rig_type(1), Some(KeyboardType::PipeOrgan));
+        assert_eq!(app.rig_type(1), Some(KeyboardType::Drums));
         app.set_rig_mark(0, Some(KeyboardType::Bass));
         assert_eq!(app.rig_type(0), Some(KeyboardType::Bass));
-        assert_eq!(app.rig_type(1), Some(KeyboardType::PipeOrgan), "rack B keeps its own type");
+        assert_eq!(app.rig_type(1), Some(KeyboardType::Drums), "rack B keeps its own type");
         assert_eq!(app.rig_mark(1), None);
         app.set_active_rig(1);
-        assert_eq!(app.kb_type(), KeyboardType::PipeOrgan, "the dock plays the rack in view");
+        assert_eq!(app.kb_type(), KeyboardType::Drums, "the dock plays the rack in view");
         app.set_active_rig(0);
         assert_eq!(app.kb_type(), KeyboardType::Bass);
     }
@@ -49804,7 +46273,7 @@ mod instrument_keyboard_tests {
     /// click length).
     #[test]
     fn a_held_dock_key_sounds_until_the_pointer_lifts() {
-        for kind in [None, Some(organ()), Some(aeolus())] {
+        for kind in [None, Some(clap(SURGE_ID))] {
             let (mut app, log) = rack_with(kind.clone());
             app.rig_types = vec![Some(KeyboardType::Piano)];
             let ctx = egui::Context::default();
@@ -49828,7 +46297,8 @@ mod instrument_keyboard_tests {
     /// and releases each one it leaves: one note at a time, none left.
     #[test]
     fn an_organ_glissando_releases_every_key_it_leaves() {
-        let (mut app, log) = rack_with(Some(organ()));
+        let (mut app, log) = rack_with(None);
+        app.set_rig_mark(0, Some(KeyboardType::JazzOrgan));
         let ctx = egui::Context::default();
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
         assert_eq!(app.kb_type(), KeyboardType::JazzOrgan);
@@ -49878,37 +46348,33 @@ mod instrument_keyboard_tests {
     }
 
     /// Agent parity (rules 6, 23): the agent reads and sets what the
-    /// header chips and EXPAND set, on the active rig or a named one, and a
+    /// header chips set, on the active rig or a named one, and a
     /// bad mode or rig is refused, not guessed, and changes nothing.
     #[test]
-    fn the_keyboard_tools_mark_expand_and_report() {
-        let (mut app, _) = rack_with(Some(organ()));
+    fn the_keyboard_tools_mark_and_report() {
+        let (mut app, _) = rack_with(None);
         app.dock = DockView::None;
         let ctx = egui::Context::default();
-        let out = app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "pipe_organ", "expanded": true}));
+        let out = app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "pipe_organ", "open": true}));
         assert!(!out.starts_with("error"), "{out}");
         assert_eq!(app.rig_mark(0), Some(KeyboardType::PipeOrgan));
-        assert_eq!(app.dock, DockView::Keyboard, "expanding opens the dock");
-        assert!(app.kb_expanded);
+        assert_eq!(app.dock, DockView::Keyboard, "open: true opens the dock");
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        assert!(app.dock_rect.height() > SIZE.y * 0.7, "expanded takes the stage: {:?}", app.dock_rect);
+        assert!(app.dock_rect.height() < SIZE.y * 0.5, "docked: {:?}", app.dock_rect);
         let state: serde_json::Value = serde_json::from_str(&app.exec_tool("get_keyboard_state", &serde_json::json!({}))).unwrap();
         assert_eq!(state["mode"], "pipe_organ", "{state}");
         assert_eq!(state["marked"], true, "{state}");
-        assert_eq!(state["detected_mode"], "jazz_organ", "{state}");
-        assert_eq!(state["expanded"], true, "{state}");
+        assert_eq!(state["detected_mode"], "synth", "{state}");
         assert_eq!(state["rigs"][0]["type"], "pipe_organ", "{state}");
-        assert_eq!(state["rigs"][0]["detected"], "jazz_organ", "{state}");
+        assert_eq!(state["rigs"][0]["detected"], "synth", "{state}");
         for bad in [serde_json::json!({"mode": "theremin"}), serde_json::json!({"mode": "piano", "rig": 5}), serde_json::json!({"mode": "piano", "synth_drag": "wobble"})] {
             let out = app.exec_tool("set_keyboard_mode", &bad);
             assert!(out.starts_with("error"), "{bad}: {out}");
             assert_eq!(app.rig_mark(0), Some(KeyboardType::PipeOrgan), "{bad}: a refused call changes nothing");
         }
-        app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "auto", "expanded": false}));
+        app.exec_tool("set_keyboard_mode", &serde_json::json!({"mode": "auto"}));
         assert_eq!(app.rig_mark(0), None);
-        assert_eq!(app.kb_type(), KeyboardType::JazzOrgan);
-        for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        assert!(app.dock_rect.height() < SIZE.y * 0.5, "docked again: {:?}", app.dock_rect);
+        assert_eq!(app.kb_type(), KeyboardType::Synth);
         // A named rig: rig 1 is marked, the active rig 0 keeps following.
         app.exec_tool("add_rig", &serde_json::json!({"name": "Kit"}));
         app.set_active_rig(0);
@@ -49917,7 +46383,7 @@ mod instrument_keyboard_tests {
         assert_eq!(app.rig_mark(1), Some(KeyboardType::Drums));
         assert_eq!(app.rig_mark(0), None);
         let rigs: serde_json::Value = serde_json::from_str(&app.exec_tool("get_rigs", &serde_json::json!({}))).unwrap();
-        assert_eq!(rigs["rigs"][0]["type"], "jazz_organ", "{rigs}");
+        assert_eq!(rigs["rigs"][0]["type"], "synth", "{rigs}");
         assert_eq!(rigs["rigs"][1]["type"], "drums", "{rigs}");
         assert_eq!(rigs["rigs"][1]["type_marked"], true, "{rigs}");
     }
@@ -50109,42 +46575,17 @@ mod offline_shots {
             g.connect_with_id(2, PortRef { node: inst, port: 0 }, PortRef { node: master, port: 0 }, crate::control::PortKind::Audio);
             app.build_rack(&g, &[]);
         };
-        let organ = || NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) };
-        let aeolus = || NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) };
         let mains = |a: &mut DemoApp| super::main_control_tests::give_clap_units_main_knobs(a);
-        // A hosted Aeolus with piston 2 (Principal Chorus) drawn.
-        let chorus = |a: &mut DemoApp| {
-            if let Some(u) = a.kb_target_unit() {
-                let node = a.units[u].node_id;
-                let reg = crate::keyboard::pipe_piston_registration(1).unwrap();
-                a.aeolus_faces.entry(node).or_default().drawn = crate::aeolus::drawn(&crate::aeolus::state(reg));
-                a.aeolus_poll_at = a.ui_time + 1e6; // no live plugin to poll in a shot
-            }
-        };
         let clap = |id: &str| NodeKind::Clap { plugin_id: crate::control::ClapId::new(id) };
-        let views: [(&str, &dyn Fn(&mut DemoApp)); 19] = [
-            // #198 phase 1: the four new types, detected from their catalog
-            // plugin and drawn with the interim surface.
+        let views: &[(&str, &dyn Fn(&mut DemoApp))] = &[
             ("electric-piano", &|a| a.rig_types = vec![Some(KeyboardType::ElectricPiano)]),
-            ("electric-piano-expanded", &|a| { a.rig_types = vec![Some(KeyboardType::ElectricPiano)]; a.kb_expanded = true }),
-            // A bass plays in its own register: the held chord lands on the neck.
             ("bass", &|a| { rig(a, clap("com.punklabs.onetrick.chonk"), "CHONK"); mains(a); a.octave = 2 }),
-            ("bass-expanded", &|a| { rig(a, clap("com.punklabs.onetrick.chonk"), "CHONK"); mains(a); a.octave = 2; a.kb_expanded = true }),
             ("wind", &|a| { rig(a, clap("org.starbreath.starbreath"), "STARBREATH"); mains(a) }),
-            ("wind-expanded", &|a| { rig(a, clap("org.starbreath.starbreath"), "STARBREATH"); mains(a); a.kb_expanded = true }),
             ("drums", &|a| { rig(a, clap("com.punklabs.onetrick.cryptid"), "CRYPTID"); mains(a) }),
-            ("drums-expanded", &|a| { rig(a, clap("com.punklabs.onetrick.cryptid"), "CRYPTID"); mains(a); a.kb_expanded = true }),
             ("synth", &|a| mains(a)),
-            ("synth-expanded", &|a| { mains(a); a.kb_expanded = true }),
-            ("jazz-organ-expanded", &|a| { rig(a, organ(), "ORGAN"); a.kb_expanded = true }),
-            ("jazz-organ-dual-expanded", &|a| { rig(a, organ(), "ORGAN"); a.kb_dual_manual = true; a.kb_expanded = true }),
             ("piano", &|a| a.rig_types = vec![Some(KeyboardType::Piano)]),
-            ("piano-expanded", &|a| { a.rig_types = vec![Some(KeyboardType::Piano)]; a.kb_expanded = true; a.kb_sustain = true }),
-            ("jazz-organ", &|a| rig(a, organ(), "ORGAN")),
-            ("jazz-organ-dual", &|a| { rig(a, organ(), "ORGAN"); a.kb_dual_manual = true }),
-            ("pipe-organ", &|a| { rig(a, aeolus(), "AEOLUS"); chorus(a) }),
-            ("pipe-organ-expanded", &|a| { rig(a, aeolus(), "AEOLUS"); chorus(a); a.kb_expanded = true }),
-            ("pipe-organ-preview-expanded", &|a| { a.rig_types = vec![Some(KeyboardType::PipeOrgan)]; a.kb_expanded = true }),
+            ("jazz-organ", &|a| a.rig_types = vec![Some(KeyboardType::JazzOrgan)]),
+            ("pipe-organ", &|a| a.rig_types = vec![Some(KeyboardType::PipeOrgan)]),
         ];
         let only = std::env::var("KABELSALAT_SHOTS_ONLY").ok();
         // KABELSALAT_SHOTS_SIZES=781x950,1576x468 renders other window sizes.
@@ -50152,7 +46593,7 @@ mod offline_shots {
             .map(|s| s.split(',').filter_map(|wh| { let (w, h) = wh.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).collect())
             .unwrap_or_else(|| vec![(1600.0, 1000.0), (1000.0, 700.0), (781.0, 468.0)]);
         for (w, h) in sizes {
-            for (name, setup) in &views {
+            for (name, setup) in views {
                 if only.as_deref().is_some_and(|o| !name.contains(o)) { continue; }
                 let mut app = DemoApp::new_with_sink(None); // rule 148: fresh per image
                 setup(&mut app);
@@ -50184,7 +46625,6 @@ mod offline_shots {
             ("1600x1000-effects-drive.png", PluginCategory::Effects, Some(PluginSubtype::DriveAmp), Vec2::new(1600.0, 1000.0)),
             ("1600x1000-midifx.png", PluginCategory::MidiFx, None, Vec2::new(1600.0, 1000.0)),
             ("1600x1000-utilities.png", PluginCategory::Utilities, None, Vec2::new(1600.0, 1000.0)),
-            ("1600x1000-install.png", PluginCategory::Install, None, Vec2::new(1600.0, 1000.0)),
             ("781x950-effects.png", PluginCategory::Effects, None, Vec2::new(781.0, 950.0)),
             ("760x520-all.png", PluginCategory::All, None, Vec2::new(760.0, 520.0)),
         ];
@@ -50247,7 +46687,7 @@ mod offline_shots {
     fn window_size_shots() {
         let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
         std::fs::create_dir_all(&dir).unwrap();
-        let views: [(&str, &dyn Fn(&mut DemoApp)); 24] = [
+        let views: &[(&str, &dyn Fn(&mut DemoApp))] = &[
             ("rack", &|_| {}),
             ("back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -50265,28 +46705,6 @@ mod offline_shots {
                 a.clock.set_wired("MIDIMATE eX:MIDIMATE eX MIDI 1", true);
             }),
             ("plugins", &|a| a.stage_view = StageView::Plugins),
-            ("plugins-install", &|a| {
-                a.stage_view = StageView::Plugins;
-                a.plugin_category = PluginCategory::Install;
-                a.plugins_loaded = true;
-                a.catalog_roots = Some(vec![]);
-                a.plugins_clap = vec![
-                    ClapPluginInfo {
-                        id: SURGE_ID.into(),
-                        name: "Surge XT".into(),
-                        vendor: "Surge Synth Team".into(),
-                        features: vec!["instrument".into()],
-                    },
-                    ClapPluginInfo {
-                        id: crate::sounds::ODIN_ID.into(),
-                        name: "Odin2".into(),
-                        vendor: "TheWaveWarden".into(),
-                        features: vec!["instrument".into()],
-                    },
-                ];
-                a.catalog_stars.insert("surge-synthesizer/surge", 4147);
-                a.catalog_stars.insert("pantherb/setBfree", 235);
-            }),
             ("plugins-foreign", &|a| {
                 a.stage_view = StageView::Plugins;
                 a.plugins_unloadable = ["Vital.clap", "Aeolus.clap", "floe.so"]
@@ -50306,12 +46724,11 @@ mod offline_shots {
             ("settings-plugins", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Plugins }),
             ("settings-mcp", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Mcp }),
             ("sessions", &|a| a.stage_view = StageView::Sessions),
-            ("sessions-installed", &|a| { a.stage_view = StageView::Sessions; template_plugins_installed(a) }),
             ("agent", &|a| a.stage_demo_agent(false)),
         ];
         let only = std::env::var("KABELSALAT_SHOTS_ONLY").ok();
         for (w, h) in super::window_size_layout_tests::SIZES {
-            for (name, setup) in &views {
+            for (name, setup) in views {
                 for (dock, dn) in [(DockView::None, ""), (DockView::Keyboard, "-kbd")] {
                     let file = format!("{w}x{h}-{name}{dn}.png");
                     if only.as_ref().is_some_and(|o| !file.contains(o.as_str())) { continue; }
@@ -50483,14 +46900,6 @@ mod offline_shots {
             app.stage_view = StageView::Plugins;
             app.plugin_category = PluginCategory::Effects;
             shot(&mut app, Vec2::new(1600.0, 1000.0), &dir.join("plugins-effects-1600x1000.png"));
-        }
-        {
-            let mut app = DemoApp::new_with_sink(None);
-            seed_plugins(&mut app);
-            app.catalog_roots = Some(vec![]);
-            app.stage_view = StageView::Plugins;
-            app.plugin_category = PluginCategory::Install;
-            shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join("plugins-install-1280x800.png"));
         }
         {
             let mut app = DemoApp::new_with_sink(None);
@@ -51588,13 +47997,10 @@ mod navigator_tests {
         let (bus, mut drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(bus)));
 
-        // 2. inspect_plugin works for built-in DSP and catalog instruments (like setBfree).
+        // 2. inspect_plugin works for built-in DSP.
         let insp_delay: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect_plugin", &serde_json::json!({"query": "delay"}))).unwrap();
         assert_eq!(insp_delay["matches"][0]["kind"], "delay");
         assert_eq!(insp_delay["matches"][0]["params"].as_array().unwrap().len(), 5);
-
-        let insp_organ: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect_plugin", &serde_json::json!({"query": "setbfree"}))).unwrap();
-        assert!(insp_organ["matches"].as_array().unwrap().iter().any(|m| m["id"] == "setbfree" && m["params"].as_array().unwrap().len() == 13));
 
         // 3. list_params on Delay (demo node 2) returns ALL 5 native params with rich metadata.
         let lp: serde_json::Value = serde_json::from_str(&app.exec_tool("list_params", &serde_json::json!({"node": 2, "include_options": true}))).unwrap();
@@ -52517,8 +48923,6 @@ mod precision_knob_tests {
         assert_eq!(KnobFormat::ArpRate.format(0.6), "1/16");
         assert_eq!(KnobFormat::ArpOctaves.format(1.0), "4 oct");
         assert_eq!(KnobFormat::ArpChord.format(0.0), "MAJ");
-        assert_eq!(KnobFormat::OrganLeslie.format(1.0), "FAST");
-        assert_eq!(KnobFormat::OrganPerc.format(0.5), "ON");
 
         // 2. Live UI paint: hover and drag both show formatted units, never raw normalized "0.40".
         let mut app = DemoApp::new_with_sink(None);

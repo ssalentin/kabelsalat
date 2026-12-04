@@ -350,17 +350,73 @@ impl SceneTake {
     }
 }
 
-/// Play the Stage Sends template (`Template::StageSends`: an input rig at
-/// show level, Hall and Echo buses, a song of three parts with a send scene
-/// each) through Verse → Chorus → Solo → Verse under a held 440 Hz tone. A
-/// switch sends what the app sends: the part's gates and its send scene.
+const STAGE_HALL: &str = "HALL";
+const STAGE_ECHO: &str = "ECHO";
+
+fn stage_sends_session() -> crate::session::Session {
+    use crate::engine::{P_MIX, P_TIME, P_VOL, P_WARM};
+    let mut g = Graph::default();
+    g.reserve(16, 16);
+    let mut eid = 1u32;
+    let mut link = |g: &mut Graph, from: NodeId, to: NodeId, kind: PortKind| {
+        assert!(g.connect_with_id(eid, PortRef { node: from, port: 0 }, PortRef { node: to, port: 0 }, kind));
+        eid += 1;
+    };
+    let ain = g.add_node(NodeKind::AudioIn { device: None, channels: AudioInChannel::MonoL }, name_bytes("AUDIO IN"));
+    let eq = g.add_node(NodeKind::Dsp(DspKind::Eq3), name_bytes("TONE"));
+    let limiter = g.add_node(NodeKind::Dsp(DspKind::Limiter), name_bytes("LIMITER"));
+    let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
+    let hall = g.add_node(NodeKind::Dsp(DspKind::Bus), name_bytes(STAGE_HALL));
+    let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("HALL REVERB"));
+    let echo = g.add_node(NodeKind::Dsp(DspKind::Bus), name_bytes(STAGE_ECHO));
+    let delay = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("ECHO DELAY"));
+    link(&mut g, ain, eq, PortKind::Audio);
+    link(&mut g, eq, limiter, PortKind::Audio);
+    link(&mut g, limiter, master, PortKind::Audio);
+    link(&mut g, hall, verb, PortKind::Audio);
+    link(&mut g, verb, master, PortKind::Audio);
+    link(&mut g, echo, delay, PortKind::Audio);
+    link(&mut g, delay, master, PortKind::Audio);
+    let mut s = crate::session::Session::new("Stage Sends", g);
+    for (n, p, v) in [
+        (verb, 0, 1.0),
+        (delay, P_TIME, 0.5),
+        (delay, P_MIX, 1.0),
+        (master, P_VOL, 0.75),
+        (master, P_WARM, 0.1),
+    ] {
+        s.set_param(n, p, v);
+    }
+    let rig = SendSource::Rig(0);
+    let part = |name: &str, hall_level: f32, echo_level: f32| {
+        let mut scene = crate::setlist::SendScene::default();
+        scene.set_send(rig, hall, hall_level);
+        scene.set_send(rig, echo, echo_level);
+        let mut p = Part::new(name, Vec::new());
+        p.scene = Some(scene);
+        p
+    };
+    s.setlist.songs.push(Song::new("Song 1", vec![
+        part("Verse", 0.15, 0.0),
+        part("Chorus", 0.5, 0.0),
+        part("Solo", 0.3, 0.45),
+    ]));
+    s.setlist.active = Some(SetlistPos { song: 0, part: 0 });
+    s.set_sends(vec![crate::control::AuxSend { from: rig, bus: hall, level: 0.15, pre: false }]);
+    s
+}
+
+/// Play a stage-sends fixture (an input rig at show level, Hall and Echo
+/// buses, a song of three parts with a send scene each) through Verse → Chorus →
+/// Solo → Verse under a held 440 Hz tone. A switch sends what the app sends:
+/// the part's gates and its send scene.
 pub(crate) fn send_scene_take() -> anyhow::Result<SceneTake> {
-    let session = crate::session::Template::StageSends.session();
+    let session = stage_sends_session();
     let graph = session.graph.clone();
     let node = |name: &str| -> anyhow::Result<NodeId> {
         graph.nodes.iter().find(|n| crate::control::name_str(&n.name) == name).map(|n| n.id).ok_or_else(|| anyhow::anyhow!("the template has no {name}"))
     };
-    let (mic, hall, echo, delay) = (node("AUDIO IN")?, node(crate::session::STAGE_HALL)?, node(crate::session::STAGE_ECHO)?, node("ECHO DELAY")?);
+    let (mic, hall, echo, delay) = (node("AUDIO IN")?, node(STAGE_HALL)?, node(STAGE_ECHO)?, node("ECHO DELAY")?);
     let (mut bus, drain) = command_bus();
     let mut engine = GraphEngine::new(graph.clone(), drain, SR, vec![]);
     let (mut side_tx, side_rx) = rtrb::RingBuffer::new(8);

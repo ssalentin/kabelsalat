@@ -226,7 +226,7 @@ impl DemoApp {
         enum PreshowFix {
             Matrix,
             Mixer,
-            PluginsInstall,
+            Plugins,
             Rack,
             SettingsAudio,
             PickBacking,
@@ -256,7 +256,7 @@ impl DemoApp {
                                     let target = match row.id {
                                         "midi_devices" => Some(("Matrix →", PreshowFix::Matrix)),
                                         "audio_output" | "audio_inputs" => Some(("Mixer →", PreshowFix::Mixer)),
-                                        "plugins" => Some(("Install →", PreshowFix::PluginsInstall)),
+                                        "plugins" => Some(("Plugins →", PreshowFix::Plugins)),
                                         "rigs_sound" => Some(("Rack →", PreshowFix::Rack)),
                                         "render" => Some(("Settings →", PreshowFix::SettingsAudio)),
                                         "backing_tracks" => Some(("Fix track →", PreshowFix::PickBacking)),
@@ -291,9 +291,9 @@ impl DemoApp {
             match act {
                 PreshowFix::Matrix => self.stage_view = StageView::Matrix,
                 PreshowFix::Mixer => self.stage_view = StageView::Mixer,
-                PreshowFix::PluginsInstall => {
+                PreshowFix::Plugins => {
                     self.stage_view = StageView::Plugins;
-                    self.plugin_category = PluginCategory::Install;
+                    self.plugin_category = PluginCategory::Instruments;
                 }
                 PreshowFix::Rack => self.stage_view = StageView::Rack,
                 PreshowFix::SettingsAudio => {
@@ -532,10 +532,10 @@ pub(super) mod tests {
 
         app.stage_view = StageView::Setlist;
         app.preshow.open = true;
-        let p = text_rect(&ctx, size, &mut t, &mut app, "Install →");
+        let p = text_rect(&ctx, size, &mut t, &mut app, "Plugins →");
         click_at(&ctx, size, &mut t, &mut app, p);
         assert_eq!(app.stage_view, StageView::Plugins);
-        assert_eq!(app.plugin_category, PluginCategory::Install);
+        assert_eq!(app.plugin_category, PluginCategory::Instruments);
 
         app.stage_view = StageView::Setlist;
         app.preshow.open = true;

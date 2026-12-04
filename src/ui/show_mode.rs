@@ -264,7 +264,6 @@ impl DemoApp {
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 1.0 / 20.0);
         self.sync_main_knobs();
         self.sync_midi_knobs();
-        self.sync_aeolus_faces();
         // Shift variants are checked before NONE (rule 143), and plain/command
         // controls reject extra Alt/Shift modifiers so stray chords stay locked.
         let (step, toggle_play, tap_tempo, toggle_tuner, scroll_delta) = ctx.input_mut(|i| {
@@ -841,7 +840,7 @@ pub(super) mod tests {
         frame(&mut app, &ctx, WIDE, vec![]);
         let (before, order, mix, active) = (protected(&mut app), song_order(&app), format!("{:?}", app.rig_mix), app.setlist.active);
         let (playing, tuner, bpm) = (app.playing, app.tuner_on, app.bpm);
-        let screen = (app.stage_view, app.dock, app.kb_expanded, app.nav_open, app.show_help);
+        let screen = (app.stage_view, app.dock, app.nav_open, app.show_help);
 
         let own = |k: Key, m: Modifiers| {
             let plain_or_shift = m == Modifiers::NONE || m == Modifiers::SHIFT;
@@ -902,7 +901,7 @@ pub(super) mod tests {
         assert_eq!(app.tuner_on, tuner, "no key other than Ctrl+T toggles tuner");
         assert!((app.bpm - bpm).abs() < 1e-6, "no key other than Shift+T changes tempo");
         assert!(protected(&mut app) == before, "the patch, mix and setlist are as they were");
-        assert_eq!((app.stage_view, app.dock, app.kb_expanded, app.nav_open, app.show_help), screen, "nothing opened behind the screen");
+        assert_eq!((app.stage_view, app.dock, app.nav_open, app.show_help), screen, "nothing opened behind the screen");
 
         // The same harness reaches the editing frame: F4 loads the
         // multi-rig demo there.

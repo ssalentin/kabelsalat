@@ -733,7 +733,7 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
         let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / burst_len as f32).cos(); // Hann
         burst.push((2.0 * std::f32::consts::PI * 1000.0 * i as f32 / rate as f32).sin() * 0.4 * w);
     }
-    let dir = crate::catalog::home_dir().join(".cache").join("ksalat-monitor-latency");
+    let dir = crate::config::home_dir().join(".cache").join("ksalat-monitor-latency");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     let raw = dir.join("burst.raw");

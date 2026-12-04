@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::control::{
-    name_bytes, AudioInChannel, DspKind, EdgeId, Graph, Lv2Uri, NodeId, NodeKind,
+    name_bytes, AudioInChannel, DspKind, EdgeId, Graph, NodeId, NodeKind,
     ParamId, PortKind, PortRef, Rig,
 };
 // Param ids are per-node; these mirror the engine's current knob table
@@ -1904,62 +1904,44 @@ impl History {
 // ---------------------------------------------------------------------------
 
 /// One-click starting points. Each builds a pre-wired, playable [`Graph`]
-/// from a small hand-picked set of plugins ([`Template::plugins`], catalog
-/// ids) plus the built-in DSP units, with sensible default knob values and
-/// plugin states.
+/// from built-in factory instruments, DSP units, or Surge XT, with sensible
+/// default knob values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Template {
-    /// Aeolus with the full organ drawn, in a cathedral-sized reverb.
-    CathedralOrgan,
-    /// setBfree with the classic jazz registration (88 8000 000), percussion
-    /// and a slow Leslie, in a small club room.
-    JazzOrgan,
-    /// setBfree with every drawbar out, driven through the Guitarix amp and
-    /// cabinet: the rock organ sound.
-    RockOrgan,
+    /// Built-in acoustic piano through hall reverb.
+    FactoryPiano,
+    /// Built-in electric piano through delay and hall reverb.
+    FactoryEpiano,
     /// Slow Surge pad into long delay and big reverb — instant atmosphere.
     AmbientPad,
     /// Singing Surge lead through a slap delay and reverb, dry path kept.
     SynthLead,
-    /// GarageBand's guitar story (issue #92): a live input through stomps
-    /// into an amp and cabinet. Audio In picks the input device on its face
-    /// (default = PipeWire's default source) and carries the tuner.
-    GuitarRig,
-    /// The singer's and guitarist's stage rig (#415): a live input through
-    /// its own tone chain at show level, a hall and an echo on aux buses, and
-    /// a song whose parts each recall a send scene (dry verse, hall on the
-    /// chorus, hall and echo on the solo). Built-in units only.
-    StageSends,
+    /// Live audio input through EQ, delay, reverb, and a safety limiter.
+    AudioInput,
 }
 
 impl Template {
-    pub const ALL: [Template; 7] = [
-        Template::CathedralOrgan,
-        Template::JazzOrgan,
-        Template::RockOrgan,
+    pub const ALL: [Template; 5] = [
+        Template::FactoryPiano,
+        Template::FactoryEpiano,
         Template::AmbientPad,
         Template::SynthLead,
-        Template::GuitarRig,
-        Template::StageSends,
+        Template::AudioInput,
     ];
 
-    /// A template whose instrument is a live input, not the keyboard: the
-    /// validity test asks for Audio In → effects → Master instead of
-    /// Keys → synth → Master.
-    pub fn is_guitar(self) -> bool {
-        matches!(self, Template::GuitarRig | Template::StageSends)
+    /// Whether the template starts from an Audio In unit instead of Keys → synth.
+    pub fn is_audio_input(self) -> bool {
+        matches!(self, Template::AudioInput)
     }
 
     /// The name the agent tools take (`load_template`).
     pub fn id(self) -> &'static str {
         match self {
-            Template::CathedralOrgan => "cathedral_organ",
-            Template::JazzOrgan => "jazz_organ",
-            Template::RockOrgan => "rock_organ",
+            Template::FactoryPiano => "factory_piano",
+            Template::FactoryEpiano => "factory_epiano",
             Template::AmbientPad => "ambient_pad",
             Template::SynthLead => "synth_lead",
-            Template::GuitarRig => "guitar_rig",
-            Template::StageSends => "stage_sends",
+            Template::AudioInput => "audio_input",
         }
     }
 
@@ -1967,13 +1949,11 @@ impl Template {
     pub fn from_name(name: &str) -> Option<Template> {
         let name = name.trim().to_lowercase();
         let alias = match name.as_str() {
-            "cathedral" | "church" | "church_organ" | "pipe_organ" => Template::CathedralOrgan,
-            "jazz" | "jazz_rig" => Template::JazzOrgan,
-            "rock" => Template::RockOrgan,
+            "piano" | "acoustic_piano" | "upright" => Template::FactoryPiano,
+            "epiano" | "e_piano" | "electric_piano" | "rhodes" | "ep" => Template::FactoryEpiano,
             "ambient" | "pad" => Template::AmbientPad,
             "lead" | "lead_reverb" => Template::SynthLead,
-            "guitar" => Template::GuitarRig,
-            "vocal" | "vocals" | "singer" | "vocal_rig" | "send_scenes" => Template::StageSends,
+            "input" | "audio_in" | "mic" | "guitar" | "vocal" | "vocals" | "singer" => Template::AudioInput,
             _ => return Template::ALL.into_iter().find(|t| t.id() == name),
         };
         Some(alias)
@@ -1981,38 +1961,22 @@ impl Template {
 
     pub fn title(self) -> &'static str {
         match self {
-            Template::CathedralOrgan => "Cathedral Organ",
-            Template::JazzOrgan => "Jazz Organ",
-            Template::RockOrgan => "Rock Organ",
+            Template::FactoryPiano => "Factory Piano",
+            Template::FactoryEpiano => "Factory E-Piano",
             Template::AmbientPad => "Ambient Pad",
             Template::SynthLead => "Synth Lead",
-            Template::GuitarRig => "Guitar Rack",
-            Template::StageSends => "Stage Sends",
+            Template::AudioInput => "Audio Input",
         }
     }
 
     /// One line for the template list: the signal chain.
     pub fn blurb(self) -> &'static str {
         match self {
-            Template::CathedralOrgan => "Pipe organ, full stops, cathedral reverb",
-            Template::JazzOrgan => "Tonewheel 88 8000 000, percussion, slow Leslie",
-            Template::RockOrgan => "Tonewheel, all drawbars, through a cranked amp",
+            Template::FactoryPiano => "Built-in piano, hall reverb",
+            Template::FactoryEpiano => "Built-in electric piano, delay, reverb",
             Template::AmbientPad => "Surge pad, long delay, big reverb",
             Template::SynthLead => "Surge lead, slap delay, reverb",
-            Template::GuitarRig => "Live input, stomps, amp, cabinet",
-            Template::StageSends => "Voice or guitar, hall and echo sends per song part",
-        }
-    }
-
-    /// Catalog ids (`catalog::find`) of the plugins the template needs.
-    pub fn plugins(self) -> &'static [&'static str] {
-        match self {
-            Template::CathedralOrgan => &["aeolus"],
-            Template::JazzOrgan => &["setbfree"],
-            Template::RockOrgan => &["setbfree", "guitarix"],
-            Template::AmbientPad | Template::SynthLead => &["surge-xt"],
-            Template::GuitarRig => &["guitarix"],
-            Template::StageSends => &[],
+            Template::AudioInput => "Live input, EQ, delay, reverb, limiter",
         }
     }
 
@@ -2021,28 +1985,20 @@ impl Template {
         self.build().0
     }
 
-    /// A ready-to-play session: patch + default knob values + plugin states.
+    /// A ready-to-play session: patch + default knob values.
     pub fn session(self) -> Session {
-        let (graph, defaults, states) = self.build();
+        let (graph, defaults) = self.build();
         let mut s = Session::new(self.title(), graph);
         for (node, param, value) in defaults {
             s.set_param(node, param, value);
         }
-        for (node, plugin_id, data) in states {
-            s.set_plugin_state(node, plugin_id, data);
-        }
-        if self == Template::StageSends {
-            stage_sends_show(&mut s);
-        }
         s
     }
 
-    #[allow(clippy::type_complexity)]
-    fn build(self) -> (Graph, Vec<(NodeId, ParamId, f64)>, Vec<(NodeId, &'static str, Vec<u8>)>) {
+    fn build(self) -> (Graph, Vec<(NodeId, ParamId, f64)>) {
         let mut g = Graph::default();
         g.reserve(64, 256);
         let mut defaults = Vec::new();
-        let mut states = Vec::new();
         // Templates pick their own edge ids (Graph's counter is private to
         // the control plane); sequential ids are unique by construction.
         let mut eid: EdgeId = 1;
@@ -2061,74 +2017,45 @@ impl Template {
         };
 
         match self {
-            Template::CathedralOrgan => {
+            Template::FactoryPiano => {
                 let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-                let organ = g.add_node(
-                    NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) },
-                    name_bytes("PIPE ORGAN"),
+                let piano = g.add_node(
+                    NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::factory::PIANO_ID) },
+                    name_bytes("PIANO"),
                 );
-                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("CATHEDRAL"));
+                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("REVERB"));
                 let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                link(&mut g, keys, organ, 0, PortKind::Midi);
-                link(&mut g, organ, verb, 0, PortKind::Audio);
+                link(&mut g, keys, piano, 0, PortKind::Midi);
+                link(&mut g, piano, verb, 0, PortKind::Audio);
                 link(&mut g, verb, master, 0, PortKind::Audio);
-                let full = crate::aeolus::REGISTRATIONS
-                    .iter()
-                    .find(|r| r.name == "Full Organ")
-                    .expect("Aeolus has a Full Organ registration");
-                states.push((organ, crate::aeolus::AEOLUS_ID, crate::aeolus::state(full)));
                 defaults.extend([
-                    (organ, P_LEVEL, 0.8),
-                    (verb, 0, 0.7), // reverb mix (param table: task-7)
+                    (piano, P_LEVEL, 0.85),
+                    (verb, 0, 0.25),
                     (master, P_VOL, 0.75),
-                    (master, P_WARM, 0.0),
+                    (master, P_WARM, 0.05),
                 ]);
             }
-            Template::JazzOrgan | Template::RockOrgan => {
-                let rock = self == Template::RockOrgan;
+            Template::FactoryEpiano => {
                 let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-                let organ = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) },
-                    name_bytes("TONEWHEEL"),
+                let epiano = g.add_node(
+                    NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::factory::EPIANO_ID) },
+                    name_bytes("E-PIANO"),
                 );
+                let delay = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
+                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("REVERB"));
                 let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                link(&mut g, keys, organ, 0, PortKind::Midi);
-                // Jazz: 88 8000 000 with third-harmonic percussion and the
-                // Leslie on its slow chorale. Rock: every drawbar out, the
-                // Leslie fast, the organ's own overdrive up.
-                let bars: [u8; crate::organ::DRAWBARS] =
-                    if rock { [8; crate::organ::DRAWBARS] } else { crate::organ::DEFAULT_DRAWBARS };
-                for (i, &pos) in bars.iter().enumerate() {
-                    defaults.push((organ, crate::organ::drawbar_param(i), f64::from(crate::organ::drawbar_value(pos))));
-                }
-                let (leslie, perc, drive, room) = if rock { (1.0, 0.0, 0.6, 0.15) } else { (0.5, 0.5, 0.0, 0.25) };
+                link(&mut g, keys, epiano, 0, PortKind::Midi);
+                link(&mut g, epiano, delay, 0, PortKind::Audio);
+                link(&mut g, delay, verb, 0, PortKind::Audio);
+                link(&mut g, verb, master, 0, PortKind::Audio);
                 defaults.extend([
-                    (organ, crate::organ::P_LESLIE, leslie),
-                    (organ, crate::organ::P_PERC, perc),
-                    (organ, crate::organ::P_DRIVE, drive),
-                    (organ, crate::organ::P_REVERB, room),
+                    (epiano, P_LEVEL, 0.85),
+                    (delay, P_TIME, 0.35),
+                    (delay, P_MIX, 0.2),
+                    (verb, 0, 0.3),
                     (master, P_VOL, 0.75),
-                    (master, P_WARM, if rock { 0.2 } else { 0.1 }),
+                    (master, P_WARM, 0.1),
                 ]);
-                if rock {
-                    let amp = g.add_node(
-                        NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::AMP) },
-                        name_bytes("AMP"),
-                    );
-                    let cab = g.add_node(
-                        NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::CABINET) },
-                        name_bytes("CABINET"),
-                    );
-                    link(&mut g, organ, amp, 0, PortKind::Audio);
-                    link(&mut g, amp, cab, 0, PortKind::Audio);
-                    link(&mut g, cab, master, 0, PortKind::Audio);
-                    defaults.extend([
-                        (amp, crate::guitar::AMP_DRIVE_CTRL as ParamId, 0.7),
-                        (amp, crate::guitar::AMP_PREGAIN_CTRL as ParamId, 0.5),
-                    ]);
-                } else {
-                    link(&mut g, organ, master, 0, PortKind::Audio);
-                }
             }
             Template::SynthLead => {
                 let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
@@ -2170,115 +2097,32 @@ impl Template {
                     (master, P_WARM, 0.05),
                 ]);
             }
-            // Audio In → screamer → delay → reverb (stomps) → amp → cabinet →
-            // Master. The guitarix LV2s come with the catalog's Guitarix card;
-            // until it is installed the three units say so on their faces and
-            // the rest of the rig (Audio In, Delay, Reverb) already works.
-            Template::GuitarRig => {
+            Template::AudioInput => {
                 let ain = g.add_node(
                     NodeKind::AudioIn { device: None, channels: AudioInChannel::MonoL },
                     name_bytes("AUDIO IN"),
                 );
-                let scream = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::SCREAM) },
-                    name_bytes("SCREAM"),
-                );
+                let eq = g.add_node(NodeKind::Dsp(DspKind::Eq3), name_bytes("EQ 3"));
                 let delay = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
                 let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("REVERB"));
-                let amp = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::AMP) },
-                    name_bytes("AMP"),
-                );
-                let cab = g.add_node(
-                    NodeKind::Lv2 { uri: Lv2Uri::new(crate::guitar::CABINET) },
-                    name_bytes("CABINET"),
-                );
-                let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                link(&mut g, ain, scream, 0, PortKind::Audio);
-                link(&mut g, scream, delay, 0, PortKind::Audio);
-                link(&mut g, delay, verb, 0, PortKind::Audio);
-                link(&mut g, verb, amp, 0, PortKind::Audio);
-                link(&mut g, amp, cab, 0, PortKind::Audio);
-                link(&mut g, cab, master, 0, PortKind::Audio);
-                defaults.extend([
-                    // The amp's tube stage driven to its crunch (guitar.rs:
-                    // Drive is the one control that turns the modelled clean
-                    // channel into an amp — the plugin's default 0.25 is
-                    // nearly clean).
-                    (amp, crate::guitar::AMP_DRIVE_CTRL as ParamId, 1.0),
-                    (amp, crate::guitar::AMP_PREGAIN_CTRL as ParamId, 0.8),
-                    // The screamer at full drive pushes the amp into its
-                    // crunch (its one control, port 0).
-                    (scream, 0, 1.0),
-                    (delay, P_TIME, 0.5), // ~1/8th at 96 BPM (316 ms)
-                    (delay, P_MIX, 0.35),
-                    (verb, 0, 0.3), // reverb mix (param table: task-7)
-                    (master, P_VOL, 0.75),
-                    (master, P_WARM, 0.1),
-                ]);
-            }
-            // Audio In → EQ → Limiter → Master is the input rig: no part
-            // names it, so it lives at show level and nothing switches it.
-            // HALL and ECHO are aux buses with one effect each, fully wet;
-            // the parts' send scenes decide what reaches them
-            // (`stage_sends_show`).
-            Template::StageSends => {
-                let ain = g.add_node(
-                    NodeKind::AudioIn { device: None, channels: AudioInChannel::MonoL },
-                    name_bytes("AUDIO IN"),
-                );
-                let eq = g.add_node(NodeKind::Dsp(DspKind::Eq3), name_bytes("TONE"));
                 let limiter = g.add_node(NodeKind::Dsp(DspKind::Limiter), name_bytes("LIMITER"));
                 let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER OUT"));
-                let hall = g.add_node(NodeKind::Dsp(DspKind::Bus), name_bytes(STAGE_HALL));
-                let verb = g.add_node(NodeKind::Dsp(DspKind::Reverb), name_bytes("HALL REVERB"));
-                let echo = g.add_node(NodeKind::Dsp(DspKind::Bus), name_bytes(STAGE_ECHO));
-                let delay = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("ECHO DELAY"));
                 link(&mut g, ain, eq, 0, PortKind::Audio);
-                link(&mut g, eq, limiter, 0, PortKind::Audio);
+                link(&mut g, eq, delay, 0, PortKind::Audio);
+                link(&mut g, delay, verb, 0, PortKind::Audio);
+                link(&mut g, verb, limiter, 0, PortKind::Audio);
                 link(&mut g, limiter, master, 0, PortKind::Audio);
-                link(&mut g, hall, verb, 0, PortKind::Audio);
-                link(&mut g, verb, master, 0, PortKind::Audio);
-                link(&mut g, echo, delay, 0, PortKind::Audio);
-                link(&mut g, delay, master, 0, PortKind::Audio);
                 defaults.extend([
-                    (verb, 0, 1.0), // a send effect is all wet
-                    (delay, P_TIME, 0.5),
-                    (delay, P_MIX, 1.0),
+                    (delay, P_TIME, 0.4),
+                    (delay, P_MIX, 0.25),
+                    (verb, 0, 0.3),
                     (master, P_VOL, 0.75),
                     (master, P_WARM, 0.1),
                 ]);
             }
         }
-        (g, defaults, states)
+        (g, defaults)
     }
-}
-
-/// The Stage Sends template's aux buses, by name.
-pub const STAGE_HALL: &str = "HALL";
-pub const STAGE_ECHO: &str = "ECHO";
-
-/// The Stage Sends template's song (#415): three parts, each with a send
-/// scene for the whole input rig, starting on the verse.
-fn stage_sends_show(s: &mut Session) {
-    use crate::control::{AuxSend, SendSource};
-    use crate::setlist::{Part, SendScene, SetlistPos, Song};
-    let bus = |name: &str| s.graph.nodes.iter().find(|n| crate::control::name_str(&n.name) == name).map(|n| n.id);
-    let (Some(hall), Some(echo)) = (bus(STAGE_HALL), bus(STAGE_ECHO)) else { return };
-    let rig = SendSource::Rig(0);
-    let part = |name: &str, hall_level: f32, echo_level: f32| {
-        let mut scene = SendScene::default();
-        scene.set_send(rig, hall, hall_level);
-        scene.set_send(rig, echo, echo_level);
-        let mut p = Part::new(name, Vec::new());
-        p.scene = Some(scene);
-        p
-    };
-    let parts = vec![part("Verse", 0.15, 0.0), part("Chorus", 0.5, 0.0), part("Solo", 0.3, 0.45)];
-    s.setlist.songs.push(Song::new("Song 1", parts));
-    s.setlist.active = Some(SetlistPos { song: 0, part: 0 });
-    // The patch opens on the verse's scene.
-    s.set_sends(vec![AuxSend { from: rig, bus: hall, level: 0.15, pre: false }]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2824,18 +2668,18 @@ mod tests {
 
             // Playable shape: every template makes sound into a master —
             // keyboard templates Keys → Clap synth → master (MIDI + audio),
-            // the guitar rig Audio In → effects → master (audio only).
+            // the audio input template Audio In → effects → master (audio only).
             let keys: Vec<NodeId> = g.nodes.iter()
                 .filter(|n| matches!(n.kind, NodeKind::Keys)).map(|n| n.id).collect();
             let inputs: Vec<NodeId> = g.nodes.iter()
                 .filter(|n| matches!(n.kind, NodeKind::AudioIn { .. })).map(|n| n.id).collect();
             let synths: Vec<NodeId> = g.nodes.iter()
-                .filter(|n| matches!(n.kind, NodeKind::Clap { .. }) || crate::organ::is_organ(&n.kind))
+                .filter(|n| matches!(n.kind, NodeKind::Clap { .. }))
                 .map(|n| n.id).collect();
             let masters: Vec<NodeId> = g.nodes.iter()
                 .filter(|n| matches!(n.kind, NodeKind::MasterOut)).map(|n| n.id).collect();
             assert!(!masters.is_empty());
-            if t.is_guitar() {
+            if t.is_audio_input() {
                 assert!(!inputs.is_empty(), "{}: no Audio In", t.title());
             } else {
                 assert!(!keys.is_empty() && !synths.is_empty(), "{}: no keys/synth", t.title());
@@ -2860,7 +2704,7 @@ mod tests {
                 }
                 false
             };
-            let sources: Vec<NodeId> = if t.is_guitar() { inputs } else { synths };
+            let sources: Vec<NodeId> = if t.is_audio_input() { inputs } else { synths };
             assert!(sources.iter().any(|&syn| reaches_master(syn)), "{}: no audio path to master", t.title());
 
             // Default knobs reference real nodes and are finite.
@@ -2879,49 +2723,17 @@ mod tests {
     }
 
     #[test]
-    fn templates_name_their_plugins_and_answer_to_their_ids() {
+    fn templates_answer_to_their_ids_and_aliases() {
         for t in Template::ALL {
-            // Stage Sends is built-in units only (#415); every other
-            // template hosts a plugin.
-            assert_eq!(t.plugins().is_empty(), t == Template::StageSends, "{}", t.title());
-            for id in t.plugins() {
-                assert!(crate::catalog::find(id).is_some(), "{}: '{id}' is not in the catalog", t.title());
-            }
             assert_eq!(Template::from_name(t.id()), Some(t));
             assert_eq!(Template::from_name(&t.id().to_uppercase()), Some(t));
         }
-        assert_eq!(Template::from_name("church"), Some(Template::CathedralOrgan));
-        assert_eq!(Template::from_name("jazz"), Some(Template::JazzOrgan));
+        assert_eq!(Template::from_name("piano"), Some(Template::FactoryPiano));
+        assert_eq!(Template::from_name("rhodes"), Some(Template::FactoryEpiano));
+        assert_eq!(Template::from_name("pad"), Some(Template::AmbientPad));
+        assert_eq!(Template::from_name("lead"), Some(Template::SynthLead));
+        assert_eq!(Template::from_name("guitar"), Some(Template::AudioInput));
         assert_eq!(Template::from_name("drums_bass"), None);
-    }
-
-    #[test]
-    fn the_cathedral_organ_starts_with_the_full_organ_drawn() {
-        let s = Template::CathedralOrgan.session();
-        let organ = s.graph.nodes.iter().find(|n| matches!(&n.kind, NodeKind::Clap { .. })).unwrap();
-        let st = s.plugin_state(organ.id).expect("the organ carries a registration");
-        assert_eq!(st.plugin_id, crate::aeolus::AEOLUS_ID);
-        let full = crate::aeolus::REGISTRATIONS.iter().find(|r| r.name == "Full Organ").unwrap();
-        assert_eq!(crate::aeolus::drawn(&st.data), crate::aeolus::drawn(&crate::aeolus::state(full)));
-        assert_ne!(crate::aeolus::drawn(&st.data), crate::aeolus::drawn(&crate::aeolus::initial_state(crate::aeolus::AEOLUS_ID).unwrap()));
-    }
-
-    #[test]
-    fn the_organ_templates_set_their_registrations() {
-        let bars = |t: Template| -> Vec<u8> {
-            let s = t.session();
-            let organ = s.graph.nodes.iter().find(|n| crate::organ::is_organ(&n.kind)).unwrap().id;
-            (0..crate::organ::DRAWBARS)
-                .map(|i| crate::organ::drawbar_position(s.param(organ, crate::organ::drawbar_param(i)).unwrap() as f32))
-                .collect()
-        };
-        assert_eq!(bars(Template::JazzOrgan), vec![8, 8, 8, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(bars(Template::RockOrgan), vec![8; 9]);
-        // The rock organ runs through the guitar amp and cabinet.
-        let g = Template::RockOrgan.graph();
-        for uri in [crate::guitar::AMP, crate::guitar::CABINET] {
-            assert!(g.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Lv2 { uri: u } if u.as_str() == uri)), "{uri}");
-        }
     }
 
     // --- Multi-rig sessions (task-22) ---------------------------------------

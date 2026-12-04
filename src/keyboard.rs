@@ -4,10 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::aeolus;
 use crate::arp::ScaleChoice;
 use crate::control::NodeKind;
-use crate::organ;
 
 /// What kind of instrument a rig plays (#198): the one vocabulary the
 /// keyboard, the Plugins browser, the catalog, sessions and the agent share.
@@ -369,37 +367,6 @@ impl SynthDragMode {
     }
 }
 
-/// One instant tonewheel registration preset for the Jazz Organ deck.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OrganPreset {
-    pub label: &'static str,
-    pub short: &'static str,
-    pub drawbars: [u8; organ::DRAWBARS],
-}
-
-pub const JAZZ_ORGAN_PRESETS: [OrganPreset; 4] = [
-    OrganPreset { label: "888 JAZZ",   short: "JAZZ",   drawbars: [8, 8, 8, 0, 0, 0, 0, 0, 0] },
-    OrganPreset { label: "8888 ROCK",  short: "ROCK",   drawbars: [8, 8, 8, 8, 8, 8, 0, 0, 0] },
-    OrganPreset { label: "808 GOSPEL", short: "GOSPEL", drawbars: [8, 0, 8, 0, 0, 8, 0, 0, 8] },
-    OrganPreset { label: "008 FLUTE",  short: "FLUTE",  drawbars: [0, 0, 8, 0, 0, 0, 0, 0, 0] },
-];
-
-/// Curated thumb-piston registrations for the Pipe Organ (Aeolus) console dock.
-/// Indices into `aeolus::REGISTRATIONS`.
-pub const PIPE_ORGAN_PISTONS: [(&str, &str); 6] = [
-    ("1 Diapason", "Diapason 8"),
-    ("2 Chorus",   "Principal Chorus"),
-    ("3 Plenum",   "Plenum"),
-    ("4 Flutes",   "Flutes 8 4"),
-    ("5 Vox Hum.", "Vox Humana"),
-    ("6 Full",     "Full Organ"),
-];
-
-pub fn pipe_piston_registration(index: usize) -> Option<&'static aeolus::Registration> {
-    let (_, name) = PIPE_ORGAN_PISTONS.get(index)?;
-    aeolus::REGISTRATIONS.iter().find(|r| r.name == *name)
-}
-
 /// Which plugin a node or a scanned plugin is, by the id its format gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluginRef<'a> {
@@ -419,27 +386,19 @@ impl<'a> PluginRef<'a> {
     }
 }
 
-/// The instrument type the catalog gives this plugin: `None` when no card
-/// names it or the card is not an instrument (every URI of a card counts).
-pub fn catalog_type(plugin: PluginRef<'_>) -> Option<KeyboardType> {
-    if let PluginRef::Clap(id) = plugin {
-        if let Some(kind) = crate::factory::kind_of(id) {
-            return Some(kind.keyboard_type());
-        }
+fn factory_type(plugin: PluginRef<'_>) -> Option<KeyboardType> {
+    match plugin {
+        PluginRef::Clap(id) => crate::factory::kind_of(id).map(|k| k.keyboard_type()),
+        _ => None,
     }
-    crate::catalog::CATALOG.iter().find(|e| match plugin {
-        PluginRef::Clap(id) => e.clap_id == Some(id),
-        PluginRef::Vst3(_) => false,
-        PluginRef::Lv2(uri) => e.lv2_uris.contains(&uri),
-    })?.instrument
 }
 
 /// The type of a plugin before any sound is loaded into it: what the Plugins
-/// browser shows and where a rig's detection starts. A dedicated catalog
-/// instrument decides, then the plugin's display name, then its CLAP
-/// features, else `Synth`.
+/// browser shows and where a rig's detection starts. A factory instrument
+/// decides, then the plugin's display name, then its CLAP features, else
+/// `Synth`.
 pub fn classify_plugin(plugin: Option<PluginRef<'_>>, plugin_name: Option<&str>, clap_features: &[String]) -> KeyboardType {
-    if let Some(t) = plugin.and_then(catalog_type).filter(|t| *t != KeyboardType::Synth) {
+    if let Some(t) = plugin.and_then(factory_type).filter(|t| *t != KeyboardType::Synth) {
         return t;
     }
     if let Some(t) = plugin_name.and_then(classify_text) {
@@ -457,8 +416,7 @@ pub fn classify_plugin(plugin: Option<PluginRef<'_>>, plugin_name: Option<&str>,
     KeyboardType::Synth
 }
 
-/// The type of a rig's instrument node. Order: (a) a dedicated catalog
-/// instrument (setBfree, Aeolus, OneTrick KEYS, …) whatever it plays;
+/// The type of a rig's instrument node. Order: (a) a factory instrument;
 /// (b) the loaded patch's name, so Surge XT or Dexed playing a Rhodes or a
 /// flute adapts; (c) the plugin's display name; (d) its CLAP features;
 /// (e) `Synth`.
@@ -469,7 +427,7 @@ pub fn classify_instrument(
     clap_features: &[String],
 ) -> KeyboardType {
     let plugin = PluginRef::of_node(kind);
-    if let Some(t) = plugin.and_then(catalog_type).filter(|t| *t != KeyboardType::Synth) {
+    if let Some(t) = plugin.and_then(factory_type).filter(|t| *t != KeyboardType::Synth) {
         return t;
     }
     if let Some(t) = patch_name.and_then(classify_text) {
@@ -757,21 +715,14 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_catalog_instruments_win_over_any_patch() {
-        let b3 = NodeKind::Lv2 { uri: Lv2Uri::new(organ::B_SYNTH) };
-        assert_eq!(classify_instrument(&b3, Some("Pads/Warm"), None, &[]), KeyboardType::JazzOrgan);
-        let aeolus = NodeKind::Clap { plugin_id: crate::control::ClapId::new(aeolus::AEOLUS_ID) };
-        assert_eq!(classify_instrument(&aeolus, None, None, &[]), KeyboardType::PipeOrgan);
+    fn factory_instruments_win_over_any_patch() {
         let clap = |id: &str| NodeKind::Clap { plugin_id: crate::control::ClapId::new(id) };
-        assert_eq!(classify_instrument(&clap("com.punklabs.onetrick.cryptid"), Some("Keys/EP 1"), None, &[]), KeyboardType::Drums);
-        assert_eq!(classify_instrument(&clap("com.punklabs.onetrick.chonk"), None, None, &[]), KeyboardType::Bass);
-        assert_eq!(classify_instrument(&clap("org.starbreath.starbreath"), None, None, &[]), KeyboardType::Wind);
-        assert_eq!(classify_instrument(&clap("com.punklabs.onetrick.keys"), None, None, &[]), KeyboardType::Piano);
-        // Every URI of a card counts, not only the first.
-        let kit = NodeKind::Lv2 { uri: Lv2Uri::new("http://gareus.org/oss/lv2/avldrums#BuskmansHoliday") };
-        assert_eq!(classify_instrument(&kit, None, None, &[]), KeyboardType::Drums);
-        // A general synth's card says Synth: its patch decides.
+        assert_eq!(classify_instrument(&clap(crate::factory::DRUMS_ID), Some("Keys/EP 1"), None, &[]), KeyboardType::Drums);
+        assert_eq!(classify_instrument(&clap(crate::factory::PIANO_ID), None, None, &[]), KeyboardType::Piano);
+        assert_eq!(classify_instrument(&clap(crate::factory::EPIANO_ID), None, None, &[]), KeyboardType::ElectricPiano);
+        // Generic instruments classify by patch name, then plugin name.
         assert_eq!(classify_instrument(&surge(), Some("Winds/Flute 1"), Some("Surge XT"), &[]), KeyboardType::Wind);
+        assert_eq!(classify_instrument(&NodeKind::Lv2 { uri: Lv2Uri::new("http://example.org/b3") }, Some("Pads/Warm"), Some("Tonewheel Organ"), &[]), KeyboardType::JazzOrgan);
     }
 
     /// Real labels as the Surge XT library lists them (category/name, rule
@@ -851,20 +802,6 @@ mod tests {
     }
 
     #[test]
-    fn every_catalog_instrument_card_has_a_type() {
-        for e in crate::catalog::CATALOG {
-            let is_inst = e.plugin_type == crate::plugins::PluginType::Instrument;
-            assert_eq!(e.instrument.is_some(), is_inst, "{}: instrument {:?} vs plugin type {:?}", e.id, e.instrument, e.plugin_type);
-            // The lookup by plugin identity finds the card's type.
-            if let Some(t) = e.instrument {
-                for p in e.clap_id.map(PluginRef::Clap).into_iter().chain(e.lv2_uris.iter().map(|u| PluginRef::Lv2(u))) {
-                    assert_eq!(catalog_type(p), Some(t), "{} {p:?}", e.id);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn parses_all_keyboard_types_and_round_trips() {
         for t in KeyboardType::ALL {
             assert_eq!(KeyboardType::parse(t.as_str()), Some(t));
@@ -923,13 +860,6 @@ mod tests {
         assert!((piano_y_velocity(0.0) - 0.25).abs() < 1e-6);
         assert!((piano_y_velocity(1.0) - 1.0).abs() < 1e-6);
         assert!(piano_y_velocity(0.75) > piano_y_velocity(0.25));
-    }
-
-    #[test]
-    fn pipe_organ_pistons_resolve_to_real_aeolus_registrations() {
-        for i in 0..PIPE_ORGAN_PISTONS.len() {
-            assert!(pipe_piston_registration(i).is_some(), "piston {i} resolves");
-        }
     }
 
     #[test]

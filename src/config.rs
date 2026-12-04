@@ -24,9 +24,15 @@ use crate::show::{
     ShowAction, ShowControl, ShowControls, ShowMsg, MAX_PROGRAM_DEVICES, NO_SHOW_CONTROLS,
 };
 
+/// User home directory (`$HOME`, falling back to `.`).
+pub fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 pub fn config_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(home)
+    home_dir()
         .join(".config")
         .join("kabelsalat")
         .join("config.json")

@@ -691,7 +691,7 @@ pub(crate) mod tests {
         g.reserve(32, 32);
         let a = rig(&mut g, 0, clap(SURGE), "SURGE");
         let b = rig(&mut g, 1, clap(SURGE), "SURGE");
-        rig(&mut g, 2, NodeKind::Lv2 { uri: Lv2Uri::new(crate::organ::B_SYNTH) }, "SETBFREE");
+        rig(&mut g, 2, NodeKind::Lv2 { uri: Lv2Uri::new("http://example.org/synth") }, "SYNTH2");
         let mut s = Session::new("Friday gig", g);
         s.rig_names = vec!["Piano".into(), "Pads".into(), "Organ".into()];
         s.set_hw_ports([(0, FM1.to_string())].into_iter().collect());
@@ -716,7 +716,7 @@ pub(crate) mod tests {
             audio_running: Some(true),
             out_channels: Some(2),
             inputs: Some(vec![InputDevice { raw: "alsa_input.usb-MOTU_M2".into(), name: "M2".into(), channels: 2, default: true }]),
-            plugins: Some(Installed { clap: vec![SURGE.into()], vst3: vec![], lv2: vec![(crate::organ::B_SYNTH.into(), true)] }),
+            plugins: Some(Installed { clap: vec![SURGE.into()], vst3: vec![], lv2: vec![("http://example.org/synth".into(), true)] }),
             probe: Some(Probe { rigs: (0..rig_count(s) as u8).map(|r| (r, 0.3)).collect(), failed: vec![] }),
             files: vec![("/gig/intro.wav".into(), FileFact::Audio { seconds: 245.0 })],
             disk: Some(Disk { dir: "~/Music/kabelsalat".into(), free_bytes: 80_000_000_000 }),

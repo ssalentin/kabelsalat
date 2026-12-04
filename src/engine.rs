@@ -223,28 +223,6 @@ pub fn knob_specs(kind: &NodeKind) -> &'static [KnobSpec] {
                 ks("FREQ", 0.2917, Some(1), &["CROSSOVER", "XOVER", "FREQUENCY"]),
             ),
         },
-        // setBfree has no control ports: its face drives MIDI CCs (`organ`).
-        // Drawbars are hidden knobs, painted as faders.
-        k @ NodeKind::Lv2 { .. } if crate::organ::is_organ(k) => {
-            const fn bar(label: &'static str, i: usize, out: bool, aliases: &'static [&'static str]) -> KnobSpec {
-                KnobSpec { label, default: if out { 1.0 } else { 0.0 }, param: Some(crate::organ::drawbar_param(i)), hidden: true, steps: 9, aliases }
-            }
-            knobs!(
-                bar("16'", 0, true, &["DRAWBAR 16", "DRAWBAR 1"]),
-                bar("5⅓'", 1, true, &["DRAWBAR 5 1/3", "DRAWBAR 2"]),
-                bar("8'", 2, true, &["DRAWBAR 8", "DRAWBAR 3"]),
-                bar("4'", 3, false, &["DRAWBAR 4", "DRAWBAR 4TH"]),
-                bar("2⅔'", 4, false, &["DRAWBAR 2 2/3", "DRAWBAR 5"]),
-                bar("2'", 5, false, &["DRAWBAR 2'", "DRAWBAR 6"]),
-                bar("1⅗'", 6, false, &["DRAWBAR 1 3/5", "DRAWBAR 7"]),
-                bar("1⅓'", 7, false, &["DRAWBAR 1 1/3", "DRAWBAR 8TH"]),
-                bar("1'", 8, false, &["DRAWBAR 1'", "DRAWBAR 9"]),
-                ks("LESLIE", 0.5, Some(crate::organ::P_LESLIE), &["ROTARY", "SPEAKER"]),
-                ks("PERC", 0.0, Some(crate::organ::P_PERC), &["PERCUSSION"]),
-                ks("DRIVE", 0.0, Some(crate::organ::P_DRIVE), &["OVERDRIVE"]),
-                ks("REVERB", 0.2, Some(crate::organ::P_REVERB), &[]),
-            )
-        }
         // An LV2 unit's knobs are its plugin's main controls (`main_controls`):
         // param 0 is whatever port the plugin lists first, never a "gain".
         NodeKind::Lv2 { .. } => &[],
@@ -354,13 +332,7 @@ pub fn knob_random_bounds(
             DspKind::Metronome | DspKind::Crossfade | DspKind::Split => None,
         },
         NodeKind::Lv2 { .. } => {
-            if crate::organ::is_organ(kind) {
-                match param {
-                    Some(crate::organ::P_DRIVE) => Some((0.0, 0.70)),
-                    Some(crate::organ::P_REVERB) => Some((0.0, 0.65)),
-                    _ => Some((0.0, 1.0)),
-                }
-            } else if label.eq_ignore_ascii_case("LEVEL") && has_other_knobs {
+            if label.eq_ignore_ascii_case("LEVEL") && has_other_knobs {
                 None
             } else {
                 Some((0.15, 0.85))
@@ -1084,9 +1056,7 @@ fn load_lv2_slot_hosted(
     }
 }
 
-/// A new instance of `uri` with `state` restored: checked first, because a
-/// state the plugin cannot read can hang the thread restoring it
-/// (`vital::check_patch`).
+/// A new instance of `uri` with `state` restored.
 fn restored_lv2_slot_hosted(
     node: NodeId,
     uri: &str,
@@ -1097,10 +1067,6 @@ fn restored_lv2_slot_hosted(
         eprintln!("lv2 node {node}: no known state format for {uri}");
         return None;
     };
-    if let Err(e) = (format.check)(state) {
-        eprintln!("lv2 node {node}: {e}");
-        return None;
-    }
     load_lv2_slot_hosted(
         node,
         uri,
@@ -2142,11 +2108,6 @@ pub struct GraphEngine {
     /// Master bus limiter (zero latency) in front of the warmth stage: many
     /// voices at once drove `tanh` into hard, buzzing saturation.
     master_lim: MasterLimiter,
-    /// Organ (setBfree) knob values that arrived before the node's LV2
-    /// instance was live (it loads on its own thread, rule 46); replayed by
-    /// `attach_lv2`. One slot per rig (a session load starts every rig's
-    /// organ at once); fixed size: no allocation on the audio thread.
-    organ_pending: [Option<OrganPending>; MAX_RIGS],
     /// Control values that arrived before ANY still-loading LV2 instance
     /// was live (`Lv2Pending`); replayed by `attach_lv2` (rule 113).
     lv2_pending: [Option<Lv2Pending>; MAX_RIGS],
@@ -2478,7 +2439,6 @@ impl GraphEngine {
             master_mute: false,
             master_warm: 0.15,
             master_lim: MasterLimiter::new(sample_rate),
-            organ_pending: [None; MAX_RIGS],
             lv2_pending: [None; MAX_RIGS],
             lv2_state_answers: 0,
             lv2_restores: 0,
@@ -2742,18 +2702,6 @@ impl GraphEngine {
         }
         let inst = slot.plugin.is_instrument();
         self.lv2.push(slot);
-        // The face's organ values sent while the instance was loading.
-        if let Some(i) = self.organ_pending.iter().position(|p| p.is_some_and(|p| p.node == node)) {
-            let p = self.organ_pending[i].take().unwrap();
-            if let Some(s) = self.lv2.iter_mut().find(|s| s.node == node) {
-                for k in 0..crate::organ::PARAMS {
-                    if p.set & (1 << k) == 0 { continue; }
-                    if let Some((msgs, n)) = crate::organ::ccs(crate::organ::P_BASE + k as ParamId, p.values[k]) {
-                        for &(cc, val) in &msgs[..n] { s.plugin.control_change(cc, val); }
-                    }
-                }
-            }
-        }
         // Control values any still-loading LV2 node was sent (rule 113).
         if let Some(i) = self.lv2_pending.iter().position(|p| p.is_some_and(|p| p.node == node)) {
             let p = self.lv2_pending[i].take().unwrap();
@@ -5578,26 +5526,7 @@ impl GraphEngine {
         if self.midi_fx.iter().any(|s| s.node == node) {
             self.apply_midi_fx_param(node, param, v)
         } else if let Some(s) = self.lv2.iter_mut().find(|s| s.node == node) {
-            // setBfree's face controls are MIDI CCs (organ.rs); every other
-            // LV2 knob maps param index → nth control port (normalized).
-            match crate::organ::ccs(param, v) {
-                Some((msgs, n)) => {
-                    for &(cc, val) in &msgs[..n] { s.plugin.control_change(cc, val); }
-                }
-                None => s.plugin.set_control_normalized(param as usize, v),
-            }
-            true
-        } else if let Some(k) = crate::organ::index(param)
-            .filter(|_| self.graph.node(node).is_some_and(|n| crate::organ::is_organ(&n.kind)))
-        {
-            // setBfree still loading: keep the value for attach_lv2.
-            let slot = self.organ_pending.iter().position(|p| p.is_some_and(|p| p.node == node))
-                .or_else(|| self.organ_pending.iter().position(|p| p.is_none()));
-            if let Some(i) = slot {
-                let p = self.organ_pending[i].get_or_insert(OrganPending { node, values: [0.0; crate::organ::PARAMS], set: 0 });
-                p.values[k] = v;
-                p.set |= 1 << k;
-            }
+            s.plugin.set_control_normalized(param as usize, v);
             true
         } else if self.graph.node(node).is_some_and(|n| matches!(n.kind, NodeKind::Lv2 { .. })) {
             // Any other LV2 node still loading on the loader thread: park
@@ -6359,8 +6288,6 @@ impl GraphEngine {
                 }
                 self.fit_route_out();
                 self.rig_meta.clear();
-                // Values parked for the old graph's organs (ids are reused).
-                self.organ_pending = [None; MAX_RIGS];
                 self.lv2_pending = [None; MAX_RIGS];
                 for i in 0..self.graph.nodes.len() {
                     let id = self.graph.nodes[i].id;
@@ -8064,20 +7991,10 @@ impl Drop for GraphEngine {
     }
 }
 
-/// Organ knob values waiting for their setBfree instance (`organ_pending`).
-#[derive(Clone, Copy)]
-struct OrganPending {
-    node: NodeId,
-    values: [f32; crate::organ::PARAMS],
-    set: u16,
-}
-
 /// Control-port values waiting for an LV2 instance that is still loading on
 /// the loader thread (rule 46): parked here by `apply_engine_param` and
-/// replayed by `attach_lv2` — the general case of `organ_pending` (rule 113:
-/// a value sent before the instance is live is parked, never dropped; the
-/// Guitar rig's template Drive otherwise never reached the amp). Fixed size,
-/// no allocation (audio thread).
+/// replayed by `attach_lv2` (rule 113: a value sent before the instance is live
+/// is parked, never dropped). Fixed size, no allocation (audio thread).
 #[derive(Clone, Copy)]
 struct Lv2Pending {
     node: NodeId,
@@ -9768,12 +9685,9 @@ mod tests {
     #[test]
     fn lv2_values_sent_while_the_instance_loads_are_parked_and_replayed() {
         use crate::control::{command_bus, name_bytes, Graph, Lv2Uri, NodeKind};
-        // Rule 113 for every LV2 node, not only the organ: a SetParam that
-        // arrives while the instance is still on the loader thread is parked
-        // and replayed at attach — the Guitar rig template's amp Drive is
-        // one between LoadGraph and attach. Probes the real plugin when the
-        // Guitarix card is installed, skips in CI.
-        let uri = crate::guitar::AMP;
+        // Rule 113: a SetParam that arrives while an LV2 instance is still on
+        // the loader thread is parked and replayed at attach.
+        let uri = "http://guitarix.sourceforge.net/plugins/gx_amp#GUITARIX";
         let (mut bus, drain) = command_bus();
         let mut g = Graph::default();
         let amp = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(uri) }, name_bytes("AMP"));
@@ -9782,8 +9696,9 @@ mod tests {
             return; // the plugin is not installed (CI): nothing to park for
         }
         let Some(slot) = engine.lv2.pop() else { return };
+        let Some(ctrl) = slot.plugin.control_descs().into_iter().find(|d| d.max > d.min && d.symbol != "BYPASS") else { return };
         let mut buf = vec![0.0f32; 256 * 2];
-        bus.send(Command::SetParam { node: amp, param: crate::guitar::AMP_DRIVE_CTRL as super::ParamId, value: 1.0 });
+        bus.send(Command::SetParam { node: amp, param: ctrl.index as super::ParamId, value: 1.0 });
         engine.render(&mut buf, 2); // drains the command: parks (no live slot)
         assert!(
             engine.lv2_pending.iter().any(|p| p.is_some_and(|p| p.node == amp)),
@@ -9791,10 +9706,10 @@ mod tests {
         );
         engine.attach_lv2(slot);
         let live = engine.lv2.iter().find(|s| s.node == amp).unwrap();
-        let desc = live.plugin.control_descs()[crate::guitar::AMP_DRIVE_CTRL].clone();
+        let desc = live.plugin.control_descs().into_iter().find(|d| d.index == ctrl.index).unwrap();
         assert!(
             (desc.value - desc.max).abs() < 1e-6,
-            "the parked Drive was replayed at attach: {} (max {})",
+            "the parked control was replayed at attach: {} (max {})",
             desc.value, desc.max
         );
         engine.lv2_pending = [None; crate::control::MAX_RIGS];
@@ -10026,35 +9941,11 @@ mod tests {
         );
     }
 
-    /// A stepped binding (an instrument's switch) reaches the organ as the
-    /// organ's own step, through the engine's CC path.
-    #[test]
-    fn a_scaled_cc_binding_lands_on_the_organ_step() {
-        let (mut bus, drain) = command_bus();
-        let mut g = crate::control::Graph::default();
-        let organ = g.add_node(NodeKind::Lv2 { uri: crate::control::Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
-        let mut engine = super::GraphEngine::new(crate::control::Graph::default(), drain, 48000.0, vec![]);
-        bus.send(Command::LoadGraph { graph: g });
-        let mut buf = vec![0.0f32; 64 * 2];
-        engine.render(&mut buf, 2);
-        let nord = SourceId::Hardware(5);
-        bus.send(Command::MatrixCcMap {
-            source: nord, dest: organ, cc: 82, param: Some(crate::organ::P_LESLIE),
-            target: CcTarget::Knob, scale: crate::matrix::CcScale::stepped(2, 64, 127),
-        });
-        engine.cc_log.clear();
-        bus.send(Command::Cc { source: nord, channel: 0, cc: 82, value: 10 });
-        bus.send(Command::Cc { source: nord, channel: 0, cc: 82, value: 100 });
-        engine.render(&mut buf, 2);
-        let steps: Vec<_> = engine.cc_log.iter().map(|&(_, p, v)| (p, crate::organ::step_name(p, v as f32))).collect();
-        assert_eq!(steps, vec![(crate::organ::P_LESLIE, Some("SLOW")), (crate::organ::P_LESLIE, Some("FAST"))]);
-    }
-
     #[test]
     fn midi_cc_binding_delivers_scaled_cc_to_instrument() {
         let (mut bus, drain) = command_bus();
         let mut g = crate::control::Graph::default();
-        let organ = g.add_node(NodeKind::Lv2 { uri: crate::control::Lv2Uri::new(crate::organ::B_SYNTH) }, name_bytes("ORGAN"));
+        let organ = g.add_node(NodeKind::Lv2 { uri: crate::control::Lv2Uri::new("http://example.org/synth") }, name_bytes("SYNTH"));
         let mut engine = super::GraphEngine::new(crate::control::Graph::default(), drain, 48000.0, vec![]);
         bus.send(Command::LoadGraph { graph: g });
         let mut buf = vec![0.0f32; 64 * 2];
@@ -11067,114 +10958,6 @@ pub fn metro_test() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// LV2 instrument engine-routing test: a note sent through the control plane
-/// must reach the LV2 instrument's atom input (verified via readback).
-/// setBfree's face controls through the engine (`organ.rs`): drawbar
-/// registrations reach the real organ as its MIDI CCs, including values the
-/// face sends while the instance is still loading on the loader thread.
-pub fn organ_test() -> anyhow::Result<()> {
-    use crate::control::{command_bus, name_bytes, Command, Graph, Lv2Uri, NodeKind, PortKind, PortRef};
-    use crate::matrix::SourceId;
-    use crate::organ::{drawbar_param, B_SYNTH, DRAWBARS};
-    let sr = 48000.0;
-    anyhow::ensure!(crate::lv2::Lv2Plugin::load(B_SYNTH, sr, 512).is_ok(), "setBfree is not installed");
-    let mut g = Graph::default();
-    g.reserve(8, 8);
-    let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-    let organ = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(B_SYNTH) }, name_bytes("ORGAN"));
-    let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-    g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: organ, port: 0 }, PortKind::Midi);
-    g.connect_with_id(2, PortRef { node: organ, port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio);
-    let (mut bus, drain) = command_bus();
-    let mut engine = GraphEngine::new(Graph::default(), drain, sr, vec![]);
-    engine.spawn_lv2_loader();
-    let mut buf = vec![0.0f32; 512 * 2];
-    // Zero crossings per second of the left channel while `note` is held:
-    // a registration's pitch content (16' alone ≈ the fundamental an octave
-    // down, 1' alone ≈ three octaves up).
-    let measure_ch = |engine: &mut GraphEngine, bus: &mut crate::control::CommandBus, note: u8, channel: u8| -> (f32, f32) {
-        let mut buf = vec![0.0f32; 512 * 2];
-        bus.send(Command::NoteOn { note, velocity: 0.9, source: SourceId::Keys, channel });
-        for _ in 0..20 { engine.render(&mut buf, 2); }
-        let (mut zc, mut prev, mut peak, mut n) = (0usize, 0.0f32, 0.0f32, 0usize);
-        for _ in 0..47 {
-            engine.render(&mut buf, 2);
-            for f in buf.chunks(2) {
-                if (f[0] >= 0.0) != (prev >= 0.0) { zc += 1; }
-                prev = f[0];
-                peak = peak.max(f[0].abs());
-                n += 1;
-            }
-        }
-        bus.send(Command::NoteOff { note, source: SourceId::Keys, channel });
-        for _ in 0..200 { engine.render(&mut buf, 2); }
-        (zc as f32 / (n as f32 / sr as f32), peak)
-    };
-    let measure = |engine: &mut GraphEngine, bus: &mut crate::control::CommandBus, note: u8| measure_ch(engine, bus, note, 0);
-    let registration = |bus: &mut crate::control::CommandBus, bars: [u8; DRAWBARS]| {
-        for (i, b) in bars.iter().enumerate() {
-            bus.send(Command::SetParam { node: organ, param: drawbar_param(i), value: crate::organ::drawbar_value(*b) as f64 });
-        }
-    };
-    // The face publishes right after the load, long before the instance is
-    // live (it loads on the loader thread): 1' only.
-    bus.send(Command::LoadGraph { graph: g });
-    registration(&mut bus, [0, 0, 0, 0, 0, 0, 0, 0, 8]);
-    let t0 = std::time::Instant::now();
-    while !engine.lv2.iter().any(|s| s.node == organ) && t0.elapsed().as_secs() < 10 {
-        engine.render(&mut buf, 2);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    anyhow::ensure!(engine.lv2.iter().any(|s| s.node == organ), "setBfree did not load within 10 s");
-    let (high, high_peak) = measure(&mut engine, &mut bus, 48);
-    registration(&mut bus, [8, 0, 0, 0, 0, 0, 0, 0, 0]);
-    for _ in 0..10 { engine.render(&mut buf, 2); }
-    let (low, low_peak) = measure(&mut engine, &mut bus, 48);
-    println!("organ-test: C3 with 1' only: {high:.0} zero crossings/s (peak {high_peak:.3}); 16' only: {low:.0}/s (peak {low_peak:.3})");
-    anyhow::ensure!(high_peak > 1e-3 && low_peak > 1e-3, "the organ is silent");
-    // 1' sounds 4 octaves above 16': 16x the fundamental. Ask for 6x, so the
-    // Leslie's movement and the percussion cannot fake it.
-    anyhow::ensure!(high > 6.0 * low, "the drawbars did not change the registration ({high:.0} vs {low:.0} crossings/s): the CCs (or the ones sent while loading) did not arrive");
-
-    // The dock's Lower Manual (#163) plays MIDI channel 2 (0-based 1):
-    // setBfree's lower manual sounds with its own registration, and its
-    // note-off on that channel ends it.
-    let (_, lower_peak) = measure_ch(&mut engine, &mut bus, 60, 1);
-    let mut tail = 0.0f32;
-    for _ in 0..20 {
-        engine.render(&mut buf, 2);
-        tail = buf.iter().fold(tail, |m, x| m.max(x.abs()));
-    }
-    println!("organ-test: lower manual (channel 2) C4 peak {lower_peak:.3}, after its note-off {tail:.4}");
-    anyhow::ensure!(lower_peak > 1e-3, "the lower manual (channel 2) is silent");
-    anyhow::ensure!(tail < lower_peak * 0.5, "the lower manual kept sounding after its channel-2 note-off ({tail:.4})");
-    // A Nord Electro 2 on a MIDI interface plays the same registrations with
-    // its own drawbar CCs, through the profile's bindings.
-    let nord = SourceId::Hardware(3);
-    let profile = crate::instruments::builtin().into_iter().find(|p| p.id == "nord-electro-2").expect("built-in profile");
-    let organ_kind = NodeKind::Lv2 { uri: Lv2Uri::new(B_SYNTH) };
-    for b in profile.bindings(&organ_kind) {
-        bus.send(Command::MatrixCcMap { source: nord, dest: organ, cc: b.cc, param: Some(b.param), target: b.target, scale: b.scale });
-    }
-    let nord_bars = |bus: &mut crate::control::CommandBus, bars: [u8; DRAWBARS]| {
-        for (i, b) in bars.iter().enumerate() {
-            // The Electro's LED drawbars send the start of each position's section.
-            let value = (*b as u32 * 128).div_ceil(9) as u8;
-            bus.send(Command::Cc { source: nord, channel: 0, cc: 16 + i as u8, value });
-        }
-    };
-    nord_bars(&mut bus, [0, 0, 0, 0, 0, 0, 0, 0, 8]);
-    for _ in 0..10 { engine.render(&mut buf, 2); }
-    let (nord_high, _) = measure(&mut engine, &mut bus, 48);
-    nord_bars(&mut bus, [8, 0, 0, 0, 0, 0, 0, 0, 0]);
-    for _ in 0..10 { engine.render(&mut buf, 2); }
-    let (nord_low, _) = measure(&mut engine, &mut bus, 48);
-    println!("organ-test: Nord Electro 2 drawbars: 1' only {nord_high:.0}/s; 16' only {nord_low:.0}/s");
-    anyhow::ensure!(nord_high > 6.0 * nord_low, "the Nord Electro 2 drawbar CCs did not change the registration ({nord_high:.0} vs {nord_low:.0} crossings/s)");
-    println!("organ-test: OK — drawbar CCs reach setBfree, also those sent while it loaded, and a Nord Electro 2 pulls them");
-    Ok(())
-}
-
 /// `midifx-test`: the REAL Carla "MIDI Transpose" LV2 plugin as a MIDI strip
 /// (issue #86). Scripted events → matrix → MIDI-FX unit → rig instrument:
 /// the instrument must receive the transposed pitch, a knob value sent while
@@ -11396,119 +11179,6 @@ pub fn lv2_instrument_engine_test() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `guitar-rig-test` (issue #92): the Guitar rig template end to end — a
-/// synthetic plucked-string input into the Audio In ring, through the
-/// template's stomps, amp and cabinet, audibly transformed at the Master.
-/// Skips cleanly when the Guitarix card is not installed.
-pub fn guitar_rig_test() -> anyhow::Result<()> {
-    use crate::control::{command_bus, Command, NodeKind};
-    let sr = 48000.0f32;
-    if crate::lv2::Lv2Plugin::load(crate::guitar::AMP, sr as f64, 512).is_err() {
-        println!("guitar-rig-test: SKIP — the Guitarix card is not installed (catalog card 'guitarix')");
-        return Ok(());
-    }
-    let session = crate::session::Template::GuitarRig.session();
-    let ain = session.graph.nodes.iter()
-        .find(|n| matches!(n.kind, NodeKind::AudioIn { .. }))
-        .map(|n| n.id)
-        .ok_or_else(|| anyhow::anyhow!("the Guitar rig template has no Audio In"))?;
-    let (mut bus, drain) = command_bus();
-    // The app's path (rule 46): the loader thread instantiates the LV2 units
-    // after a LoadGraph; the rig's values follow, and nothing is fed until
-    // every unit is live (an unattached unit would pass nothing and make the
-    // measurement a race).
-    let mut engine = GraphEngine::new(crate::control::Graph::default(), drain, sr as f64, vec![]);
-    engine.spawn_lv2_loader();
-    bus.send(Command::LoadGraph { graph: session.graph.clone() });
-    for p in session.params() {
-        bus.send(Command::SetParam { node: p.node, param: p.param, value: p.value });
-    }
-    let want = session.graph.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Lv2 { .. })).count();
-    let t0 = std::time::Instant::now();
-    let mut warm = vec![0.0f32; crate::bridge::BUFFER_FRAMES as usize * 2];
-    while engine.lv2.len() < want {
-        anyhow::ensure!(t0.elapsed().as_secs() < 15, "the guitarix units did not load ({}/{want})", engine.lv2.len());
-        engine.render(&mut warm, 2);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    for _ in 0..8 { engine.render(&mut warm, 2); }
-    // Side channel + data ring, exactly as the app's capture path hands them
-    // to the engine (the unit tests do the same).
-    let (mut side_tx, side_rx) = rtrb::RingBuffer::<(u32, rtrb::Consumer<f32>)>::new(8);
-    engine.set_audio_in_channel(side_rx);
-    let ring = sr as usize * 2; // one second of stereo input
-    let (mut data_tx, data_rx) = rtrb::RingBuffer::<f32>::new(ring);
-    let _ = side_tx.push((ain, data_rx));
-
-    // The "string": a 220 Hz tone with a slow pluck envelope (the tube stage
-    // needs level to crunch, so the decay is gentle), then a 40 ms fade so
-    // the input ends at silence (a starved ring repeats its last sample —
-    // never leave it holding a nonzero constant).
-    let steady_secs = 1.0f32;
-    let n = (sr * steady_secs) as usize;
-    let mut input = Vec::with_capacity(n * 2);
-    for i in 0..n {
-        let t = i as f32 / sr;
-        let env = (-t * 0.8).exp();
-        let s = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.45 * env;
-        input.push(s);
-        input.push(s);
-    }
-    let fade = (0.04 * sr) as usize;
-    for i in 0..fade {
-        let g = 1.0 - i as f32 / fade as f32;
-        input[i * 2] *= g;
-        input[i * 2 + 1] *= g;
-    }
-    // Render in 256-frame blocks, feeding the ring as the engine drains it.
-    let block = crate::bridge::BUFFER_FRAMES as usize;
-    let mut buf = vec![0.0f32; block * 2];
-    let mut master: Vec<f32> = Vec::with_capacity(n * 2);
-    let mut fed = 0usize;
-    engine.render(&mut buf, 2); // attach the consumer, settle the chain
-    // A capture delivers a block at a time, never a second at once (the
-    // engine cuts a backlog to its target fill, Drift::catch_up): keep the
-    // ring two blocks ahead of the render.
-    while master.len() < n * 2 {
-        while fed < input.len() && ring - data_tx.slots() < block * 4 && data_tx.push(input[fed]).is_ok() {
-            fed += 1;
-        }
-        engine.render(&mut buf, 2);
-        master.extend_from_slice(&buf);
-    }
-    let steady = &master[..n * 2];
-    let l: Vec<f32> = steady.iter().step_by(2).copied().collect();
-    let peak = l.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-    // The middle of the steady phase, clear of the pluck envelope's start.
-    let mid = &l[(n / 4)..(3 * n / 4)];
-    // 100 ms of the middle: short enough that the pluck decay is flat.
-    let win = &mid[mid.len() / 2..mid.len() / 2 + (sr as usize / 10)];
-    let ratio = crate::analysis::non_fundamental_share(win, 220.0, sr);
-    let rms = (mid.iter().map(|s| (s * s) as f64).sum::<f64>() / mid.len() as f64).sqrt() as f32;
-
-    // The tail: input silent, the delay/reverb part of the chain still sounds.
-    // The first 100 ms are the played note's own decay; the peak after that
-    // is the echoes and the reverb.
-    let mut tail_peak = 0.0f32;
-    for blk in 0..(sr as usize * 12 / 10 / block) {
-        engine.render(&mut buf, 2);
-        if blk * block >= sr as usize / 10 {
-            tail_peak = buf.iter().fold(tail_peak, |m, s| m.max(s.abs()));
-        }
-    }
-    let (dropped, starved) = engine.audio_in_status(ain).unwrap_or((0, 0));
-    println!(
-        "guitar-rig-test: Audio In → Scream → Delay → Reverb → Amp → Cabinet → Master\n  \
-         steady peak {peak:.4} RMS {rms:.4} · non-fundamental power {ratio:.4} · \
-         tail peak after silence {tail_peak:.4} · ring {dropped} dropped {starved} starved"
-    );
-    anyhow::ensure!(peak > 1e-3, "the rig is silent at the master (peak {peak:.4})");
-    anyhow::ensure!(ratio > 0.005, "the rig is transparent (non-fundamental power {ratio:.4}): the amp did not transform the input");
-    anyhow::ensure!(tail_peak > 1e-4, "no delay/reverb tail after the input stopped (peak {tail_peak:.4})");
-    println!("guitar-rig-test: OK — the input is audible and audibly transformed on the way to Master");
-    Ok(())
-}
-
 /// `lv2-async-test`: adding an LV2 synth must not stall the audio thread.
 /// Adds Vitalium via AddNode with and without the loader thread, reports
 /// the longest render block, then plays a note and checks it sounds.
@@ -11559,344 +11229,6 @@ pub fn lv2_async_test() -> anyhow::Result<()> {
     }
     anyhow::ensure!(worst[1] < std::time::Duration::from_millis(5), "render blocked {:?} with the loader", worst[1]);
     println!("lv2-async-test: OK — the loader keeps every render block under one buffer while {uri} loads");
-    Ok(())
-}
-
-/// What a held note sounds like, coarsely: loudness, pitch-ish zero-crossing
-/// rate and brightness (high-frequency share).
-#[derive(Clone, Copy)]
-struct Timbre {
-    rms: f32,
-    zero_cross_hz: f32,
-    brightness: f32,
-}
-
-impl Timbre {
-    /// How far apart two timbres are: the sum of their relative differences.
-    fn distance(self, other: Timbre) -> f32 {
-        let rel = |a: f32, b: f32| (a - b).abs() / a.abs().max(b.abs()).max(1e-6);
-        rel(self.rms, other.rms) + rel(self.zero_cross_hz, other.zero_cross_hz) + rel(self.brightness, other.brightness)
-    }
-}
-
-/// Hold `note` for half a second at the engine's master and describe it,
-/// then release it and let the tail ring out.
-fn timbre_of_note(engine: &mut GraphEngine, bus: &mut crate::control::CommandBus, note: u8, sr: f64) -> Timbre {
-    use crate::control::Command;
-    use crate::matrix::SourceId;
-    let mut buf = vec![0.0f32; 512 * 2];
-    bus.send(Command::NoteOn { note, velocity: 0.9, source: SourceId::Keys, channel: 0 });
-    let (mut zc, mut sq, mut dsq, mut n, mut prev) = (0usize, 0.0f64, 0.0f64, 0usize, 0.0f32);
-    for _ in 0..(sr as usize / 2 / 512) {
-        engine.render(&mut buf, 2);
-        for f in buf.chunks(2) {
-            let x = f[0];
-            if (x > 0.0) != (prev > 0.0) { zc += 1; }
-            sq += (x * x) as f64;
-            dsq += ((x - prev) * (x - prev)) as f64;
-            prev = x;
-            n += 1;
-        }
-    }
-    bus.send(Command::NoteOff { note, source: SourceId::Keys, channel: 0 });
-    for _ in 0..(sr as usize * 2 / 512) { engine.render(&mut buf, 2); }
-    let rms = (sq / n as f64).sqrt() as f32;
-    Timbre { rms, zero_cross_hz: zc as f32 / n as f32 * sr as f32 / 2.0, brightness: (dsq / n as f64).sqrt() as f32 / rms.max(1e-9) }
-}
-
-/// One instrument of `sound-library-test`: its library, a search, and one
-/// sound loaded through the engine. Ok(line) describes what was proven.
-fn sound_library_check(instrument: &crate::sounds::Instrument, query: &str) -> anyhow::Result<String> {
-    use crate::control::{command_bus, name_bytes, Command, Graph, Lv2Uri, NodeKind, PortKind, PortRef};
-    use crate::sounds::{Instrument, Libraries, Load, Lookup, Target};
-    let sr = 48000.0;
-    let (mut bus, drain) = command_bus();
-    let mut g = Graph::default();
-    g.reserve(16, 16);
-    let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-    let kind = match instrument {
-        Instrument::Clap(id) => NodeKind::Clap { plugin_id: crate::control::ClapId::new(id) },
-        Instrument::Vst3(id) => NodeKind::Vst3 { plugin_id: crate::control::ClapId::new(id) },
-        Instrument::Lv2(uri) => NodeKind::Lv2 { uri: Lv2Uri::new(uri) },
-    };
-    let node = g.add_node(kind, name_bytes("INSTRUMENT"));
-    let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-    g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node, port: 0 }, PortKind::Midi);
-    g.connect_with_id(2, PortRef { node, port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio);
-
-    let mut buf = vec![0.0f32; 512 * 2];
-    let (mut engine, mut clap) = match instrument {
-        Instrument::Clap(id) => {
-            let (voice, main) = crate::host::ClapVoice::new_plugin(sr, id)?;
-            let controller = voice.controller();
-            (GraphEngine::new(g, drain, sr, vec![(node, voice)]), Some((crate::host::HostedClapMain::Local(main), controller)))
-        }
-        Instrument::Vst3(id) => {
-            let key = crate::vst3::voice_key(crate::vst3::strip_vst3_key(id).unwrap_or(id));
-            let (voice, main) = crate::host::ClapVoice::new_plugin(sr, &key)?;
-            let controller = voice.controller();
-            (GraphEngine::new(g, drain, sr, vec![(node, voice)]), Some((crate::host::HostedClapMain::Local(main), controller)))
-        }
-        Instrument::Lv2(uri) => {
-            // The app's path: the loader thread instantiates the plugin.
-            let mut engine = GraphEngine::new(Graph::default(), drain, sr, vec![]);
-            engine.spawn_lv2_loader();
-            bus.send(Command::LoadGraph { graph: g });
-            let start = std::time::Instant::now();
-            while !engine.lv2.iter().any(|s| s.node == node) {
-                anyhow::ensure!(start.elapsed() < std::time::Duration::from_secs(10), "{uri} never attached");
-                engine.render(&mut buf, 2);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            (engine, None)
-        }
-    };
-
-    let library = match Libraries::blocking(crate::sounds::scan).get(instrument) {
-        Lookup::Ready(library) => library,
-        Lookup::AskPlugin => {
-            let (main, _) = clap.as_mut().ok_or_else(|| anyhow::anyhow!("a preset parameter needs the live plugin"))?;
-            let params = main.param_list();
-            std::sync::Arc::new(crate::sounds::preset_param_library(&params, |id, value| main.param_text(id, value)))
-        }
-        Lookup::Scanning => anyhow::bail!("a blocking library never reports a scan in progress"),
-    };
-    anyhow::ensure!(!library.sounds.is_empty(), "no {} found (its parameters: {})", library.kind, library.params.iter().take(6).cloned().collect::<Vec<_>>().join(", "));
-    let hits = crate::sounds::search(&library.sounds, query, 5).labels;
-    let label = hits.first().ok_or_else(|| anyhow::anyhow!("no {} matches '{query}' ({} in the library)", library.kind, library.sounds.len()))?;
-    let sound = crate::sounds::find(&library.sounds, label).ok_or_else(|| anyhow::anyhow!("'{label}' was listed but is not found"))?;
-    anyhow::ensure!(sound.label() == *label, "'{label}' was listed, but find picks '{}'", sound.label());
-
-    for _ in 0..20 { engine.render(&mut buf, 2); }
-    let before = timbre_of_note(&mut engine, &mut bus, 60, sr);
-    let state_before = clap.as_mut().and_then(|(main, _)| main.save_state().ok());
-    crate::sounds::load(sound, Target { node, clap: clap.as_mut().map(|(main, controller)| (main, &*controller)), bus: Some(&mut bus) })
-        .map_err(|e| anyhow::anyhow!("loading '{label}': {e}"))?;
-    // A plugin applies state and parameters on the audio thread; an LV2
-    // preset comes back from the loader thread; Unsampled Piano rebuilds its
-    // modal instrument on a background thread (~1.4 s) and retires the old
-    // engine over 0.1 s of quiet output.
-    let (iters, sleep_ms) = if matches!(sound.load, Load::UnsampledPianoProfile(_)) {
-        (250, 10)
-    } else {
-        (40, 5)
-    };
-    for _ in 0..iters {
-        engine.render(&mut buf, 2);
-        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-    }
-    let readback = match &sound.load {
-        Load::ParamValue { param, value } => {
-            let (main, _) = clap.as_mut().ok_or_else(|| anyhow::anyhow!("no live plugin"))?;
-            let now = main.param_value(*param);
-            anyhow::ensure!(now == Some(*value), "parameter {param} reads {now:?} after loading '{label}', expected {value}");
-            format!("parameter {param} = {value} ('{}')", main.param_text(*param, *value))
-        }
-        Load::MidiProgram(program) => {
-            let last = engine.lv2_last_note(node);
-            anyhow::ensure!(last == Some([0xC0, *program, 0]), "the plugin's last MIDI event is {last:?}, expected programme change {program}");
-            format!("programme change {program} reached the plugin")
-        }
-        Load::SurgePatch(_) | Load::DexedVoice { .. } | Load::ValueTreePatch(_) | Load::AeolusRegistration(_) => {
-            let (main, _) = clap.as_mut().ok_or_else(|| anyhow::anyhow!("no live plugin"))?;
-            let state = main.save_state()?;
-            anyhow::ensure!(Some(&state) != state_before.as_ref(), "plugin state unchanged after loading '{label}'");
-            "plugin state changed".to_string()
-        }
-        Load::UnsampledPianoProfile(profile) => {
-            let (main, _) = clap.as_mut().ok_or_else(|| anyhow::anyhow!("no live plugin"))?;
-            let state = main.save_state()?;
-            anyhow::ensure!(Some(&state) != state_before.as_ref(), "plugin state unchanged after loading '{label}'");
-            let detected = crate::unsampled_piano::detect_profile(&state);
-            anyhow::ensure!(detected == Some(*profile), "detected profile {detected:?} after loading '{label}', expected {profile:?}");
-            format!("profile {} active", profile.name)
-        }
-        Load::Factory => "the factory instrument plays its own sound".to_string(),
-        Load::VitalPatch(path) => vital_patch_readback(&mut engine, node, path)?,
-        Load::Lv2Preset(uri) => {
-            let preset = crate::lv2::discover_presets(instrument.id())
-                .into_iter().find(|p| p.uri == *uri).ok_or_else(|| anyhow::anyhow!("preset {uri} vanished"))?;
-            let slot = engine.lv2.iter().find(|s| s.node == node).ok_or_else(|| anyhow::anyhow!("LV2 slot gone"))?;
-            let controls = slot.plugin.control_descs();
-            let (set, total) = preset.values.iter().fold((0, 0), |(set, total), (symbol, value)| {
-                match controls.iter().find(|c| c.symbol == *symbol) {
-                    Some(c) => (set + ((c.value - value).abs() < 1e-5) as usize, total + 1),
-                    None => (set, total),
-                }
-            });
-            anyhow::ensure!(total > 0 && set == total, "{set} of {total} preset controls hold the preset's value");
-            format!("{set}/{total} controls hold the preset's values")
-        }
-    };
-    let after = timbre_of_note(&mut engine, &mut bus, 60, sr);
-    anyhow::ensure!(after.rms > 1e-4, "'{label}' is silent (rms {:.5})", after.rms);
-    let distance = before.distance(after);
-    anyhow::ensure!(distance > 0.1, "'{label}' sounds like the sound before it (distance {distance:.3})");
-    // Aeolus' face draws one stop the way the face does it (state out, one
-    // stop changed, state in): the pedal's Bourdon 16 must be heard and read back.
-    let mut stop = String::new();
-    if instrument.id() == crate::aeolus::AEOLUS_ID {
-        let (main, _) = clap.as_mut().ok_or_else(|| anyhow::anyhow!("no live plugin"))?;
-        let next = crate::aeolus::with_stop(&main.save_state()?, 3, 1, true).ok_or_else(|| anyhow::anyhow!("no Pedal Bourdon 16 in the state"))?;
-        main.load_state(&next)?;
-        for _ in 0..40 {
-            engine.render(&mut buf, 2);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let (main, _) = clap.as_mut().ok_or_else(|| anyhow::anyhow!("no live plugin"))?;
-        let drawn = crate::aeolus::drawn(&main.save_state()?).ok_or_else(|| anyhow::anyhow!("the stops do not read back"))?;
-        anyhow::ensure!(drawn[3] == 0b10, "the pedal reads back {:#b}, expected only Bourdon 16", drawn[3]);
-        let bourdon = timbre_of_note(&mut engine, &mut bus, 60, sr);
-        let d = after.distance(bourdon);
-        anyhow::ensure!(d > 0.1, "drawing the Bourdon 16 changed nothing (distance {d:.3})");
-        stop = format!(" · stop Pedal Bourdon 16 drawn, reads back, rms {:.4} ~{:.0} Hz (distance {d:.2})", bourdon.rms, bourdon.zero_cross_hz);
-    }
-    Ok(format!("{} {} · '{query}' finds {} (first: '{label}') · loaded: {readback} · note 60 before rms {:.4} ~{:.0} Hz, after rms {:.4} ~{:.0} Hz (distance {distance:.2}){stop}",
-        library.sounds.len(), library.kind, hits.len(), before.rms, before.zero_cross_hz, after.rms, after.zero_cross_hz))
-}
-
-/// Does the node's Vitalium now hold `path`'s patch? Its saved state must
-/// carry the patch's settings: every number in it, wavetables aside, and
-/// the tempo, which follows the host's song clock.
-fn vital_patch_readback(engine: &mut GraphEngine, node: NodeId, path: &std::path::Path) -> anyhow::Result<String> {
-    let parse = |bytes: &[u8]| -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::from_str(String::from_utf8_lossy(bytes).trim_end_matches('\0'))?)
-    };
-    let patch = parse(&std::fs::read(path)?)?;
-    let saved = parse(&engine.lv2_saved_state(node, "urn:juce:stateBinary")?)?;
-    let (want, have) = (&patch["settings"], &saved["settings"]);
-    let numbers: Vec<(&String, f64)> = want.as_object().into_iter().flatten().filter(|(k, _)| *k != "beats_per_minute").filter_map(|(k, v)| Some((k, v.as_f64()?))).collect();
-    let same = numbers.iter().filter(|(k, v)| have[k.as_str()].as_f64().is_some_and(|h| (h - v).abs() <= 1e-4 * v.abs().max(1.0))).count();
-    let differ: Vec<String> = numbers.iter().filter(|(k, v)| !have[k.as_str()].as_f64().is_some_and(|h| (h - v).abs() <= 1e-4 * v.abs().max(1.0)))
-        .map(|(k, v)| format!("{k} {v} → {}", have[k.as_str()])).collect();
-    anyhow::ensure!(!numbers.is_empty() && same == numbers.len(), "{same} of {} patch settings hold the patch's value ({})", numbers.len(), differ.join(", "));
-    Ok(format!("{same}/{} patch settings hold the patch's values", numbers.len()))
-}
-
-/// `sound-library-test`: every catalog instrument installed on this machine
-/// lists its sound library, answers a search and loads one sound through
-/// the real engine, proven by a readback and by the note sounding different.
-/// `queries` (`<catalog id>=<words>`) replace the built-in search per
-/// instrument, e.g. `vitalium=woody` to load an imported Vital patch.
-pub fn sound_library_test(queries: &[String]) -> anyhow::Result<()> {
-    use crate::sounds::Instrument;
-    let asked = |id: &str| queries.iter().find_map(|q| q.strip_prefix(id).and_then(|r| r.strip_prefix('=')).map(str::to_string));
-    // A search the instrument's library should answer; None: kabelsalat
-    // has no library for that card yet (it plays the plugin's own presets
-    // in the plugin's editor).
-    let builtin = |id: &str| match id {
-        "setbfree" => Some("jazz"),
-        "dexed" => Some("brass"),
-        "vitalium" => Some("pad"),
-        "aeolus" => Some("flute"),
-        "unsampled-piano" => Some("light dry"),
-        "surge-xt" | "yanes" | "odin2" | "floe" => Some("bass"),
-        _ => None,
-    };
-    let clap = crate::host::list_clap_plugins();
-    let lv2 = crate::lv2::discover();
-    let (mut tested, mut failed) = (0, Vec::new());
-    for entry in crate::catalog::CATALOG {
-        let instrument = match entry.clap_id {
-            Some(id) => clap.iter().any(|p| p.id == id).then(|| Instrument::Clap(id.to_string())),
-            None => entry.lv2_uris.iter().find(|u| lv2.iter().any(|p| p.uri == **u)).map(|u| Instrument::Lv2(u.to_string())),
-        };
-        let Some(instrument) = instrument else {
-            println!("  {:<9} not installed, skipped", entry.name);
-            continue;
-        };
-        // An effect suite has no sounds to browse (rule 94: Guitarix ships
-        // amp/cab/stomp plugins and standalone rig files, no LV2 presets).
-        if entry.plugin_type != crate::plugins::PluginType::Instrument {
-            println!("  {:<9} an effect, not an instrument: no sound library, skipped", entry.name);
-            continue;
-        }
-        let Some(query) = asked(entry.id).or_else(|| builtin(entry.id).map(str::to_string)) else {
-            println!("  {:<9} no sound library in kabelsalat yet, skipped", entry.name);
-            continue;
-        };
-        tested += 1;
-        if let Instrument::Clap(id) = &instrument {
-            let providers = crate::host::clap_preset_providers(id)?;
-            println!("  {:<9} CLAP preset-discovery providers in its bundle: {}", entry.name,
-                if providers.is_empty() { "none".to_string() } else { format!("{} ({})", providers.len(), providers.join(", ")) });
-        }
-        match sound_library_check(&instrument, &query) {
-            Ok(line) => println!("  {:<9} {line}", entry.name),
-            Err(e) => {
-                println!("  {:<9} FAILED: {e:#}", entry.name);
-                failed.push(entry.name);
-            }
-        }
-    }
-    anyhow::ensure!(tested > 0, "no catalog instrument is installed");
-    anyhow::ensure!(failed.is_empty(), "sound-library-test: {} of {tested} instrument(s) failed: {}", failed.len(), failed.join(", "));
-    println!("sound-library-test: OK — {tested} instrument(s): library listed, searched, one sound loaded through the engine and heard");
-    Ok(())
-}
-
-/// `wind-test [query]`: a Vital wind patch (default: the first match for
-/// "woody") played through the engine the way a wind controller plays it.
-/// Note 60 sounds for 2 s without breath, then with a breath swell sent as
-/// channel pressure ([`Command::Pressure`], what the hardware input sends);
-/// a wind patch is nearly silent without breath and opens with it.
-pub fn wind_test(query: Option<&str>) -> anyhow::Result<()> {
-    use crate::control::{command_bus, name_bytes, Graph, Lv2Uri, NodeKind, PortKind, PortRef};
-    use crate::sounds::{Instrument, Libraries, Lookup, Target};
-    let query = query.unwrap_or("woody");
-    let (sr, block) = (48000.0, 256usize);
-    let instrument = Instrument::Lv2(crate::vital::URI.to_string());
-    anyhow::ensure!(crate::lv2::discover().iter().any(|p| p.uri == crate::vital::URI), "Vitalium is not installed");
-    let Lookup::Ready(library) = Libraries::blocking(crate::sounds::scan).get(&instrument) else {
-        anyhow::bail!("Vitalium's library did not read")
-    };
-    let label = crate::sounds::search(&library.sounds, query, 1).labels.into_iter().next()
-        .ok_or_else(|| anyhow::anyhow!("no Vital patch matches '{query}' ({} in the library); import a wind bank with `kabelsalat vital-import`", library.sounds.len()))?;
-    let sound = crate::sounds::find(&library.sounds, &label).ok_or_else(|| anyhow::anyhow!("'{label}' vanished"))?;
-
-    let (mut bus, drain) = command_bus();
-    let mut g = Graph::default();
-    let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-    let node = g.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(crate::vital::URI) }, name_bytes("VITALIUM"));
-    let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-    g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node, port: 0 }, PortKind::Midi);
-    g.connect_with_id(2, PortRef { node, port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio);
-    g.connect_with_id(3, PortRef { node, port: 1 }, PortRef { node: master, port: 1 }, PortKind::Audio);
-    let mut engine = GraphEngine::new(Graph::default(), drain, sr, vec![]);
-    engine.spawn_lv2_loader();
-    bus.send(Command::LoadGraph { graph: g });
-    let mut buf = vec![0.0f32; block * 2];
-    let start = std::time::Instant::now();
-    while !engine.lv2.iter().any(|s| s.node == node) {
-        anyhow::ensure!(start.elapsed() < std::time::Duration::from_secs(10), "Vitalium never attached");
-        engine.render(&mut buf, 2);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    crate::sounds::load(sound, Target { node, clap: None, bus: Some(&mut bus) }).map_err(|e| anyhow::anyhow!("loading '{label}': {e}"))?;
-    for _ in 0..40 {
-        engine.render(&mut buf, 2);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let blocks = (2.0 * sr) as usize / block;
-    let mut play = |engine: &mut GraphEngine, bus: &mut crate::control::CommandBus, breath: &dyn Fn(f32) -> u8| -> f64 {
-        let mut sum = 0.0f64;
-        bus.send(Command::NoteOn { note: 60, velocity: 0.8, source: SourceId::Keys, channel: 0 });
-        for b in 0..blocks {
-            bus.send(Command::Pressure { source: SourceId::Keys, channel: 0, note: None, value: breath(b as f32 / blocks as f32) });
-            engine.render(&mut buf, 2);
-            sum += buf.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
-        }
-        bus.send(Command::Pressure { source: SourceId::Keys, channel: 0, note: None, value: 0 });
-        bus.send(Command::NoteOff { note: 60, source: SourceId::Keys, channel: 0 });
-        for _ in 0..80 { engine.render(&mut buf, 2); }
-        (sum / (blocks * block * 2) as f64).sqrt()
-    };
-    let still = play(&mut engine, &mut bus, &|_| 0);
-    let blown = play(&mut engine, &mut bus, &|t| ((t * std::f32::consts::PI).sin() * 127.0).round() as u8);
-    println!("wind-test: '{label}' through the engine · note 60 for 2 s: rms {still:.4} without breath, {blown:.4} with a breath swell (channel pressure)");
-    anyhow::ensure!(blown > 1e-3, "'{label}' is silent with breath (rms {blown:.5})");
-    anyhow::ensure!(blown > still * 4.0, "breath does not open '{label}': rms {still:.4} without, {blown:.4} with");
-    println!("wind-test: OK — breath reaches Vitalium as channel pressure and opens the wind patch");
     Ok(())
 }
 

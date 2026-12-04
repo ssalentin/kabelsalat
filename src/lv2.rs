@@ -2318,21 +2318,18 @@ struct Lv2StateInterface {
     restore: Option<extern "C" fn(Lv2Handle, Lv2StateRetrieve, *mut c_void, u32, *const *const Lv2Feature) -> i32>,
 }
 
-/// How a plugin's state is handed over: the one property it restores from,
-/// and the check a value must pass before the plugin sees it.
+/// How a plugin's state is handed over: the one property it restores from.
 pub struct StateFormat {
     pub key: &'static str,
     pub kind: &'static str,
-    pub check: fn(&[u8]) -> Result<(), String>,
 }
 
 const ATOM_CHUNK: &str = "http://lv2plug.in/ns/ext/atom#Chunk";
 
-/// The state format of a plugin whose state the app hands over; None for
-/// every other plugin. JUCE's LV2 wrapper keeps the whole state in one
-/// chunk (`urn:juce:stateBinary`); for Vitalium that chunk is a Vital patch.
+/// The state format of an LV2 plugin whose whole state lives in a single chunk
+/// property (`urn:juce:stateBinary` for JUCE LV2 wrappers).
 pub fn state_format(uri: &str) -> Option<StateFormat> {
-    (uri == crate::vital::URI).then_some(StateFormat { key: "urn:juce:stateBinary", kind: ATOM_CHUNK, check: crate::vital::check_patch })
+    (uri == "urn:distrho:vitalium").then_some(StateFormat { key: "urn:juce:stateBinary", kind: ATOM_CHUNK })
 }
 
 /// One property a restore hands the plugin: (key URID, type URID, value).
@@ -5043,7 +5040,7 @@ mod tests {
         // Guitar rig would pass audio untouched otherwise). Probes the real
         // plugin when the Guitarix card is installed, skips in CI.
         let _one_at_a_time = VITALIUM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(mut amp) = Lv2Plugin::load(crate::guitar::AMP, 48000.0, 512) else { return };
+        let Ok(mut amp) = Lv2Plugin::load("http://guitarix.sourceforge.net/plugins/gx_amp#GUITARIX", 48000.0, 512) else { return };
 
         fn harmonics_over_fundamental(amp: &mut Lv2Plugin, bypass: Option<f32>) -> f32 {
             let block = 512usize;
@@ -5098,7 +5095,6 @@ mod tests {
         let (drive, pregain, distortion, highgain) = (
             ctl(&amp, "Drive"), ctl(&amp, "PreGain"), ctl(&amp, "Distortion"), ctl(&amp, "HIGHGAIN"),
         );
-        assert_eq!(drive.index, crate::guitar::AMP_DRIVE_CTRL, "the template's Drive ordinal follows the plugin's port order");
         for (sym, idx, v) in [
             ("Drive", drive.index, 1.0),
             ("Distortion", distortion.index, 0.8),

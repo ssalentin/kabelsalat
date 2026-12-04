@@ -56,7 +56,7 @@ pub fn run_test() -> anyhow::Result<()> {
     use std::sync::{Arc, Mutex};
     println!("=== first-run-test (isolated home, no plugin, no config) ===");
     let t0 = Instant::now();
-    let home = crate::catalog::home_dir().join(".cache").join(format!("ksalat-firstrun-{}", std::process::id()));
+    let home = crate::config::home_dir().join(".cache").join(format!("ksalat-firstrun-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home)?;
     // Isolated: nothing of the user's config, plugins or sessions is read.

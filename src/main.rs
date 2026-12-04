@@ -8,7 +8,6 @@
 /// Release version and the commit it was built from, e.g. "0.1.0 (abc1234)".
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("KABELSALAT_COMMIT"), ")");
 
-mod aeolus;
 mod analysis;
 mod alsaseq;
 mod arp;
@@ -21,7 +20,6 @@ mod audio_recover;
 mod binarch;
 mod bridge;
 mod capture;
-mod catalog;
 mod clocksend;
 mod clockin;
 mod config;
@@ -31,9 +29,7 @@ mod engine;
 mod engine_info;
 mod factory;
 mod firstrun;
-mod guitar;
 mod host;
-mod juce;
 mod layer;
 mod keyboard;
 mod lv2;
@@ -42,7 +38,6 @@ mod main_controls;
 mod markers;
 mod matrix;
 mod mcp;
-mod organ;
 mod instruments;
 mod out_routes;
 mod midi;
@@ -55,15 +50,12 @@ mod rope;
 mod session;
 mod setlist;
 mod show;
-mod sounds;
 mod theme;
 mod transport;
 mod ui;
-mod unsampled_piano;
-mod vital;
 mod vst3;
 
-const MODES: &str = "app [--headless], sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, guitar-rig-test, midi-test, host-test, ui-demo, mcp [--attach], send, session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, sound-library-test, many-voices-test, arp-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, setlist-window-test, levels-test [--save <dir>], preshow-check <session.ksalat>, send-test, lv2-async-test, organ-test, editor-test [plugin-id...], catalog-install-test [id...]";
+const MODES: &str = "app [--headless], sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, midi-test, host-test, ui-demo, mcp [--attach], send, session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, many-voices-test, arp-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, setlist-window-test, levels-test [--save <dir>], preshow-check <session.ksalat>, send-test, lv2-async-test, editor-test [plugin-id...]";
 
 fn main() -> anyhow::Result<()> {
     plugin_window::ensure_x11_egl_platform();
@@ -143,7 +135,6 @@ fn run() -> anyhow::Result<()> {
             vst3::run_scan_vst3(std::path::Path::new(&path))
         }
         "vst3-test" => vst3::run_vst3_test(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "catalog-install-test" => catalog::install_test(&std::env::args().skip(2).collect::<Vec<_>>()),
         "session-test" => ui::run_session_test(),
         "engine-bench" => engine::bench(),
         "ui-bench" => ui::run_ui_bench(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -161,23 +152,9 @@ fn run() -> anyhow::Result<()> {
         "clock-test" => clocksend::run_clock_test(),
         "edge-level-test" => engine::edge_level_test(),
         "lv2-instrument-test" => lv2::instrument_test(),
-        "organ-test" => engine::organ_test(),
         "lv2-instrument-engine-test" => engine::lv2_instrument_engine_test(),
         "midifx-test" => engine::midifx_test(),
         "lv2-async-test" => engine::lv2_async_test(),
-        "wind-test" => engine::wind_test(std::env::args().nth(2).as_deref()),
-        "sound-library-test" => engine::sound_library_test(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "vital-test" => vital::run_test(&std::env::args_os().skip(2).map(Into::into).collect::<Vec<_>>()),
-        "vital-import" => {
-            let files: Vec<std::path::PathBuf> = std::env::args_os().skip(2).map(Into::into).collect();
-            anyhow::ensure!(!files.is_empty(), "usage: kabelsalat vital-import <file.vitalbank|file.vital>...");
-            let data = vital::data_dir();
-            for f in &files {
-                println!("{}: {}", f.display(), vital::import(f, &data).map_err(|e| anyhow::anyhow!(e))?);
-            }
-            println!("into {}", data.display());
-            Ok(())
-        }
         "add-node-test" => engine::add_node_test(),
         "many-voices-test" => engine::many_voices_test(),
         "arp-test" => engine::arp_test(),
@@ -202,7 +179,6 @@ fn run() -> anyhow::Result<()> {
         "hotplug-test" => audio_recover::run_test(),
         "stage-out-test" => out_routes::run_stage_test(),
         "monitor-latency-test" => audio_in::run_monitor_latency_test(),
-        "guitar-rig-test" => engine::guitar_rig_test(),
         "analysis-test" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let save = args.iter().position(|a| a == "--save").and_then(|i| args.get(i + 1));

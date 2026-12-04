@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 
 use crate::control::{name_str, Graph, NodeId, NodeKind, ParamId};
 use crate::matrix::{CcScale, CcTarget, SourceId};
-use crate::organ;
+
+const DRAWBARS: usize = 9;
 
 const BUILTIN: &[(&str, &str)] = &[
     ("nord-electro-2", include_str!("../instruments/nord-electro-2.csv")),
@@ -64,7 +65,7 @@ impl Role {
         let s = s.trim().to_ascii_lowercase();
         let drawbar = |manual, n: &str| {
             let n: usize = n.parse().ok()?;
-            (1..=organ::DRAWBARS).contains(&n).then_some(Role::Drawbar { manual, bar: n - 1 })
+            (1..=DRAWBARS).contains(&n).then_some(Role::Drawbar { manual, bar: n - 1 })
         };
         match s.as_str() {
             "rotary.speed" => Some(Role::RotarySpeed),
@@ -165,39 +166,25 @@ impl Profile {
 fn target(kind: &NodeKind, role: Role) -> Option<(ParamId, CcTarget, CcScale)> {
     match role {
         // Wind breath (CC 2) is forwarded as channel pressure alongside CC 2
-        // on synths (so both Vitalium-style aftertouch patches and Surge/Dexed/
-        // Starbreath CC 2 patches respond), without hijacking organs.
+        // on CLAP, VST3, and LV2 synths.
         Role::Breath => match kind {
-            NodeKind::Clap { plugin_id } if plugin_id.as_str() != crate::aeolus::AEOLUS_ID => {
-                Some((0, CcTarget::ChannelPressure, CcScale::IDENTITY))
-            }
-            NodeKind::Vst3 { .. } => Some((0, CcTarget::ChannelPressure, CcScale::IDENTITY)),
-            NodeKind::Lv2 { .. } if !organ::is_organ(kind) => {
+            NodeKind::Clap { .. } | NodeKind::Vst3 { .. } | NodeKind::Lv2 { .. } => {
                 Some((0, CcTarget::ChannelPressure, CcScale::IDENTITY))
             }
             _ => None,
         },
-        // Glide, hold, sostenuto and legato time pass straight through as
-        // standard MIDI CCs rather than binding a rack knob.
-        Role::Glide | Role::GlideSwitch | Role::LegatoTime | Role::Hold | Role::Sostenuto => None,
-        _ => {
-            if !organ::is_organ(kind) {
-                return None;
-            }
-            let knob = |param, scale| Some((param, CcTarget::Knob, scale));
-            match role {
-                // The organ face plays the upper manual; it has no lower drawbars.
-                Role::Drawbar { manual: Manual::Upper, bar } => knob(organ::drawbar_param(bar), CcScale::stepped(9, 0, 127)),
-                Role::Drawbar { manual: Manual::Lower, .. } => None,
-                // LESLIE steps STOP / SLOW / FAST: the switch lands on SLOW or FAST.
-                Role::RotarySpeed => knob(organ::P_LESLIE, CcScale::stepped(2, 64, 127)),
-                // PERC steps OFF / ON / SOFT: the switch lands on OFF or ON.
-                Role::Percussion => knob(organ::P_PERC, CcScale::stepped(2, 0, 64)),
-                Role::Drive => knob(organ::P_DRIVE, CcScale::IDENTITY),
-                Role::Reverb => knob(organ::P_REVERB, CcScale::IDENTITY),
-                _ => None,
-            }
-        }
+        // Glide, hold, sostenuto, legato time, and organ-specific roles either
+        // pass straight through as MIDI CCs or have no built-in rack target.
+        Role::Glide
+        | Role::GlideSwitch
+        | Role::LegatoTime
+        | Role::Hold
+        | Role::Sostenuto
+        | Role::Drawbar { .. }
+        | Role::RotarySpeed
+        | Role::Percussion
+        | Role::Drive
+        | Role::Reverb => None,
     }
 }
 
@@ -406,10 +393,6 @@ mod tests {
         builtin().into_iter().find(|p| p.id == "nord-electro-2").unwrap()
     }
 
-    fn organ_kind() -> NodeKind {
-        NodeKind::Lv2 { uri: crate::control::Lv2Uri::new(organ::B_SYNTH) }
-    }
-
     #[test]
     fn the_nord_electro_2_chart_is_the_manuals() {
         let p = electro();
@@ -419,42 +402,7 @@ mod tests {
         assert_eq!(p.control(12).unwrap().name, "Piano type", "a quoted note with a comma stays one field");
         assert_eq!(p.control(82).unwrap().role, Some(Role::RotarySpeed));
         assert_eq!(p.control(70).unwrap().role, Some(Role::Drawbar { manual: Manual::Lower, bar: 0 }));
-    }
-
-    #[test]
-    fn the_electro_drives_every_organ_face_control_it_has() {
-        let b = electro().bindings(&organ_kind());
-        let param_of = |cc| b.iter().find(|x| x.cc == cc).map(|x| x.param);
-        for bar in 0..organ::DRAWBARS {
-            assert_eq!(param_of(16 + bar as u8), Some(organ::drawbar_param(bar)), "upper drawbar {bar}");
-            assert_eq!(param_of(70 + bar as u8), None, "the face has no lower manual");
-        }
-        assert_eq!(param_of(82), Some(organ::P_LESLIE));
-        assert_eq!(param_of(87), Some(organ::P_PERC));
-        assert_eq!(param_of(111), Some(organ::P_DRIVE));
-        assert_eq!(b.len(), 12);
-        assert!(b.iter().all(|x| x.target == CcTarget::Knob));
         assert!(electro().bindings(&NodeKind::Clap { plugin_id: crate::control::ClapId::new("org.surge-synth-team.surge-xt") }).is_empty());
-    }
-
-    /// The values a control sends land on the organ's own steps, wherever in
-    /// its section the instrument puts them.
-    #[test]
-    fn switches_and_drawbars_land_on_the_organs_steps() {
-        let b = electro().bindings(&organ_kind());
-        let at = |cc: u8, v: u8| b.iter().find(|x| x.cc == cc).unwrap().scale.norm(v) as f32;
-        for pos in 0..=8u32 {
-            let section = ((pos * 128).div_ceil(9), ((pos + 1) * 128).div_ceil(9) - 1);
-            for v in [section.0, section.1, pos * 127 / 8] {
-                assert_eq!(organ::drawbar_position(at(16, v as u8)), pos as u8, "drawbar value {v}");
-            }
-        }
-        assert_eq!(organ::step_name(organ::P_LESLIE, at(82, 0)), Some("SLOW"));
-        assert_eq!(organ::step_name(organ::P_LESLIE, at(82, 63)), Some("SLOW"));
-        assert_eq!(organ::step_name(organ::P_LESLIE, at(82, 64)), Some("FAST"));
-        assert_eq!(organ::step_name(organ::P_PERC, at(87, 0)), Some("OFF"));
-        assert_eq!(organ::step_name(organ::P_PERC, at(87, 127)), Some("ON"));
-        assert_eq!(at(111, 127), 1.0);
     }
 
     #[test]
@@ -497,16 +445,13 @@ mod tests {
         assert_eq!(ewi5k.control(43).unwrap().name, "Expression LSB");
         assert_eq!(ewi5k.control(104).unwrap().role, Some(Role::LegatoTime));
 
-        // Both EWIs bind CC 2 breath → ChannelPressure on CLAP & LV2 synths, not on organs.
+        // Both EWIs bind CC 2 breath → ChannelPressure on CLAP & LV2 synths.
         let surge = NodeKind::Clap { plugin_id: crate::control::ClapId::new("org.surge-synth-team.surge-xt") };
-        let vital = NodeKind::Lv2 { uri: crate::control::Lv2Uri::new("https://vital.audio") };
-        let aeolus = NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::aeolus::AEOLUS_ID) };
+        let lv2_synth = NodeKind::Lv2 { uri: crate::control::Lv2Uri::new("http://example.org/synth") };
         let expected = vec![Binding { cc: 2, param: 0, target: CcTarget::ChannelPressure, scale: CcScale::IDENTITY }];
         for p in [ewi4k, ewi5k] {
             assert_eq!(p.bindings(&surge), expected, "{} on CLAP synth", p.id);
-            assert_eq!(p.bindings(&vital), expected, "{} on LV2 synth", p.id);
-            assert!(p.bindings(&organ_kind()).is_empty(), "{} skips setBfree organ", p.id);
-            assert!(p.bindings(&aeolus).is_empty(), "{} skips Aeolus pipe organ", p.id);
+            assert_eq!(p.bindings(&lv2_synth), expected, "{} on LV2 synth", p.id);
         }
 
         // EWI 5000 USB ALSA port auto-matches even without "Akai" or space.

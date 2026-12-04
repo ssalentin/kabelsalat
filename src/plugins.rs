@@ -1,5 +1,4 @@
-//! Unified plugin taxonomy and search across built-ins, CLAP, LV2 and the
-//! install catalog.
+//! Unified plugin taxonomy and search across built-ins, CLAP, VST3, and LV2.
 //!
 //! Pure data + pure functions (zero I/O, zero lilv/clack calls) so the Plugins
 //! stage, the Mixer insert picker, the in-app assistant and MCP all classify,
@@ -1758,9 +1757,9 @@ mod tests {
         assert_eq!(classify_clap(&surge), PluginSubtype::Synth);
         assert!(clap_hostable(&surge));
 
-        let aeolus = clap("com.ArthurBenilov.Aeolus", "Aeolus", &["instrument", "virtual analog"]);
-        assert_eq!(classify_clap(&aeolus), PluginSubtype::Organ);
-        assert!(clap_hostable(&aeolus));
+        let organ = clap("org.example.organ", "Tonewheel Organ", &["instrument"]);
+        assert_eq!(classify_clap(&organ), PluginSubtype::Organ);
+        assert!(clap_hostable(&organ));
 
         let floe = clap("com.floe-audio.floe", "Floe", &["instrument", "sampler"]);
         assert_eq!(classify_clap(&floe), PluginSubtype::Sampler);
@@ -1786,16 +1785,18 @@ mod tests {
         assert!(clap_is_audio_insert(&scope));
     }
 
-    /// #198: an instrument's browser group follows its type, and its card
-    /// names that type.
+    /// #198: an instrument's browser group and card badge follow its detected type.
     #[test]
     fn an_instruments_subtype_and_badge_follow_its_type() {
         let cases = [
-            (clap("com.punklabs.onetrick.cryptid", "OneTrick CRYPTID", &["instrument", "synthesizer"]), PluginSubtype::Drum, "DRUMS"),
-            (clap("com.punklabs.onetrick.keys", "OneTrick KEYS", &["instrument", "synthesizer"]), PluginSubtype::Piano, "PIANO"),
-            (clap("com.punklabs.onetrick.chonk", "OneTrick CHONK", &["instrument", "synthesizer"]), PluginSubtype::Bass, "BASS"),
-            (clap("org.starbreath.starbreath", "Starbreath", &["instrument", "synthesizer"]), PluginSubtype::Wind, "WIND"),
-            (clap("com.ArthurBenilov.Aeolus", "Aeolus", &["instrument"]), PluginSubtype::Organ, "PIPE ORGAN"),
+            (clap(crate::factory::PIANO_ID, "Factory Piano", &["instrument"]), PluginSubtype::Piano, "PIANO"),
+            (clap(crate::factory::EPIANO_ID, "Factory Electric Piano", &["instrument"]), PluginSubtype::Piano, "E-PIANO"),
+            (clap(crate::factory::DRUMS_ID, "Factory Drum Kit", &["instrument"]), PluginSubtype::Drum, "DRUMS"),
+            (clap("org.example.piano", "Grand Piano", &["instrument"]), PluginSubtype::Piano, "PIANO"),
+            (clap("org.example.ep", "Rhodes EP", &["instrument"]), PluginSubtype::Piano, "E-PIANO"),
+            (clap("org.example.bass", "Sub Bass", &["instrument"]), PluginSubtype::Bass, "BASS"),
+            (clap("org.example.wind", "Flute Synth", &["instrument"]), PluginSubtype::Wind, "WIND"),
+            (clap("org.example.pipe", "Church Organ", &["instrument"]), PluginSubtype::Organ, "PIPE ORGAN"),
             (clap("org.example.drums", "Beat Box", &["instrument", "drum-machine"]), PluginSubtype::Drum, "DRUMS"),
             (clap("com.floe-audio.floe", "Floe", &["instrument", "sampler"]), PluginSubtype::Sampler, "SAMPLER"),
             (clap("org.surge-synth-team.surge-xt", "Surge XT", &["instrument", "synthesizer"]), PluginSubtype::Synth, "SYNTH"),
@@ -1812,31 +1813,6 @@ mod tests {
         assert_eq!((e.sub, e.badge(), e.instrument_type()), (PluginSubtype::Organ, "JAZZ ORGAN", Some(KeyboardType::JazzOrgan)));
         let json = list_plugins_json(&[], &lv2s, &[], &PluginListFilter::default());
         assert_eq!(json["lv2"][0]["instrument_type"], "jazz_organ", "{json}");
-    }
-
-    /// #198: the Plugins browser and the keyboard can never disagree about
-    /// a catalog instrument. A rig of it gets the type the browser groups
-    /// it under, for every card, from its real plugin identity.
-    #[test]
-    fn the_browser_and_the_keyboard_agree_on_every_catalog_instrument() {
-        for e in crate::catalog::CATALOG.iter().filter(|e| e.instrument.is_some()) {
-            let name = e.name.to_string();
-            let (node, sub) = match (e.clap_id, e.lv2_uris.first()) {
-                (Some(id), _) => (
-                    crate::control::NodeKind::Clap { plugin_id: crate::control::ClapId::new(id) },
-                    classify_clap(&clap(id, &name, &["instrument", "synthesizer"])),
-                ),
-                (None, Some(uri)) => (
-                    crate::control::NodeKind::Lv2 { uri: crate::control::Lv2Uri::new(uri) },
-                    classify_lv2(&lv2(uri, &name, "InstrumentPlugin", true, false)),
-                ),
-                (None, None) => panic!("{}: an instrument card names its plugin", e.id),
-            };
-            let rig = crate::keyboard::classify_instrument(&node, None, Some(&name), &[]);
-            let groups = sub == PluginSubtype::of_instrument(rig) || (sub == PluginSubtype::Sampler && rig == KeyboardType::Synth);
-            assert!(groups, "{}: the keyboard says {rig:?}, the browser {sub:?}", e.id);
-            assert_eq!(Some(rig), e.instrument, "{}: a rig of it has the card's type", e.id);
-        }
     }
 
     #[test]

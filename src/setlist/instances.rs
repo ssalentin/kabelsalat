@@ -138,9 +138,6 @@ pub fn is_instrument_node(graph: &Graph, node: &Node) -> bool {
     match &node.kind {
         NodeKind::Clap { .. } | NodeKind::Vst3 { .. } => !has_audio_in,
         NodeKind::Lv2 { .. } => {
-            if crate::organ::is_organ(&node.kind) {
-                return true;
-            }
             let has_midi_in = graph.edges.iter().any(|e| e.kind == PortKind::Midi && e.to.node == node.id);
             let has_audio_out = graph.edges.iter().any(|e| e.kind == PortKind::Audio && e.from.node == node.id);
             !has_audio_in && (has_midi_in || has_audio_out)

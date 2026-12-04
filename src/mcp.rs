@@ -51,7 +51,7 @@ use serde_json::{json, Value};
 use crate::bridge;
 use crate::control::{
     self, merge_rigs, name_bytes, name_str, Command, CommandBus, DspKind, EdgeId, Graph, NodeId,
-    NodeKind, OutSource, PortKind, PortRef, Rig, RigSnapshot, SendSource, SinkName,
+    NodeKind, OutSource, PortKind, PortRef, Rig, RigSnapshot, SendSource,
 };
 use crate::engine::{GraphEngine, GraphPub};
 use crate::host::{ClapVoice, ClapVoiceMain};
@@ -100,12 +100,6 @@ struct State {
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
     sessions_dir: std::path::PathBuf,
-    /// Default folder for standalone saved setlists (isolated in unit tests).
-    setlists_dir_default: std::path::PathBuf,
-    /// Custom user-configured setlists folder (`None` uses `setlists_dir_default`).
-    setlists_dir_custom: Option<std::path::PathBuf>,
-    /// Name of the currently open saved setlist (`<name>.ksalat-setlist`), if any.
-    open_setlist: Option<String>,
     /// Each rig's instrument-type mark by rig index (#198, headless
     /// mirror of the app's); `None` = the rig follows its instrument.
     rig_types: Vec<Option<crate::keyboard::KeyboardType>>,
@@ -123,23 +117,6 @@ struct State {
     cable_opacity: f32,
     cable_tension: f32,
     cpu_overlay: bool,
-}
-
-impl State {
-    fn effective_setlists_dir(&self) -> &std::path::Path {
-        self.setlists_dir_custom.as_deref().unwrap_or(&self.setlists_dir_default)
-    }
-
-    fn setlists_folder_meta(&self) -> Value {
-        let cur = self.effective_setlists_dir();
-        json!({
-            "folder": crate::plugin_dirs::display(cur),
-            "folder_path": cur.to_string_lossy(),
-            "default_folder": crate::plugin_dirs::display(&self.setlists_dir_default),
-            "is_custom": self.setlists_dir_custom.is_some(),
-            "open_setlist": self.open_setlist,
-        })
-    }
 }
 
 #[derive(Clone)]
@@ -342,24 +319,9 @@ fn template_ids() -> String {
     crate::session::Template::ALL.iter().map(|t| t.id()).collect::<Vec<_>>().join(", ")
 }
 
-/// Every controller binding of the headless matrix, with its target.
-fn headless_bindings(st: &State) -> Vec<(crate::setlist::Binding, crate::matrix::CcTarget)> {
-    let mut out: Vec<_> = st
-        .cc_maps
-        .iter()
-        .flat_map(|(&(source, dest), maps)| maps.iter().map(move |m| (crate::setlist::Binding { source, dest, cc: m.cc }, m.target)))
-        .collect();
-    out.sort_by_key(|(b, _)| (b.dest, b.cc, crate::setlist::source_str(b.source)));
-    out
-}
-
-/// Send the active part's zones, closed buses and pinned bindings.
-fn send_show_gates(st: &mut State) -> Result<(), String> {
-    let cmds = st.setlist.gates(&st.graph).commands();
-    for c in cmds {
-        send_cmd(st, c)?;
-    }
-    Ok(())
+/// Send the active part's rig zones to the engine (#204).
+fn send_setlist_zones(st: &mut State) -> Result<(), String> {
+    send_cmd(st, Command::SetRigZones { zones: st.setlist.active_zones() })
 }
 
 fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Session, String> {
@@ -391,10 +353,6 @@ fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Se
             let sends: Vec<_> = g.sends.iter().copied().filter(|x| x.bus != NodeId::MAX && !x.is_default()).collect();
             if !sends.is_empty() {
                 s.set_sends(sends);
-            }
-            let outs: Vec<_> = g.bus_outs.iter().cloned().filter(|x| !x.sink.is_none()).collect();
-            if !outs.is_empty() {
-                s.set_bus_outs(outs);
             }
             let routes: Vec<_> = g.out_routes.iter().flatten().copied().collect();
             if !routes.is_empty() {
@@ -448,29 +406,20 @@ fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Res
             from: send.from, bus: send.bus, level: Some(send.level), pre: Some(send.pre),
         });
     }
-    for bo in s.bus_outs() {
-        let sink = if bo.sink.is_none() { None } else { Some(bo.sink.clone()) };
-        let _ = send_cmd(st, Command::SetBusOutput { bus: bo.bus, sink });
-    }
     for r in s.out_routes() {
         let _ = send_cmd(st, Command::SetOutRoute { source: r.source, to: Some(r.to) });
     }
     st.rig_types = s.rig_types;
     s.setlist.prune_to_graph(&st.graph);
     st.setlist = s.setlist;
-    if st.setlist.active.is_some() || !st.setlist.songs.is_empty() {
-        let _ = send_show_gates(st);
-    }
-    if st.setlist.window_enabled() {
-        let mask = st.setlist.window_rigs_mask(&st.graph);
-        let _ = send_cmd(st, Command::SetHostedRigs { mask, for_next_load: false });
+    if st.setlist.active.is_some() {
+        let _ = send_setlist_zones(st);
     }
     Ok(rig_count)
 }
 
 fn setlist_json(st: &State) -> Value {
     let sl = &st.setlist;
-    let window_nodes = sl.window_plugin_nodes(&st.graph);
     let songs: Vec<Value> = sl.songs.iter().enumerate().map(|(si, s)| {
         let parts: Vec<Value> = s.parts.iter().enumerate().map(|(pi, p)| {
             let rigs: Vec<Value> = p.rigs.iter().map(|r| json!({
@@ -480,39 +429,21 @@ fn setlist_json(st: &State) -> Value {
                 "transpose": r.transpose,
                 "level": r.level,
                 "pan": r.pan,
-                "vel_lo": r.vel_lo,
-                "vel_hi": r.vel_hi,
-                "vel_curve": r.curve.as_str(),
-                "float": r.float,
             })).collect();
-            let fx: Vec<Value> = p.fx.iter().map(|f| json!({
-                "node": f.node,
-                "bypass": f.bypass,
-            })).collect();
-            let unit_name = |n: NodeId| st.graph.node(n).map_or_else(String::new, |x| name_str(&x.name).to_string());
             json!({
                 "index": pi,
                 "name": p.name,
                 "rigs": rigs,
-                "fx": fx,
-                "buses": p.buses,
-                "scene": p.scene.as_ref().map(|sc| sc.to_json(&unit_name)),
                 "params_count": p.params.len(),
                 "plugin_params_count": p.plugin_params.len(),
             })
         }).collect();
-        let load_state = match &window_nodes {
-            None => crate::setlist::SongLoadState::Ready,
-            Some(wn) => sl.song_load_state(si, &st.graph, wn, &[]),
-        };
         json!({
             "index": si,
             "name": s.name,
             "bpm": s.bpm,
             "time_signature": s.time_sig.map(|t| t.to_json()),
-            "set": sl.set_of(si).map(|x| x.name.as_str()),
             "backing": s.backing,
-            "load_state": load_state.as_str(),
             "parts": parts,
         })
     }).collect();
@@ -522,22 +453,11 @@ fn setlist_json(st: &State) -> Value {
         "song_name": s.name,
         "part_name": p.name,
     }));
-    let bus_name = |n: NodeId| st.graph.node(n).map_or_else(String::new, |x| name_str(&x.name).to_string());
-    let show = sl.show_json(&st.graph, &headless_bindings(st), bus_name);
     let instances = sl.show_instances(&st.graph).to_json(|r| format!("Rig {}", crate::control::rig_letter(r)));
-    let hosted_instances = match &window_nodes {
-        None => sl.show_instances(&st.graph).hosted,
-        Some(wn) => st.graph.nodes.iter().filter(|n| crate::setlist::is_instrument_node(&st.graph, n) && wn.contains(&n.id)).count(),
-    };
     json!({
         "songs": songs,
         "active": active,
-        "load_ahead": sl.load_ahead,
-        "window_songs": sl.window_songs(),
-        "hosted_instances": hosted_instances,
         "show_controls": headless_show_controls(st),
-        "sets": show["sets"],
-        "levels": show["levels"],
         "instances": instances,
     })
 }
@@ -887,7 +807,6 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
 
 fn apply_setlist_song_headless(st: &mut State, args: &SetSetlistSongArgs) -> Result<(), String> {
     use crate::setlist::{Part, PartRig, Song};
-    let graph = st.graph.clone();
     let parse_sig = |v: &Value| -> Result<crate::transport::TimeSig, String> {
         let num = v.get("numerator").and_then(Value::as_u64).ok_or("time_signature.numerator required")?;
         let den = v.get("denominator").and_then(Value::as_u64).ok_or("time_signature.denominator required")?;
@@ -900,14 +819,6 @@ fn apply_setlist_song_headless(st: &mut State, args: &SetSetlistSongArgs) -> Res
             let name = p.name.trim();
             if name.is_empty() { return Err("part name cannot be empty".into()); }
             let mut part = Part::new(name, Vec::new());
-            for &b in p.buses.iter().flatten() {
-                if !graph.is_bus(b) {
-                    return Err(format!("node {b} is not an aux bus (get_sends lists them)"));
-                }
-                if !part.buses.contains(&b) {
-                    part.buses.push(b);
-                }
-            }
             if let Some(rigs) = &p.rigs {
                 for r in rigs {
                     if (r.rig as usize) >= crate::control::MAX_RIGS {
@@ -918,28 +829,16 @@ fn apply_setlist_song_headless(st: &mut State, args: &SetSetlistSongArgs) -> Res
                             return Err(format!("pan must be in -1..=1, got {pan}"));
                         }
                     }
-                    let mut pr = PartRig {
+                    let pr = PartRig {
                         rig: r.rig,
                         key_lo: r.key_lo.unwrap_or(0).min(127),
                         key_hi: r.key_hi.unwrap_or(127).min(127),
                         transpose: r.transpose.unwrap_or(0).clamp(-48, 48),
                         level: r.level.unwrap_or(1.0).clamp(0.0, 1.0),
                         pan: r.pan,
-                        ..PartRig::default()
                     };
-                    let num = |v: Option<u8>| v.map(u64::from);
-                    pr.set_layer(num(r.vel_lo), num(r.vel_hi), r.vel_curve.as_deref(), num(r.float))?;
                     part.set_rig(pr);
                 }
-            }
-            for f in p.fx.iter().flatten() {
-                if graph.node(f.node).is_none() {
-                    return Err(format!("node {} is not in the patch", f.node));
-                }
-                part.set_fx(f.node, f.bypass);
-            }
-            if let Some(scene) = &p.scene {
-                part.scene = crate::setlist::part_scene(&json!({ "scene": scene }), &graph)?;
             }
             out.push(part);
         }
@@ -1205,17 +1104,6 @@ struct SetBufferSizeArgs {
     frames: u32,
 }
 
-/// Arguments for `set_app_stream`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SetAppStreamArgs {
-    /// Stream index from list_app_streams.
-    index: u64,
-    /// Volume 0..1.5 (1.0 = 100 %).
-    volume: Option<f32>,
-    /// Mute on/off.
-    muted: Option<bool>,
-}
-
 /// Arguments for `set_player`.
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SetPlayerArgs {
@@ -1232,24 +1120,6 @@ struct SetPlayerArgs {
     offset: Option<f32>,
     /// The file's original BPM.
     bpm: Option<f32>,
-}
-
-/// Arguments for `backing_markers`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct BackingMarkersArgs {
-    /// list (default), add, remove, rename, move, set_part, jump, next, prev, loop_section, stop_at_section.
-    action: Option<String>,
-    /// Setlist song index, 0-based (default: the active song).
-    song: Option<u32>,
-    /// Marker index in file order, 0-based.
-    index: Option<u32>,
-    name: Option<String>,
-    /// Seconds from the file's start.
-    at: Option<f64>,
-    /// The part of the song the marker selects, 0-based; null clears.
-    part: Option<u32>,
-    /// loop_section / stop_at_section: true or false; omitted toggles.
-    on: Option<bool>,
 }
 
 /// Arguments for `play_file`.
@@ -1303,21 +1173,6 @@ struct SetlistPartRigArg {
     level: Option<f32>,
     /// Optional rig mixer pan (-1.0 L ..= 1.0 R) recalled on switch.
     pan: Option<f32>,
-    /// Lowest struck velocity that plays this rig (0..=127, default 0): a velocity layer.
-    vel_lo: Option<u8>,
-    /// Highest struck velocity that plays this rig (0..=127, default 127).
-    vel_hi: Option<u8>,
-    /// Velocity curve: "linear" (default), "soft" (quiet playing louder) or "hard" (needs a firmer touch).
-    vel_curve: Option<String>,
-    /// Floating split: keys (0..=12, default 0) each edge of the key range follows the hand that plays across it.
-    float: Option<u8>,
-}
-
-/// One audio effect's bypass state inside a `set_setlist_song` part (#275).
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SetlistPartFxArg {
-    node: NodeId,
-    bypass: bool,
 }
 
 /// One part inside `set_setlist_song`.
@@ -1327,40 +1182,8 @@ struct SetlistPartArg {
     name: String,
     /// Live rigs in this part.
     rigs: Option<Vec<SetlistPartRigArg>>,
-    /// Audio effect bypasses for this part's effect chain.
-    fx: Option<Vec<SetlistPartFxArg>>,
-    /// Aux bus node ids that take signal in this part while at song level.
-    buses: Option<Vec<NodeId>>,
-    /// Snapshot the current knob values and effect bypasses of those rigs into this part.
+    /// Snapshot the current knob values of those rigs into this part.
     capture_knobs: Option<bool>,
-    /// The part's send scene (#415): {sends: [{rig | node, bus, level}], fx: [{node, bypass}], params: [{node, param, value}]}.
-    scene: Option<Value>,
-}
-
-/// Arguments for `set_part_sends` (#415).
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SetPartSendsArgs {
-    /// 0-based song index; leave out with `part` for the active part.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    song: Option<usize>,
-    /// 0-based part index in that song.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    part: Option<usize>,
-    /// Send levels the part recalls: [{rig (0-based) OR node (a source's node id), bus (aux bus node id), level 0..1}].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sends: Option<Vec<Value>>,
-    /// Bypass of effects in the aux buses' chains: [{node, bypass}].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fx: Option<Vec<Value>>,
-    /// Knobs of the buses and their chains: [{node, param, value}].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    params: Option<Vec<Value>>,
-    /// Store what the mixer shows right now as the part's scene.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capture: Option<bool>,
-    /// Remove the part's scene: a switch to it leaves the sends alone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    clear: Option<bool>,
 }
 
 /// Arguments for `set_setlist_song`.
@@ -1385,14 +1208,6 @@ struct SetSetlistSongArgs {
     remove: Option<bool>,
 }
 
-/// Arguments for `preshow_check`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct PreshowCheckArgs {
-    /// A saved session to check (its package path; the running app also
-    /// takes a name from `list_sessions`). Omit to check the loaded show.
-    session: Option<String>,
-}
-
 /// Arguments for `select_setlist_part`.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 struct SelectSetlistPartArgs {
@@ -1415,91 +1230,11 @@ struct AddSongFromSessionArgs {
     share: Option<bool>,
 }
 
-/// Arguments for `set_level`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SetLevelArgs {
-    /// "show" | "set" | "song".
-    level: String,
-    /// With level "set": the set's name or 0-based index.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    set: Option<Value>,
-    /// A rig (0-based).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rig: Option<u8>,
-    /// An aux bus (its node id).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bus: Option<NodeId>,
-    /// A binding: the node it is bound on (with cc and source).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    node: Option<NodeId>,
-    /// A binding's controller number (0..=127).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cc: Option<u8>,
-    /// A binding's source: "keys" (default) | "hw:<device>".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<String>,
-}
-
-/// Arguments for `set_setlist_set`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SetSetlistSetArgs {
-    /// The set to change (its name or 0-based index); omit to make a new set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    set: Option<Value>,
-    /// The new set's name, or a new name for `set`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    /// 0-based song indices that make up the set, e.g. "0,1,2".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    songs: Option<String>,
-    /// Stepping jumps over the set's songs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    skip: Option<bool>,
-    /// "up" | "down": move the whole set past its neighbour.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    r#move: Option<String>,
-    /// Remove the set (its songs stay).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remove: Option<bool>,
-}
-
-/// Arguments for `set_setlist_window`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SetSetlistWindowArgs {
-    /// Number of upcoming playable songs to keep preloaded ahead of the active
-    /// song (1..=8), or null / 0 to disable windowing and keep every rig loaded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    load_ahead: Option<u8>,
-}
-
-/// Arguments for `save_setlist`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SaveSetlistArgs {
-    /// Setlist name (no slashes).
-    name: String,
-}
-
-/// Arguments for `load_setlist`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct LoadSetlistArgs {
-    /// Saved setlist name (see `list_setlists`).
-    name: String,
-}
-
-/// Arguments for `set_setlist_folder`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SetSetlistFolderArgs {
-    /// Full folder path (starting with `/` or `~`), or `null` to reset to the default `~/kabelsalat-setlists`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-}
-
 /// Arguments for `set_show_control`.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 struct SetShowControlArgs {
     /// next_song | prev_song | next_part | prev_part | panic | tap_tempo |
-    /// tuner | master_mute | backing_track | next_marker | prev_marker |
-    /// loop_section | stop_at_section | show_mode | song_of_program.
+    /// tuner | master_mute | backing_track | show_mode | song_of_program.
     action: String,
     /// A CC (0..127): acts when it rises to 64 or above.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1879,21 +1614,6 @@ struct RemoveBusArgs {
     /// The aux bus's node id.
     bus: NodeId,
 }
-
-/// Arguments for `set_bus_output` (#147).
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SetBusOutputArgs {
-    /// The rig whose bus to route (0-based). Give `rig` OR `bus`.
-    rig: Option<u8>,
-    /// An aux bus's node id (add_bus / get_sends). Give `rig` OR `bus`.
-    bus: Option<u32>,
-    /// PipeWire sink name from list_audio_outputs; omit or empty = back into the master.
-    output: Option<String>,
-}
-
-/// Arguments for `get_bus_outputs` (#147).
-#[derive(Debug, Deserialize, JsonSchema)]
-struct GetBusOutputsArgs {}
 
 /// Arguments for `set_output_route` (#399).
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3268,7 +2988,7 @@ impl McpServer {
     }
 
     /// Mix system audio into the master.
-    #[tool(name = "set_system_audio", description = "Mix system-audio capture (e.g. YouTube) into the master (Command::SetSystemAudio). gain 0..1, 0 mutes. In the GUI app this captures the other apps that are playing (list_app_streams), never kabelsalat's own output; headless mode has no capture source so it only stores the gain.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "set_system_audio", description = "Mix system-audio capture (e.g. YouTube) into the master (Command::SetSystemAudio). gain 0..1, 0 mutes. In the GUI app this captures system audio output without feedback from kabelsalat itself; headless mode has no capture source so it only stores the gain.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_system_audio(&self, Parameters(args): Parameters<SetSystemAudioArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let gain = args.gain.clamp(0.0, 1.0);
@@ -3370,16 +3090,6 @@ impl McpServer {
         Self::ui_bridge_tool("set_buffer_size", json!({"frames": args.frames}))
     }
 
-    #[tool(name = "list_app_streams", description = "List other apps playing audio right now (YouTube, Spotify, …): index, app, title, volume, muted — the mixer's System audio strips. Needs the running app.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn list_app_streams(&self) -> Result<CallToolResult, McpError> {
-        Self::ui_bridge_tool("list_app_streams", json!({}))
-    }
-
-    #[tool(name = "set_app_stream", description = "Set another app's playback volume (0..1.5, 1.0 = 100 %) and/or mute, by index from list_app_streams. Needs the running app.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_app_stream(&self, Parameters(args): Parameters<SetAppStreamArgs>) -> Result<CallToolResult, McpError> {
-        Self::ui_bridge_tool("set_app_stream", json!({"index": args.index, "volume": args.volume, "muted": args.muted}))
-    }
-
     /// List live audio input devices.
     #[tool(name = "list_audio_devices", description = "List live audio input devices (microphones, guitars, interfaces) available to Audio In units: the PipeWire source name (use as set_audio_in device), a readable label, channel count and which is the default.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_audio_devices(&self) -> Result<CallToolResult, McpError> {
@@ -3435,16 +3145,6 @@ impl McpServer {
             }
         }
         Self::ui_bridge_tool("play_file", a)
-    }
-
-    /// Markers of a song's backing track.
-    #[tool(name = "backing_markers", description = "Markers of a song's backing track: named points (read from the WAV's cue points when the track first loads, or added here) that bound sections. action: list (default), add (name, at seconds or the playhead, optional part), remove, rename, move (index, at), set_part (index, part: the song's part, 0-based, the sound switches to when playback reaches the marker; null clears it), jump (index), next, prev, loop_section (on: optional, toggles), stop_at_section. song is a 0-based setlist index (default: the active song). index is 0-based in file order. A jump of a synced track lands on the next bar line. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn backing_markers(&self, Parameters(args): Parameters<BackingMarkersArgs>) -> Result<CallToolResult, McpError> {
-        let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
-        if !remote {
-            return tool_err("backing_markers needs the running app (kabelsalat mcp --attach)");
-        }
-        Self::ui_bridge_tool("backing_markers", serde_json::to_value(&args).unwrap_or_else(|_| json!({})))
     }
 
     /// Stop the backing track.
@@ -4496,61 +4196,6 @@ impl McpServer {
         ok_json(json!({"buses": buses, "sends": sends, "max_buses": crate::engine::MAX_BUSES}))
     }
 
-    /// Route a rig bus or aux bus to its own output (#147).
-    #[tool(name = "set_bus_output", description = "Play one rig bus (rig = 0-based index) OR one aux bus (bus = its node id) to a sound card of its own instead of the master's (#147): the click or a monitor mix only on the headphones while the main mix goes to the PA. output: a PipeWire sink name (list_audio_outputs in the running app; `pactl list short sinks`); omit or empty = back into the master. A bus on its own output is no longer in the master mix; its fader, pan, mute and inserts still act on it. At most 4 different outputs besides the master's. While the device is not there the bus is silent, never on another output. Resets on graph loads (the running app saves it with the session and re-sends it).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_bus_output(&self, Parameters(args): Parameters<SetBusOutputArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("set_bus_output", json!({"rig": args.rig, "bus": args.bus, "output": args.output}));
-        }
-        let bus = match (args.rig, args.bus) {
-            (Some(r), None) if st.graph.nodes.iter().any(|n| n.rig == r) => SendSource::Rig(r),
-            (Some(r), None) => return tool_err(format!("no rig {r} (see get_rigs)")),
-            (None, Some(n)) if st.graph.is_bus(n) => SendSource::Node(n),
-            (None, Some(n)) => return tool_err(format!("node {n} is not an aux bus (get_bus_outputs lists the buses; a rig bus is rig=)")),
-            _ => return tool_err("set_bus_output needs exactly one bus: rig (0-based index) or bus (an aux bus's node id)"),
-        };
-        let output = args.output.filter(|o| !o.is_empty());
-        if let Some(o) = &output {
-            if o.len() > SinkName::MAX_LEN {
-                return tool_err(format!("the output name is longer than {} bytes", SinkName::MAX_LEN));
-            }
-            let held = st.graph_pub.as_ref().and_then(|p| p.lock().ok().map(|g| g.bus_outs));
-            let mut others: Vec<String> = held.iter().flatten().filter(|x| !x.sink.is_none() && x.bus != bus)
-                .map(|x| x.sink.as_str().to_string()).collect();
-            others.sort();
-            others.dedup();
-            if !others.contains(o) && others.len() >= crate::engine::MAX_OUTS {
-                return tool_err(format!("buses already play to {} outputs besides the master's, the most kabelsalat serves at once", crate::engine::MAX_OUTS));
-            }
-        }
-        if let Err(e) = send_cmd(&mut st, Command::SetBusOutput { bus, sink: output.as_deref().map(SinkName::new) }) {
-            return tool_err(e);
-        }
-        ok_json(json!({"rig": args.rig, "bus": args.bus, "output": output}))
-    }
-
-    /// List the outputs of rig buses and aux buses (#147).
-    #[tool(name = "get_bus_outputs", description = "List every rig bus and aux bus with the output it plays to (null = the master's), as the engine holds it. In the running app (mcp --attach) each entry also has the output's label and whether the device is there now.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn get_bus_outputs(&self, Parameters(_args): Parameters<GetBusOutputsArgs>) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("get_bus_outputs", json!({}));
-        }
-        let held = st.graph_pub.as_ref().and_then(|p| p.lock().ok().map(|g| g.bus_outs));
-        let out = |bus: SendSource| held.iter().flatten().find(|x| !x.sink.is_none() && x.bus == bus)
-            .map(|x| x.sink.as_str().to_string());
-        let mut rigs: Vec<u8> = st.graph.nodes.iter().map(|n| n.rig).collect();
-        rigs.sort();
-        rigs.dedup();
-        let mut buses: Vec<Value> = rigs.iter().map(|&r| json!({"rig": r, "output": out(SendSource::Rig(r))})).collect();
-        buses.extend(st.graph.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Dsp(DspKind::Bus)))
-            .map(|n| json!({"bus": n.id, "name": name_str(&n.name), "output": out(SendSource::Node(n.id))})));
-        ok_json(json!({"buses": buses, "max_outputs": crate::engine::MAX_OUTS}))
-    }
-
     /// Place a source on output channels of the audio interface (#399).
     #[tool(name = "set_output_route", description = "Stage output matrix (#399): play one source on its own output channels of the audio interface, e.g. the click on outputs 3-4 for the in-ear monitors while the master plays on 1-2 for the PA. Name ONE source: source = master, click (every metronome and the count-in) or player (the backing track), OR rig (0-based index, that rig's bus), OR bus (an aux bus's node id). output = the first output channel, 1-based: 3 = outputs 3-4, or output 3 alone with mono=true; omit or null = no assignment (the master on 1-2; click, player and buses in the master mix). A click, player or bus on outputs of its own has left the master mix and passes no master limiter. level_db (default 0, at most 6) and pan (-1..1) set its level there. While the stream has fewer channels (a 2-channel output; the headless engine always renders 2) the assignment is kept and the source plays where it would without one. Resets on graph loads (the running app saves it with the session and re-sends it).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_output_route(&self, Parameters(args): Parameters<SetOutputRouteArgs>) -> Result<CallToolResult, McpError> {
@@ -5060,7 +4705,7 @@ impl McpServer {
         }
         st.setlist = s.setlist.clone();
         if st.setlist.active.is_some() {
-            let _ = send_show_gates(&mut st);
+            let _ = send_setlist_zones(&mut st);
         }
         // A single-graph load leaves no rig list (the app's multi-rig path
         // owns rig names; LoadGraph resets the engine's list too).
@@ -5389,7 +5034,7 @@ impl McpServer {
     }
 
     /// Read the session's setlist (#204).
-    #[tool(name = "get_setlist", description = "Read the session's setlist: every song (index, name, set, optional bpm and time_signature, parts with their live rigs, key ranges, transpose, level, pan, velocity layer (vel_lo, vel_hi, vel_curve), floating split (float), effect-chain bypasses (fx), buses and stored knob counts), the active song/part (null = all rigs open), the show controls (as get_show_controls), the sets, the level (show, set or song) of every rig, aux bus and CC binding, and instances (how many instrument instances the show really hosts and which rigs are shared vs separate presets).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "get_setlist", description = "Read the session's setlist: every song (index, name, optional bpm, time_signature, and backing track; parts with their live rigs, key ranges, transpose, level, pan, and stored knob counts), the active song/part (null = all rigs open), the show controls (as get_show_controls), and instances (how many instrument instances the show really hosts and which rigs are shared vs separate presets).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_setlist(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5400,7 +5045,7 @@ impl McpServer {
     }
 
     /// Add, update, reorder, or remove a song in the setlist (#204).
-    #[tool(name = "set_setlist_song", description = "Add, update, reorder or remove a song in the setlist. Omit song to append a new song (name required); pass song (0-based index) to update it, move_to to reorder it, or remove=true to delete it. Optional bpm (20..300, null clears) and time_signature ({numerator, denominator}, null clears). Optional backing: absolute path of a WAV backing track the file player starts when the song is selected (null clears). Optional parts array: each part has name, rigs ([{rig, key_lo?, key_hi?, transpose?, level?, pan?, vel_lo?, vel_hi?, vel_curve?, float?}]), optional fx ([{node, bypass}]), optional buses (aux bus node ids that take signal in the part), optional scene (the part's send scene, see set_part_sends) and optional capture_knobs. vel_lo/vel_hi make a velocity layer (a soft pad under a hard-struck piano: pad vel_hi 90, piano vel_lo 60), vel_curve is linear | soft | hard, float (0..12 keys) lets the key range's edges follow the hand that plays across them (a floating split).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "set_setlist_song", description = "Add, update, reorder or remove a song in the setlist. Omit song to append a new song (name required); pass song (0-based index) to update it, move_to to reorder it, or remove=true to delete it. Optional bpm (20..300, null clears) and time_signature ({numerator, denominator}, null clears). Optional backing: absolute path of a WAV backing track the file player starts when the song is selected (null clears). Optional parts array: each part has name, rigs ([{rig, key_lo?, key_hi?, transpose?, level?, pan?}]), and optional capture_knobs.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn set_setlist_song(&self, Parameters(args): Parameters<SetSetlistSongArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5410,52 +5055,12 @@ impl McpServer {
         if let Err(e) = apply_setlist_song_headless(&mut st, &args) {
             return tool_err(e);
         }
-        // An edit can move a rig or bus between levels (#273).
         if st.setlist.active.is_some() {
-            if let Err(e) = send_show_gates(&mut st) {
+            if let Err(e) = send_setlist_zones(&mut st) {
                 return tool_err(e);
             }
         }
-        if st.setlist.window_enabled() {
-            let mask = st.setlist.window_rigs_mask(&st.graph);
-            let _ = send_cmd(&mut st, Command::SetHostedRigs { mask, for_next_load: false });
-        }
         ok_json(setlist_json(&st))
-    }
-
-    /// The pre-show check (#278): the same table the app's Check show panel
-    /// and `kabelsalat preshow-check` run, on the check thread.
-    #[tool(name = "preshow_check", description = "Check everything that could go wrong before the first song, and change nothing: every MIDI device the show binds is plugged in, the chosen audio output and the Audio In devices are connected, every plugin is installed and loads, every rig makes sound when played (an offline probe plays each rig's demo phrase in an engine of its own), every song's backing-track file is there, disk space for recording, buffer size and render headroom, battery and power. Takes a few seconds. Returns summary and checks: [{id, title, status: ok | warning | problem, text}], where text says what to do. Without session it checks the show loaded now; session = a saved session's package path (or, attached to the app, its name from list_sessions).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn preshow_check(&self, Parameters(args): Parameters<PreshowCheckArgs>) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            // The app probes every rig: seconds, past the bridge's usual 5 s.
-            let args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
-            return Self::ui_bridge_tool_within("preshow_check", args, std::time::Duration::from_secs(65));
-        }
-        let path = args.session.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
-        let mut session = crate::session::Session::new("Headless rack", st.graph.clone());
-        session.setlist = st.setlist.clone();
-        session.rig_types = st.rig_types.clone();
-        drop(st);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let started = crate::preshow::gather::submit(move || {
-            let report = match path {
-                Some(p) => crate::preshow::gather::check_package(&p).map_err(|e| format!("{e:#}")),
-                None => {
-                    let t = std::time::Instant::now();
-                    let facts = crate::preshow::gather::machine_facts(&session);
-                    Ok(crate::preshow::Report::of(&session, &facts, t.elapsed()))
-                }
-            };
-            let _ = tx.send(report);
-        });
-        match rx.recv() {
-            Ok(Ok(report)) if started => ok_json(report.json()),
-            Ok(Err(e)) => tool_err(format!("the pre-show check failed: {e}")),
-            _ => tool_err("the pre-show check could not run"),
-        }
     }
 
     /// Audio Doctor (#211): read-only Linux audio diagnostic (PipeWire quantum/rate,
@@ -5487,31 +5092,6 @@ impl McpServer {
         ok_json(report.json())
     }
 
-    /// A part's send scene (#415).
-    #[tool(name = "set_part_sends", description = "Give one setlist part a send scene (#415): what a switch to the part sets on the send effects, for a singer or guitarist whose input rig stays at show level (a dry verse, a hall on the chorus, a delay on the solo). sends = [{rig (0-based index, the whole rig) OR node (one source's node id), bus (an aux bus's node id from add_bus / get_sends), level 0..1}]; fx = [{node, bypass}] for effects in the buses' chains; params = [{node, param, value}] for knobs of a bus or of its chain. capture=true stores what the mixer shows now (then sends/fx/params go on top); clear=true removes the scene. song and part (0-based) name the part; leave both out for the active part. The engine ramps each send level over 5 ms and the bus keeps running, so nothing clicks and the reverb or delay tail of the last part rings on. A scene is a full picture: a send that another part's scene names and this one does not is closed on a switch; a part without a scene leaves the sends alone. get_setlist shows each part's scene.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_part_sends(&self, Parameters(args): Parameters<SetPartSendsArgs>) -> Result<CallToolResult, McpError> {
-        let args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("set_part_sends", args);
-        }
-        // Headless keeps no knob or bypass mirror: a capture takes the sends.
-        let sends: Vec<crate::control::AuxSend> = st.graph_pub.as_ref().and_then(|p| p.lock().ok().map(|g| g.sends)).iter().flatten()
-            .filter(|s| s.bus != NodeId::MAX).copied().collect();
-        let graph = st.graph.clone();
-        let done = match st.setlist.apply_part_sends(&graph, &args, || crate::setlist::SendScene::capture(&graph, &sends, &[], &[])) {
-            Ok(done) => done,
-            Err(e) => return tool_err(e),
-        };
-        for cmd in st.setlist.recalled_scene(&graph).commands() {
-            let _ = send_cmd(&mut st, cmd);
-        }
-        let mut v = setlist_json(&st);
-        v["changed"] = json!(done);
-        ok_json(v)
-    }
-
     /// Select or step the active setlist song/part without a gap (#204).
     #[tool(name = "select_setlist_part", description = "Switch the active setlist song/part without changing routing: held notes on outgoing rigs keep sounding until released and effect tails ring out, while new notes play only the new part's rigs. Pass action ('next_part' | 'prev_part' | 'next_song' | 'prev_song' | 'clear') OR song (0-based index) with optional part (default 0).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn select_setlist_part(&self, Parameters(args): Parameters<SelectSetlistPartArgs>) -> Result<CallToolResult, McpError> {
@@ -5537,12 +5117,8 @@ impl McpServer {
                 }
             }
         }
-        if let Err(e) = send_show_gates(&mut st) {
+        if let Err(e) = send_setlist_zones(&mut st) {
             return tool_err(e);
-        }
-        if st.setlist.window_enabled() {
-            let mask = st.setlist.window_rigs_mask(&st.graph);
-            let _ = send_cmd(&mut st, Command::SetHostedRigs { mask, for_next_load: false });
         }
         if let Some(song) = st.setlist.current().map(|(s, _, _)| s.clone()) {
             if let Some(bpm) = song.bpm {
@@ -5551,16 +5127,11 @@ impl McpServer {
             if let Some(sig) = song.time_sig {
                 let _ = send_cmd(&mut st, Command::SetTimeSignature { num: sig.num, den: sig.den });
             }
-            // Only song-level rigs are recalled (#273).
             for pr in st.setlist.recalled_rigs() {
                 let _ = send_cmd(&mut st, Command::SetRigMix { rig: pr.rig, vol: Some(pr.level), pan: pr.pan, mute: None, solo: None });
             }
             for fx in st.setlist.recalled_fx(&st.graph) {
                 let _ = send_cmd(&mut st, Command::SetStripBypass { node: fx.node, bypass: fx.bypass });
-            }
-            // The part's send scene (#415).
-            for cmd in st.setlist.recalled_scene(&st.graph).commands() {
-                let _ = send_cmd(&mut st, cmd);
             }
         }
         ok_json(setlist_json(&st))
@@ -5578,7 +5149,7 @@ impl McpServer {
     }
 
     /// Every show action and its control (#277, #437).
-    #[tool(name = "get_show_controls", description = "List the show actions a pedal, key or button can trigger (next_song, prev_song, next_part, prev_part, panic, tap_tempo, tuner, master_mute, backing_track, record, next_marker, prev_marker, loop_section, stop_at_section, show_mode), the control configured for each (CC, note or program change, optional channel, device index and port name, connected state, and scope global|session), and every hardware or saved device with whether its program change N picks song N+1 (song_of_program).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "get_show_controls", description = "List the show actions a pedal, key or button can trigger (next_song, prev_song, next_part, prev_part, panic, tap_tempo, tuner, master_mute, backing_track, show_mode), the control configured for each (CC, note or program change, optional channel, device index and port name, connected state, and scope global|session), and every hardware or saved device with whether its program change N picks song N+1 (song_of_program).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_show_controls(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5589,7 +5160,7 @@ impl McpServer {
     }
 
     /// Bind or clear one show action's control, or choose a program-change device (#277, #208, #437).
-    #[tool(name = "set_show_control", description = "Bind a hardware control to a show action, clear it, or choose whether a device's program change picks the song. action: next_song | prev_song | next_part | prev_part | panic | tap_tempo | tuner | master_mute | backing_track | record | next_marker | prev_marker | loop_section | stop_at_section | show_mode | song_of_program. Give one of cc (0..127, acts when it rises to 64 or above), note (0..127 or a name like \"C2\", acts on its note-on) or program (0..127), optionally channel (0..15; omitted = any channel), and device (hardware device index from get_show_controls) or device_port (stable port name; omitted = any device); or clear: true. By default scope='global' saves permanently in ~/.config/kabelsalat/config.json by MIDI port name; pass scope='session' to store only on the current session. song_of_program takes device or device_port and on (default true).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "set_show_control", description = "Bind a hardware control to a show action, clear it, or choose whether a device's program change picks the song. action: next_song | prev_song | next_part | prev_part | panic | tap_tempo | tuner | master_mute | backing_track | show_mode | song_of_program. Give one of cc (0..127, acts when it rises to 64 or above), note (0..127 or a name like \"C2\", acts on its note-on) or program (0..127), optionally channel (0..15; omitted = any channel), and device (hardware device index from get_show_controls) or device_port (stable port name; omitted = any device); or clear: true. By default scope='global' saves permanently in ~/.config/kabelsalat/config.json by MIDI port name; pass scope='session' to store only on the current session. song_of_program takes device or device_port and on (default true).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_show_control(&self, Parameters(args): Parameters<SetShowControlArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
@@ -5693,194 +5264,6 @@ impl McpServer {
             Ok(out) => ok_json(out),
             Err(e) => tool_err(e),
         }
-    }
-
-    /// Choose the level of one rig, aux bus or CC binding (#273).
-    #[tool(name = "set_level", description = "Choose where one rig, aux bus or CC binding lives in the show. level 'show' = every song, never touched by a song or part switch (a vocal mic, a master reverb, a volume pedal); 'set' = through the songs of one set (set = its name or 0-based index); 'song' = only where the setlist's parts use it (a part's rigs and buses; a binding works while its node's rig plays). Give rig (0-based), OR bus (aux bus node id), OR a binding's node and cc (with source 'keys' | 'hw:<device>', default keys). Without a choice a rig or bus a part uses is at song level and any other at show level; a binding follows its rig, a mixer binding is at show level.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_level(&self, Parameters(args): Parameters<SetLevelArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("set_level", v);
-        }
-        let (graph, bindings) = (st.graph.clone(), headless_bindings(&st));
-        let msg = match st.setlist.apply_set_level(&graph, &bindings, &v) {
-            Ok(m) => m,
-            Err(e) => return tool_err(e),
-        };
-        if st.setlist.active.is_some() {
-            if let Err(e) = send_show_gates(&mut st) {
-                return tool_err(e);
-            }
-        }
-        if st.setlist.window_enabled() {
-            let mask = st.setlist.window_rigs_mask(&st.graph);
-            let _ = send_cmd(&mut st, Command::SetHostedRigs { mask, for_next_load: false });
-        }
-        let mut out = setlist_json(&st);
-        out["result"] = json!(msg);
-        ok_json(out)
-    }
-
-    /// Make, fill, skip, move or remove a set of songs (#273).
-    #[tool(name = "set_setlist_set", description = "Make or change a set: a named group of consecutive songs that moves or is skipped as a whole. Omit set to make a new one (name required); pass set (its name or 0-based index) to change it. songs: the 0-based song indices that make up the set, e.g. '0,1,2' (others leave it; the set's songs are kept together). skip=true makes next/prev stepping jump over its songs. move 'up' | 'down' moves the whole set past its neighbour. remove=true removes the set (its songs stay). name renames it.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_setlist_set(&self, Parameters(args): Parameters<SetSetlistSetArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("set_setlist_set", v);
-        }
-        let msg = match st.setlist.apply_setlist_set(&v) {
-            Ok(m) => m,
-            Err(e) => return tool_err(e),
-        };
-        if st.setlist.active.is_some() {
-            if let Err(e) = send_show_gates(&mut st) {
-                return tool_err(e);
-            }
-        }
-        if st.setlist.window_enabled() {
-            let mask = st.setlist.window_rigs_mask(&st.graph);
-            let _ = send_cmd(&mut st, Command::SetHostedRigs { mask, for_next_load: false });
-        }
-        let mut out = setlist_json(&st);
-        out["result"] = json!(msg);
-        ok_json(out)
-    }
-
-    /// Configure the per-setlist song load window (#207).
-    #[tool(name = "set_setlist_window", description = "Configure the per-setlist song load window for long gigs on limited RAM: pass load_ahead (1..=8) to keep only the current song and the next load_ahead playable songs hosted in memory while loading upcoming songs in the background without blocking audio, or null / 0 to disable windowing and keep every rig hosted.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_setlist_window(&self, Parameters(args): Parameters<SetSetlistWindowArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("set_setlist_window", v);
-        }
-        let load_ahead = match args.load_ahead {
-            None | Some(0) => None,
-            Some(n) if n > crate::setlist::MAX_LOAD_AHEAD => {
-                return tool_err(format!("load_ahead must be 1..={} (or null/0 to disable), got {n}", crate::setlist::MAX_LOAD_AHEAD));
-            }
-            Some(n) => Some(n),
-        };
-        st.setlist.load_ahead = load_ahead;
-        let mask = st.setlist.window_rigs_mask(&st.graph);
-        let _ = send_cmd(&mut st, Command::SetHostedRigs { mask, for_next_load: false });
-        ok_json(setlist_json(&st))
-    }
-
-    /// Save the current setlist and its loaded rigs/mix as a standalone `.ksalat-setlist` package.
-    #[tool(name = "save_setlist", description = "Save the current setlist (songs, parts, sets, levels, show controls) together with its loaded rigs, plugin state blobs, knobs, mix and MIDI routes as a named `.ksalat-setlist` package in the configured setlists folder (default ~/kabelsalat-setlists).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn save_setlist(&self, Parameters(args): Parameters<SaveSetlistArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("save_setlist", json!({"name": args.name}));
-        }
-        let trimmed = args.name.trim().to_string();
-        let sess = match capture_headless_session(&st, &trimmed) {
-            Ok(s) => s,
-            Err(e) => return tool_err(e),
-        };
-        let saved = crate::session::SavedSetlist::new(&trimmed, sess);
-        let path = match crate::session::SavedSetlist::package_path(st.effective_setlists_dir(), &trimmed) {
-            Ok(p) => p,
-            Err(e) => return tool_err(format!("{e:#}")),
-        };
-        if let Err(e) = saved.save(&path) {
-            return tool_err(format!("save_setlist failed: {e:#}"));
-        }
-        st.open_setlist = Some(saved.name.clone());
-        let rigs = control::split_rigs(&st.graph).0.len().max(1);
-        let mut out = st.setlists_folder_meta();
-        out["saved"] = json!(saved.name);
-        out["path"] = json!(path.to_string_lossy());
-        out["songs"] = json!(st.setlist.songs.len());
-        out["rigs"] = json!(rigs);
-        ok_json(out)
-    }
-
-    /// Load a saved setlist package from the configured setlists folder.
-    #[tool(name = "load_setlist", description = "Load a saved `.ksalat-setlist` package by name from the configured setlists folder, restoring all rigs, sounds, mix, MIDI routes, songs, parts, sets, levels and show controls.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
-    fn load_setlist(&self, Parameters(args): Parameters<LoadSetlistArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("load_setlist", json!({"name": args.name}));
-        }
-        let path = match crate::session::SavedSetlist::package_path(st.effective_setlists_dir(), &args.name) {
-            Ok(p) => p,
-            Err(e) => return tool_err(format!("{e:#}")),
-        };
-        let saved = match crate::session::SavedSetlist::load(&path) {
-            Ok(s) => s,
-            Err(e) => return tool_err(format!("load_setlist failed: {e:#}")),
-        };
-        let loaded_name = saved.name.clone();
-        let rigs = match apply_headless_session(&mut st, saved.session) {
-            Ok(n) => n,
-            Err(e) => return tool_err(e),
-        };
-        st.open_setlist = Some(loaded_name.clone());
-        let mut out = st.setlists_folder_meta();
-        out["loaded"] = json!(loaded_name);
-        out["songs"] = json!(st.setlist.songs.len());
-        out["rigs"] = json!(rigs);
-        out["setlist"] = setlist_json(&st);
-        ok_json(out)
-    }
-
-    /// List saved setlist packages in the configured setlists folder.
-    #[tool(name = "list_setlists", description = "List saved setlist names (`.ksalat-setlist`) in the configured setlists folder and return the folder path.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn list_setlists(&self) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("list_setlists", json!({}));
-        }
-        let setlists = crate::session::list_setlists(st.effective_setlists_dir());
-        let mut out = st.setlists_folder_meta();
-        out["setlists"] = json!(setlists);
-        ok_json(out)
-    }
-
-    /// Configure the folder where saved setlists are stored and listed.
-    #[tool(name = "set_setlist_folder", description = "Set the folder where saved setlists (`.ksalat-setlist`) are stored and listed, or pass path=null to reset to the default ~/kabelsalat-setlists.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_setlist_folder(&self, Parameters(args): Parameters<SetSetlistFolderArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
-            drop(st);
-            return Self::ui_bridge_tool("set_setlist_folder", v);
-        }
-        let raw = match args.path.as_deref() {
-            None => None,
-            Some(s) if s.trim().is_empty() => None,
-            Some(s) => match crate::session::normalize_folder_path(s) {
-                Ok(p) => Some(p),
-                Err(e) => return tool_err(e),
-            },
-        };
-        let saved = crate::session::save_setlists_dir(raw.as_deref());
-        st.setlists_dir_custom = raw;
-        let cur = st.effective_setlists_dir().to_path_buf();
-        let shown = crate::plugin_dirs::display(&cur);
-        let msg = if st.setlists_dir_custom.is_some() {
-            format!("Setlists folder set to {shown}")
-        } else {
-            format!("Setlists folder reset to {shown}")
-        };
-        if let Err(e) = saved {
-            return tool_err(format!("{msg}, but saving the folder failed: {e}"));
-        }
-        let setlists = crate::session::list_setlists(&cur);
-        let mut out = st.setlists_folder_meta();
-        out["result"] = json!(msg);
-        out["setlists"] = json!(setlists);
-        ok_json(out)
     }
 
     /// Configure master transport count-in.
@@ -6265,19 +5648,16 @@ for a Master insert before the limiter). `set_strip_mix` sets pan/mute/solo per 
 - **Aux sends:** create a shared reverb/delay bus with `add_bus`, place a 100%-wet effect on it \
 via `add_insert(source=<bus_id>)`, and feed it via `set_send(rig=...|node=..., bus=..., level=..., pre=...)`. \
 Never wire a cable directly into a bus node (it has no input port).
-- **Dedicated & multi-channel stage outputs:** `set_bus_output` routes a rig/aux bus to a separate \
-PipeWire sink (`list_audio_outputs`). `set_output_route` routes `master`, `click`, `player`, `rig`, \
+- **Multi-channel stage outputs:** `set_output_route` routes `master`, `click`, `player`, `rig`, \
 or `bus` to numbered channels (e.g. `output=3` for 3-4, `mono=true` for 3 alone) on a multi-channel interface.
 
 ## Setlists, Show mode & live safety
 - `get_setlist` / `set_setlist_song` / `select_setlist_part` switch songs and parts without cutting \
-held notes or effect tails (supporting per-part key splits, floating splits, velocity layers, FX \
-bypasses, and `set_part_sends` send scenes for dry/wet transitions). `add_song_from_session` shares \
-identical instrument instances across songs; `set_level` assigns rigs/buses/CCs to show, set, or \
-song scope; `set_setlist_window` bounds RAM on large gigs.
+held notes or effect tails (supporting per-part key splits, transpose, and stored knob recalls). \
+`add_song_from_session` shares identical instrument instances across songs.
 - `get_show_controls` / `set_show_control` bind pedals/CCs/notes/program changes to show actions; \
 `set_show_mode` opens the locked stage screen; `set_rack_locked` prevents accidental rack edits; \
-`preshow_check` and `audio_doctor` diagnose readiness, PipeWire quantum, RT priority, and xruns.
+`audio_doctor` diagnoses PipeWire quantum, RT priority, CPU governor, and xruns.
 - **Sound & safety:** `play_note` and `note_on` produce immediate sound on the user's \
 speakers — only trigger them when the user asked to hear something. Destructive actions (`delete_rig`) require \
 `confirm: true` — always ask the user before passing `confirm: true`.";
@@ -6327,13 +5707,13 @@ impl McpServer {
             Resource::new("kabelsalat://setlist", "setlist")
                 .with_title("Live Setlist")
                 .with_description(
-                    "Current setlist: songs, parts, splits/layers, send scenes, active song/part, sets, levels, hosted instances, and show controls.",
+                    "Current setlist: songs, parts, key splits/transpose/levels, active song/part, hosted instances, and show controls.",
                 )
                 .with_mime_type("application/json"),
             Resource::new("kabelsalat://mixer", "mixer")
                 .with_title("Mixer & Sends")
                 .with_description(
-                    "Live mixer snapshot: aux buses & sends, dedicated bus outputs, and stage output routes.",
+                    "Live mixer snapshot: aux buses & sends, and stage output routes.",
                 )
                 .with_mime_type("application/json"),
         ]
@@ -6348,11 +5728,9 @@ impl McpServer {
             "kabelsalat://setlist" => extract_tool_json(self.get_setlist())?,
             "kabelsalat://mixer" => {
                 let sends = extract_tool_json(self.get_sends(Parameters(GetSendsArgs {})))?;
-                let bus_outputs = extract_tool_json(self.get_bus_outputs(Parameters(GetBusOutputsArgs {})))?;
                 let output_routes = extract_tool_json(self.get_output_routes(Parameters(GetOutputRoutesArgs {})))?;
                 json!({
                     "sends": sends,
-                    "bus_outputs": bus_outputs,
                     "output_routes": output_routes,
                 })
             }
@@ -6391,7 +5769,7 @@ impl McpServer {
             .with_title("Build a Rack / Rig"),
             Prompt::new(
                 "setup-keyboard-split",
-                Some("Configure a two-zone keyboard split or velocity layer across racks"),
+                Some("Configure a two-zone keyboard split across racks"),
                 Some(vec![
                     PromptArgument::new("low_sound")
                         .with_description("Lower / left-hand zone instrument or sound (e.g. 'upright bass')")
@@ -6407,7 +5785,7 @@ impl McpServer {
             .with_title("Set Up Keyboard Split"),
             Prompt::new(
                 "mix-check",
-                Some("Audit mix balance, aux sends, dedicated bus outputs, and stage output routes"),
+                Some("Audit mix balance, aux sends, and stage output routes"),
                 Some(vec![PromptArgument::new("target")
                     .with_description("Optional focus area (e.g. balance, aux sends, low-end separation, or stage outputs)")
                     .with_required(false)]),
@@ -6415,7 +5793,7 @@ impl McpServer {
             .with_title("Mix & Routing Check"),
             Prompt::new(
                 "setup-setlist",
-                Some("Build a live setlist with songs, parts, splits/layers, send scenes, and show controls"),
+                Some("Build a live setlist with songs, parts, key splits, and show controls"),
                 Some(vec![PromptArgument::new("songs")
                     .with_description("Song list or part structure (e.g. 'Song 1: Verse/Chorus/Solo; Song 2: Intro/Main')")
                     .with_required(false)]),
@@ -6474,11 +5852,11 @@ impl McpServer {
                      Workflow:\n\
                      1. Inspect `kabelsalat://rigs`, `kabelsalat://graph`, and `get_matrix`.\n\
                      2. Ensure both instrument racks/units exist (`add_rig`, `add_node`).\n\
-                     3. Either split the Keys node with `set_split` (port 0 = LOW below split, port 1 = HIGH at/above; wire via `connect` from_port 0/1; set `low_octave: 1` when putting a bass sound on the LOW zone unless deep sub-bass was asked) OR configure per-rig zones via `set_matrix_rule` / `set_setlist_song` (if floating splits or velocity layers are needed).\n\
+                     3. Either split the Keys node with `set_split` (port 0 = LOW below split, port 1 = HIGH at/above; wire via `connect` from_port 0/1; set `low_octave: 1` when putting a bass sound on the LOW zone unless deep sub-bass was asked) OR configure per-rig zones via `set_matrix_rule` / `set_setlist_song`.\n\
                      4. Confirm the resulting routing via `get_matrix` and summarize the split point, zones, and octave shifts."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                    .with_description("Configure a two-zone keyboard split or velocity layer"))
+                    .with_description("Configure a two-zone keyboard split"))
             }
             "mix-check" => {
                 let target_line = match arg("target") {
@@ -6488,7 +5866,7 @@ impl McpServer {
                 let text = format!(
                     "Perform a mix and routing check on the current kabelsalat session.\n{target_line}\n\
                      Workflow:\n\
-                     1. Read `kabelsalat://mixer` (or call `get_sends`, `get_bus_outputs`, `get_output_routes`) and `list_channels`.\n\
+                     1. Read `kabelsalat://mixer` (or call `get_sends`, `get_output_routes`) and `list_channels`.\n\
                      2. Inspect rig/strip gain, pan, mute/solo states, pre/post send levels, and insert chains (e.g. `eq3` balance across overlapping rigs).\n\
                      3. Recommend or apply targeted fixes (`set_rig_mix`, `set_strip_mix`, `set_send`, or `eq3` via `set_param`), then re-check `kabelsalat://mixer`."
                 );
@@ -6504,12 +5882,11 @@ impl McpServer {
                     "Set up a live performance setlist in kabelsalat.\n{songs_line}\n\
                      Workflow:\n\
                      1. Read `kabelsalat://rigs`, `kabelsalat://setlist`, and `get_show_controls`.\n\
-                     2. Assign always-on instruments/mics/buses to show level with `set_level` (so song switches never cut them).\n\
-                     3. Create or update songs and parts via `set_setlist_song` (or import saved sessions via `add_song_from_session` to share identical plugin instances), configuring per-part key ranges, velocity layers, FX bypasses, and `set_part_sends` for seamless dry/wet transitions.\n\
-                     4. Bind any requested pedals/footswitches with `set_show_control`, and run `preshow_check` to verify gig readiness."
+                     2. Create or update songs and parts via `set_setlist_song` (or import saved sessions via `add_song_from_session` to share identical plugin instances), configuring per-part key ranges, transpose, levels, and stored knobs.\n\
+                     3. Bind any requested pedals/footswitches with `set_show_control`, and verify routing via `select_setlist_part`."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                    .with_description("Build a live setlist with parts, send scenes, and show controls"))
+                    .with_description("Build a live setlist with parts, splits, and show controls"))
             }
             "troubleshoot-audio" => {
                 let symptom_line = match arg("symptom") {
@@ -6521,7 +5898,7 @@ impl McpServer {
                      Workflow:\n\
                      1. Start with `get_status`, `get_engine_info`, `audio_doctor`, and `get_graph` (plus `get_matrix` if MIDI notes aren't reaching an instrument).\n\
                      2. Check DSP %, `late_blocks`, `xruns`, `buffer_frames`, PipeWire quantum/RT scheduling, and top CPU nodes.\n\
-                     3. Check for missing MIDI/audio cables, muted/soloed strips or bypassed units, or buses routed to an unavailable output (`get_bus_outputs`, `get_output_routes`).\n\
+                     3. Check for missing MIDI/audio cables, muted/soloed strips or bypassed units, or stage output routes (`get_output_routes`).\n\
                      4. Explain the root cause concisely and propose concrete fixes (e.g. `set_buffer_size`, bypassing heavy FX, or repairing cables)."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
@@ -6599,8 +5976,6 @@ struct AudioHandles {
     node_times: Arc<crate::engine_info::NodeTimes>,
     sample_rate: f64,
     live: bool,
-    /// Plays buses routed to their own output (#147); stops when dropped.
-    _bus_outs: Option<crate::audio_out::BusOutputs>,
 }
 
 /// Prefer the native PipeWire host (same policy as the app), fall back to
@@ -6659,8 +6034,6 @@ fn try_build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> anyhow::Result<AudioHandles
     let level = engine.level_handle();
     let node_times = engine.node_times_handle();
     bridge::SAMPLE_RATE.store(sample_rate as u32, Ordering::Relaxed);
-    let bus_outs = engine.take_out_taps()
-        .map(|taps| crate::audio_out::BusOutputs::spawn(taps, graph_pub.clone(), sample_rate as u32));
     let stream = device.build_output_stream(
         config,
         move |data: &mut [f32], _| {
@@ -6675,7 +6048,7 @@ fn try_build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> anyhow::Result<AudioHandles
         None,
     )?;
     stream.play()?;
-    Ok(AudioHandles { mains, stream: Some(stream), bus, level, graph_pub, node_times, sample_rate, live: true, _bus_outs: bus_outs })
+    Ok(AudioHandles { mains, stream: Some(stream), bus, level, graph_pub, node_times, sample_rate, live: true })
 }
 
 /// No audio device (or plugin failure): keep the engine rendering into a
@@ -6700,7 +6073,7 @@ fn dummy_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
             }
         })
         .expect("spawning dummy audio thread");
-    AudioHandles { mains: vec![], stream: None, bus, level, graph_pub, node_times, sample_rate, live: false, _bus_outs: None }
+    AudioHandles { mains: vec![], stream: None, bus, level, graph_pub, node_times, sample_rate, live: false }
 }
 
 fn build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
@@ -6796,9 +6169,6 @@ pub fn run() -> anyhow::Result<()> {
         instrument_bound: Vec::new(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
-        setlists_dir_default: crate::session::default_setlists_dir(),
-        setlists_dir_custom: crate::session::setlists_dir_configured(),
-        open_setlist: None,
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
         show_mode_cfg: crate::config::load_show_mode(),
@@ -6845,9 +6215,6 @@ pub fn run_attach() -> anyhow::Result<()> {
         instrument_bound: Vec::new(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
-        setlists_dir_default: crate::session::default_setlists_dir(),
-        setlists_dir_custom: crate::session::setlists_dir_configured(),
-        open_setlist: None,
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
         show_mode_cfg: crate::config::load_show_mode(),
@@ -6974,18 +6341,6 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 dir
             },
-            setlists_dir_default: {
-                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let dir = std::env::var_os("CARGO_TARGET_DIR")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("test-mcp-setlists")
-                    .join(format!("{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-                let _ = std::fs::remove_dir_all(&dir);
-                dir
-            },
-            setlists_dir_custom: None,
-            open_setlist: None,
             rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
             show_mode_cfg: crate::config::load_show_mode(),
@@ -7572,20 +6927,15 @@ mod tests {
             parts: Some(vec![
                 SetlistPartArg {
                     name: "Verse".into(),
-                    rigs: Some(vec![SetlistPartRigArg { rig: 0, key_lo: Some(36), key_hi: Some(84), transpose: Some(0), level: Some(0.9), pan: Some(-0.25), vel_lo: None, vel_hi: None, vel_curve: None, float: None }]),
-                    fx: None,
-                    buses: None,
-                    capture_knobs: None, scene: None,
+                    rigs: Some(vec![SetlistPartRigArg { rig: 0, key_lo: Some(36), key_hi: Some(84), transpose: Some(0), level: Some(0.9), pan: Some(-0.25) }]),
+                    capture_knobs: None,
                 },
                 SetlistPartArg {
                     name: "Chorus".into(),
                     rigs: Some(vec![SetlistPartRigArg {
                         rig: 1, key_lo: Some(48), key_hi: Some(96), transpose: Some(12), level: Some(0.8), pan: Some(0.25),
-                        vel_lo: Some(64), vel_hi: None, vel_curve: Some("hard".into()), float: Some(3),
                     }]),
-                    fx: None,
-                    buses: None,
-                    capture_knobs: None, scene: None,
+                    capture_knobs: None,
                 },
             ]),
             move_to: None,
@@ -7638,47 +6988,17 @@ mod tests {
         let got = tool_json(&server.get_setlist());
         assert_eq!(got["active"]["part"], json!(1));
         let chorus = &got["songs"][0]["parts"][1]["rigs"][0];
-        assert_eq!((&chorus["vel_lo"], &chorus["vel_hi"], &chorus["vel_curve"], &chorus["float"]), (&json!(64), &json!(127), &json!("hard"), &json!(3)), "{chorus}");
+        assert_eq!((&chorus["key_lo"], &chorus["key_hi"], &chorus["transpose"], &chorus["pan"]), (&json!(48), &json!(96), &json!(12), &json!(0.25)), "{chorus}");
         let bad = server.set_setlist_song(Parameters(SetSetlistSongArgs {
             song: Some(0), name: None, bpm: None, time_signature: None, backing: None,
             parts: Some(vec![SetlistPartArg {
                 name: "Solo".into(),
-                rigs: Some(vec![SetlistPartRigArg { rig: 0, key_lo: None, key_hi: None, transpose: None, level: None, pan: None, vel_lo: None, vel_hi: None, vel_curve: Some("loud".into()), float: None }]),
-                fx: None,
-                buses: None,
-                capture_knobs: None, scene: None,
+                rigs: Some(vec![SetlistPartRigArg { rig: 99, key_lo: None, key_hi: None, transpose: None, level: None, pan: None }]),
+                capture_knobs: None,
             }]),
             move_to: None, remove: None,
         }));
-        assert_eq!(bad.unwrap().is_error, Some(true), "an unknown curve is refused, never defaulted");
-    }
-
-    #[test]
-    fn set_and_level_tools_work_headless() {
-        let (server, mut engine) = local_server();
-        let mut buf = vec![0.0f32; 480 * 2];
-        for name in ["Opener", "Encore"] {
-            tool_json(&server.set_setlist_song(Parameters(SetSetlistSongArgs {
-                song: None, name: Some(name.into()), bpm: None, time_signature: None, backing: None, parts: None, move_to: None, remove: None,
-            })));
-        }
-        let set = tool_json(&server.set_setlist_set(Parameters(SetSetlistSetArgs {
-            set: None, name: Some("Encores".into()), songs: Some("1".into()), skip: Some(true), r#move: None, remove: None,
-        })));
-        assert_eq!((set["sets"][0]["name"].as_str(), set["sets"][0]["skip"].as_bool()), (Some("Encores"), Some(true)), "{set}");
-        assert_eq!(set["songs"][1]["set"], json!("Encores"));
-        let level = |rig: u8, level: &str, set: Option<&str>| server.set_level(Parameters(SetLevelArgs {
-            level: level.into(), set: set.map(|s| json!(s)), rig: Some(rig), bus: None, node: None, cc: None, source: None,
-        }));
-        let lv = tool_json(&level(0, "set", Some("Encores")));
-        assert_eq!((lv["levels"]["rigs"][0]["level"].as_str(), lv["levels"]["rigs"][0]["pinned"].as_bool()), (Some("set"), Some(true)), "{lv}");
-        assert_eq!(level(9, "show", None).unwrap().is_error, Some(true), "a rig that is not there is refused");
-        assert_eq!(level(0, "set", Some("Nope")).unwrap().is_error, Some(true), "a set that is not there is refused");
-        let sel = tool_json(&server.select_setlist_part(Parameters(SelectSetlistPartArgs { action: None, song: Some(0), part: None })));
-        assert_eq!(sel["active"]["song"], json!(0));
-        engine.render(&mut buf, 2);
-        let stepped = tool_json(&server.select_setlist_part(Parameters(SelectSetlistPartArgs { action: Some("next_song".into()), song: None, part: None })));
-        assert_eq!(stepped["active"]["song"], json!(0), "stepping skips the skipped set: {stepped}");
+        assert_eq!(bad.unwrap().is_error, Some(true), "an out-of-range rig is refused");
     }
 
     #[test]
@@ -7748,50 +7068,6 @@ mod tests {
         assert!(!builtins.iter().any(|b| b["name"] == "Metronome"), "Metronome is a utility, not an effect");
         assert_eq!(fx["counts"]["instrument"], json!(0));
         assert!(fx["effect_categories"]["delay_reverb"].as_u64().unwrap() >= 2);
-    }
-
-    #[test]
-    fn set_bus_output_and_get_bus_outputs_drive_engine_headless() {
-        let (server, mut engine) = local_server();
-        let mut buf = vec![0.0f32; 64 * 2];
-        let is_err = |res: Result<CallToolResult, McpError>| {
-            let v = serde_json::to_value(res.unwrap()).unwrap();
-            v.get("isError").and_then(Value::as_bool) == Some(true)
-        };
-        // Add an aux bus so both rig bus and aux bus paths are exercised.
-        let added = tool_json(&server.add_bus(Parameters(AddBusArgs { name: Some("Mon".into()), rig: Some(0) })));
-        let bus = added["bus"].as_u64().unwrap() as u32;
-        engine.render(&mut buf, 2);
-
-        let set_rig = tool_json(&server.set_bus_output(Parameters(SetBusOutputArgs {
-            rig: Some(0), bus: None, output: Some("alsa_output.m2".into()),
-        })));
-        assert_eq!(set_rig["output"], json!("alsa_output.m2"));
-        let set_aux = tool_json(&server.set_bus_output(Parameters(SetBusOutputArgs {
-            rig: None, bus: Some(bus), output: Some("alsa_output.phones".into()),
-        })));
-        assert_eq!(set_aux["output"], json!("alsa_output.phones"));
-        engine.render(&mut buf, 2);
-
-        let listed = tool_json(&server.get_bus_outputs(Parameters(GetBusOutputsArgs {})));
-        let buses = listed["buses"].as_array().unwrap();
-        assert!(buses.iter().any(|b| b["rig"] == json!(0) && b["output"] == json!("alsa_output.m2")), "{listed}");
-        assert!(buses.iter().any(|b| b["bus"] == json!(bus) && b["output"] == json!("alsa_output.phones")), "{listed}");
-
-        // Invalid arguments are refused.
-        assert!(is_err(server.set_bus_output(Parameters(SetBusOutputArgs { rig: Some(0), bus: Some(bus), output: Some("x".into()) }))));
-        assert!(is_err(server.set_bus_output(Parameters(SetBusOutputArgs { rig: None, bus: None, output: Some("x".into()) }))));
-        assert!(is_err(server.set_bus_output(Parameters(SetBusOutputArgs { rig: None, bus: Some(1), output: Some("x".into()) }))));
-        assert!(is_err(server.set_bus_output(Parameters(SetBusOutputArgs { rig: Some(0), bus: None, output: Some("x".repeat(128)) }))));
-
-        // Clearing brings the rig bus back into the master.
-        let cleared = tool_json(&server.set_bus_output(Parameters(SetBusOutputArgs {
-            rig: Some(0), bus: None, output: None,
-        })));
-        assert_eq!(cleared["output"], Value::Null);
-        engine.render(&mut buf, 2);
-        let listed = tool_json(&server.get_bus_outputs(Parameters(GetBusOutputsArgs {})));
-        assert!(listed["buses"].as_array().unwrap().iter().any(|b| b["rig"] == json!(0) && b["output"].is_null()), "{listed}");
     }
 
     #[test]
@@ -7927,98 +7203,6 @@ mod tests {
     }
 
     #[test]
-    fn save_load_list_and_configure_setlist_folder_headless() {
-        let (server, mut engine) = local_server();
-        let mut buf = [0.0f32; 128];
-
-        let initial = tool_json(&server.list_setlists());
-        assert_eq!(initial["setlists"], json!([]));
-        assert_eq!(initial["is_custom"], json!(false));
-
-        let bad_dir = server.set_setlist_folder(Parameters(SetSetlistFolderArgs {
-            path: Some("relative/path".into()),
-        }));
-        assert_eq!(
-            serde_json::to_value(bad_dir.unwrap()).unwrap().get("isError").and_then(Value::as_bool),
-            Some(true)
-        );
-
-        let custom = std::env::temp_dir().join(format!("ksalat-mcp-setlists-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&custom);
-
-        let set_folder = tool_json(&server.set_setlist_folder(Parameters(SetSetlistFolderArgs {
-            path: Some(custom.to_string_lossy().into_owned()),
-        })));
-        assert_eq!(set_folder["is_custom"], json!(true));
-        assert_eq!(set_folder["folder_path"], json!(custom.to_string_lossy()));
-
-        tool_json(&server.load_rigs(Parameters(LoadRigsArgs {
-            rigs: vec![
-                RigArg { name: "Stage Piano".into(), graph: rig_graph_json("Keys"), midi_device: None },
-                RigArg { name: "Warm Pad".into(), graph: rig_graph_json("Pad"), midi_device: None },
-            ],
-            active: Some(0),
-        })));
-        engine.render(&mut buf, 64);
-
-        tool_json(&server.set_setlist_song(Parameters(SetSetlistSongArgs {
-            song: None,
-            name: Some("Opener".into()),
-            bpm: Some(Some(124.0)),
-            time_signature: None,
-            backing: None,
-            parts: Some(vec![
-                SetlistPartArg {
-                    name: "Intro".into(),
-                    rigs: Some(vec![SetlistPartRigArg {
-                        rig: 0, key_lo: Some(36), key_hi: Some(96),
-                        transpose: None, level: None, pan: None,
-                        vel_lo: None, vel_hi: None, vel_curve: None, float: None,
-                    }]),
-                    fx: None, buses: None, capture_knobs: None, scene: None,
-                },
-            ]),
-            move_to: None,
-            remove: None,
-        })));
-
-        let saved = tool_json(&server.save_setlist(Parameters(SaveSetlistArgs { name: "Tour 2026".into() })));
-        assert_eq!(saved["saved"], json!("Tour 2026"));
-        assert_eq!(saved["songs"], json!(1));
-        assert_eq!(saved["rigs"], json!(2));
-
-        let listed = tool_json(&server.list_setlists());
-        assert_eq!(listed["setlists"], json!(["Tour 2026"]));
-        assert_eq!(listed["open_setlist"], json!("Tour 2026"));
-
-        tool_json(&server.set_setlist_song(Parameters(SetSetlistSongArgs {
-            song: None, name: Some("Temporary".into()), bpm: None, time_signature: None,
-            backing: None, parts: None, move_to: None, remove: None,
-        })));
-        assert_eq!(tool_json(&server.get_setlist())["songs"].as_array().unwrap().len(), 2);
-
-        let loaded = tool_json(&server.load_setlist(Parameters(LoadSetlistArgs { name: "Tour 2026".into() })));
-        assert_eq!(loaded["loaded"], json!("Tour 2026"));
-        assert_eq!(loaded["songs"], json!(1));
-        engine.render(&mut buf, 64);
-
-        let sl = tool_json(&server.get_setlist());
-        assert_eq!(sl["songs"].as_array().unwrap().len(), 1);
-        assert_eq!(sl["songs"][0]["name"], json!("Opener"));
-        let rigs = tool_json(&server.get_rigs());
-        assert_eq!(rigs["rigs"][0]["name"], json!("Stage Piano"));
-        assert_eq!(rigs["rigs"][1]["name"], json!("Warm Pad"));
-
-        let reset = tool_json(&server.set_setlist_folder(Parameters(SetSetlistFolderArgs { path: None })));
-        assert_eq!(reset["is_custom"], json!(false));
-        assert_eq!(reset["setlists"], json!([]));
-
-        let default_dir = server.state.lock().unwrap().setlists_dir_default.clone();
-        let _ = std::fs::remove_dir_all(&custom);
-        let _ = std::fs::remove_dir_all(&default_dir);
-    }
-
-    #[test]
     fn get_config_set_config_and_scoped_show_controls_work_headless() {
         let (server, mut engine) = local_server();
         let mut buf = vec![0.0f32; 64 * 2];
@@ -8135,7 +7319,12 @@ mod tests {
                 && !instructions.contains("install_instrument")
                 && !instructions.contains("list_instruments")
                 && !instructions.contains("list_sounds")
-                && !instructions.contains("load_sound"),
+                && !instructions.contains("load_sound")
+                && !instructions.contains("preshow_check")
+                && !instructions.contains("set_bus_output")
+                && !instructions.contains("set_level")
+                && !instructions.contains("set_setlist_window")
+                && !instructions.contains("set_part_sends"),
             "instructions should not reference removed tools"
         );
     }
@@ -8144,7 +7333,7 @@ mod tests {
     fn all_tools_have_annotations_and_listen_is_removed() {
         let (server, _engine) = local_server();
         let tools = server.tool_router.list_all();
-        assert!(tools.len() >= 120, "expected >= 120 tools, got {}", tools.len());
+        assert!(tools.len() >= 100, "expected >= 100 tools, got {}", tools.len());
         assert!(
             !tools.iter().any(|t| matches!(
                 t.name.as_ref(),
@@ -8160,6 +7349,20 @@ mod tests {
                     | "list_instruments"
                     | "list_sounds"
                     | "load_sound"
+                    | "preshow_check"
+                    | "get_bus_outputs"
+                    | "set_bus_output"
+                    | "list_app_streams"
+                    | "set_app_stream"
+                    | "set_level"
+                    | "set_setlist_set"
+                    | "set_setlist_window"
+                    | "set_part_sends"
+                    | "backing_markers"
+                    | "save_setlist"
+                    | "load_setlist"
+                    | "list_setlists"
+                    | "set_setlist_folder"
             )),
             "removed tools must not be registered"
         );
@@ -8179,7 +7382,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
         };
-        for ro in ["get_graph", "get_status", "get_matrix", "list_sessions", "preshow_check", "audio_doctor"] {
+        for ro in ["get_graph", "get_status", "get_matrix", "list_sessions", "audio_doctor"] {
             let a = by_name(ro);
             assert_eq!(a.read_only_hint, Some(true), "{ro} should be read_only");
             assert_eq!(a.destructive_hint, Some(false), "{ro} should not be destructive");
@@ -8246,10 +7449,15 @@ mod tests {
                     assert!(parsed.get("show_controls").is_some(), "{parsed}");
                 }
                 "kabelsalat://mixer" => {
-                    for k in ["sends", "bus_outputs", "output_routes"] {
+                    for k in ["sends", "output_routes"] {
                         assert!(parsed.get(k).is_some(), "mixer resource missing {k}: {parsed}");
                     }
-                    assert!(parsed.get("meter").is_none() && parsed.get("master_target").is_none(), "{parsed}");
+                    assert!(
+                        parsed.get("meter").is_none()
+                            && parsed.get("master_target").is_none()
+                            && parsed.get("bus_outputs").is_none(),
+                        "{parsed}"
+                    );
                 }
                 _ => unreachable!(),
             }

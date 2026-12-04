@@ -28,8 +28,8 @@ use eframe::egui::{
 };
 
 use crate::control::{
-    name_bytes, name_str, split_port, AudioInChannel, AuxSend, BusOut, Command, CommandBus, DspKind, Graph, Lv2Uri,
-    OutRoute, OutSource, SendSource, SinkName,
+    name_bytes, name_str, split_port, AudioInChannel, AuxSend, Command, CommandBus, DspKind, Graph, Lv2Uri,
+    OutRoute, OutSource, SendSource,
     Node, NodeKind, PortKind as CPortKind, PortRef, DEFAULT_SPLIT,
 };
 use crate::engine::{
@@ -178,24 +178,17 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 // alpha/mix live in the theme module (single source for the Signal palette).
 use crate::theme::{alpha, mix};
 
-mod levels;
-mod markers_ui;
 mod show_controls;
 mod macros_ui;
 mod show_mode;
-mod preshow;
 mod stage_outputs;
 mod audio_doctor;
 mod plugin_folders;
-mod setlist_files;
 mod shared;
-mod window_load;
 mod hotplug;
-mod firstrun;
 pub(crate) use hotplug::midi_selftest as hotplug_midi_selftest;
 mod quick_add;
 mod fx_chain;
-use levels::LevelItem;
 
 fn dist_sq_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
@@ -1200,14 +1193,6 @@ fn remap_session(
         };
         Some(AuxSend { from, bus: remap(x.bus)?, ..*x })
     }).collect();
-    // Bus outputs (#147) follow their rig or their aux bus the same way.
-    let outs: Vec<BusOut> = s.bus_outs().iter().filter_map(|o| {
-        let bus = match o.bus {
-            SendSource::Rig(r) => SendSource::Rig(rig_of(r)?),
-            SendSource::Node(n) => SendSource::Node(remap(n)?),
-        };
-        Some(BusOut { bus, ..*o })
-    }).collect();
     // The stage output matrix (#399): bus assignments follow the same way.
     let routes: Vec<OutRoute> = s.out_routes().iter().filter_map(|r| {
         let source = match r.source {
@@ -1219,7 +1204,6 @@ fn remap_session(
     }).collect();
     let setlist = s.setlist.remap(&rig_of, &remap);
     ns.set_sends(sends);
-    ns.set_bus_outs(outs);
     ns.set_out_routes(routes);
     // Setlist (#204): rig indices and stored part knobs follow the remap (rule 44).
     ns.setlist = setlist;
@@ -1241,7 +1225,7 @@ fn hw_indices_in_use(rules: &[SavedRule], rig_devices: &[Option<u32>]) -> std::c
 }
 
 /// `s` with every hardware device index it holds (matrix rule sources, rig
-/// devices, binding levels, program-change devices) moved through `map` (#227). What is left is in this run's
+/// devices, program-change devices) moved through `map` (#227). What is left is in this run's
 /// indices, so its table of port names goes.
 fn map_session_hw(s: &mut crate::session::Session, map: &crate::session::HwIndexMap) {
     let rules: Option<Vec<SavedRule>> = s.matrix().and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -1261,10 +1245,6 @@ fn map_session_hw(s: &mut crate::session::Session, map: &crate::session::HwIndex
         s.set_matrix(serde_json::to_value(&rules).ok());
     }
     for d in s.rig_devices.iter_mut().flatten() { *d = map.get(*d); }
-    // A pinned binding's level (#273) names its controller's device too.
-    for p in &mut s.setlist.levels.bindings {
-        if let SourceId::Hardware(d) = &mut p.of.source { *d = map.get(*d); }
-    }
     for d in s.setlist.controls.iter_mut().filter_map(|c| c.device.as_mut()) { *d = map.get(*d); }
     s.set_hw_ports(Default::default());
 }
@@ -2834,7 +2814,6 @@ enum SettingsAction {
     SetAudioBackend(crate::audio_backend::AudioBackendChoice),
     SetAudioOutput(Option<String>),
     SetBufferSize(u32),
-    SetSetlistsDir(Option<std::path::PathBuf>),
     Plugins(plugin_folders::FolderAction),
 }
 
@@ -2857,7 +2836,6 @@ enum RailTab {
 enum LibraryTab {
     #[default]
     Sessions,
-    Setlists,
     Rigs,
     Templates,
 }
@@ -3284,17 +3262,17 @@ const UI_BRIDGE_TOOLS: &[&str] = &[
     "learn_cc", "get_matrix", "set_matrix_cell", "undo", "redo", "rename_rig", "select_rig", "flip_rack", "set_octave", "play_note",
     "save_session", "load_session", "list_sessions",
     "list_audio_outputs",
-    "set_audio_output", "set_audio_backend", "list_app_streams", "set_app_stream", "add_rig", "clone_rig", "delete_rig",
+    "set_audio_output", "set_audio_backend", "add_rig", "clone_rig", "delete_rig",
     "save_rig", "load_rig", "list_rig_presets", "load_template",
     "save_fx_chain", "insert_fx_chain", "list_fx_chains",
-    "play_file", "stop_file", "backing_markers",
+    "play_file", "stop_file",
     "set_scale", "set_arp",
     "set_strip_mix", "set_node_bypass", "duplicate_node", "reset_node_params", "randomize_node_params",
     "add_insert", "remove_insert",
     "rename_strip", "set_strip_color", "move_strip", "collapse_strip",
     "get_engine_info", "reset_engine_peaks", "set_buffer_size",
     "get_strip_knobs", "set_strip_knob",
-    "add_bus", "remove_bus", "set_send", "get_sends", "set_bus_output", "get_bus_outputs",
+    "add_bus", "remove_bus", "set_send", "get_sends",
     "set_output_route", "get_output_routes",
     "list_channels",
     "get_midi_clock", "set_midi_clock",
@@ -3302,9 +3280,7 @@ const UI_BRIDGE_TOOLS: &[&str] = &[
     "set_time_signature",
     "list_instrument_profiles", "set_device_instrument",
     "set_show_mode", "set_rack_locked", "panic", "set_plugin_favorite",
-    "get_setlist", "set_setlist_song", "set_part_sends", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control", "preshow_check", "audio_doctor",
-    "save_setlist", "load_setlist", "list_setlists", "set_setlist_folder",
-    "set_level", "set_setlist_set", "set_setlist_window",
+    "get_setlist", "set_setlist_song", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control", "audio_doctor",
     "inspect_plugin", "reset_params",
     "list_plugin_folders", "add_plugin_folder", "remove_plugin_folder",
     "get_config", "set_config",
@@ -3318,7 +3294,7 @@ const REMOTE_JOB_GAP: f32 = 3.0;
 /// Tools that only read: they never open an undo step.
 fn tool_is_read_only(name: &str) -> bool {
     name.starts_with("get_") || name.starts_with("list_") || name.starts_with("search_") || name.starts_with("inspect_")
-        || matches!(name, "preshow_check" | "audio_doctor" | "undo" | "redo")
+        || matches!(name, "audio_doctor" | "undo" | "redo")
 }
 
 /// Tools that change the machine, not the patch: no agent undo snapshot,
@@ -3330,8 +3306,6 @@ fn tool_changes_only_system(name: &str) -> bool {
         "save_session"
             | "save_rig"
             | "save_fx_chain"
-            | "save_setlist"
-            | "set_setlist_folder"
             | "reset_engine_peaks"
             | "set_buffer_size"
             | "set_audio_backend"
@@ -3594,7 +3568,6 @@ struct DemoApp {
     autosave: Autosave,
     /// Device loss and return (#402): notices, Show-mode flags, input retries.
     hotplug: hotplug::Hotplug,
-    first_run: firstrun::FirstRun,
     session_msg: String,
     confirm_session: Option<SessionConfirm>,
     /// Short on-stage patch notice (refused cable, …) + expiry in `ui_time`.
@@ -3949,8 +3922,6 @@ struct DemoApp {
     setlist_new_part_name: String,
     /// Whether the "Add song from session" picker is expanded in the Setlist view.
     setlist_import_open: bool,
-    /// The Setlist view shows Sets & levels (#273) instead of the song editor.
-    setlist_levels_open: bool,
     /// The locked stage screen (#210), open over every view.
     show_mode: Option<show_mode::ShowMode>,
     /// Rack edit lock (#363): when true, playing and inspecting work while
@@ -3965,8 +3936,6 @@ struct DemoApp {
     only_shown_rig_rect: Rect,
     /// Top-bar rack lock button rect (for hit-testing & tests).
     rack_lock_btn_rect: Rect,
-    /// The pre-show check (#278): its panel, last report and running check.
-    preshow: preshow::PreshowState,
     /// Audio Doctor (#211): diagnostics, fixes, latency probe and xrun test.
     audio_doctor: audio_doctor::AudioDoctorState,
     /// Settings → Plugins: the open folder editor and which folders exist (#414).
@@ -3987,24 +3956,12 @@ struct DemoApp {
     midi_through_pref: bool,
     /// The song and backing track the player was started with last (#278).
     setlist_backing_song: Option<(usize, String)>,
-    /// The file-load id of that track (`PlayerControl::play`), the load the
-    /// markers were last imported for and the table the engine was last sent
-    /// (#291).
-    track_load_id: u64,
-    markers_imported: Option<u64>,
-    markers_sent: Option<(u64, crate::markers::MarkerTable)>,
-    /// A track view the tests give instead of a playing file.
-    #[cfg(test)]
-    track_fixture: Option<markers_ui::TrackView>,
     /// Per-node strip mirror (#72–77): a source's pan/mute/solo, an FX node's
     /// bypass, plus the UI-local strip colour and collapse flag. Keyed by
     /// node id like the session's strips (`remap_session` carries them).
     strips: Vec<StripUiRow>,
     /// Sends into aux buses (issue #5): the mirror of the engine's table.
     sends: Vec<AuxSend>,
-    /// Buses that play to their own output (#147): the mirror of the
-    /// engine's table (shares the sends' grace).
-    bus_outs: Vec<BusOut>,
     /// The stage output matrix (#399): who plays on which channels of the
     /// audio interface (`ui/stage_outputs.rs`).
     stage_out: stage_outputs::StageOutputs,
@@ -4014,8 +3971,6 @@ struct DemoApp {
     send_drag: Option<((SendSource, u32), f32)>,
     /// This frame's send rows: (source, bus, level knob, PRE tag).
     mixer_send_rects: Vec<(SendSource, u32, Rect, Rect)>,
-    /// The output menus of the bus strips drawn this frame (#147).
-    mixer_bus_out_rects: Vec<(SendSource, Rect)>,
     /// A bus edit asked for during a mixer frame, applied after its layout
     /// (rule 32).
     pending_bus_edit: Option<BusEdit>,
@@ -4109,20 +4064,6 @@ struct DemoApp {
     /// What the saved-racks gallery lists, read once when it opens (and again
     /// after a save or delete), never per frame.
     saved_racks: Option<Vec<crate::session::RigPresetSummary>>,
-    /// Name of the currently open saved setlist (`<name>.ksalat-setlist`), if any.
-    open_setlist: Option<String>,
-    /// Default setlists storage dir (isolated per test under `cfg(test)`).
-    setlists_dir_default: std::path::PathBuf,
-    /// Custom user-configured setlists folder (`None` uses `setlists_dir_default`).
-    setlists_dir_custom: Option<std::path::PathBuf>,
-    /// Save-setlist modal state.
-    save_setlist_dialog: Option<setlist_files::SaveSetlistDialog>,
-    /// Load-setlist modal state.
-    load_setlist_dialog: Option<setlist_files::LoadSetlistDialog>,
-    /// Inline setlists-folder editor state in Settings → Session.
-    setlist_folder_edit: Option<setlist_files::FolderPrompt>,
-    /// Pending confirm action for a saved setlist row (Delete / Overwrite).
-    confirm_setlist: Option<setlist_files::SetlistConfirm>,
     /// Rig names of the session being applied (load path names its rigs).
     session_rig_names: Vec<String>,
     /// Rig devices of the session being applied, in this run's indices (#227).
@@ -4254,17 +4195,12 @@ struct DemoApp {
     audio_in_tuners: std::collections::HashMap<u32, (rtrb::Consumer<f32>, crate::audio_in::Tuner, Option<crate::audio_in::Pitch>)>,
     /// Discovered input devices (name, channels, default), rescanned off-frame.
     input_devices: std::sync::Arc<Mutex<Vec<crate::audio_in::InputDevice>>>,
-    /// Outputs, our current sink and other apps' streams (scan thread).
+    /// Audio outputs and our current sink (scan thread).
     audio_out: std::sync::Arc<Mutex<crate::audio_out::OutputState>>,
-    /// Live levels of other apps' streams (mixer "System audio" meters).
-    stream_levels: crate::audio_out::StreamLevels,
     /// The output the user chose (None = follow PipeWire's default).
     wanted_output: std::sync::Arc<Mutex<Option<String>>>,
-    /// Volume/mute changes for other apps' streams → scan thread.
-    stream_cmds: Option<std::sync::mpsc::Sender<crate::audio_out::StreamCmd>>,
-    /// Fader values the user is moving (stream index → (value, until)), so
-    /// a fader does not jump back before the next scan sees the change.
-    stream_grace: Vec<(u64, f32, f32)>,
+    /// Pokes the audio-out scan thread to resync immediately (backend/buffer/hot-plug).
+    audio_out_resync: Option<std::sync::mpsc::Sender<()>>,
     /// Time accumulator for the periodic capture re-sync (hot-plug, rule 48).
     audio_in_sync_timer: f32,
     /// Per-node "stream is alive" flag (false after cpal's error callback).
@@ -4340,12 +4276,12 @@ struct DemoApp {
     lv2_notice_dismissed: HashMap<u32, String>,
     last_lv2_notice_rev: u64,
     last_lv2_crash_rev: u64,
+    last_lv2_rev: u64,
+    lv2_loaded: Vec<u32>,
     /// Plugin state the app restored into an LV2 node (a Vital patch), by
     /// node id. The engine builds new LV2 instances on every graph load, so
     /// sessions, rig edits and undo carry it and restore it.
     lv2_states: HashMap<u32, Vec<u8>>,
-    /// Per-setlist windowed plugin loading state (#207).
-    setlist_window: window_load::SetlistWindowState,
     lv2_editor_request: Option<(u32, String, String)>,
     /// Open native LV2 plugin GUI windows hosted in-process (`KABELSALAT_SANDBOX=0`).
     lv2_guis: Vec<(u32, crate::lv2::ui::Lv2UiHandle)>,
@@ -4410,7 +4346,6 @@ impl DemoApp {
                 saved: None,
             },
             hotplug: Default::default(),
-            first_run: Default::default(),
             session_msg: String::new(),
             confirm_session: None,
             patch_notice: None,
@@ -4609,14 +4544,12 @@ impl DemoApp {
             setlist_new_song_name: String::new(),
             setlist_new_part_name: String::new(),
             setlist_import_open: false,
-            setlist_levels_open: false,
             show_mode: None,
             rack_locked: false,
             only_shown_rig: crate::config::load_config_str("only_shown_rig_plays").as_deref() == Some("1"),
             focus_sent: None,
             only_shown_rig_rect: Rect::NOTHING,
             rack_lock_btn_rect: Rect::NOTHING,
-            preshow: Default::default(),
             audio_doctor: Default::default(),
             plugin_folders: Default::default(),
             show_mode_cfg: crate::config::load_show_mode(),
@@ -4627,19 +4560,12 @@ impl DemoApp {
             plugin_sandbox_pref: crate::config::plugin_sandbox(),
             midi_through_pref: crate::config::midi_through(),
             setlist_backing_song: None,
-            track_load_id: 0,
-            markers_imported: None,
-            markers_sent: None,
-            #[cfg(test)]
-            track_fixture: None,
             strips: Vec::new(),
             sends: Vec::new(),
-            bus_outs: Vec::new(),
             stage_out: Default::default(),
             ui_send_grace: -1.0,
             send_drag: None,
             mixer_send_rects: Vec::new(),
-            mixer_bus_out_rects: Vec::new(),
             pending_bus_edit: None,
             strip_order: Vec::new(),
             strip_knobs: std::collections::BTreeMap::new(),
@@ -4691,17 +4617,6 @@ impl DemoApp {
             load_rig_dialog: None,
             saved_racks: None,
             rig_presets_dir: Self::default_rig_presets_dir(),
-            open_setlist: None,
-            setlists_dir_default: Self::default_setlists_dir_for_app(),
-            setlists_dir_custom: if cfg!(test) {
-                None
-            } else {
-                crate::session::setlists_dir_configured()
-            },
-            save_setlist_dialog: None,
-            load_setlist_dialog: None,
-            setlist_folder_edit: None,
-            confirm_setlist: None,
             session_rig_names: Vec::new(),
             session_rig_devices: Vec::new(),
             load_as_rigs: None,
@@ -4786,10 +4701,8 @@ impl DemoApp {
             audio_in_tuners: std::collections::HashMap::new(),
             input_devices: std::sync::Arc::new(Mutex::new(Vec::new())),
             audio_out: std::sync::Arc::new(Mutex::new(Default::default())),
-            stream_levels: Default::default(),
             wanted_output: std::sync::Arc::new(Mutex::new(crate::config::load_config_str("audio_output"))),
-            stream_cmds: None,
-            stream_grace: Vec::new(),
+            audio_out_resync: None,
             audio_in_sync_timer: 0.0,
             audio_in_live: std::collections::HashMap::new(),
             shared_graph: Arc::new(Mutex::new(Graph::demo_patch())),
@@ -4822,8 +4735,9 @@ impl DemoApp {
             lv2_notice_dismissed: HashMap::new(),
             last_lv2_notice_rev: 0,
             last_lv2_crash_rev: 0,
+            last_lv2_rev: 0,
+            lv2_loaded: Vec::new(),
             lv2_states: HashMap::new(),
-            setlist_window: window_load::SetlistWindowState::default(),
             lv2_editor_request: None,
             lv2_guis: Vec::new(),
             lv2_sandbox_guis: Vec::new(),
@@ -6171,23 +6085,21 @@ impl DemoApp {
         self.surge_status = "Surge loaded — play!".into();
     }
 
-    /// Output selection + other apps' streams: scan every second (sooner when
-    /// a command arrives), move our stream to the chosen output, apply
-    /// volume/mute changes. All pactl / ALSA device I/O lives here (rule 48).
+    /// Output selection + System Audio capture feed: scan every second (sooner
+    /// when a resync arrives) and move our stream to the chosen output.
+    /// All pactl / ALSA device I/O lives here (rule 48).
     fn start_audio_out_thread(&mut self) {
-        let (tx, rx) = std::sync::mpsc::channel::<crate::audio_out::StreamCmd>();
-        self.stream_cmds = Some(tx);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        self.audio_out_resync = Some(tx);
         let state = self.audio_out.clone();
         let alsa_outputs = self.alsa_outputs.clone();
         let wanted = self.wanted_output.clone();
-        let mut meters = crate::audio_out::StreamMeters::new(self.stream_levels.clone());
         let mut capture = crate::capture::take_feed();
         std::thread::Builder::new()
             .name("kabelsalat-audio-out".into())
             .spawn(move || { let mut previous: Option<String> = None; let mut alsa_tick = 0u32; loop {
-                let mut cmds = Vec::new();
                 match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-                    Ok(c) => { cmds.push(c); while let Ok(c) = rx.try_recv() { cmds.push(c); } }
+                    Ok(()) => { while rx.try_recv().is_ok() {} }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -6198,7 +6110,6 @@ impl DemoApp {
                     if let Ok(mut a) = alsa_outputs.lock() { *a = devs; }
                 }
                 alsa_tick = alsa_tick.wrapping_add(1);
-                crate::audio_out::apply_stream_cmds(cmds);
                 let w = wanted.lock().ok().and_then(|w| w.clone());
                 let target = if active_backend == Some(crate::audio_backend::ActiveBackend::Alsa)
                     || active_backend == Some(crate::audio_backend::ActiveBackend::Jack)
@@ -6213,7 +6124,6 @@ impl DemoApp {
                 {
                     previous = crate::audio_out::remember(w, previous, &st);
                 }
-                meters.sync(&st.streams);
                 if let Some(c) = &mut capture { c.sync(&st.capturable); }
                 if let Ok(mut s) = state.lock() { *s = st; }
             }})
@@ -6274,8 +6184,8 @@ impl DemoApp {
                     if let Some(t) = &self.node_times {
                         t.reset_peaks();
                     }
-                    if let Some(tx) = &self.stream_cmds {
-                        let _ = tx.send(crate::audio_out::StreamCmd::Resync);
+                    if let Some(tx) = &self.audio_out_resync {
+                        let _ = tx.send(());
                     }
                     let _ = crate::config::save_audio_backend(choice);
                     self.engine_stats_at = f32::NEG_INFINITY;
@@ -6316,8 +6226,8 @@ impl DemoApp {
             if let Some(t) = &self.node_times {
                 t.reset_peaks();
             }
-            if let Some(tx) = &self.stream_cmds {
-                let _ = tx.send(crate::audio_out::StreamCmd::Resync);
+            if let Some(tx) = &self.audio_out_resync {
+                let _ = tx.send(());
             }
         } else {
             #[cfg(test)]
@@ -6346,34 +6256,6 @@ impl DemoApp {
         }
     }
 
-    /// Set another app's stream volume/mute (applied by the scan thread).
-    fn set_app_stream(&mut self, index: u64, volume: Option<f32>, muted: Option<bool>) {
-        let until = self.ui_time + 2.5;
-        if let Some(v) = volume {
-            let v = v.clamp(0.0, 1.5);
-            self.stream_grace.retain(|(i, _, _)| *i != index);
-            self.stream_grace.push((index, v, until));
-            if let Some(tx) = &self.stream_cmds { let _ = tx.send(crate::audio_out::StreamCmd::Volume(index, v)); }
-        }
-        if let Some(m) = muted {
-            if let Some(tx) = &self.stream_cmds { let _ = tx.send(crate::audio_out::StreamCmd::Mute(index, m)); }
-            if let Ok(mut st) = self.audio_out.lock() {
-                if let Some(s) = st.streams.iter_mut().find(|s| s.index == index) { s.muted = m; }
-            }
-        }
-    }
-
-    /// Other apps' streams as shown: the scan's values, with faders the user
-    /// is moving held at their new value until the scan catches up.
-    fn app_streams_shown(&mut self) -> Vec<crate::audio_out::AppStream> {
-        let now = self.ui_time;
-        self.stream_grace.retain(|(_, _, until)| *until > now);
-        let mut v = self.audio_out.lock().map(|s| s.streams.clone()).unwrap_or_default();
-        for s in &mut v {
-            if let Some((_, val, _)) = self.stream_grace.iter().find(|(i, _, _)| *i == s.index) { s.volume = *val; }
-        }
-        v
-    }
 
     fn laptop_key_offset(key: Key) -> Option<usize> {
         Some(match key {
@@ -6520,7 +6402,6 @@ impl DemoApp {
             // once a local edit's echo is back.
             if now >= self.ui_send_grace {
                 self.sends = g.sends.iter().copied().filter(|x| x.bus != u32::MAX).collect();
-                self.bus_outs = g.bus_outs.iter().copied().filter(|o| !o.sink.is_none()).collect();
                 self.stage_out.routes = g.out_routes.iter().flatten().copied().collect();
             }
             self.stage_out.channels = (g.out_channels as usize).max(1);
@@ -6618,18 +6499,15 @@ impl DemoApp {
             self.last_player_rev = g.player_rev;
             self.player = g.player;
         }
-        self.setlist_window.rig_busy_mask = g.rig_busy_mask;
-        self.setlist_window.rig_held_mask = g.rig_held_mask;
         let mut newly_attached_lv2: Vec<u32> = Vec::new();
-        if g.lv2_rev != self.setlist_window.last_lv2_rev {
-            self.setlist_window.last_lv2_rev = g.lv2_rev;
+        if g.lv2_rev != self.last_lv2_rev {
+            self.last_lv2_rev = g.lv2_rev;
             for &node in &g.lv2_loaded {
-                if !self.setlist_window.lv2_loaded.contains(&node) {
+                if !self.lv2_loaded.contains(&node) {
                     newly_attached_lv2.push(node);
                 }
             }
-            self.setlist_window.lv2_loaded.clone_from(&g.lv2_loaded);
-            self.setlist_window.lv2_loading.clone_from(&g.lv2_loading);
+            self.lv2_loaded.clone_from(&g.lv2_loaded);
         }
         if g.lv2_notice_rev != self.last_lv2_notice_rev {
             self.last_lv2_notice_rev = g.lv2_notice_rev;
@@ -7704,9 +7582,6 @@ impl DemoApp {
                     }
                 }
             }
-            if plugin_state.is_none() {
-                plugin_state = self.setlist_window.clap_states.get(&node_id).cloned();
-            }
         } else if let Some(blob) = self.lv2_states.get(&node_id) {
             if let Some(NodeKind::Lv2 { uri }) = self.base_graph.node(node_id).map(|n| &n.kind) {
                 plugin_state = Some((uri.as_str().to_string(), blob.clone()));
@@ -7751,9 +7626,6 @@ impl DemoApp {
         }
         if let Some((pid, blob)) = &clip.plugin_state {
             if matches!(self.units[ui].node_kind, UnitKind::Clap) {
-                self.setlist_window
-                    .clap_states
-                    .insert(node_id, (pid.clone(), blob.clone()));
                 if let Some(rig) = self.rig_of_unit(ui) {
                     if let Some(idx) = self.clap_pool_idx(rig) {
                         if let Some(m) = self._surge_main.get_mut(idx) {
@@ -8214,21 +8086,13 @@ impl DemoApp {
         let mut rig = 0;
         for u in &self.units {
             if matches!(u.node_kind, UnitKind::Clap) {
-                let mut saved = false;
                 if let Some(idx) = self.clap_pool_idx(rig) {
                     let pid = self.clap_plugin_ids.get(idx).cloned().unwrap_or_else(|| SURGE_ID.to_string());
                     let pid = crate::vst3::strip_vst3_key(&pid).unwrap_or(&pid).to_string();
                     if let Some(m) = self._surge_main.get_mut(idx) {
                         if let Ok(blob) = m.save_state() {
-                            self.setlist_window.clap_states.insert(u.node_id, (pid.clone(), blob.clone()));
                             s.set_plugin_state(u.node_id, &pid, blob);
-                            saved = true;
                         }
-                    }
-                }
-                if !saved {
-                    if let Some((pid, blob)) = self.setlist_window.clap_states.get(&u.node_id) {
-                        s.set_plugin_state(u.node_id, pid, blob.clone());
                     }
                 }
                 rig += 1;
@@ -8287,12 +8151,9 @@ impl DemoApp {
             }
         }
         s.set_sends(self.sends.clone());
-        s.set_bus_outs(self.bus_outs.clone());
         s.set_out_routes(self.stage_out.routes.clone());
         s.setlist = self.setlist.clone();
         s.setlist.prune_to_graph(&s.graph);
-        let bindings = self.show_bindings();
-        s.setlist.levels.bindings.retain(|p| bindings.iter().any(|(b, _)| *b == p.of));
         Ok(s)
     }
 
@@ -8338,27 +8199,19 @@ impl DemoApp {
             if let Some(pos) = self.clap_voice_ids.iter().position(|&v| v == id) {
                 let main = self._surge_main.remove(pos);
                 self.surge_controllers.remove(pos);
-                let pid = self.clap_plugin_ids.remove(pos);
+                self.clap_plugin_ids.remove(pos);
                 self.clap_voice_ids.remove(pos);
-                let node = self.setlist_window.clap_loaded_nodes.remove(&id).unwrap_or(u32::MAX);
-                if main.is_bg() {
-                    if let Some(loader) = &self.setlist_window.loader {
-                        let save = node != u32::MAX;
-                        if save && !self.setlist_window.clap_retiring_save.contains(&node) {
-                            self.setlist_window.clap_retiring_save.push(node);
-                        }
-                        loader.retire(id, node, pid, slot, save);
-                    } else {
-                        main.retire(slot.into_voice());
+                main.retire(slot.into_voice());
+                for slot in &mut self.clap_slot_map {
+                    match *slot {
+                        Some(i) if i == pos => *slot = None,
+                        Some(i) if i > pos => *slot = Some(i - 1),
+                        _ => {}
                     }
-                } else {
-                    main.retire(slot.into_voice());
                 }
+                self.rule_param_cache = None;
                 freed = true;
             }
-        }
-        if freed {
-            self.rebuild_clap_slot_map();
         }
         // Retired file-player buffers: dropping them here is the whole
         // point (the audio thread only moves the Arc into the ring).
@@ -8417,10 +8270,6 @@ impl DemoApp {
     /// binding of a graph this frame loads into the engine: known before the
     /// engine answers, because it binds by `control::bind_voices` too.
     fn sync_clap_slots(&mut self, graph: &Graph, published: Option<&[(u64, u32)]>) {
-        if self.setlist.window_enabled() {
-            self.sync_clap_slots_windowed(graph, published);
-            return;
-        }
         self.free_returned_voices();
         let nodes: Vec<(u32, String)> = graph.nodes.iter()
             .filter_map(|n| n.kind.voice_plugin_key().map(|k| (n.id, k)))
@@ -8447,12 +8296,9 @@ impl DemoApp {
             }
         }
         if self.voice_tx.is_some() {
-            for (node, pid) in missing {
-                if self.setlist_window.clap_loading.contains(&node) {
-                    continue;
-                }
+            for (_, pid) in missing {
                 match self.host_voice(&pid) {
-                    Ok(_) => plays.push(Some(node)),
+                    Ok(_) => plays.push(None),
                     Err(e) => self.plugin_msg = e,
                 }
             }
@@ -8462,11 +8308,6 @@ impl DemoApp {
                 if let Some(tx) = self.voice_tx.as_mut() {
                     if tx.push(VoiceMsg::Retire(id)).is_ok() { self.clap_leaving.push(id); }
                 }
-            }
-        }
-        for (i, node) in plays.iter().enumerate() {
-            if let (Some(&vid), Some(n)) = (self.clap_voice_ids.get(i), *node) {
-                self.setlist_window.clap_loaded_nodes.insert(vid, n);
             }
         }
         self.clap_slot_map = self.clap_rigs().into_iter()
@@ -8489,12 +8330,8 @@ impl DemoApp {
         self.macros = s.macros.clone();
         self.sync_macro_knobs();
         self.begin_load_fade();
-        // Restore the setlist and prime any per-setlist load window BEFORE
-        // hosting plugins or loading the graph so opening a long windowed gig
-        // never instantiates out-of-window plugins (#207).
         self.setlist = s.setlist.clone();
         self.setlist.prune_to_graph(&s.graph);
-        self.prepare_setlist_window_for_session(s);
         self.sync_clap_slots(&s.graph, None);
         // Restore plugin state into the remapped voices (rig order).
         let clap_nodes: Vec<u32> = self.units.iter()
@@ -8561,20 +8398,7 @@ impl DemoApp {
             NodeKind::Lv2 { uri } => s.plugin_state(n.id).filter(|st| st.plugin_id == uri.as_str()).map(|st| (n.id, st.data.clone())),
             _ => None,
         }).collect();
-        let hosted_mask = self.setlist.window_rigs_mask(&s.graph);
         for (node, state) in restored {
-            let in_window = hosted_mask.map_or(true, |mask| {
-                s.graph.node(node).is_some_and(|n| {
-                    ((n.rig as usize) < Self::MAX_RIGS && (mask & (1u64 << n.rig)) != 0)
-                        || s.graph.after_bus(node)
-                        || crate::setlist::is_master_insert(&s.graph, node)
-                })
-            });
-            if !in_window {
-                // Keep cached; restored automatically when this rig enters the window.
-                self.lv2_states.insert(node, state);
-                continue;
-            }
             if let Err(e) = self.restore_lv2_state(node, state.clone()) {
                 // Kept anyway: the next save or rig edit restores it.
                 self.lv2_states.insert(node, state);
@@ -8591,7 +8415,6 @@ impl DemoApp {
         self.unit_places = s.places().to_vec();
         self.compute_groups();
         self.sends = s.sends().to_vec();
-        self.bus_outs = s.bus_outs().to_vec();
         self.stage_out.routes = s.out_routes().to_vec();
         self.mixer_knob_drag = None;
         self.send_all_strip_state();
@@ -8606,13 +8429,12 @@ impl DemoApp {
             self.set_time_sig(sig);
         }
         // Setlist (#204): already restored above; finish UI state and send active zones.
-        self.preshow.report = None;
         self.show_learn = None;
         self.setlist_edit_song = self.setlist.active.map(|p| p.song)
             .or_else(|| (!self.setlist.songs.is_empty()).then_some(0));
         self.rig_zones = self.setlist.active_zones();
         if self.setlist.active.is_some() {
-            self.send_show_gates();
+            self.send_rig_zones();
         }
         Ok(())
     }
@@ -8628,11 +8450,19 @@ impl DemoApp {
 
     // -- setlist (#204) ------------------------------------------------------
 
+    fn send_rig_zones(&mut self) {
+        self.rig_zones = self.setlist.active_zones();
+        self.ui_zone_grace = self.ui_time + 0.6;
+        if let Some(bus) = &self.bus {
+            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::SetRigZones { zones: self.rig_zones });
+        }
+    }
+
     /// Recall the currently active setlist part (or open every rig when none is
-    /// active): sends the part's gates (`send_show_gates`, never routing)
-    /// and the engine's active part, then `recall_setlist_part`.
+    /// active): sends the part's rig zones (`SetRigZones`) and the engine's
+    /// active part, then `recall_setlist_part`.
     fn apply_setlist_part(&mut self) {
-        self.send_show_gates();
+        self.send_rig_zones();
         self.publish_show();
         self.recall_setlist_part();
     }
@@ -8675,7 +8505,6 @@ impl DemoApp {
         }
         self.recall_part_fx_and_plugin_params(&graph);
         self.recall_knob_params(&part_params);
-        self.recall_send_scene(&graph);
         if !part_rigs.is_empty() && !part_rigs.iter().any(|r| r.rig as usize == self.active_rig) {
             let target = part_rigs[0].rig as usize;
             if target < n_rigs {
@@ -8695,7 +8524,7 @@ impl DemoApp {
         let cmds: Vec<Command> = match track {
             Some(t) if self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
-                self.track_load_id = pc.play(&t.1);
+                let _ = pc.play(&t.1);
                 self.setlist_backing_song = Some(t);
                 self.player.loop_on = false;
                 vec![
@@ -8742,61 +8571,7 @@ impl DemoApp {
         }
     }
 
-    /// Recall the active part's send scene (#415), whatever level its rigs
-    /// live at: send levels (the engine ramps them, so nothing clicks and
-    /// the bus's tail rings on), and the bypass and knobs of the buses'
-    /// chains. Nothing without a scene.
-    fn recall_send_scene(&mut self, graph: &Graph) {
-        let scene = self.setlist.recalled_scene(graph);
-        for s in &scene.sends {
-            if self.send_of(s.from, s.bus).level != s.level {
-                let _ = self.set_send(s.from, s.bus, Some(s.level), None);
-            }
-        }
-        for f in &scene.fx {
-            if self.strip_row(f.node).bypass != f.bypass {
-                self.with_strip_row(f.node, |row| row.bypass = f.bypass);
-                self.send_strip_bypass(f.node);
-            }
-        }
-        self.recall_knob_params(&scene.params);
-    }
 
-    /// The send scene the mixer shows right now (#415): every open send,
-    /// and the bypass and knobs of the aux buses and their chains.
-    pub(super) fn capture_send_scene(&self) -> crate::setlist::SendScene {
-        let graph = self.mirror_graph();
-        let mut fx = Vec::new();
-        let mut params = Vec::new();
-        for u in self.units.iter().filter(|u| crate::setlist::is_send_fx(&graph, u.node_id)) {
-            if graph.node(u.node_id).is_some_and(|n| crate::setlist::is_audio_effect(&graph, n)) {
-                fx.push(crate::setlist::FxBypass { node: u.node_id, bypass: self.strip_row(u.node_id).bypass });
-            }
-            for k in &u.knobs {
-                if let Some(p) = k.param {
-                    params.push(crate::session::ParamValue { node: u.node_id, param: p, value: k.value as f64 });
-                }
-            }
-        }
-        crate::setlist::SendScene::capture(&graph, &self.sends, &fx, &params)
-    }
-
-    /// The `set_part_sends` tool (#415): set, capture or clear one part's
-    /// send scene; a change to the active part is heard at once.
-    fn exec_part_sends(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let graph = self.mirror_graph();
-        let now = self.capture_send_scene();
-        let mut setlist = self.setlist.clone();
-        let done = setlist.apply_part_sends(&graph, args, || now)?;
-        if setlist != self.setlist {
-            self.push_user_undo();
-            self.setlist = setlist;
-            self.recall_send_scene(&graph);
-        }
-        let mut v = self.setlist_json();
-        v["changed"] = serde_json::json!(done);
-        Ok(v)
-    }
 
     /// Snapshot current knob values for every unit belonging to any rig in `rigs`.
     fn capture_part_knobs(&self, rigs: &[crate::setlist::PartRig]) -> Vec<crate::session::ParamValue> {
@@ -8834,10 +8609,6 @@ impl DemoApp {
 
     /// Step or clear the setlist and recall the new part.
     fn step_setlist(&mut self, action: &str) -> Result<Option<crate::setlist::SetlistPos>, String> {
-        let was_ready_before = self
-            .peek_step_song(action)
-            .map(|s| self.song_load_state(s) == crate::setlist::SongLoadState::Ready)
-            .unwrap_or(true);
         let moved = match action {
             "next_part" => self.setlist.next_part(),
             "prev_part" => self.setlist.prev_part(),
@@ -8846,7 +8617,6 @@ impl DemoApp {
             "clear" => {
                 self.setlist.active = None;
                 self.apply_setlist_part();
-                self.sync_setlist_window();
                 return Ok(None);
             }
             other => return Err(format!("unknown action '{other}' (use next_part, prev_part, next_song, prev_song or clear)")),
@@ -8854,22 +8624,31 @@ impl DemoApp {
         if let Some(pos) = moved {
             self.setlist_edit_song = Some(pos.song);
             self.apply_setlist_part();
-            self.sync_setlist_window();
-            self.announce_if_unloaded_jump(pos.song, was_ready_before);
         }
         Ok(self.setlist.active)
     }
 
     /// Jump directly to `(song, part)` and recall it.
     fn select_setlist(&mut self, song: usize, part: usize) -> Result<crate::setlist::SetlistPos, String> {
-        let was_ready = self.song_load_state(song) == crate::setlist::SongLoadState::Ready;
         let pos = self.setlist.select(song, part)
             .ok_or_else(|| format!("song {song} part {part} is out of range"))?;
         self.setlist_edit_song = Some(pos.song);
         self.apply_setlist_part();
-        self.sync_setlist_window();
-        self.announce_if_unloaded_jump(pos.song, was_ready);
         Ok(pos)
+    }
+
+    fn default_part_rigs(&self) -> Vec<crate::setlist::PartRig> {
+        let n = self.rig_count();
+        let preferred = self.active_rig.min(n.saturating_sub(1)) as u8;
+        self.setlist
+            .default_part_rig(preferred, n)
+            .map(|rig| crate::setlist::PartRig {
+                rig,
+                level: self.rig_mix[(rig as usize).min(Self::MAX_RIGS - 1)].vol,
+                ..Default::default()
+            })
+            .into_iter()
+            .collect()
     }
 
     /// JSON view of the setlist for `get_setlist` and mutating tools.
@@ -8884,10 +8663,6 @@ impl DemoApp {
                     "transpose": r.transpose,
                     "level": r.level,
                     "pan": r.pan,
-                    "vel_lo": r.vel_lo,
-                    "vel_hi": r.vel_hi,
-                    "vel_curve": r.curve.as_str(),
-                    "float": r.float,
                 })).collect();
                 let fx: Vec<serde_json::Value> = p.fx.iter().map(|f| {
                     let name = self.units.iter().find(|u| u.node_id == f.node)
@@ -8903,8 +8678,6 @@ impl DemoApp {
                     "name": p.name,
                     "rigs": rigs,
                     "fx": fx,
-                    "buses": p.buses,
-                    "scene": p.scene.as_ref().map(|sc| sc.to_json(&|n| self.unit_display_name(n))),
                     "params_count": p.params.len(),
                     "plugin_params_count": p.plugin_params.len(),
                 })
@@ -8914,10 +8687,8 @@ impl DemoApp {
                 "name": s.name,
                 "bpm": s.bpm,
                 "time_signature": s.time_sig.map(|t| t.to_json()),
-                "set": self.setlist.set_of(si).map(|x| x.name.as_str()),
                 "backing": s.backing,
                 "notes": s.notes,
-                "load_state": self.song_load_state(si).as_str(),
                 "parts": parts,
             })
         }).collect();
@@ -8927,29 +8698,18 @@ impl DemoApp {
             "song_name": s.name,
             "part_name": p.name,
         }));
-        let show = self.show_json();
         let instances = self.show_instances().to_json(|r| self.rig_name(r));
         serde_json::json!({
             "songs": songs,
             "active": active,
-            "load_ahead": self.setlist.load_ahead,
-            "window_songs": self.setlist.window_songs(),
-            "hosted_instances": self.hosted_instrument_count(),
             "show_controls": self.show_controls_json(),
-            "sets": show["sets"],
-            "levels": show["levels"],
             "instances": instances,
         })
     }
 
     /// Execute `set_setlist_song` from the assistant or MCP.
     fn exec_setlist_song(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let gates_before = self.show_gates_now();
-        let out = self.exec_setlist_song_edit(args);
-        if self.show_gates_now() != gates_before {
-            self.send_show_gates();
-        }
-        out
+        self.exec_setlist_song_edit(args)
     }
 
     fn exec_setlist_song_edit(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -9002,8 +8762,7 @@ impl DemoApp {
                                 Some(p)
                             }
                         };
-                        let mut pr = PartRig { rig: rig as u8, key_lo: key_lo.min(key_hi), key_hi: key_lo.max(key_hi), transpose, level, pan, ..PartRig::default() };
-                        pr.set_layer_json(r)?;
+                        let pr = PartRig { rig: rig as u8, key_lo: key_lo.min(key_hi), key_hi: key_lo.max(key_hi), transpose, level, pan };
                         part.set_rig(pr);
                     }
                 }
@@ -9017,8 +8776,6 @@ impl DemoApp {
                         part.set_fx(node, bypass);
                     }
                 }
-                part.buses = crate::setlist::part_buses(item, &graph)?;
-                part.scene = crate::setlist::part_scene(item, &graph)?;
                 if item.get("capture_knobs").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let (params, plugin_params, fx) = self.capture_part_state(&part.rigs);
                     part.params = params;
@@ -9174,13 +8931,35 @@ impl DemoApp {
         self.show_sent.part = part;
         let Some(pos) = part.and_then(|i| self.setlist.pos_at(i)) else { return };
         if self.setlist.active != Some(pos) {
-            let was_ready = self.song_load_state(pos.song) == crate::setlist::SongLoadState::Ready;
             self.setlist.active = Some(pos);
             self.setlist_edit_song = Some(pos.song);
-            self.send_show_gates_after_engine_step();
+            self.rig_zones = self.setlist.active_zones();
             self.recall_setlist_part();
-            self.sync_setlist_window();
-            self.announce_if_unloaded_jump(pos.song, was_ready);
+        }
+    }
+
+    /// Re-apply stored knobs and recalled setlist plugin parameters when an
+    /// LV2 node finishes loading asynchronously.
+    fn reapply_attached_lv2_node(&mut self, node: u32) {
+        if let Some(bus) = &self.bus {
+            let mut b = bus.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(u) = self.units.iter().find(|u| u.node_id == node) {
+                for k in &u.knobs {
+                    if let Some(p) = k.param {
+                        let _ = b.send(Command::SetParam { node, param: p, value: k.value as f64 });
+                    }
+                }
+            }
+            for (&(n, pid), &val) in &self.node_params {
+                if n == node {
+                    let _ = b.send(Command::SetParam { node, param: pid, value: val as f64 });
+                }
+            }
+        }
+        let graph = self.mirror_graph();
+        let pparams = self.setlist.recalled_plugin_params(&graph);
+        if pparams.iter().any(|p| p.node == node) {
+            self.recall_part_fx_and_plugin_params(&graph);
         }
     }
 
@@ -9260,7 +9039,6 @@ impl DemoApp {
         self.push_user_undo();
         let s = t.session();
         self.open_session = None;
-        self.open_setlist = None;
         self.autosave_rebase();
         let msg = match self.apply_session(&s) {
             Ok(_) => format!("Loaded template '{}'", t.title()),
@@ -9276,7 +9054,6 @@ impl DemoApp {
         self.push_user_undo();
         let s = crate::session::Session::new("Demo patch", Graph::demo_patch());
         self.open_session = None;
-        self.open_setlist = None;
         self.autosave_rebase();
         let msg = match self.apply_session(&s) {
             Ok(_) => "Loaded demo patch".to_string(),
@@ -9293,7 +9070,6 @@ impl DemoApp {
     fn load_multi_rig_demo(&mut self) {
         self.push_user_undo();
         self.open_session = None;
-        self.open_setlist = None;
         self.autosave_rebase();
         fn mk_rig(name: &str, with_delay: bool) -> crate::control::Rig {
             let mut g = Graph::default();
@@ -9318,7 +9094,6 @@ impl DemoApp {
         self.build_rack(&merged, &[]);
         self.strips.clear();
         self.sends.clear();
-        self.bus_outs.clear();
         self.stage_out.routes.clear();
         self.strip_order.clear();
         self.strip_knobs.clear();
@@ -9740,24 +9515,6 @@ impl DemoApp {
                     Err(e) => format!("switching to {} failed: {e}", choice.label()),
                 }
             }
-            "list_app_streams" => {
-                let streams = self.app_streams_shown();
-                serde_json::json!({"streams": streams.iter().map(|s| serde_json::json!({
-                    "index": s.index, "app": s.app, "title": s.title, "volume": s.volume, "muted": s.muted,
-                })).collect::<Vec<_>>()}).to_string()
-            }
-            "set_app_stream" => {
-                let Some(index) = args.get("index").and_then(|v| v.as_u64()) else {
-                    return "set_app_stream needs 'index' (see list_app_streams)".into();
-                };
-                if !self.app_streams_shown().iter().any(|s| s.index == index) {
-                    return format!("no playing app stream {index} (see list_app_streams)");
-                }
-                let volume = args.get("volume").and_then(|v| v.as_f64()).map(|v| v as f32);
-                let muted = args.get("muted").and_then(|v| v.as_bool());
-                self.set_app_stream(index, volume, muted);
-                format!("app stream {index}: volume {volume:?} muted {muted:?}")
-            }
             "list_audio_devices" => {
                 let devs: Vec<crate::audio_in::InputDevice> = self.input_devices.lock().map(|d| d.clone()).unwrap_or_default();
                 serde_json::json!({"devices": devs.iter().map(|d| serde_json::json!({
@@ -9819,10 +9576,6 @@ impl DemoApp {
                     "file player unavailable (no audio)".into()
                 }
             }
-            "backing_markers" => match self.backing_markers_tool(args) {
-                Ok(s) => s,
-                Err(e) => format!("error: {e}"),
-            },
             "stop_file" => {
                 if let Some(bus) = &self.bus {
                     // Disable the play-enable; the file and its settings stay
@@ -10277,7 +10030,6 @@ impl DemoApp {
                 }
             }
             "get_sends" => self.sends_json().to_string(),
-            "get_bus_outputs" => self.bus_outputs_json().to_string(),
             "get_output_routes" => self.out_routes_json().to_string(),
             "set_output_route" => {
                 // One source on channels of the audio interface (#399).
@@ -10288,36 +10040,6 @@ impl DemoApp {
                         done
                     }
                     Err(e) => format!("set_output_route NOT applied: {e}"),
-                }
-            }
-            "set_bus_output" => {
-                // One rig bus or aux bus to its own output (#147).
-                let bus = match (args.get("rig").and_then(|v| v.as_u64()), args.get("bus").and_then(|v| v.as_u64())) {
-                    (Some(r), None) => SendSource::Rig(r.min(255) as u8),
-                    (None, Some(n)) => SendSource::Node(n as u32),
-                    _ => return "set_bus_output needs exactly one bus: rack (0-based index, that rack's bus) or bus (an aux bus's node id)".into(),
-                };
-                let out = args.get("output").and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.is_empty());
-                let known = self.audio_out.lock().map(|s| s.outputs.clone()).unwrap_or_default();
-                if let Some(o) = &out {
-                    if !known.iter().any(|k| &k.raw == o) {
-                        return format!("no output named '{o}' (see list_audio_outputs)");
-                    }
-                }
-                let who = match bus {
-                    SendSource::Rig(r) => format!("{}'s rack bus", self.rig_name(r as usize)),
-                    SendSource::Node(n) => self.unit_display_name(n),
-                };
-                match self.set_bus_output(bus, out.as_deref()) {
-                    Ok(()) => {
-                        if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
-                        self.agent_activity.record(origin, format!("Output of {who}"), Vec::new(), now);
-                        match out {
-                            Some(o) => format!("{who} plays to {o} only and has left the master mix (saved with the session)"),
-                            None => format!("{who} plays into the master again"),
-                        }
-                    }
-                    Err(e) => format!("set_bus_output NOT applied: {e}"),
                 }
             }
             "set_node_bypass" => {
@@ -10741,61 +10463,15 @@ impl DemoApp {
                 }
             }
             "get_setlist" => self.setlist_json().to_string(),
-            "preshow_check" => self.preshow_tool(args),
             "audio_doctor" => self.audio_doctor_tool(),
-            "set_level" => match self.exec_set_level(args) {
-                Ok(val) => {
-                    self.agent_activity.record(origin, "Level set", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "set_setlist_set" => match self.exec_setlist_set(args) {
-                Ok(val) => {
-                    self.sync_setlist_window();
-                    self.agent_activity.record(origin, "Setlist set updated", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "set_setlist_window" => match self.exec_set_setlist_window(args) {
-                Ok(val) => {
-                    self.agent_activity.record(origin, "Setlist load window updated", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "set_part_sends" => match self.exec_part_sends(args) {
-                Ok(val) => {
-                    self.agent_activity.record(origin, "Part send scene", Vec::new(), now);
-                    val.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "save_setlist" | "load_setlist" | "list_setlists" | "set_setlist_folder" => {
-                self.setlist_file_tool(name, args, origin, now)
-            }
             "set_setlist_song" => match self.exec_setlist_song(args) {
                 Ok(val) => {
-                    self.sync_setlist_window();
                     self.agent_activity.record(origin, "Setlist updated", Vec::new(), now);
                     val.to_string()
                 }
                 Err(e) => format!("error: {e}"),
             },
             "select_setlist_part" => {
-                let target_song_before = args
-                    .get("song")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize)
-                    .or_else(|| {
-                        args.get("action")
-                            .and_then(|v| v.as_str())
-                            .and_then(|a| self.peek_step_song(a))
-                    });
-                let was_ready_before = target_song_before
-                    .map(|s| self.song_load_state(s) == crate::setlist::SongLoadState::Ready)
-                    .unwrap_or(true);
                 let res = if let Some(action) = args.get("action").and_then(|v| v.as_str()) {
                     self.step_setlist(action).map(|_| ())
                 } else if let Some(song) = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize) {
@@ -10807,15 +10483,7 @@ impl DemoApp {
                 match res {
                     Ok(()) => {
                         self.agent_activity.record(origin, "Setlist switched", Vec::new(), now);
-                        let mut v = self.setlist_json();
-                        let still_loading = self.active_song_loading_notice();
-                        if !was_ready_before || still_loading.is_some() {
-                            v["loading"] = serde_json::json!(true);
-                            v["notice"] = serde_json::json!(
-                                still_loading.unwrap_or_else(|| self.session_msg.clone())
-                            );
-                        }
-                        v.to_string()
+                        self.setlist_json().to_string()
                     }
                     Err(e) => format!("error: {e}"),
                 }
@@ -14219,9 +13887,16 @@ impl DemoApp {
         // A binding the engine does not apply in this part (#273) moves no
         // on-screen control either, or the screen and the sound part ways.
         let gated = self.setlist.active.is_some() && !crate::engine::cc_at_rest(cc, val);
-        let (setlist, graph) = (&self.setlist, &self.base_graph);
+        let zones = self.setlist.active_zones();
+        let graph = &self.base_graph;
         let works = |dest: u32, target: CcTarget| {
-            !gated || setlist.binding_works(crate::setlist::Binding { source: src, dest, cc }, target, graph)
+            !gated
+                || target == CcTarget::Mix
+                || graph.is_bus(dest)
+                || graph.node(dest).is_none_or(|n| {
+                    matches!(n.kind, NodeKind::MasterOut)
+                        || zones.get(n.rig as usize).is_none_or(|z| z.live)
+                })
         };
         for ((rule_src, dest), edit) in &self.rule_edits {
             if *rule_src != src || !edit.enabled { continue; }
@@ -14881,181 +14556,15 @@ impl DemoApp {
                 SendSource::Node(n) => has(n),
             }
         });
-        // And the buses on their own output (#147).
-        self.bus_outs.retain(|o| match o.bus {
-            SendSource::Rig(r) => self.units.iter().any(|u| u.rig == r),
-            SendSource::Node(n) => self.units.iter().any(|u| u.node_id == n && matches!(u.node_kind, UnitKind::Dsp(DspKind::Bus))),
-        });
         self.ui_send_grace = self.ui_time + 0.6;
         if let Some(bus) = &self.bus {
             let mut bus = bus.lock().unwrap();
             for x in &self.sends {
                 let _ = bus.send(Command::SetSend { from: x.from, bus: x.bus, level: Some(x.level), pre: Some(x.pre) });
             }
-            for o in &self.bus_outs {
-                let _ = bus.send(Command::SetBusOutput { bus: o.bus, sink: Some(o.sink) });
-            }
         }
         // And the stage output matrix (#399).
         self.resend_out_routes();
-    }
-
-    // -- buses on their own output (#147) -----------------------------------
-
-    /// The sink a rig bus or aux bus plays to; `None` = the master's output.
-    fn bus_output_of(&self, bus: SendSource) -> Option<SinkName> {
-        self.bus_outs.iter().find(|o| o.bus == bus).map(|o| o.sink)
-    }
-
-    /// Route one rig bus or aux bus to `sink` (a PipeWire sink name), or
-    /// back into the master for `None`; in the mirror and in the engine
-    /// (rule 25). Refuses what the engine would ignore.
-    fn set_bus_output(&mut self, bus: SendSource, sink: Option<&str>) -> Result<(), String> {
-        match bus {
-            SendSource::Rig(r) if r as usize >= self.rig_count() => {
-                return Err(format!("no rack {r} (racks are 0..{})", self.rig_count().saturating_sub(1)));
-            }
-            SendSource::Node(n) if !self.bus_units().iter().any(|&u| self.units[u].node_id == n) => {
-                return Err(format!("node {n} is not an aux bus (get_bus_outputs lists the buses; a rack bus is rig=)"));
-            }
-            _ => {}
-        }
-        let sink = sink.filter(|s| !s.is_empty());
-        if let Some(s) = sink {
-            if s.len() > SinkName::MAX_LEN {
-                return Err(format!("the output name is longer than {} bytes", SinkName::MAX_LEN));
-            }
-            let name = SinkName::new(s);
-            let mut others: Vec<SinkName> = self.bus_outs.iter().filter(|o| o.bus != bus).map(|o| o.sink).collect();
-            others.dedup();
-            others.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-            others.dedup();
-            if !others.contains(&name) && others.len() >= crate::engine::MAX_OUTS {
-                return Err(format!("buses already play to {} outputs besides the master's, the most kabelsalat serves at once: route to one of those, or bring a bus back to the master first", crate::engine::MAX_OUTS));
-            }
-        }
-        self.bus_outs.retain(|o| o.bus != bus);
-        if let Some(s) = sink {
-            self.bus_outs.push(BusOut { bus, sink: SinkName::new(s) });
-            // One place per bus, as in the engine (#399).
-            self.stage_out.routes.retain(|r| r.source != OutSource::Bus(bus));
-        }
-        self.ui_send_grace = self.ui_time + 0.6;
-        if let Some(b) = &self.bus {
-            let _ = b.lock().unwrap().send(Command::SetBusOutput { bus, sink: sink.map(SinkName::new) });
-        }
-        Ok(())
-    }
-
-    /// Every rig bus and aux bus with the output it plays to, for agents.
-    fn bus_outputs_json(&self) -> serde_json::Value {
-        let known = self.audio_out.lock().map(|s| s.outputs.clone()).unwrap_or_default();
-        let out = |bus: SendSource| match self.bus_output_of(bus) {
-            None => serde_json::json!({"output": null, "plays_to": "master out"}),
-            Some(s) => {
-                let dev = known.iter().find(|o| o.raw == s.as_str());
-                serde_json::json!({
-                    "output": s.as_str(), "label": dev.map(|d| d.name.clone()),
-                    "available": dev.is_some(),
-                    "plays_to": if dev.is_some() { "its own output; it is not in the master mix" } else { "nothing: this output is not there now (silent until it returns)" },
-                })
-            }
-        };
-        let mut buses: Vec<serde_json::Value> = (0..self.rig_count()).map(|r| {
-            let mut v = out(SendSource::Rig(r as u8));
-            v["rig"] = serde_json::json!(r);
-            v["name"] = serde_json::json!(self.rig_name(r));
-            v
-        }).collect();
-        for &u in &self.bus_units() {
-            let mut v = out(SendSource::Node(self.units[u].node_id));
-            v["bus"] = serde_json::json!(self.units[u].node_id);
-            v["name"] = serde_json::json!(sentence_case(&self.units[u].name));
-            buses.push(v);
-        }
-        serde_json::json!({"buses": buses, "max_outputs": crate::engine::MAX_OUTS})
-    }
-
-    /// The output menu of a rig bus or aux bus strip (#147): Master out or
-    /// one of the sound cards, like the menu at Master out. A chosen card
-    /// that is unplugged stays chosen and says so.
-    fn bus_output_ui(&mut self, ui: &mut egui::Ui, bus: SendSource, width: f32) {
-        let outputs = self.audio_out.lock().map(|s| s.outputs.clone()).unwrap_or_default();
-        let now = self.bus_output_of(bus);
-        let raw = now.map(|s| s.as_str().to_string());
-        let dev = raw.as_ref().and_then(|r| outputs.iter().find(|o| &o.raw == r));
-        // Channels of the main interface (#399), offered next to the sound
-        // cards once there are more than two or the bus is assigned some.
-        let route = self.out_route_of(OutSource::Bus(bus));
-        let out_ch = self.stage_out.channels;
-        let same = |a: &crate::control::OutChannels, b: &crate::control::OutChannels| a.first == b.first && a.mono == b.mono;
-        let ch_opts: Vec<crate::control::OutChannels> = if out_ch > 2 || route.is_some() {
-            crate::out_routes::menu_options(out_ch, route).into_iter()
-                .filter(|o| o.first >= 2 || route.is_some_and(|r| same(&r, o))).collect()
-        } else {
-            Vec::new()
-        };
-        let route_missing = route.is_some_and(|r| !r.fits(out_ch));
-        let mut ch_pick: Option<crate::control::OutChannels> = None;
-        let selected = match (&raw, dev, route) {
-            (_, _, Some(r)) => format!("→ Out {}", r.label()),
-            (None, _, _) => "→ Master out".to_string(),
-            (Some(_), Some(d), _) => format!("→ {}", d.name),
-            (Some(_), None, _) => "→ not available".to_string(),
-        };
-        let key = match bus {
-            SendSource::Rig(r) => (0u8, r as u32),
-            SendSource::Node(n) => (1u8, n),
-        };
-        let mut pick: Option<Option<String>> = None;
-        let resp = theme::Dropdown::new(("dd_bus_output", key), &selected)
-            .width(width)
-            .popup_min_width(240.0)
-            .text_size(10.5)
-            .show_ui(ui, |menu| {
-                if menu.item(raw.is_none() && route.is_none(), "Master out") { pick = Some(None); }
-                for o in &ch_opts {
-                    let label = if o.mono { format!("Output {} (mono)", o.label()) } else { format!("Outputs {}", o.label()) };
-                    if menu.item(route.is_some_and(|r| same(&r, o)), &label) {
-                        ch_pick = Some(crate::control::OutChannels { first: o.first, mono: o.mono, ..route.unwrap_or(crate::control::OutChannels::MAIN) });
-                    }
-                }
-                for o in &outputs {
-                    if menu.item(raw.as_deref() == Some(o.raw.as_str()), &o.name) { pick = Some(Some(o.raw.clone())); }
-                }
-                if let (Some(r), true) = (route, route_missing) {
-                    menu.note(&format!("{} are not there now: this bus plays in the master mix until they return", crate::out_routes::place(&r)));
-                }
-                if let (Some(r), None) = (&raw, dev) {
-                    menu.note(&format!("{r} is not there now: this bus is silent until it returns"));
-                }
-            });
-        self.mixer_bus_out_rects.push((bus, resp.rect));
-        if (raw.is_some() && dev.is_none()) || route_missing {
-            ui.painter().rect_stroke(resp.rect, 2.0, Stroke::new(1.5, theme::CABLE_AMBER), egui::StrokeKind::Inside);
-        }
-        resp.on_hover_text(match (&raw, dev, route) {
-            (_, _, Some(r)) if route_missing => format!("assigned to {}, which this output lacks: plays in the master mix until the stage interface is connected", crate::out_routes::place(&r)),
-            (_, _, Some(r)) => format!("plays on {} only, past the master", crate::out_routes::place(&r)),
-            (None, _, _) => "where this bus plays: the master, outputs of its own on the audio interface, or a sound card of its own (it then leaves the main mix)".to_string(),
-            (Some(_), Some(d), _) => format!("plays to {} only, past the master", d.name),
-            (Some(r), None, _) => format!("{r} is not there now: this bus is silent until it returns"),
-        });
-        if pick.is_some() || ch_pick.is_some() {
-            if self.rack_locked {
-                self.notify_rack_locked();
-            } else {
-                let done = match (ch_pick, pick) {
-                    (Some(c), _) => self.set_out_route(OutSource::Bus(bus), Some(c)),
-                    (None, Some(p)) => self.set_out_route(OutSource::Bus(bus), None)
-                        .and_then(|()| self.set_bus_output(bus, p.as_deref())),
-                    (None, None) => Ok(()),
-                };
-                if let Err(e) = done {
-                    self.session_msg = e;
-                }
-            }
-        }
     }
 
     // -- sends and aux buses (issue #5) -------------------------------------
@@ -15449,11 +14958,6 @@ impl DemoApp {
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
-        let mut open_save_setlist = false;
-        let mut load_setlist: Option<String> = None;
-        let mut overwrite_setlist: Option<String> = None;
-        let mut delete_setlist: Option<String> = None;
-        let mut open_setlist_folder = false;
         let mut load_rig_preset: Option<(String, Option<usize>)> = None;
         let mut delete_rig_preset: Option<String> = None;
         let mut open_save_rig_preset = false;
@@ -15465,10 +14969,8 @@ impl DemoApp {
         let active_rig = self.active_rig;
         let active_rig_name = self.rig_name(active_rig);
         let sessions_dir = self.effective_sessions_dir();
-        let setlists_dir = self.effective_setlists_dir().to_path_buf();
         let presets_dir = self.rig_presets_dir.clone();
         let open_session = self.open_session.clone();
-        let open_setlist = self.open_setlist.clone();
         let autosave_enabled = self.autosave.enabled;
         let autosave_target = self.autosave_target();
         let session_msg = self.session_msg.clone();
@@ -15870,15 +15372,14 @@ impl DemoApp {
                                     });
                             }
                             RailTab::Library => {
-                                // Sub-tab switcher: SESSIONS | SETLISTS | RIGS | TEMPLATES
+                                // Sub-tab switcher: SESSIONS | RIGS | TEMPLATES
                                 let segs = [
                                     ("SESSIONS", LibraryTab::Sessions),
-                                    ("SETLISTS", LibraryTab::Setlists),
                                     ("RACKS", LibraryTab::Rigs),
                                     ("TEMPLATES", LibraryTab::Templates),
                                 ];
                                 let lib_font = theme::medium_font(9.0);
-                                let tray_inner_w = (body_w - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP * 3.0).max(80.0);
+                                let tray_inner_w = (body_w - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP * 2.0).max(80.0);
                                 let natural: Vec<f32> = segs.iter()
                                     .map(|(lbl, _)| theme::segmented_item_width(ui, lbl, lib_font.clone(), 3.0))
                                     .collect();
@@ -15898,7 +15399,6 @@ impl DemoApp {
                                         ).clicked() {
                                             self.library_tab = *lt;
                                             self.confirm_session = None;
-                                            self.confirm_setlist = None;
                                         }
                                     }
                                 });
@@ -15999,112 +15499,6 @@ impl DemoApp {
                                                                         menu.separator();
                                                                         if menu.danger_item(true, "Delete…") { self.confirm_session = Some(SessionConfirm::Delete(name.clone())); }
                                                                     });
-                                                            });
-                                                        });
-                                                    });
-                                                    ui.add_space(5.0);
-                                                }
-                                            });
-                                    }
-                                    LibraryTab::Setlists => {
-                                        egui::Frame::new()
-                                            .fill(theme::PAPER_SINK)
-                                            .stroke(Stroke::new(1.0, theme::HAIRLINE))
-                                            .corner_radius(3.0)
-                                            .inner_margin(egui::Margin::same(7))
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing.y = 4.0;
-                                                let w = ui.available_width().max(80.0);
-                                                let (sr, sresp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
-                                                let hov = sresp.hovered();
-                                                ui.painter().rect_filled(sr, 2.0, if hov { theme::alpha(theme::ACCENT, 0.16) } else { theme::DARK_PANEL_HI });
-                                                ui.painter().rect_stroke(sr, 2.0, Stroke::new(1.0, if hov { theme::ACCENT } else { theme::ACCENT_DEEP }), egui::StrokeKind::Inside);
-                                                let g = Self::ellipsized(ui.painter(), "Save setlist as…", theme::medium_font(11.0), theme::CREAM, (sr.width() - 10.0).max(16.0));
-                                                ui.painter().galley(sr.center() - g.size() * 0.5, g, theme::CREAM);
-                                                if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                                                if sresp.clicked() { open_save_setlist = true; }
-                                                let folder_disp = crate::plugin_dirs::display(&setlists_dir);
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    let btn_w = theme::chip_button_width(ui, "Folder");
-                                                    let path_w = (ui.available_width() - btn_w - 6.0).max(40.0);
-                                                    let fg = Self::ellipsized(ui.painter(), &folder_disp, FontId::proportional(10.0), theme::INK_2, path_w);
-                                                    let (fr, fresp) = ui.allocate_exact_size(egui::vec2(path_w, 20.0), egui::Sense::hover());
-                                                    ui.painter().galley(Pos2::new(fr.left(), fr.center().y - fg.size().y * 0.5), fg, theme::INK_2);
-                                                    fresp.on_hover_text(setlists_dir.to_string_lossy());
-                                                    if theme::chip_button(ui, "Folder", false)
-                                                        .on_hover_text("Change setlists folder (Settings → Session)")
-                                                        .clicked()
-                                                    {
-                                                        open_setlist_folder = true;
-                                                    }
-                                                });
-                                            });
-                                        ui.add_space(4.0);
-                                        Self::stage_hairline(ui);
-                                        ui.add_space(2.0);
-
-                                        let names = crate::session::list_setlists(&setlists_dir);
-                                        let scroll_h = ui.available_height().max(1.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("rail_setlists_scroll")
-                                            .min_scrolled_height(scroll_h)
-                                            .max_height(scroll_h)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                if names.is_empty() {
-                                                    ui.add_space(6.0);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new("No saved setlists in this folder yet. Click Save setlist as… above.")
-                                                                .size(11.5)
-                                                                .color(theme::INK_2),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                    return;
-                                                }
-                                                for (i, name) in names.iter().enumerate() {
-                                                    if i > 0 { Self::stage_hairline(ui); }
-                                                    ui.add_space(5.0);
-                                                    let is_open = open_setlist.as_deref() == Some(name.as_str());
-                                                    let confirm_match = self.confirm_setlist.clone();
-                                                    ui.horizontal(|ui| {
-                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                                            match confirm_match.as_ref() {
-                                                                Some(setlist_files::SetlistConfirm::Delete(n)) if n == name => {
-                                                                    if theme::chip_button(ui, "×", false).clicked() { self.confirm_setlist = None; }
-                                                                    if theme::danger_button(ui, "Delete", true).clicked() { delete_setlist = Some(name.clone()); }
-                                                                }
-                                                                Some(setlist_files::SetlistConfirm::Overwrite(n)) if n == name => {
-                                                                    if theme::chip_button(ui, "×", false).clicked() { self.confirm_setlist = None; }
-                                                                    if theme::danger_button(ui, "Replace", true).clicked() { overwrite_setlist = Some(name.clone()); }
-                                                                }
-                                                                _ => {
-                                                                    if theme::chip_button(ui, if is_open { "Open" } else { "Load" }, false)
-                                                                        .on_hover_text(format!("load setlist '{name}'"))
-                                                                        .clicked()
-                                                                    {
-                                                                        load_setlist = Some(name.clone());
-                                                                    }
-                                                                }
-                                                            }
-                                                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                                let lbl = ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(name)
-                                                                            .font(theme::medium_font(12.0))
-                                                                            .color(if is_open { theme::LIVE_TEAL } else { theme::INK }),
-                                                                    )
-                                                                    .truncate()
-                                                                    .sense(egui::Sense::click()),
-                                                                );
-                                                                lbl.context_menu(|ui| {
-                                                                    if ui.button("Load").clicked() { load_setlist = Some(name.clone()); ui.close(); }
-                                                                    if ui.button("Overwrite with current…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Overwrite(name.clone())); ui.close(); }
-                                                                    if ui.button("Delete…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Delete(name.clone())); ui.close(); }
-                                                                });
                                                             });
                                                         });
                                                     });
@@ -16302,47 +15696,6 @@ impl DemoApp {
         if open_save_rig_preset {
             self.save_rig_dialog = Some((active_rig, active_rig_name));
         }
-        if open_save_setlist {
-            self.open_save_setlist_dialog();
-        }
-        if open_setlist_folder {
-            self.stage_view = StageView::Settings;
-            self.settings_page = SettingsPage::Session;
-            self.open_setlist_folder_edit();
-        }
-        if let Some(name) = load_setlist {
-            self.confirm_setlist = None;
-            if self.rack_locked {
-                self.notify_rack_locked();
-            } else {
-                self.push_user_undo();
-                let msg = match self.load_setlist_from_dir(&setlists_dir, &name) {
-                    Ok(()) => format!("Loaded setlist '{name}'"),
-                    Err(e) => format!("Load setlist failed: {e}"),
-                };
-                self.session_msg = msg.clone();
-                self.notify_patch(&msg);
-            }
-        }
-        if let Some(name) = overwrite_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match self.save_setlist_to_dir(&setlists_dir, &name) {
-                Ok(_) => format!("Overwrote setlist '{name}'"),
-                Err(e) => format!("Save setlist failed: {e}"),
-            };
-        }
-        if let Some(name) = delete_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match crate::session::delete_setlist(&setlists_dir, &name) {
-                Ok(()) => {
-                    if self.open_setlist.as_deref() == Some(name.as_str()) {
-                        self.open_setlist = None;
-                    }
-                    format!("Deleted setlist '{name}'")
-                }
-                Err(e) => format!("Delete setlist failed: {e}"),
-            };
-        }
         if let Some((name, target)) = load_rig_preset {
             if self.rack_locked {
                 self.notify_rack_locked();
@@ -16487,14 +15840,6 @@ impl DemoApp {
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
-        let mut open_save_setlist = false;
-        let mut open_setlist_folder = false;
-        let mut load_setlist: Option<String> = None;
-        let mut overwrite_setlist: Option<String> = None;
-        let mut delete_setlist: Option<String> = None;
-        let setlists_dir = self.effective_setlists_dir().to_path_buf();
-        let setlists = crate::session::list_setlists(&setlists_dir);
-        let open_setlist = self.open_setlist.clone();
         let mut load_tpl: Option<Template> = None;
         let mut load_demo = false;
         let mut load_multi = false;
@@ -16525,16 +15870,14 @@ impl DemoApp {
                     let note_col = if autosave_note.contains("failed") { theme::CLIP_BRIGHT } else { theme::AGENT_TEXT };
                     ui.add(egui::Label::new(egui::RichText::new(&autosave_note).size(11.0).color(note_col)).truncate());
 
-                    // 3-tab bar: SESSIONS (N) | SETLISTS (M) | TEMPLATES
+                    // 2-tab bar: SESSIONS (N) | TEMPLATES
                     let sess_lbl = format!("SESSIONS ({})", names.len());
-                    let set_lbl = format!("SETLISTS ({})", setlists.len());
                     let sp_tabs = [
                         (sess_lbl.as_str(), LibraryTab::Sessions),
-                        (set_lbl.as_str(), LibraryTab::Setlists),
                         ("TEMPLATES", LibraryTab::Templates),
                     ];
                     let sp_font = theme::medium_font(9.5);
-                    let tray_inner_w = (width - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP * 2.0).max(90.0);
+                    let tray_inner_w = (width - theme::SEGMENT_TRAY_PAD * 2.0 - theme::SEGMENT_GAP).max(90.0);
                     let natural: Vec<f32> = sp_tabs.iter()
                         .map(|(lbl, _)| theme::segmented_item_width(ui, lbl, sp_font.clone(), 4.0))
                         .collect();
@@ -16554,7 +15897,6 @@ impl DemoApp {
                             ).clicked() {
                                 self.session_popover_tab = tab;
                                 self.confirm_session = None;
-                                self.confirm_setlist = None;
                             }
                         }
                     });
@@ -16567,74 +15909,6 @@ impl DemoApp {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             match self.session_popover_tab {
-                                LibraryTab::Setlists => {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if theme::chip_button(ui, "Save setlist…", false).clicked() {
-                                            open_save_setlist = true;
-                                        }
-                                        if theme::chip_button(ui, "Folder…", false).clicked() {
-                                            open_setlist_folder = true;
-                                        }
-                                    });
-                                    let fdisp = crate::plugin_dirs::display(&setlists_dir);
-                                    let fw = ui.available_width().max(60.0);
-                                    let fg = Self::ellipsized(ui.painter(), &fdisp, FontId::proportional(10.5), theme::INK_2, fw);
-                                    let (fr, fresp) = ui.allocate_exact_size(egui::vec2(fw, 18.0), egui::Sense::hover());
-                                    ui.painter().galley(Pos2::new(fr.left(), fr.center().y - fg.size().y * 0.5), fg, theme::INK_2);
-                                    fresp.on_hover_text(setlists_dir.to_string_lossy());
-                                    Self::stage_hairline(ui);
-                                    if setlists.is_empty() {
-                                        ui.add_space(6.0);
-                                        ui.add(egui::Label::new(egui::RichText::new("No saved setlists in this folder yet.").size(12.0).color(theme::INK_2)).wrap());
-                                    }
-                                    for (i, name) in setlists.iter().enumerate() {
-                                        if i > 0 { Self::stage_hairline(ui); }
-                                        ui.add_space(5.0);
-                                        let is_open = open_setlist.as_deref() == Some(name.as_str());
-                                        let confirm = self.confirm_setlist.clone();
-                                        ui.horizontal(|ui| {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                match confirm.as_ref() {
-                                                    Some(setlist_files::SetlistConfirm::Delete(n)) if n == name => {
-                                                        if theme::chip_button(ui, "Cancel", false).clicked() { self.confirm_setlist = None; }
-                                                        if theme::danger_button(ui, "Confirm", true).clicked() { delete_setlist = Some(name.clone()); }
-                                                    }
-                                                    Some(setlist_files::SetlistConfirm::Overwrite(n)) if n == name => {
-                                                        if theme::chip_button(ui, "Cancel", false).clicked() { self.confirm_setlist = None; }
-                                                        if theme::danger_button(ui, "Overwrite", true).clicked() { overwrite_setlist = Some(name.clone()); }
-                                                    }
-                                                    _ => {
-                                                        if theme::danger_button(ui, "×", false).on_hover_text(format!("delete '{name}'")).clicked() {
-                                                            self.confirm_setlist = Some(setlist_files::SetlistConfirm::Delete(name.clone()));
-                                                        }
-                                                        if theme::chip_button(ui, if is_open { "Open" } else { "Load" }, false).clicked() {
-                                                            load_setlist = Some(name.clone());
-                                                        }
-                                                    }
-                                                }
-                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                    let lbl = ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(name)
-                                                                .font(theme::medium_font(12.5))
-                                                                .color(if is_open { theme::LIVE_TEAL } else { theme::INK }),
-                                                        )
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                    );
-                                                    lbl.context_menu(|ui| {
-                                                        if ui.button("Overwrite with current…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Overwrite(name.clone())); ui.close(); }
-                                                        if ui.button("Delete…").clicked() { self.confirm_setlist = Some(setlist_files::SetlistConfirm::Delete(name.clone())); ui.close(); }
-                                                    });
-                                                });
-                                            });
-                                        });
-                                        ui.add_space(5.0);
-                                    }
-                                }
                                 LibraryTab::Templates => {
                                     let mut tpl_row = |ui: &mut egui::Ui, title: &str, desc: &str| -> bool {
                                         let mut clicked = false;
@@ -16772,52 +16046,6 @@ impl DemoApp {
                 Err(e) => e,
             };
         }
-        if open_save_setlist {
-            self.session_popover_open = false;
-            self.open_save_setlist_dialog();
-        }
-        if open_setlist_folder {
-            self.session_popover_open = false;
-            self.stage_view = StageView::Settings;
-            self.settings_page = SettingsPage::Session;
-            self.open_setlist_folder_edit();
-        }
-        if let Some(name) = load_setlist {
-            self.confirm_setlist = None;
-            if self.rack_locked {
-                self.notify_rack_locked();
-            } else {
-                self.push_user_undo();
-                match self.load_setlist_from_dir(&setlists_dir, &name) {
-                    Ok(()) => {
-                        let msg = format!("Loaded setlist '{name}'");
-                        self.session_msg = msg.clone();
-                        self.notify_patch(&msg);
-                        self.session_popover_open = false;
-                    }
-                    Err(e) => self.session_msg = format!("Load setlist failed: {e}"),
-                }
-            }
-        }
-        if let Some(name) = overwrite_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match self.save_setlist_to_dir(&setlists_dir, &name) {
-                Ok(_) => format!("Overwrote setlist '{name}'"),
-                Err(e) => format!("Save setlist failed: {e}"),
-            };
-        }
-        if let Some(name) = delete_setlist {
-            self.confirm_setlist = None;
-            self.session_msg = match crate::session::delete_setlist(&setlists_dir, &name) {
-                Ok(()) => {
-                    if self.open_setlist.as_deref() == Some(name.as_str()) {
-                        self.open_setlist = None;
-                    }
-                    format!("Deleted setlist '{name}'")
-                }
-                Err(e) => format!("Delete setlist failed: {e}"),
-            };
-        }
         if load_tpl.is_some() || load_demo || load_multi {
             if self.rack_locked {
                 self.notify_rack_locked();
@@ -16840,7 +16068,6 @@ impl DemoApp {
         if pressed_outside {
             self.session_popover_open = false;
             self.confirm_session = None;
-            self.confirm_setlist = None;
         }
     }
 
@@ -16888,10 +16115,6 @@ impl DemoApp {
         reqs.extend(incoming.into_iter().map(|r| (r, fresh_deadline)));
         for ((tool, args, reply), _deadline) in reqs {
             // Answered by the check thread, seconds later (#278).
-            if tool == "preshow_check" {
-                self.preshow_request(&args, reply);
-                continue;
-            }
             if tool == "audio_doctor" {
                 self.audio_doctor_request(reply);
                 continue;
@@ -17204,13 +16427,6 @@ impl DemoApp {
             }
         }
         ns.set_sends(sends);
-        let mut outs = ns.bus_outs().to_vec();
-        for o in s.bus_outs() {
-            if o.bus == SendSource::Rig(rig as u8) {
-                outs.push(BusOut { bus: SendSource::Rig(new_rig as u8), ..*o });
-            }
-        }
-        ns.set_bus_outs(outs);
 
         let mut mix = self.rig_mix;
         mix[new_rig.min(Self::MAX_RIGS - 1)] = self.rig_mix[rig.min(Self::MAX_RIGS - 1)];
@@ -18389,7 +17605,6 @@ impl DemoApp {
         self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
         self.session_name = name.to_string();
         self.open_session = Some(name.to_string());
-        self.open_setlist = None;
         if name != AUTOSAVE_NAME {
             let _ = crate::config::save_last_session(Some(name));
         }
@@ -18449,13 +17664,7 @@ impl DemoApp {
     }
 
     fn setlist_stage_in(&mut self, ui: &mut egui::Ui, sessions_dir: &std::path::Path) {
-        let gates_before = self.show_gates_now();
         self.setlist_stage_body(ui, sessions_dir);
-        // An edit can move a rig or bus between levels, also from a song
-        // that is not playing: the live part takes it at once (#273).
-        if self.show_gates_now() != gates_before {
-            self.send_show_gates();
-        }
     }
 
     fn setlist_stage_body(&mut self, ui: &mut egui::Ui, sessions_dir: &std::path::Path) {
@@ -18469,40 +17678,14 @@ impl DemoApp {
         let help = self.show_help;
         let n_rigs = self.rig_count();
         let rig_names: Vec<String> = (0..n_rigs).map(|r| self.rig_name(r)).collect();
-        // Levels (#273): what a part's rig and bus chips say, and each song's set.
-        let rig_level_tags: Vec<Option<String>> = (0..n_rigs as u8)
-            .map(|r| match self.setlist.rig_level(r) {
-                crate::setlist::Level::Song => None,
-                crate::setlist::Level::Show => Some("Show level: plays in every part".into()),
-                l => Some(format!("Set level ({}): plays through that set's songs", self.setlist.level_label(l))),
-            })
-            .collect();
-        let part_buses: Vec<(u32, String, bool)> = self.bus_units().into_iter()
-            .map(|u| {
-                let node = self.units[u].node_id;
-                (node, sentence_case(&self.units[u].name), self.setlist.bus_level(node) == crate::setlist::Level::Song)
-            })
-            .collect();
-        let song_sets: Vec<Option<(String, bool)>> = (0..self.setlist.songs.len())
-            .map(|si| self.setlist.set_of(si).map(|s| (s.name.clone(), s.skip)))
-            .collect();
         // Permanent/effective show controls and program-change devices (#208, #437).
         let show_rows = self.show_control_rows_data();
         let program_rows = self.show_program_rows_data();
         // Hosted instrument accounting (#275): real instance count, per-rig sharing
         // status, and each rig's audio effects for per-part effect-chain chips.
         let show_instances = self.show_instances();
-        let hosted_now = self.hosted_instrument_count();
-        let song_load_states: Vec<crate::setlist::SongLoadState> = (0..self.setlist.songs.len())
-            .map(|si| self.song_load_state(si))
-            .collect();
-        let active_loading_notice = self.active_song_loading_notice();
         let patch_notice = self.active_patch_notice().map(str::to_owned);
-        let instances_badge = if let Some(ahead) = self.setlist.load_ahead {
-            format!("{hosted_now}/{} hosted (+{ahead} ahead)", show_instances.hosted)
-        } else {
-            show_instances.summary_label(self.setlist.songs.len())
-        };
+        let instances_badge = show_instances.summary_label(self.setlist.songs.len());
         let instances_tip = if show_instances.rigs.is_empty() {
             "No plugin instruments hosted yet.".to_string()
         } else {
@@ -18545,17 +17728,10 @@ impl DemoApp {
         let mut remove_part: Option<(usize, usize)> = None;
         let mut capture_knobs_for: Option<(usize, usize)> = None;
         let mut clear_knobs_for: Option<(usize, usize)> = None;
-        // A part's send scene (#415): (song, part, capture it / clear it).
-        let mut scene_edit: Option<(usize, usize, bool)> = None;
         let mut set_backing: Option<(usize, Option<String>)> = None;
-        let track_view = self.track_view();
-        let mut marker_edit: Option<markers_ui::MarkerEdit> = None;
-        let mut vary_rig: Option<u8> = None;
         let mut split_rig: Option<(usize, usize, u8)> = None;
         let mut active_part_dirty = false;
-        let mut window_dirty = false;
         let mut enter_show = false;
-        let mut toggle_check = false;
         let mut close_subpanels = false;
         let mut show_control_actions: Vec<show_controls::ShowControlAction> = Vec::new();
         let mut open_show_settings = false;
@@ -18577,19 +17753,6 @@ impl DemoApp {
                         {
                             enter_show = true;
                         }
-                        if theme::chip_button(ui, "Sets & levels", self.setlist_levels_open)
-                            .on_hover_text("group songs into sets; choose what stays through the whole show")
-                            .clicked()
-                        {
-                            self.setlist_levels_open = !self.setlist_levels_open;
-                            self.preshow.open = false;
-                        }
-                        if theme::chip_button(ui, "Check show", self.preshow.open)
-                            .on_hover_text("what could go wrong before the first song: devices, plugins, every rack, backing tracks, disk, power")
-                            .clicked()
-                        {
-                            toggle_check = true;
-                        }
                         if self.setlist.active.is_some() {
                             if theme::chip_button(ui, "All racks", false)
                                 .on_hover_text("Deactivate setlist so every rack plays openly")
@@ -18607,11 +17770,7 @@ impl DemoApp {
                             }
                         }
                         if let Some((s, p, pos)) = self.setlist.current() {
-                            let (live_txt, live_col) = if let Some(notice) = &active_loading_notice {
-                                (format!("◐ {notice}"), theme::CABLE_AMBER)
-                            } else {
-                                (format!("LIVE  {}. {} · {}", pos.song + 1, s.name, p.name), theme::LIVE_TEAL)
-                            };
+                            let (live_txt, live_col) = (format!("LIVE  {}. {} · {}", pos.song + 1, s.name, p.name), theme::LIVE_TEAL);
                             let max_live_w = (ui.available_width() - 24.0).max(60.0);
                             ui.add_sized(
                                 egui::vec2(max_live_w.min(ui.available_width()), 18.0),
@@ -18641,8 +17800,6 @@ impl DemoApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
-                self.setlist_file_bar(ui);
                 ui.add_space(10.0);
                 Self::stage_hairline(ui);
                 ui.add_space(12.0);
@@ -18667,8 +17824,7 @@ impl DemoApp {
                                  move_song: &mut Option<(usize, usize)>,
                                  remove_song: &mut Option<usize>,
                                  jump_to: &mut Option<(usize, usize)>,
-                                 close_subpanels: &mut bool,
-                                 window_dirty: &mut bool| {
+                                 close_subpanels: &mut bool| {
                     const PROGRAM_ROW_H: f32 = 28.0;
                     // Device rows the songs list leaves room for; more scroll.
                     const PROGRAM_ROWS_SHOWN: usize = 3;
@@ -18692,30 +17848,6 @@ impl DemoApp {
                             .clicked()
                         {
                             *import_open = !*import_open;
-                        }
-                        let win_on = setlist.load_ahead.is_some();
-                        if theme::wrapped_live_toggle_chip(ui, "Load ahead", win_on)
-                            .on_hover_text("Keep only the current song and the next few hosted in memory; the rest load in the background without blocking audio")
-                            .clicked()
-                        {
-                            setlist.load_ahead = if win_on { None } else { Some(crate::setlist::DEFAULT_LOAD_AHEAD) };
-                            *window_dirty = true;
-                        }
-                        if let Some(n) = &mut setlist.load_ahead {
-                            let mut v = *n as usize;
-                            if ui.add(
-                                egui::DragValue::new(&mut v)
-                                    .range(1..=crate::setlist::MAX_LOAD_AHEAD as usize)
-                                    .speed(0.1)
-                                    .prefix("+")
-                                    .suffix(" songs"),
-                            )
-                            .on_hover_text("Upcoming songs kept preloaded ahead of the current song")
-                            .changed()
-                            {
-                                *n = v.clamp(1, crate::setlist::MAX_LOAD_AHEAD as usize) as u8;
-                                *window_dirty = true;
-                            }
                         }
                     });
                     if *import_open {
@@ -18813,14 +17945,9 @@ impl DemoApp {
                                                 if let Some(b) = song.bpm { bits.push(format!("{} BPM", b.round() as u32)); }
                                                 if let Some(sig) = song.time_sig { bits.push(sig.to_string()); }
                                                 if song.backing.is_some() { bits.push("♫ Track".into()); }
-                                                if let Some(Some((set, skip))) = song_sets.get(si) {
-                                                    bits.push(if *skip { format!("{set} (skipped)") } else { set.clone() });
-                                                }
                                                 bits.join(" · ")
                                             };
                                             let title = format!("{}. {}", si + 1, song.name);
-                                            let load_state = song_load_states.get(si).copied().unwrap_or(crate::setlist::SongLoadState::Ready);
-                                            let show_load_state = setlist.load_ahead.is_some() || load_state != crate::setlist::SongLoadState::Ready;
                                             let text_w = ui.available_width().max(40.0);
                                             let r = ui.allocate_ui_with_layout(
                                                 egui::vec2(text_w, ROW_H),
@@ -18837,36 +17964,12 @@ impl DemoApp {
                                                         )
                                                         .truncate(),
                                                     );
-                                                    if show_load_state {
-                                                        let (lbl, col) = match load_state {
-                                                            crate::setlist::SongLoadState::Ready => ("● Ready", theme::LIVE_TEAL),
-                                                            crate::setlist::SongLoadState::Loading => ("◐ Loading…", theme::CABLE_AMBER),
-                                                            crate::setlist::SongLoadState::Unloaded => ("○ Unloaded", theme::INK_2),
-                                                        };
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(text_w, 14.0),
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                                ui.label(egui::RichText::new(lbl).size(10.5).color(col));
-                                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            egui::RichText::new(&meta).size(11.0).color(theme::INK_2),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-                                                                });
-                                                            },
-                                                        );
-                                                    } else {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(meta).size(11.0).color(theme::INK_2),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(meta).size(11.0).color(theme::INK_2),
+                                                        )
+                                                        .truncate(),
+                                                    );
                                                 },
                                             ).response.interact(egui::Sense::click());
                                             if r.clicked() {
@@ -18921,15 +18024,10 @@ impl DemoApp {
                                   remove_part: &mut Option<(usize, usize)>,
                                   capture_knobs_for: &mut Option<(usize, usize)>,
                                   clear_knobs_for: &mut Option<(usize, usize)>,
-                                  scene_edit: &mut Option<(usize, usize, bool)>,
                                   set_backing: &mut Option<(usize, Option<String>)>,
-                                  vary_rig: &mut Option<u8>,
                                   split_rig: &mut Option<(usize, usize, u8)>,
                                   jump_to: &mut Option<(usize, usize)>,
-                                  active_part_dirty: &mut bool,
-                                  window_dirty: &mut bool,
-                                  track_view: Option<&markers_ui::TrackView>,
-                                  marker_edit: &mut Option<markers_ui::MarkerEdit>| {
+                                  active_part_dirty: &mut bool| {
                     let Some(si) = edit_song.filter(|&i| i < setlist.songs.len()) else {
                         ui.add_space(24.0);
                         ui.label(
@@ -19016,11 +18114,6 @@ impl DemoApp {
                             *backing_open = None;
                         }
                     });
-                    if song.backing.is_some() {
-                        ui.add_space(4.0);
-                        let live = is_active_song.then_some(track_view).flatten();
-                        markers_ui::marker_block(ui, song, live, marker_edit);
-                    }
                     if *backing_open == Some(si) {
                         ui.add_space(4.0);
                         egui::Frame::new()
@@ -19185,27 +18278,6 @@ impl DemoApp {
                                             {
                                                 *clear_knobs_for = Some((si, pi));
                                             }
-                                            // The part's send scene (#415), offered once the patch has an aux bus.
-                                            if !part_buses.is_empty() {
-                                                let bus_name = |n: u32| part_buses.iter().find(|b| b.0 == n).map_or_else(|| "Bus".to_string(), |b| b.1.clone());
-                                                let scene_lbl = match &part.scene {
-                                                    Some(sc) => format!("Sends: {}", sc.label(&bus_name)),
-                                                    None => "Save sends".to_string(),
-                                                };
-                                                if theme::wrapped_live_toggle_chip(ui, &scene_lbl, part.scene.is_some())
-                                                    .on_hover_text("Send scene: store the mixer's send levels and the aux buses' effect bypasses and knobs in this part. A switch to the part ramps the sends there and lets the last part's tail ring out, also for a rack at show level. Click again to store the current mixer.")
-                                                    .clicked()
-                                                {
-                                                    *scene_edit = Some((si, pi, true));
-                                                }
-                                                if part.scene.is_some()
-                                                    && theme::wrapped_chip_button(ui, "Clear sends", false)
-                                                        .on_hover_text("Remove this part's send scene: a switch to it leaves the sends alone")
-                                                        .clicked()
-                                                {
-                                                    *scene_edit = Some((si, pi, false));
-                                                }
-                                            }
                                         });
                                         ui.add_space(6.0);
                                         Self::stage_hairline(ui);
@@ -19225,18 +18297,8 @@ impl DemoApp {
                                                         part.remove_rig(r_u8);
                                                     }
                                                     if is_live { *active_part_dirty = true; }
-                                                    *window_dirty = true;
                                                 }
-                                                if let Some(Some(tag)) = rig_level_tags.get(ri) {
-                                                    ui.label(egui::RichText::new(tag).size(11.0).color(theme::INK_2))
-                                                        .on_hover_text("Setlist → Sets & levels sets where this rack lives");
-                                                    if theme::wrapped_chip_button(ui, "Vary per song", false)
-                                                        .on_hover_text("Keep this 1 hosted instance in every song, and give each song its own level, pan, split and effect chain")
-                                                        .clicked()
-                                                    {
-                                                        *vary_rig = Some(r_u8);
-                                                    }
-                                                } else if let Some(pr) = part.rigs.iter_mut().find(|r| r.rig == r_u8) {
+                                                if let Some(pr) = part.rigs.iter_mut().find(|r| r.rig == r_u8) {
                                                     show_fx_row = true;
                                                     ui.label(egui::RichText::new("Keys").size(11.0).color(theme::INK_2));
                                                     let lo_lbl = crate::setlist::note_label(pr.key_lo);
@@ -19286,30 +18348,6 @@ impl DemoApp {
                                                         pr.pan = Some(pan_v.clamp(-1.0, 1.0));
                                                         if is_live { *active_part_dirty = true; }
                                                     }
-                                                    ui.label(egui::RichText::new("Vel").size(11.0).color(theme::INK_2));
-                                                    let mut moved = ui.add(egui::DragValue::new(&mut pr.vel_lo).range(0..=127).speed(0.25))
-                                                        .on_hover_text("Softest velocity this rack plays").changed();
-                                                    if moved && pr.vel_lo > pr.vel_hi { pr.vel_hi = pr.vel_lo; }
-                                                    ui.label(egui::RichText::new("–").size(11.0).color(theme::INK_2));
-                                                    if ui.add(egui::DragValue::new(&mut pr.vel_hi).range(0..=127).speed(0.25))
-                                                        .on_hover_text("Hardest velocity this rack plays").changed()
-                                                    {
-                                                        if pr.vel_hi < pr.vel_lo { pr.vel_lo = pr.vel_hi; }
-                                                        moved = true;
-                                                    }
-                                                    let curve = pr.curve;
-                                                    if theme::wrapped_live_toggle_chip(ui, curve.as_str(), curve != crate::layer::VelCurve::Linear)
-                                                        .on_hover_text("Velocity curve: linear, soft (quiet playing louder), hard (needs a firmer touch)")
-                                                        .clicked()
-                                                    {
-                                                        pr.curve = curve.next();
-                                                        moved = true;
-                                                    }
-                                                    ui.label(egui::RichText::new("Float").size(11.0).color(theme::INK_2));
-                                                    moved |= ui.add(egui::DragValue::new(&mut pr.float).range(0..=crate::layer::FLOAT_MAX).speed(0.1))
-                                                        .on_hover_text("Floating split: keys each edge of the key range follows the hand that plays across it")
-                                                        .changed();
-                                                    if moved && is_live { *active_part_dirty = true; }
                                                 }
                                             });
                                             if show_fx_row {
@@ -19367,24 +18405,6 @@ impl DemoApp {
                                                 }
                                             }
                                         }
-                                        if !part_buses.is_empty() {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                ui.label(egui::RichText::new("Buses").size(11.0).color(theme::INK_2));
-                                                for (node, name, song_level) in &part_buses {
-                                                    let on = part.buses.contains(node);
-                                                    let tip = if *song_level {
-                                                        "song level: takes signal only in the parts that use it"
-                                                    } else {
-                                                        "at show or set level: takes signal whatever the part says"
-                                                    };
-                                                    if theme::wrapped_live_toggle_chip(ui, name, on).on_hover_text(tip).clicked() {
-                                                        if on { part.buses.retain(|b| b != node) } else { part.buses.push(*node) }
-                                                        if is_live { *active_part_dirty = true; }
-                                                    }
-                                                }
-                                            });
-                                        }
                                     });
                                 ui.add_space(8.0);
                             }
@@ -19410,7 +18430,6 @@ impl DemoApp {
                                 &mut remove_song,
                                 &mut jump_to,
                                 &mut close_subpanels,
-                                &mut window_dirty,
                             );
                         });
                         ui.add_space(10.0);
@@ -19418,14 +18437,6 @@ impl DemoApp {
                         ui.painter().line_segment([div_r.center_top(), div_r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE));
                         ui.add_space(14.0);
                         ui.allocate_ui_with_layout(egui::vec2(right_w, avail_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            if self.preshow.open {
-                                self.preshow_panel(ui, avail_h - 8.0);
-                                return;
-                            }
-                            if self.setlist_levels_open {
-                                self.setlist_levels_panel(ui, avail_h - 8.0);
-                                return;
-                            }
                             draw_right(
                                 ui,
                                 &mut self.setlist,
@@ -19441,15 +18452,10 @@ impl DemoApp {
                                 &mut remove_part,
                                 &mut capture_knobs_for,
                                 &mut clear_knobs_for,
-                                &mut scene_edit,
                                 &mut set_backing,
-                                &mut vary_rig,
                                 &mut split_rig,
                                 &mut jump_to,
                                 &mut active_part_dirty,
-                                &mut window_dirty,
-                                track_view.as_ref(),
-                                &mut marker_edit,
                             );
                         });
                     });
@@ -19470,42 +18476,30 @@ impl DemoApp {
                         &mut remove_song,
                         &mut jump_to,
                         &mut close_subpanels,
-                        &mut window_dirty,
                     );
                     ui.add_space(12.0);
                     Self::stage_hairline(ui);
                     ui.add_space(10.0);
-                    if self.preshow.open {
-                        self.preshow_panel(ui, avail_h - 8.0);
-                    } else if self.setlist_levels_open {
-                        self.setlist_levels_panel(ui, avail_h - 8.0);
-                    } else {
-                        draw_right(
-                            ui,
-                            &mut self.setlist,
-                            self.setlist_edit_song,
-                            &mut self.setlist_new_part_name,
-                            &mut self.setlist_backing_open,
-                            &mut self.setlist_backing_input,
-                            &mut self.setlist_notes_open,
-                            &mut self.confirm_remove_part,
-                            &mut add_part_for,
-                            &mut move_part,
-                            &mut dup_part,
-                            &mut remove_part,
-                            &mut capture_knobs_for,
-                            &mut clear_knobs_for,
-                            &mut scene_edit,
-                            &mut set_backing,
-                            &mut vary_rig,
-                            &mut split_rig,
-                            &mut jump_to,
-                            &mut active_part_dirty,
-                            &mut window_dirty,
-                            track_view.as_ref(),
-                            &mut marker_edit,
-                        );
-                    }
+                    draw_right(
+                        ui,
+                        &mut self.setlist,
+                        self.setlist_edit_song,
+                        &mut self.setlist_new_part_name,
+                        &mut self.setlist_backing_open,
+                        &mut self.setlist_backing_input,
+                        &mut self.setlist_notes_open,
+                        &mut self.confirm_remove_part,
+                        &mut add_part_for,
+                        &mut move_part,
+                        &mut dup_part,
+                        &mut remove_part,
+                        &mut capture_knobs_for,
+                        &mut clear_knobs_for,
+                        &mut set_backing,
+                        &mut split_rig,
+                        &mut jump_to,
+                        &mut active_part_dirty,
+                    );
                 }
             });
         });
@@ -19519,14 +18513,9 @@ impl DemoApp {
             self.settings_page = SettingsPage::Show;
         }
         if close_subpanels {
-            self.preshow.open = false;
-            self.setlist_levels_open = false;
             self.setlist_backing_open = None;
             self.setlist_notes_open = None;
             self.confirm_remove_part = None;
-        }
-        if toggle_check {
-            self.toggle_preshow_panel();
         }
         if add_song {
             self.push_user_undo();
@@ -19541,7 +18530,6 @@ impl DemoApp {
             (part.params, part.plugin_params, part.fx) = self.capture_part_state(&part.rigs);
             self.setlist.songs.push(Song::new(title, vec![part]));
             self.setlist_edit_song = Some(self.setlist.songs.len() - 1);
-            window_dirty = true;
         }
         if let Some(sess) = import_session {
             self.push_user_undo();
@@ -19555,7 +18543,6 @@ impl DemoApp {
                 if self.setlist_edit_song == Some(from) {
                     self.setlist_edit_song = Some(to);
                 }
-                window_dirty = true;
             }
         }
         if let Some(idx) = remove_song {
@@ -19564,7 +18551,6 @@ impl DemoApp {
                 self.notify_patch(&format!("Removed '{}' · Ctrl+Z to undo", gone.name));
             }
             self.apply_setlist_part();
-            window_dirty = true;
         }
         if let Some(si) = add_part_for {
             if let Some(part_len) = self.setlist.songs.get(si).map(|s| s.parts.len()) {
@@ -19583,21 +18569,17 @@ impl DemoApp {
                 if let Some(song) = self.setlist.songs.get_mut(si) {
                     song.parts.push(part);
                 }
-                window_dirty = true;
             }
         }
         if let Some((si, from, to)) = move_part {
             self.push_user_undo();
-            if self.setlist.move_part(si, from, to) {
-                window_dirty = true;
-            }
+            let _ = self.setlist.move_part(si, from, to);
         }
         if let Some((si, pi)) = dup_part {
             self.push_user_undo();
             if let Some(at) = self.setlist.duplicate_part(si, pi) {
                 let name = self.setlist.songs.get(si).and_then(|s| s.parts.get(at)).map(|p| p.name.clone()).unwrap_or_default();
                 self.notify_patch(&format!("Duplicated part '{name}'"));
-                window_dirty = true;
             }
         }
         if let Some((si, pi)) = remove_part {
@@ -19610,7 +18592,6 @@ impl DemoApp {
                 self.setlist.clamp_active();
                 self.apply_setlist_part();
                 self.notify_patch(&format!("Removed part '{pname}' · Ctrl+Z to undo"));
-                window_dirty = true;
             }
         }
         if let Some((si, pi)) = capture_knobs_for {
@@ -19623,18 +18604,6 @@ impl DemoApp {
                 }
             }
         }
-        if let Some((si, pi, capture)) = scene_edit {
-            self.push_user_undo();
-            let scene = capture.then(|| self.capture_send_scene());
-            if let Some(part) = self.setlist.songs.get_mut(si).and_then(|s| s.parts.get_mut(pi)) {
-                let msg = match &scene {
-                    Some(sc) => format!("Part '{}' recalls {} sends on a switch · Ctrl+Z to undo", part.name, sc.sends.len()),
-                    None => format!("Cleared the send scene of part '{}'", part.name),
-                };
-                part.scene = scene;
-                self.notify_patch(&msg);
-            }
-        }
         if let Some((si, pi)) = clear_knobs_for {
             self.push_user_undo();
             if let Some(part) = self.setlist.songs.get_mut(si).and_then(|s| s.parts.get_mut(pi)) {
@@ -19643,10 +18612,6 @@ impl DemoApp {
                 part.fx.clear();
                 self.notify_patch("Cleared saved part knobs");
             }
-        }
-        if let Some(edit) = marker_edit {
-            self.apply_marker_edit(edit);
-            window_dirty = true;
         }
         if let Some((si, path)) = set_backing {
             match crate::setlist::backing_path(path.as_deref()) {
@@ -19668,14 +18633,6 @@ impl DemoApp {
                 Err(e) => self.notify_patch(&e),
             }
         }
-        if let Some(r) = vary_rig {
-            let m = self.rig_mix[(r as usize).min(Self::MAX_RIGS - 1)];
-            self.setlist.share_rig_across_songs(r, m.vol, Some(m.pan));
-            if self.setlist.active.is_some() {
-                self.apply_setlist_part();
-            }
-            window_dirty = true;
-        }
         if let Some((si, pi, r)) = split_rig {
             if let Err(e) = self.split_part_rig_to_own_instance(si, pi, r) {
                 self.session_msg = e;
@@ -19691,10 +18648,6 @@ impl DemoApp {
             let _ = self.select_setlist(si, pi);
         } else if active_part_dirty {
             self.apply_setlist_part();
-            window_dirty = true;
-        }
-        if window_dirty {
-            self.sync_setlist_window();
         }
         if self.show_help { self.draw_help(ui, rect); }
     }
@@ -21404,8 +20357,6 @@ impl DemoApp {
             },
         );
         Self::settings_gap(ui);
-        self.settings_setlist_folder_row(ui, actions);
-        Self::settings_gap(ui);
 
         let reopen_on = self.reopen_last_session;
         Self::settings_row(
@@ -21864,7 +20815,6 @@ impl DemoApp {
                     (Ok(()), false) => "Autosave disabled".into(),
                 };
             }
-            SettingsAction::SetSetlistsDir(dir) => self.apply_setlists_dir_setting(dir),
             SettingsAction::ToggleReopenLastSession => {
                 self.reopen_last_session = !self.reopen_last_session;
                 let saved = crate::config::save_reopen_last_session(self.reopen_last_session);
@@ -25515,8 +24465,6 @@ impl DemoApp {
             || self.save_rig_dialog.is_some()
             || self.save_chain_dialog.is_some()
             || self.load_rig_dialog.is_some()
-            || self.save_setlist_dialog.is_some()
-            || self.load_setlist_dialog.is_some()
             || self.rename_rig_dialog.is_some()
             || self.strip_rename.is_some()
             // The quick-add picker owns keys and clicks while it is open (#307).
@@ -25692,9 +24640,7 @@ impl DemoApp {
                 || self.rename_rig_dialog.is_some()
                 || self.save_rig_dialog.is_some()
                 || self.save_chain_dialog.is_some()
-                || self.load_rig_dialog.is_some()
-                || self.save_setlist_dialog.is_some()
-                || self.load_setlist_dialog.is_some();
+                || self.load_rig_dialog.is_some();
             if !(self.popup_open_at_start && !self.show_help)
                 && (!modal_open || self.confirm_delete_rig_preset.is_some())
                 && i.consume_key(Modifiers::NONE, Key::Escape)
@@ -25706,7 +24652,6 @@ impl DemoApp {
                 else if self.nav_rig_menu.is_some() { self.nav_rig_menu = None; }
                 else if self.session_popover_open {
                     if self.confirm_session.is_some() { self.confirm_session = None; }
-                    else if self.confirm_setlist.is_some() { self.confirm_setlist = None; }
                     else { self.session_popover_open = false; }
                 }
                 else if self.unit_menu.is_some() { self.unit_menu = None; }
@@ -25724,11 +24669,7 @@ impl DemoApp {
                 else if self.stage_view == StageView::Matrix && self.rule_editor.is_some() { self.rule_editor = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_backing_open.is_some() { self.setlist_backing_open = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_import_open { self.setlist_import_open = false; }
-                else if self.stage_view == StageView::Setlist && self.preshow.open { self.preshow.open = false; }
-                else if self.stage_view == StageView::Setlist && self.setlist_levels_open { self.setlist_levels_open = false; }
-                else if self.stage_view == StageView::Settings && self.setlist_folder_edit.is_some() { self.setlist_folder_edit = None; }
                 else if self.confirm_session.is_some() { self.confirm_session = None; }
-                else if self.confirm_setlist.is_some() { self.confirm_setlist = None; }
                 else if self.stage_view != StageView::Rack { self.stage_view = StageView::Rack; }
                 else { self.selected = None; self.selected_unit = None; }
             }
@@ -26915,13 +25856,9 @@ impl DemoApp {
         self.mixer_quick_knob_rects.clear();
         self.mixer_learn_rects.clear();
         self.mixer_send_rects.clear();
-        self.mixer_bus_out_rects.clear();
         self.stage_out.menu_rects.clear();
         let buses = self.bus_units();
         let mut switch: Option<usize> = None;
-        // System audio (#31): other apps' streams + the output choice.
-        let app_streams = self.app_streams_shown();
-        let mut stream_changes: Vec<(u64, Option<f32>, Option<bool>)> = Vec::new();
         let mut out_pick: Option<Option<String>> = None;
         // Insert edits are applied AFTER the frame's layout (a mid-frame
         // rack rebuild seeds NaN cable springs — rule 32).
@@ -26968,9 +25905,7 @@ impl DemoApp {
                 let sends_h = if buses.is_empty() { 0.0 } else { 18.0 + (SLOT_H + 3.0) * buses.len() as f32 };
                 // The latency row (#76) brings its own height (rule 167).
                 let latency_h = if self.strip_latency.is_empty() { 0.0 } else { STRIP_LATENCY_H + 3.0 };
-                // The level row (#273) shows while the setlist has songs.
-                let level_h = if self.setlist.songs.is_empty() { 0.0 } else { SLOT_H + 3.0 };
-                let overhead = 240.0 + (SLOT_H + 3.0) * max_inserts as f32 + sends_h + latency_h + level_h;
+                let overhead = 240.0 + (SLOT_H + 3.0) * max_inserts as f32 + sends_h + latency_h;
                 let fader_h = (view_h - overhead).clamp(64.0, 480.0);
                 let h = view_h.max(fader_h + overhead);
                 ui.horizontal_top(|ui| {
@@ -26986,7 +25921,6 @@ impl DemoApp {
                             }).sum();
                             s_w + STRIP_W + gap
                         }).sum();
-                        let sys = if app_streams.is_empty() { 0.0 } else { app_streams.len() as f32 * (STRIP_W + gap) + 15.0 + gap };
                         let buses_w: f32 = if buses.is_empty() { 0.0 } else {
                             15.0 + gap + buses.iter().map(|&u| {
                                 let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
@@ -26996,11 +25930,11 @@ impl DemoApp {
                         let kabelsalat_w = 15.0 + gap + STRIP_W + gap;
                         let master_w = 15.0 + gap + 152.0;
                         let pinned_w = kabelsalat_w + master_w;
-                        let content_w = sources_w + n as f32 * (15.0 + gap) + buses_w + sys + pinned_w;
+                        let content_w = sources_w + n as f32 * (15.0 + gap) + buses_w + pinned_w;
                         let pin_master = n >= 4 && scroll_w >= 640.0 && content_w > scroll_w;
                         let left_max_w = if pin_master { (scroll_w - pinned_w - 8.0).max(200.0) } else { scroll_w };
                         let pad = if pin_master { 0.0 } else { ((scroll_w - content_w) / 2.0).max(0.0) };
-                        let any_bus_ext = buses.iter().any(|&u| self.bus_output_of(SendSource::Node(self.units[u].node_id)).is_some());
+                        let any_bus_ext = buses.iter().any(|&u| self.out_route_of(OutSource::Bus(SendSource::Node(self.units[u].node_id))).is_some());
                         egui::ScrollArea::both().id_salt("mixer_scroll").max_width(left_max_w).auto_shrink([false, false]).max_height(view_h).show(ui, |ui| {
                             ui.horizontal_top(|ui| {
                                 ui.add_space(pad);
@@ -27072,59 +26006,6 @@ impl DemoApp {
                                         });
                                     });
                                 }
-                                // System audio: every other app that is playing
-                                // (YouTube in the browser, …) gets a strip —
-                                // its PipeWire stream volume and mute.
-                                if !app_streams.is_empty() {
-                                    let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
-                                    ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE));
-                                    ui.vertical(|ui| {
-                                        let gap = ui.spacing().item_spacing.x;
-                                        let group_w = app_streams.len() as f32 * (STRIP_W + gap) - gap;
-                                        ui.allocate_ui_with_layout(egui::vec2(group_w, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                                            ui.label(egui::RichText::new("System audio").font(theme::medium_font(14.0)).color(theme::INK));
-                                            theme::tracked_label(ui, "OTHER APPS", 9.0, 0.14, theme::CREAM_DIM);
-                                        });
-                                        let (rule, _) = ui.allocate_exact_size(egui::vec2(group_w, 5.0), egui::Sense::hover());
-                                        ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, theme::HAIRLINE));
-                                        ui.add_space(4.0);
-                                        ui.horizontal_top(|ui| {
-                                            for st in &app_streams {
-                                                ui.allocate_ui_with_layout(egui::vec2(STRIP_W, fader_h + 150.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                                                    let title = app_stream_title(&st.title);
-                                                    // Which app, and what it plays: one fitted line each,
-                                                    // like the rig bus header (the full text is the tip).
-                                                    for (text, size, color) in [(st.app.as_str(), 13.0, theme::INK), (title, 10.5, theme::INK_2)] {
-                                                        let (lr, _) = ui.allocate_exact_size(egui::vec2(STRIP_W - 8.0, size + 5.0), egui::Sense::hover());
-                                                        let g = fit_galley(ui.painter(), text, egui::FontId::proportional, &[size], lr.width(), color);
-                                                        ui.painter().galley(lr.center() - g.size() * 0.5, g, color);
-                                                    }
-                                                    ui.add_space(4.0);
-                                                    let shown = st.volume.min(1.0);
-                                                    let mut v = shown;
-                                                    // What the app plays, dB-scaled (rule 62), with the
-                                                    // same peak hold + clip as the patch strips (#72).
-                                                    let level = crate::audio_out::stream_level(&self.stream_levels, st.index);
-                                                    let key = app_stream_key(st.index);
-                                                    let fr = self.strip_fader_ui(ui, key, &mut v, level, fader_h, None);
-                                                    ui.interact(fr, egui::Id::unique(("app_stream_tip", st.index)), egui::Sense::hover())
-                                                        .on_hover_text(format!("{} — {}", st.app, title));
-                                                    if (v - shown).abs() > 1e-4 { stream_changes.push((st.index, Some(v), None)); }
-                                                    ui.add_space(2.0);
-                                                    ui.label(egui::RichText::new(db_readout(v)).size(11.0).monospace().color(theme::CREAM_MID));
-                                                    ui.add_space(2.0);
-                                                    let mb = egui::Button::new(egui::RichText::new("M").size(11.0)
-                                                            .color(if st.muted { theme::DARK_PANEL } else { theme::CREAM_MID }))
-                                                        .fill(if st.muted { theme::CHIP_ON } else { theme::DARK_PANEL_HI })
-                                                        .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
-                                                    if ui.add(mb).on_hover_text("mute this app").clicked() {
-                                                        stream_changes.push((st.index, None, Some(!st.muted)));
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    });
-                                }
                                 if !pin_master {
                                     // Kabelsalat master mix + Master out inline when everything fits.
                                     let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
@@ -27191,7 +26072,6 @@ impl DemoApp {
             }
         }
         if let Some(r) = switch { self.set_active_rig(r); }
-        for (index, vol, mute) in stream_changes { self.set_app_stream(index, vol, mute); }
         if let Some(o) = out_pick { self.set_audio_output(o); }
         if self.show_help { self.draw_help(ui, rect); }
     }
@@ -27344,11 +26224,8 @@ impl DemoApp {
                     }
                 }
                 plate.on_hover_text(tip);
-                if is_bus {
-                    self.bus_output_ui(ui, SendSource::Node(node), w - 8.0);
-                    if !self.setlist.songs.is_empty() {
-                        self.level_dropdown_ui(ui, LevelItem::Bus(node), w - 8.0);
-                    }
+                if is_bus && self.stage_outputs_shown() {
+                    self.out_route_menu_ui(ui, OutSource::Bus(SendSource::Node(node)), w - 8.0);
                 }
                 // Insert slots (#74/#107): a view of the cable chain.
                 let chain = self.strip_chain(unit);
@@ -27448,9 +26325,8 @@ impl DemoApp {
         let bus_resp = ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 10.0), egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(STRIP_W);
             ui.label(egui::RichText::new("Rack bus").size(13.0).strong().color(theme::INK));
-            self.bus_output_ui(ui, SendSource::Rig(rig as u8), STRIP_W - 8.0);
-            if !self.setlist.songs.is_empty() {
-                self.level_dropdown_ui(ui, LevelItem::Rig(rig as u8), STRIP_W - 8.0);
+            if self.stage_outputs_shown() {
+                self.out_route_menu_ui(ui, OutSource::Bus(SendSource::Rig(rig as u8)), STRIP_W - 8.0);
             }
             ui.add_space(8.0);
             let fr = self.strip_fader_ui(ui, rig_strip_key(rig), &mut vol, level, fader_h, vol_dest);
@@ -27522,9 +26398,9 @@ impl DemoApp {
         let fader_dest: Option<CcDest> = master_knob
             .and_then(|(mi, k)| self.units[mi].knobs[k].cc_target().map(|(p, t)| (self.units[mi].node_id, p, t)));
         let rigs = if n == 1 {
-            if self.bus_output_of(SendSource::Rig(0)).is_none() { "1 rack".to_string() } else { "routed away".to_string() }
+            if self.out_route_of(OutSource::Bus(SendSource::Rig(0))).is_none() { "1 rack".to_string() } else { "routed away".to_string() }
         } else {
-            let on_master = (0..n).filter(|&r| self.bus_output_of(SendSource::Rig(r as u8)).is_none()).count();
+            let on_master = (0..n).filter(|&r| self.out_route_of(OutSource::Bus(SendSource::Rig(r as u8))).is_none()).count();
             if on_master == n { format!("sum of {n} racks") } else { format!("{on_master} of {n} racks") }
         };
         ui.vertical(|ui| {
@@ -33102,23 +31978,6 @@ fn strip_ms_button(ui: &mut egui::Ui, row: &mut StripUiRow, which: char) -> egui
         .min_size(egui::vec2(24.0, 20.0)))
 }
 
-/// Meter-table key of an app-stream strip (they share the strip peak table;
-/// the patch's node ids live far below the top of the u32 range).
-/// Keyed by the stream, not by its place in the row (rule 135): when another
-/// app stops playing, the strips move up and must keep their own peak hold.
-fn app_stream_key(index: u64) -> u32 {
-    u32::MAX - 40 - (index % 4096) as u32
-}
-
-/// "(2) Neo Soul … - YouTube" → "Neo Soul … - YouTube": a browser tab's
-/// unread counter is noise on a strip. Only a leading "(digits) " goes.
-fn app_stream_title(title: &str) -> &str {
-    title.strip_prefix('(')
-        .and_then(|t| t.split_once(") "))
-        .filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-        .map_or(title, |(_, rest)| rest)
-}
-
 /// The strip colour palette (#77): warm/neutral jacket hues (rule 3 — tomato
 /// stays reserved for selection/CTAs) plus the live teal.
 const STRIP_PALETTE: [egui::Color32; 6] = [
@@ -33358,8 +32217,6 @@ impl DemoApp {
         self.save_rig_modal(&ctx);
         self.save_chain_modal(&ctx);
         self.load_rig_modal(&ctx);
-        self.save_setlist_modal(&ctx);
-        self.load_setlist_modal(&ctx);
         self.param_editor_window(&ctx);
         self.tuner_panel(&ctx);
 
@@ -33373,12 +32230,9 @@ impl DemoApp {
         // wins over a foot-switch step the engine took before it.
         self.follow_show();
         self.follow_show_presses();
-        self.sync_markers();
         self.serve_ui_inbox();
-        self.poll_preshow();
         self.poll_audio_doctor();
         self.sync_from_engine();
-        self.poll_setlist_window();
         for main in &mut self._surge_main {
             if let Some(msg) = main.poll_recovery() {
                 self.plugin_msg = msg;
@@ -33392,7 +32246,6 @@ impl DemoApp {
         self.sync_instrument_maps();
         self.poll_plugin_scan();
         if self.plugin_scan.is_some()
-            || self.setlist_window.is_active_work()
             || self.audio_doctor.is_busy()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -33480,7 +32333,6 @@ impl DemoApp {
         // reach the engine before the next foot-switch press can.
         self.publish_show();
         self.track_hotplug();
-        self.track_first_run();
 
         // Full frame rate while focused (the cables are the show) or while an
         // animation / agent run is active; ~30 fps when unfocused and idle.
@@ -33834,8 +32686,6 @@ fn startup_voices(sample_rate: f64) -> anyhow::Result<(Vec<(u32, ClapVoice)>, Ve
 /// a new backend, ALSA device, or buffer size without losing voices, patches,
 /// or rack state, and comes back by itself after a device or server loss.
 struct AudioStreamHost {
-    /// Plays buses routed to their own output (#147); stops when dropped.
-    _bus_outs: Option<crate::audio_out::BusOutputs>,
     sup: crate::audio_recover::Supervisor<crate::audio_backend::OutputStream>,
     backend_choice: crate::audio_backend::AudioBackendChoice,
     active_backend: crate::audio_backend::ActiveBackend,
@@ -33851,7 +32701,6 @@ impl AudioStreamHost {
     /// Take over the stream `opened` (opened with `health`) for `engine`.
     #[allow(clippy::too_many_arguments)]
     fn new(
-        bus_outs: Option<crate::audio_out::BusOutputs>,
         opened: crate::audio_backend::OpenedStream,
         health: Arc<crate::audio_recover::Health>,
         engine: Arc<Mutex<GraphEngine>>,
@@ -33902,7 +32751,6 @@ impl AudioStreamHost {
             rec::Timing::default(),
         );
         Self {
-            _bus_outs: bus_outs,
             sup,
             backend_choice,
             active_backend,
@@ -34121,8 +32969,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let audio_in_levels = engine.audio_in_levels_handle();
     engine.spawn_lv2_loader();
     let lv2_loader_client = engine.lv2_loader_client();
-    let bus_outs = engine.take_out_taps()
-        .map(|taps| crate::audio_out::BusOutputs::spawn(taps, graph_pub.clone(), sample_rate as u32));
     let engine = Arc::new(Mutex::new(engine));
     let mut startup_note: Option<String> = None;
     let health = crate::audio_recover::Health::new();
@@ -34168,7 +33014,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     crate::bridge::set_configured_buffer_frames(active_buffer);
     crate::bridge::set_active_audio_backend(Some(opened.backend));
     let audio_host = AudioStreamHost::new(
-        bus_outs,
         opened,
         health,
         engine,
@@ -34371,7 +33216,7 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                 }
             }
             let mut app = DemoApp::new_with_sink(sink);
-            app.first_run.no_output = no_output;
+            let _ = no_output;
             // Scan plugins in the background from the start, so the browser
             // opens instantly.
             app.start_plugin_scan(false);
@@ -41632,12 +40477,10 @@ mod settings_and_dropdown_tests {
         }
     }
 
-    // ---- #31: other apps' audio and the output device ---------------------
+    // ---- #31: main output device ----------------------------------------
 
-    /// An app with one other app playing and two sound cards, as the scan
-    /// thread would report them, and the receiving end of its commands.
-    fn app_with_system_audio() -> (DemoApp, std::sync::mpsc::Receiver<crate::audio_out::StreamCmd>) {
-        use crate::audio_out::{AppStream, OutputDevice, OutputState};
+    fn app_with_audio_outputs() -> DemoApp {
+        use crate::audio_out::{OutputDevice, OutputState};
         let mut app = DemoApp::new_with_sink(None);
         *app.audio_out.lock().unwrap() = OutputState {
             outputs: vec![
@@ -41646,94 +40489,15 @@ mod settings_and_dropdown_tests {
             ],
             current: Some("alsa_output.speakers".into()),
             current_channels: Some(2),
-            streams: vec![AppStream {
-                index: 77, app: "Zen".into(),
-                title: "(2) Neo Soul Guitar Backing Track in A minor - YouTube".into(),
-                volume: 1.0, muted: false,
-            }],
             capturable: vec![77],
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        app.stream_cmds = Some(tx);
         app.stage_view = StageView::Mixer;
-        (app, rx)
-    }
-
-    #[test]
-    fn another_apps_strip_names_the_app_and_its_fader_and_mute_reach_the_stream() {
-        use crate::audio_out::StreamCmd;
-        for size in [Vec2::new(1600.0, 1000.0), Vec2::new(1280.0, 800.0)] {
-            let (mut app, rx) = app_with_system_audio();
-            let ctx = egui::Context::default();
-            let (texts, _, _) = warm(&mut app, &ctx, size);
-            let (_, meter) = app.mixer_meter_rects.iter().copied().find(|(k, _)| *k == app_stream_key(77))
-                .expect("the app's strip with its meter");
-            let fader_x = meter.left() - 25.0;
-            let in_strip = |r: &Rect| (r.center().x - fader_x).abs() < STRIP_W * 0.5;
-            assert!(texts.iter().any(|(t, _)| t == "System audio"), "{size:?}: the section is titled");
-            // Which app, and what it plays (the tab counter dropped, the long
-            // title cut to the strip): both inside the strip, above the fader.
-            let (_, app_r) = texts.iter().find(|(t, r)| t == "Zen" && in_strip(r)).expect("the app's name on its strip");
-            let (title, title_r) = texts.iter().find(|(t, r)| t.starts_with("Neo Soul") && in_strip(r))
-                .expect("what the app plays on its strip");
-            assert!(title.ends_with('\u{2026}'), "{size:?}: a long title is cut, not wrapped: {title:?}");
-            for r in [app_r, title_r] {
-                assert!(r.width() <= STRIP_W && r.bottom() <= meter.top() + 1.0, "{size:?}: label {r:?} fits above the fader {meter:?}");
-            }
-            assert!(app_r.bottom() <= title_r.top() + 1.0, "{size:?}: name {app_r:?} above title {title_r:?}");
-
-            // Pull the fader down: the stream gets a lower volume, and the
-            // strip keeps it although the scan still reports the old one.
-            let (from, to) = (Pos2::new(fader_x, meter.top() + 8.0), Pos2::new(fader_x, meter.center().y));
-            let ptr = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            run_frame(&mut app, &ctx, size, vec![egui::Event::PointerMoved(from)]);
-            run_frame(&mut app, &ctx, size, vec![ptr(from, true)]);
-            for i in 1..=6 {
-                run_frame(&mut app, &ctx, size, vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
-            }
-            run_frame(&mut app, &ctx, size, vec![ptr(to, false)]);
-            let vols: Vec<f32> = rx.try_iter().map(|c| match c {
-                StreamCmd::Volume(77, v) => v,
-                other => panic!("{size:?}: only volume changes of stream 77, got {other:?}"),
-            }).collect();
-            let last = *vols.last().expect("the drag sent volume changes");
-            assert!(last > 0.02 && last < 0.6, "{size:?}: half-way down is well below 100 % ({last})");
-            let shown = app.app_streams_shown();
-            assert_eq!(shown[0].volume, last, "{size:?}: the strip shows the fader's value until the scan catches up");
-
-            // The M button under it mutes that app.
-            let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-            let m = texts.iter().filter(|(t, r)| t == "M" && in_strip(r) && r.top() > meter.bottom())
-                .map(|(_, r)| r.center()).next().expect("the strip's mute button");
-            click_at(&mut app, &ctx, size, m);
-            assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![StreamCmd::Mute(77, true)], "{size:?}");
-            assert!(app.app_streams_shown()[0].muted, "{size:?}: the button lights at once");
-        }
-    }
-
-    #[test]
-    fn a_strip_keeps_its_meter_when_another_app_stops_playing() {
-        // Keyed by the stream (rule 135), so a strip that moves up in the row
-        // does not inherit the peak hold and clip light of the one that left.
-        let (mut app, _rx) = app_with_system_audio();
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        let second = crate::audio_out::AppStream { index: 91, app: "Spotify".into(), title: "Song".into(), volume: 0.5, muted: false };
-        app.audio_out.lock().unwrap().streams.push(second);
-        warm(&mut app, &ctx, size);
-        app.mixer_peaks.get_mut(&app_stream_key(77)).expect("first strip's peak hold").clip = true;
-        app.audio_out.lock().unwrap().streams.remove(0);
-        warm(&mut app, &ctx, size);
-        assert!(app.mixer_meter_rects.iter().any(|(k, _)| *k == app_stream_key(91)), "the remaining app keeps its strip");
-        assert!(!app.mixer_peaks[&app_stream_key(91)].clip, "and did not take over the clip light of the app that stopped");
-        assert_eq!(app_stream_title("(12) Song - YouTube"), "Song - YouTube");
-        assert_eq!(app_stream_title("(null)"), "(null)", "only a tab counter is dropped");
-        assert_eq!(app_stream_title("(Live) Song"), "(Live) Song");
+        app
     }
 
     #[test]
     fn the_master_output_menu_picks_a_sound_card_and_returns_to_the_default() {
-        let (mut app, _rx) = app_with_system_audio();
+        let mut app = app_with_audio_outputs();
         let ctx = egui::Context::default();
         let size = Vec2::new(1280.0, 900.0);
         let (texts, _, _) = warm(&mut app, &ctx, size);
@@ -41752,9 +40516,8 @@ mod settings_and_dropdown_tests {
     }
 
     #[test]
-    fn agents_choose_the_output_and_turn_other_apps_down() {
-        use crate::audio_out::StreamCmd;
-        let (mut app, rx) = app_with_system_audio();
+    fn agents_choose_the_output() {
+        let mut app = app_with_audio_outputs();
         let outs: serde_json::Value = serde_json::from_str(&app.exec_tool("list_audio_outputs", &serde_json::json!({}))).unwrap();
         assert_eq!(outs["outputs"][1], serde_json::json!({"name": "alsa_output.m2", "label": "MOTU M2", "default": false}));
         assert_eq!(outs["current"], "alsa_output.speakers");
@@ -41774,40 +40537,23 @@ mod settings_and_dropdown_tests {
             assert_eq!(*app.wanted_output.lock().unwrap(), None, "{back}");
         }
 
-        let streams: serde_json::Value = serde_json::from_str(&app.exec_tool("list_app_streams", &serde_json::json!({}))).unwrap();
-        assert_eq!(streams["streams"][0]["index"], 77);
-        assert_eq!(streams["streams"][0]["app"], "Zen");
-        assert_eq!(streams["streams"][0]["title"], "(2) Neo Soul Guitar Backing Track in A minor - YouTube");
-        let gone = app.exec_tool("set_app_stream", &serde_json::json!({"index": 5, "volume": 0.2}));
-        assert!(gone.contains("no playing app stream 5"), "{gone}");
-        assert!(app.exec_tool("set_app_stream", &serde_json::json!({"volume": 0.2})).contains("needs 'index'"));
-        assert!(rx.try_recv().is_err(), "a refused call sends nothing");
-        app.exec_tool("set_app_stream", &serde_json::json!({"index": 77, "volume": 0.25, "muted": true}));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![StreamCmd::Volume(77, 0.25), StreamCmd::Mute(77, true)]);
-        let streams: serde_json::Value = serde_json::from_str(&app.exec_tool("list_app_streams", &serde_json::json!({}))).unwrap();
-        assert_eq!(streams["streams"][0]["volume"], 0.25, "the next read answers with what was just set");
-        assert_eq!(streams["streams"][0]["muted"], true);
-        app.exec_tool("set_app_stream", &serde_json::json!({"index": 77, "volume": 9.0}));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![StreamCmd::Volume(77, 1.5)], "volume is held to 150 %");
-        // Both tool tables offer all four (rule 6).
+        // Both tool tables offer both (rule 6).
         let mcp_src = include_str!("mcp.rs");
-        for t in ["list_audio_outputs", "set_audio_output", "list_app_streams", "set_app_stream"] {
+        for t in ["list_audio_outputs", "set_audio_output"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "attached MCP agents reach {t}");
         }
     }
 
     #[test]
-    fn kabelsalat_master_mix_strip_sits_after_system_audio_and_mutes_master() {
-        let (mut app, _rx) = app_with_system_audio();
+    fn kabelsalat_master_mix_strip_mutes_master() {
+        let mut app = app_with_audio_outputs();
         let ctx = egui::Context::default();
         let size = Vec2::new(1600.0, 1000.0);
         let (texts, _, _) = warm(&mut app, &ctx, size);
 
-        let sys_r = texts.iter().find(|(t, _)| t == "System audio").expect("System audio heading").1;
         let kab_r = texts.iter().find(|(t, _)| t == "Kabelsalat").expect("Kabelsalat heading").1;
         let master_r = texts.iter().find(|(t, _)| t == "System default").expect("Master out output menu").1;
-        assert!(sys_r.right() < kab_r.left(), "Kabelsalat strip ({kab_r:?}) sits right after System audio ({sys_r:?})");
         assert!(kab_r.right() < master_r.left(), "Kabelsalat strip ({kab_r:?}) sits before Master out ({master_r:?})");
 
         let (_, meter) = app.mixer_meter_rects.iter().copied().find(|(k, _)| *k == MASTER_STRIP_KEY)
@@ -42356,222 +41102,6 @@ mod settings_and_dropdown_tests {
         assert!(texts.iter().any(|(t, _)| t == "Controlled by the JACK server."), "{texts:?}");
         assert!(texts.iter().any(|(t, _)| t == "256 frames (5.3 ms)"), "{texts:?}");
         assert!(!texts.iter().any(|(t, _)| t.contains("overriding")), "{texts:?}");
-    }
-
-    // ---- #147: a bus on its own output ------------------------------------
-
-    const M2: &str = "alsa_output.m2";
-    const PHONES: &str = "alsa_output.phones";
-
-    /// Two rigs and an aux bus in the SECOND rig, three sound cards, the
-    /// mixer open. Returns the bus's node id.
-    fn app_with_buses_and_cards() -> (DemoApp, u32) {
-        let (mut app, _rx) = app_with_system_audio();
-        app.audio_out.lock().unwrap().outputs.push(crate::audio_out::OutputDevice {
-            raw: PHONES.into(), name: "Headphones".into(), default: false,
-        });
-        app.load_multi_rig_demo();
-        let out = app.exec_tool("add_bus", &serde_json::json!({ "rig": 1, "name": "Mon" }));
-        assert!(out.starts_with("added aux bus"), "{out}");
-        app.stage_view = StageView::Mixer;
-        let bus = app.bus_units().first().map(|&u| app.units[u].node_id).expect("a bus unit");
-        (app, bus)
-    }
-
-    fn sorted_outs(app: &DemoApp) -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = app.bus_outs.iter().map(|o| (format!("{:?}", o.bus), o.sink.as_str().to_string())).collect();
-        v.sort();
-        v
-    }
-
-    fn sink_of(app: &DemoApp, bus: SendSource) -> Option<String> {
-        app.bus_output_of(bus).map(|s| s.as_str().to_string())
-    }
-
-    #[test]
-    fn the_bus_output_tools_set_list_and_refuse() {
-        let (mut app, bus) = app_with_buses_and_cards();
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 1, "output": M2 }));
-        assert!(out.contains("plays to alsa_output.m2 only") && out.contains("left the master mix"), "{out}");
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "bus": bus, "output": PHONES }));
-        assert!(out.starts_with("Mon plays to alsa_output.phones"), "{out}");
-        let listed: serde_json::Value = serde_json::from_str(&app.exec_tool("get_bus_outputs", &serde_json::json!({}))).unwrap();
-        let buses = listed["buses"].as_array().unwrap();
-        assert_eq!(buses.len(), 3, "two rack buses and the aux bus: {listed}");
-        assert!(buses[0]["rig"] == 0 && buses[0]["output"].is_null() && buses[0]["plays_to"] == "master out", "{listed}");
-        assert!(buses[1]["rig"] == 1 && buses[1]["output"] == M2 && buses[1]["label"] == "MOTU M2" && buses[1]["available"] == true, "{listed}");
-        assert!(buses[2]["bus"] == bus && buses[2]["name"] == "Mon" && buses[2]["output"] == PHONES, "{listed}");
-        // Refusals say why (rule 77) and change nothing.
-        let synth = app.units.iter().find(|u| matches!(u.node_kind, UnitKind::Clap)).unwrap().node_id;
-        for (args, why) in [
-            (serde_json::json!({ "rig": 0, "bus": bus, "output": M2 }), "exactly one bus"),
-            (serde_json::json!({ "output": M2 }), "exactly one bus"),
-            (serde_json::json!({ "rig": 7, "output": M2 }), "no rack 7"),
-            (serde_json::json!({ "bus": synth, "output": M2 }), "is not an aux bus"),
-            (serde_json::json!({ "rig": 0, "output": "MOTU M2" }), "no output named 'MOTU M2'"),
-        ] {
-            let out = app.exec_tool("set_bus_output", &args);
-            assert!(out.contains(why), "{args}: {out}");
-        }
-        assert_eq!(app.bus_outs.len(), 2);
-        // Four outputs besides the master's are the most (the engine's limit).
-        let real = app.bus_outs.clone();
-        app.bus_outs = (2..6).map(|r| BusOut { bus: SendSource::Rig(r), sink: SinkName::new(&format!("card{r}")) }).collect();
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 0, "output": M2 }));
-        assert!(out.contains("NOT applied") && out.contains("4 outputs"), "{out}");
-        app.bus_outs = real;
-        // An unplugged device keeps its bus's choice and says so.
-        app.audio_out.lock().unwrap().outputs.retain(|o| o.raw != PHONES);
-        let listed: serde_json::Value = serde_json::from_str(&app.exec_tool("get_bus_outputs", &serde_json::json!({}))).unwrap();
-        assert!(listed["buses"][2]["output"] == PHONES && listed["buses"][2]["available"] == false, "{listed}");
-        assert!(listed["buses"][2]["plays_to"].as_str().unwrap().contains("silent until it returns"), "{listed}");
-        // Back into the master.
-        let out = app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 1, "output": null }));
-        assert!(out.contains("plays into the master again"), "{out}");
-        assert_eq!(app.bus_output_of(SendSource::Rig(1)), None);
-        // Every tool exists in MCP (rule 6) and is served to attached clients (rule 66).
-        let mcp_src = include_str!("mcp.rs");
-        for t in ["set_bus_output", "get_bus_outputs"] {
-            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
-            assert!(UI_BRIDGE_TOOLS.contains(&t), "the bridge serves {t}");
-        }
-        assert!(tool_is_read_only("get_bus_outputs") && !tool_is_read_only("set_bus_output"));
-    }
-
-    #[test]
-    fn a_bus_output_is_picked_in_the_mixer_and_reaches_the_engine() {
-        let (mut app, bus) = app_with_buses_and_cards();
-        let (ebus, edrain) = crate::control::command_bus();
-        let mut engine = crate::engine::GraphEngine::new(app.base_graph.clone(), edrain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(crate::engine::GraphPub::default()));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(ebus)));
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        warm(&mut app, &ctx, size);
-        // Every bus strip has the menu, inside its strip (rule 124).
-        let menu = |app: &DemoApp, b: SendSource| app.mixer_bus_out_rects.iter().find(|(x, _)| *x == b).map(|(_, r)| *r)
-            .unwrap_or_else(|| panic!("an output menu for {b:?} in {:?}", app.mixer_bus_out_rects));
-        for b in [SendSource::Rig(0), SendSource::Rig(1), SendSource::Node(bus)] { menu(&app, b); }
-        let (_, _, strip) = app.mixer_strip_rects.iter().copied().find(|(_, n, _)| *n == bus).expect("the bus strip");
-        assert!(strip.contains_rect(menu(&app, SendSource::Node(bus))), "the menu sits in the bus strip");
-        // Pick the M2 for rig 2's bus.
-        let pos = menu(&app, SendSource::Rig(1)).center();
-        let (texts, _, _) = open_dropdown(&mut app, &ctx, size, pos);
-        for want in ["Master out", "Built-in Speakers", "MOTU M2", "Headphones"] {
-            assert!(texts.iter().any(|(t, _)| t == want), "the open menu lists {want:?}");
-        }
-        let item = texts.iter().find(|(t, _)| t == "MOTU M2").unwrap().1.center();
-        click_at(&mut app, &ctx, size, item);
-        assert_eq!(sink_of(&app, SendSource::Rig(1)).as_deref(), Some(M2));
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        assert!(texts.iter().any(|(t, _)| t.starts_with("→ MOTU")), "the strip names its output");
-        // The engine holds and publishes the same (rules 25, 33).
-        let mut buf = vec![0.0f32; 64 * 2];
-        engine.render(&mut buf, 2);
-        let held: Vec<BusOut> = pub_.lock().unwrap().bus_outs.iter().copied().filter(|o| !o.sink.is_none()).collect();
-        assert_eq!(held, vec![BusOut { bus: SendSource::Rig(1), sink: SinkName::new(M2) }]);
-        // A remote edit (MCP, CLI) reaches the mirror and the strip.
-        app.bus.as_ref().unwrap().lock().unwrap().send(Command::SetBusOutput { bus: SendSource::Node(bus), sink: Some(SinkName::new(PHONES)) });
-        engine.render(&mut buf, 2);
-        app.graph_pub = Some(pub_.clone());
-        app.ui_send_grace = -1.0;
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        assert_eq!(sink_of(&app, SendSource::Node(bus)).as_deref(), Some(PHONES));
-        assert!(texts.iter().any(|(t, _)| t.starts_with("→ Headph")), "the aux bus strip names its output");
-        // The device goes: the choice stays and the strip says so.
-        app.audio_out.lock().unwrap().outputs.retain(|o| o.raw != PHONES);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        assert!(texts.iter().any(|(t, _)| t.starts_with("→ not avail")), "an unplugged output shows as not available");
-        assert_eq!(sink_of(&app, SendSource::Node(bus)).as_deref(), Some(PHONES));
-        // Back to the master from the menu (its first item, right under it).
-        let at = menu(&app, SendSource::Rig(1));
-        let (texts, _, _) = open_dropdown(&mut app, &ctx, size, at.center());
-        let item = texts.iter().filter(|(t, r)| t == "Master out" && r.top() > at.bottom() - 1.0)
-            .map(|(_, r)| r.center())
-            .min_by(|a, b| a.distance(at.center_bottom()).total_cmp(&b.distance(at.center_bottom())))
-            .expect("the Master out item");
-        click_at(&mut app, &ctx, size, item);
-        assert_eq!(app.bus_output_of(SendSource::Rig(1)), None);
-    }
-
-    #[test]
-    fn bus_outputs_survive_a_session_round_trip_an_undo_and_a_rig_delete() {
-        // Rules 44, 59, 65: through every reload path, and into the engine.
-        let (mut app, bus) = app_with_buses_and_cards();
-        let (ebus, edrain) = crate::control::command_bus();
-        let mut engine = crate::engine::GraphEngine::new(app.base_graph.clone(), edrain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(crate::engine::GraphPub::default()));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(ebus)));
-        app.set_bus_output(SendSource::Rig(1), Some(M2)).unwrap();
-        app.set_bus_output(SendSource::Node(bus), Some(PHONES)).unwrap();
-        let want = sorted_outs(&app);
-        assert_eq!(want.len(), 2);
-
-        // Through the session FILE (rule 54), loaded while the phones are
-        // unplugged: the choice is kept by name.
-        let dir = std::env::temp_dir().join(format!("ksalat-busout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let pkg = dir.join("busout.kabelsalat");
-        app.capture_session("busout").unwrap().save(&pkg).expect("the session saves");
-        let loaded = crate::session::Session::load(&pkg).expect("and loads");
-        let _ = std::fs::remove_dir_all(&dir);
-        app.load_demo_patch();
-        assert!(app.bus_outs.is_empty(), "another patch routes nothing");
-        app.audio_out.lock().unwrap().outputs.retain(|o| o.raw != PHONES);
-        app.apply_session(&loaded).unwrap();
-        assert_eq!(sorted_outs(&app), want, "the outputs survived save and load, the missing one too");
-        // The load reset the engine's table; the app sent it again.
-        let mut buf = vec![0.0f32; 64 * 2];
-        engine.render(&mut buf, 2);
-        let mut held: Vec<(String, String)> = pub_.lock().unwrap().bus_outs.iter().filter(|o| !o.sink.is_none())
-            .map(|o| (format!("{:?}", o.bus), o.sink.as_str().to_string())).collect();
-        held.sort();
-        assert_eq!(held, want, "the engine plays what the session holds");
-
-        // Undo restores them after a later job changed them.
-        app.undo_job = None;
-        app.note_agent_change(AgentOrigin::Remote);
-        app.set_bus_output(SendSource::Rig(1), None).unwrap();
-        app.set_bus_output(SendSource::Rig(0), Some(M2)).unwrap();
-        assert_ne!(sorted_outs(&app), want);
-        let out = app.exec_tool("undo", &serde_json::json!({}));
-        assert!(out.contains("undid"), "{out}");
-        assert_eq!(sorted_outs(&app), want, "undo restored every bus output");
-
-        // Deleting the first rig: rig 2 is now rig 1 and keeps its output,
-        // and the aux bus keeps its own under its new node id.
-        app.edit_rigs(Some(0));
-        let bus = app.bus_units().first().map(|&u| app.units[u].node_id).expect("the bus is still there");
-        assert_eq!(sink_of(&app, SendSource::Rig(0)).as_deref(), Some(M2));
-        assert_eq!(sink_of(&app, SendSource::Node(bus)).as_deref(), Some(PHONES));
-        assert_eq!(app.bus_outs.len(), 2);
-    }
-
-    /// The mixer with rig B routed to headphones and an aux bus ("Mon")
-    /// routed to a second sound card:
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat bus_outputs_shots -- --ignored`
-    #[test]
-    #[ignore = "writes PNGs"]
-    fn bus_outputs_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        // A fresh app per image (rule 148).
-        let make = || {
-            let (mut app, bus) = app_with_buses_and_cards();
-            app.exec_tool("set_send", &serde_json::json!({ "bus": bus, "rig": 0, "level": 0.65, "pre": true }));
-            app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 1, "output": PHONES }));
-            app.exec_tool("set_bus_output", &serde_json::json!({ "bus": bus, "output": M2 }));
-            app
-        };
-        for (w, h, name) in [
-            (1600.0, 1000.0, "bus-outputs.png"),
-            (781.0, 950.0, "bus-outputs-781x950.png"),
-        ] {
-            let mut app = make();
-            super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(name));
-        }
     }
 
     #[test]
@@ -45039,7 +43569,7 @@ mod engine_info_tests {
         let clock_pos = crate::clocksend::ClockPos::new();
         let health = crate::audio_recover::Health::new();
         let opened = open_output_stream(engine.clone(), clock_pos.clone(), choice, None, Some(sr), 256, health.clone()).expect("open 256");
-        let mut audio_host = AudioStreamHost::new(None, opened, health, engine, clock_pos, choice, None, None);
+        let mut audio_host = AudioStreamHost::new(opened, health, engine, clock_pos, choice, None, None);
         let wait_frames = |want: u32| -> u32 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
@@ -45941,24 +44471,6 @@ mod window_size_layout_tests {
             ("settings-plugins", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Plugins }),
             ("settings-mcp", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Mcp }),
             ("show mode", &|a| a.set_show_mode(true)),
-            ("show mode in a set", &|a| {
-                for name in ["Opener", "A song with a title long enough to fill the stage screen twice"] {
-                    let parts = r#"[{"name": "Second chorus after the long bridge", "rigs": [{"rig": 0}]}]"#;
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name, "bpm": 132, "parts": parts}));
-                }
-                a.exec_tool("set_setlist_set", &serde_json::json!({"name": "The second set of the evening", "songs": "0,1"}));
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 1}));
-                a.set_show_mode(true);
-            }),
-            ("setlist pre-show check", &|a| {
-                for name in ["Opener", "Ballad", "Encore"] {
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name}));
-                }
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 1}));
-                a.stage_view = StageView::Setlist;
-                a.preshow.open = true;
-                a.preshow.report = Some(super::preshow::tests::a_report());
-            }),
             ("setlist show controls", &|a| {
                 for name in ["Opener", "Ballad"] {
                     a.exec_tool("set_setlist_song", &serde_json::json!({"name": name}));
@@ -45974,32 +44486,6 @@ mod window_size_layout_tests {
                 a.setlist.set_program_selects_song(1, true);
                 a.show_learn = Some(crate::show::ShowAction::TapTempo);
                 a.stage_view = StageView::Setlist;
-            }),
-            ("windowed setlist", &|a| {
-                while a.rig_count() < 5 { a.edit_rigs(None); }
-                for (i, name) in ["Opening Overture With A Long Title", "Ballad", "Encore", "Outro"].into_iter().enumerate() {
-                    let parts = format!(r#"[{{"name": "Main", "rigs": [{{"rig": {i}}}]}}]"#);
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name, "bpm": 120, "parts": parts}));
-                }
-                a.exec_tool("set_setlist_window", &serde_json::json!({"load_ahead": 1}));
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 0, "part": 0}));
-                if let Some(&n) = a.setlist.plugin_nodes_needed_by_song(0, &a.base_graph).first() {
-                    a.setlist_window.simulated_loading = vec![n];
-                }
-                a.stage_view = StageView::Setlist;
-            }),
-            ("show mode loading", &|a| {
-                while a.rig_count() < 3 { a.edit_rigs(None); }
-                for (i, name) in ["Opener", "A song with a title long enough to fill the stage screen twice"].into_iter().enumerate() {
-                    let parts = format!(r#"[{{"name": "Main", "rigs": [{{"rig": {i}}}]}}]"#);
-                    a.exec_tool("set_setlist_song", &serde_json::json!({"name": name, "bpm": 132, "parts": parts}));
-                }
-                a.exec_tool("set_setlist_window", &serde_json::json!({"load_ahead": 1}));
-                a.exec_tool("select_setlist_part", &serde_json::json!({"song": 1, "part": 0}));
-                if let Some(&n) = a.setlist.plugin_nodes_needed_by_song(1, &a.base_graph).first() {
-                    a.setlist_window.simulated_loading = vec![n];
-                }
-                a.set_show_mode(true);
             }),
         ];
 }
@@ -47548,7 +46034,7 @@ mod navigator_tests {
     }
 
     #[test]
-    fn after_an_engine_step_the_app_sends_the_parts_gates_but_not_its_zones() {
+    fn after_an_engine_step_the_app_does_not_resend_zones() {
         let (mut app, _) = two_rigs_with_inserts(false);
         let (tx, mut drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(tx)));
@@ -47564,7 +46050,6 @@ mod navigator_tests {
         let mut sent = Vec::new();
         drain.drain(|c| sent.push(c));
         assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 1 }));
-        assert!(sent.iter().any(|c| matches!(c, Command::ClearShowGates)), "the chorus's buses and bindings go out: {sent:?}");
         assert!(
             !sent.iter().any(|c| matches!(c, Command::SetRigZones { .. })),
             "its zones do not: the engine set them, and may be past them already"
@@ -47602,7 +46087,7 @@ mod navigator_tests {
         };
 
         send_raw(2, &[0xC4, 1]);
-        let ballad = app.setlist.zones_of(&app.setlist.songs[1], &app.setlist.songs[1].parts[0]);
+        let ballad = app.setlist.zones_of(&app.setlist.songs[1].parts[0]);
         assert_eq!(pub_.lock().unwrap().zones, ballad, "the engine plays song 2 before any frame ran");
         app.sync_from_engine();
         app.follow_show();
@@ -47738,21 +46223,19 @@ mod navigator_tests {
             ]
         }));
         let _ = app.exec_tool("set_show_control", &serde_json::json!({"action": "next_part", "cc": 80}));
-        // Rig A plays through the whole show (#273), whatever the part names.
-        app.setlist.pin_rig(0, crate::setlist::Level::Show);
         app.select_setlist(0, 0).unwrap();
         app.publish_show();
         let mut buf = vec![0.0f32; 64 * 2];
         engine.render(&mut buf, 2);
-        let zones_of = |app: &DemoApp, part: usize| app.setlist.zones_of(&app.setlist.songs[0], &app.setlist.songs[0].parts[part]);
+        let zones_of = |app: &DemoApp, part: usize| app.setlist.zones_of(&app.setlist.songs[0].parts[part]);
 
         let pedal = |value: u8| Command::Cc { source: SourceId::Hardware(0), channel: 0, cc: 80, value };
         assert!(bus.lock().unwrap().send(pedal(127)));
         engine.render(&mut buf, 2);
         assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 0 }), "no frame ran yet");
         let chorus = zones_of(&app, 1);
-        assert!(chorus[0].live && chorus[1].live && chorus[1].transpose == 12, "{chorus:?}");
-        assert_eq!(pub_.lock().unwrap().zones, chorus, "the engine plays the chorus already, the show-level rack A too");
+        assert!(!chorus[0].live && chorus[1].live && chorus[1].transpose == 12, "{chorus:?}");
+        assert_eq!(pub_.lock().unwrap().zones, chorus, "the engine plays the chorus already");
 
         // The second press reaches the bus before the app follows the first.
         assert!(bus.lock().unwrap().send(pedal(0)));
@@ -47872,68 +46355,6 @@ mod navigator_tests {
     }
 
     #[test]
-    fn a_velocity_layer_and_a_floating_split_are_set_by_the_assistant_and_in_the_part_editor() {
-        use crate::layer::VelCurve;
-        fn collect_text(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()))),
-                egui::Shape::Vec(v) => for c in v { collect_text(c, out); },
-                _ => {}
-            }
-        }
-        let (mut app, _) = two_rigs_with_inserts(true);
-        let res = app.exec_tool("set_setlist_song", &serde_json::json!({
-            "name": "Ballad",
-            "parts": [{"name": "Layered", "rigs": [
-                {"rig": 0, "vel_hi": 90},
-                {"rig": 1, "key_lo": 48, "vel_lo": 60, "vel_curve": "hard", "float": 3}
-            ]}]
-        }));
-        let v: serde_json::Value = serde_json::from_str(&res).expect("valid setlist json");
-        let piano = &v["songs"][0]["parts"][0]["rigs"][1];
-        assert_eq!((&piano["vel_lo"], &piano["vel_hi"], &piano["vel_curve"], &piano["float"]), (&serde_json::json!(60), &serde_json::json!(127), &serde_json::json!("hard"), &serde_json::json!(3)), "{piano}");
-        let bad = app.exec_tool("set_setlist_song", &serde_json::json!({"song": 0, "parts": [{"name": "Solo", "rigs": [{"rig": 0, "vel_curve": "loud"}]}]}));
-        assert!(bad.contains("unknown velocity curve"), "{bad}");
-        assert_eq!(app.setlist.songs[0].parts[0].name, "Layered", "a refused call changes nothing");
-
-        let _ = app.exec_tool("select_setlist_part", &serde_json::json!({"song": 0, "part": 0}));
-        assert_eq!((app.rig_zones[0].vel_lo, app.rig_zones[0].vel_hi, app.rig_zones[0].curve), (0, 90, VelCurve::Linear));
-        assert_eq!((app.rig_zones[1].vel_lo, app.rig_zones[1].curve, app.rig_zones[1].float), (60, VelCurve::Hard, 3));
-
-        // The part editor shows each rig's curve as a chip; a click steps it
-        // and the live part goes to the engine at once.
-        app.stage_view = StageView::Setlist;
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 800.0);
-        let chip = |app: &mut DemoApp, label: &str| {
-            let shapes = run_frame_at(app, &ctx, size, vec![]);
-            let mut texts = Vec::new();
-            for c in &shapes { collect_text(&c.shape, &mut texts); }
-            texts.into_iter().find(|(t, _)| t == label).map(|(_, r)| r.center())
-                .unwrap_or_else(|| panic!("no '{label}' chip in the part editor"))
-        };
-        for _ in 0..2 { run_frame_at(&mut app, &ctx, size, vec![]); }
-        let hard = chip(&mut app, "hard");
-        click_at(&mut app, &ctx, size, hard);
-        assert_eq!(app.rig_zones[1].curve, VelCurve::Linear, "hard steps on to linear");
-        let first_row = chip(&mut app, "linear");
-        click_at(&mut app, &ctx, size, first_row);
-        assert_eq!((app.rig_zones[0].curve, app.rig_zones[1].curve), (VelCurve::Soft, VelCurve::Linear), "rack 1's chip steps linear on to soft");
-
-        // Saved with the session.
-        let dir = std::env::temp_dir().join(format!("kabelsalat-layers-ui-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pkg = crate::session::Session::package_path(&dir, "Ballad").unwrap();
-        app.capture_session("Ballad").unwrap().save(&pkg).unwrap();
-        let loaded = crate::session::Session::load(&pkg).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(loaded.setlist, app.setlist);
-        let back = loaded.setlist.songs[0].parts[0].rigs[1];
-        assert_eq!((back.key_lo, back.vel_lo, back.float), (48, 60, 3));
-    }
-
-    #[test]
     #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat setlist_shots -- --ignored"]
     fn setlist_shots() {
         let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
@@ -47952,8 +46373,8 @@ mod navigator_tests {
                 "parts": [
                     {"name": "Verse", "rigs": [{"rig": 0, "key_lo": 36, "key_hi": 96, "transpose": 0, "level": 0.9, "pan": -0.2}], "fx": verse_fx, "capture_knobs": true},
                     {"name": "Chorus", "rigs": [
-                        {"rig": 0, "key_lo": 36, "key_hi": 59, "transpose": 0, "level": 0.85, "pan": -0.35, "float": 3},
-                        {"rig": 1, "key_lo": 60, "key_hi": 96, "transpose": 12, "level": 0.8, "pan": 0.35, "vel_lo": 40, "vel_curve": "soft", "float": 3}
+                        {"rig": 0, "key_lo": 36, "key_hi": 59, "transpose": 0, "level": 0.85, "pan": -0.35},
+                        {"rig": 1, "key_lo": 60, "key_hi": 96, "transpose": 12, "level": 0.8, "pan": 0.35}
                     ], "fx": chorus_fx, "capture_knobs": true}
                 ]
             }));

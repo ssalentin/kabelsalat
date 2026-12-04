@@ -116,8 +116,9 @@ enum Via {
 /// false what `follow_show` sends after an engine step. The rigs keep the
 /// pans this test gave them.
 fn recall(sl: &Setlist, graph: &Graph, zones: bool) -> Vec<Command> {
-    let mut out: Vec<Command> = sl.gates(graph).commands().into_iter().filter(|c| zones || !matches!(c, Command::SetRigZones { .. })).collect();
+    let mut out = Vec::new();
     if zones {
+        out.push(Command::SetRigZones { zones: sl.active_zones() });
         out.push(Command::SetShowPart { part: sl.active_index() });
     }
     if let Some(bpm) = sl.current().and_then(|(s, _, _)| s.bpm) {
@@ -526,13 +527,9 @@ struct SharedTake {
 }
 
 fn recall_shared(sl: &Setlist, graph: &Graph, zones: bool) -> Vec<Command> {
-    let mut out: Vec<Command> = sl
-        .gates(graph)
-        .commands()
-        .into_iter()
-        .filter(|c| zones || !matches!(c, Command::SetRigZones { .. }))
-        .collect();
+    let mut out = Vec::new();
     if zones {
+        out.push(Command::SetRigZones { zones: sl.active_zones() });
         out.push(Command::SetShowPart { part: sl.active_index() });
     }
     if let Some(bpm) = sl.current().and_then(|(s, _, _)| s.bpm) {

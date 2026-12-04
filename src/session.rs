@@ -66,16 +66,6 @@ pub const RIG_PRESET_EXT: &str = "ksalat-rig";
 pub const FX_CHAIN_EXT: &str = "ksalat-fxchain";
 /// On-disk format version for single-rig preset manifests.
 pub const RIG_PRESET_FORMAT_VERSION: u32 = 1;
-/// The manifest inside a saved setlist package.
-pub const SETLIST_FILE: &str = "setlist.json";
-/// Package directory extension for saved setlists.
-pub const SETLIST_EXT: &str = "ksalat-setlist";
-/// On-disk format version for saved setlist manifests.
-pub const SETLIST_FORMAT_VERSION: u32 = 1;
-/// Field in `~/.config/kabelsalat/config.json` storing the user's setlist folder.
-pub const SETLISTS_DIR_CONFIG_FIELD: &str = "setlists_dir";
-/// Optional environment override for the saved setlist folder.
-pub const SETLISTS_DIR_ENV: &str = "KABELSALAT_SETLISTS_DIR";
 
 /// The Surge XT CLAP id — the reference plugin (docs/ARCHITECTURE.md §1), native on ARM.
 const SURGE_ID: &str = "org.surge-synth-team.surge-xt";
@@ -127,9 +117,6 @@ pub struct Session {
     /// Sends into aux buses (issue #5), keyed by node and rig like the
     /// engine's table; `remap_session` carries them across reloads.
     sends: Vec<crate::control::AuxSend>,
-    /// Buses that play to their own output (#147), keyed by rig and node
-    /// like the sends. The sink is kept by name, also while it is unplugged.
-    bus_outs: Vec<crate::control::BusOut>,
     /// The stage output matrix (#399): who plays on which channels of the
     /// audio interface. Kept whatever interface is plugged in; one with
     /// fewer channels plays the assignment where it plays without one.
@@ -315,7 +302,6 @@ impl Session {
             strip_order: Vec::new(),
             strip_knobs: BTreeMap::new(),
             sends: Vec::new(),
-            bus_outs: Vec::new(),
             out_routes: Vec::new(),
             master_mute: false,
             rack_locked: false,
@@ -342,7 +328,6 @@ impl Session {
             && self.strip_order == other.strip_order
             && self.strip_knobs == other.strip_knobs
             && self.sends == other.sends
-            && self.bus_outs == other.bus_outs
             && self.out_routes == other.out_routes
             && self.master_mute == other.master_mute
             && self.rack_locked == other.rack_locked
@@ -518,30 +503,12 @@ impl Session {
         self.prune_sends();
     }
 
-    /// Buses that play to their own output (#147).
-    pub fn bus_outs(&self) -> &[crate::control::BusOut] {
-        &self.bus_outs
-    }
-
-    /// Replace the bus outputs. One entry per bus; entries for a rig or an
-    /// aux bus the patch lacks are dropped.
-    pub fn set_bus_outs(&mut self, outs: Vec<crate::control::BusOut>) {
-        self.bus_outs.clear();
-        for o in outs {
-            if !o.sink.is_none() && !self.bus_outs.iter().any(|x| x.bus == o.bus) {
-                self.bus_outs.push(o);
-            }
-        }
-        self.prune_bus_outs();
-    }
-
-    fn prune_bus_outs(&mut self) {
+    fn prune_out_routes(&mut self) {
         let g = &self.graph;
         let has = |bus: crate::control::SendSource| match bus {
             crate::control::SendSource::Rig(r) => g.nodes.iter().any(|n| n.rig == r),
             crate::control::SendSource::Node(n) => g.is_bus(n),
         };
-        self.bus_outs.retain(|o| has(o.bus));
         self.out_routes.retain(|r| match r.source {
             crate::control::OutSource::Bus(b) => has(b),
             _ => true,
@@ -554,17 +521,15 @@ impl Session {
     }
 
     /// Replace the stage output matrix. One assignment per source; those of
-    /// a rig or an aux bus the patch lacks are dropped, and a bus that plays
-    /// to a sound card of its own (`bus_outs`) keeps that.
+    /// a rig or an aux bus the patch lacks are dropped.
     pub fn set_out_routes(&mut self, routes: Vec<crate::control::OutRoute>) {
         self.out_routes.clear();
         for r in routes {
-            let on_sink = matches!(r.source, crate::control::OutSource::Bus(b) if self.bus_outs.iter().any(|o| o.bus == b));
-            if !on_sink && !self.out_routes.iter().any(|x| x.source == r.source) {
+            if !self.out_routes.iter().any(|x| x.source == r.source) {
                 self.out_routes.push(crate::control::OutRoute { to: r.to.clamped(), ..r });
             }
         }
-        self.prune_bus_outs();
+        self.prune_out_routes();
     }
 
     fn prune_sends(&mut self) {
@@ -625,7 +590,7 @@ impl Session {
         self.places.retain(|p| self.graph.node(p.node).is_some());
         self.macros = crate::macros::remap(&self.macros, |n| self.graph.node(n).map(|_| n));
         self.prune_sends();
-        self.prune_bus_outs();
+        self.prune_out_routes();
         self.setlist.prune_to_graph(&self.graph);
     }
 
@@ -796,7 +761,6 @@ impl Session {
             strip_order: self.strip_order.clone(),
             strip_knobs: self.strip_knobs.clone(),
             sends: self.sends.clone(),
-            bus_outs: self.bus_outs.clone(),
             out_routes: self.out_routes.clone(),
             master_mute: self.master_mute,
             rack_locked: self.rack_locked,
@@ -861,7 +825,6 @@ impl Session {
             strip_order: manifest.strip_order,
             strip_knobs: manifest.strip_knobs,
             sends: manifest.sends,
-            bus_outs: manifest.bus_outs,
             out_routes: manifest.out_routes,
             master_mute: manifest.master_mute,
             rack_locked: manifest.rack_locked,
@@ -989,9 +952,6 @@ struct SessionFile {
     /// Sends into aux buses (issue #5); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sends: Vec<crate::control::AuxSend>,
-    /// Buses on their own output (#147); older sessions have none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    bus_outs: Vec<crate::control::BusOut>,
     /// The stage output matrix (#399); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     out_routes: Vec<crate::control::OutRoute>,
@@ -1611,179 +1571,6 @@ pub fn delete_rig_preset(dir: &Path, name: &str) -> Result<()> {
     let path = RigPreset::package_path(dir, name)?;
     if !path.exists() {
         bail!("saved rack '{name}' does not exist");
-    }
-    fs::remove_dir_all(&path)?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Standalone saved setlists (<name>.ksalat-setlist) in a configurable folder
-// ---------------------------------------------------------------------------
-
-/// A saved setlist package: the complete setlist (songs, parts, sets, levels,
-/// show controls, load-ahead window) together with the rigs, plugin state
-/// blobs, knobs, mixer strips, sends, and MIDI routes it plays.
-#[derive(Clone, Debug)]
-pub struct SavedSetlist {
-    pub name: String,
-    pub session: Session,
-}
-
-impl SavedSetlist {
-    /// Wrap `session` as a named saved setlist, normalizing `name` on both.
-    pub fn new(name: impl Into<String>, mut session: Session) -> Self {
-        let trimmed = name.into().trim().to_string();
-        session.name = trimmed.clone();
-        Self { name: trimmed, session }
-    }
-
-    /// `parent/name.ksalat-setlist` with a plain-language check on the name.
-    pub fn package_path(parent: &Path, name: &str) -> Result<PathBuf> {
-        validate_package_path(parent, name, SETLIST_EXT, "setlist")
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
-            bail!("The setlist needs a name before it can be saved.");
-        }
-        self.session.validate()
-    }
-
-    /// Atomically save this setlist package (staged in a hidden sibling, then
-    /// swapped into place; an existing package stays untouched on error).
-    pub fn save(&self, package: &Path) -> Result<()> {
-        self.validate()?;
-        let mut normalized = self.session.clone();
-        normalized.name = self.name.trim().to_string();
-        stage_package(package, "setlist", |staging| {
-            normalized.write_to_dir(staging, SETLIST_FILE, SETLIST_FORMAT_VERSION)
-        })
-    }
-
-    /// Load a saved setlist package.
-    pub fn load(package: &Path) -> Result<SavedSetlist> {
-        let session = Session::load_from_dir(package, SETLIST_FILE, SETLIST_FORMAT_VERSION, "setlist")?;
-        Ok(SavedSetlist { name: session.name.clone(), session })
-    }
-}
-
-/// Default folder where saved setlists are stored (`~/kabelsalat-setlists`).
-pub fn default_setlists_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("kabelsalat-setlists")
-}
-
-/// Clean and validate a user-entered folder path (`~` expansion, quotes
-/// stripped, absolute path required, existing non-directory files refused).
-pub fn normalize_folder_path(raw: &str) -> std::result::Result<PathBuf, String> {
-    let mut s = raw.trim();
-    for q in ['"', '\''] {
-        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            s = s[1..s.len() - 1].trim();
-        }
-    }
-    if s.is_empty() {
-        return Err("enter a folder path".into());
-    }
-    if s.contains('\0') || s.contains('\n') {
-        return Err("that is not a folder path".into());
-    }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-    let expanded = if s == "~" {
-        home.ok_or("no home folder to expand ~")?
-    } else if let Some(rest) = s.strip_prefix("~/") {
-        home.ok_or("no home folder to expand ~")?.join(rest)
-    } else {
-        PathBuf::from(s)
-    };
-    if !expanded.is_absolute() {
-        return Err("use a full path that starts with / or ~".into());
-    }
-    let clean: PathBuf = expanded.components().collect();
-    if clean.exists() && !clean.is_dir() {
-        return Err("that path is a file, not a folder".into());
-    }
-    Ok(clean)
-}
-
-/// Read the configured setlists folder from `config_path`, if any.
-pub fn load_setlists_dir_from(config_path: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(config_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get(SETLISTS_DIR_CONFIG_FIELD).and_then(Value::as_str).map(str::to_string))?;
-    normalize_folder_path(&raw).ok()
-}
-
-/// Persist or clear the configured setlists folder in `config_path`.
-pub fn save_setlists_dir_to(config_path: &Path, dir: Option<&Path>) -> std::io::Result<()> {
-    match dir {
-        Some(path) => crate::config::save_config_values_to(
-            config_path,
-            &[(SETLISTS_DIR_CONFIG_FIELD, serde_json::json!(path.to_string_lossy()))],
-        ),
-        None => crate::config::remove_config_field_from(config_path, SETLISTS_DIR_CONFIG_FIELD),
-    }
-}
-
-/// Configured setlist folder override (`KABELSALAT_SETLISTS_DIR`, else
-/// `config.json` `setlists_dir`). Always `None` under `cfg(test)` (rule 37).
-pub fn setlists_dir_configured() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
-    if let Ok(env_val) = std::env::var(SETLISTS_DIR_ENV) {
-        if let Ok(path) = normalize_folder_path(&env_val) {
-            return Some(path);
-        }
-    }
-    load_setlists_dir_from(&crate::config::config_path())
-}
-
-/// Active directory for saved setlists (isolated under `cfg(test)`).
-pub fn setlists_dir() -> PathBuf {
-    #[cfg(test)]
-    let dir = std::env::temp_dir().join(format!("kabelsalat-test-setlists-{}", std::process::id()));
-    #[cfg(not(test))]
-    let dir = setlists_dir_configured().unwrap_or_else(default_setlists_dir);
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
-
-/// Persist (or reset with `None`) the user's setlists folder in `config.json`
-/// (no-op under `cfg(test)`, rule 37).
-pub fn save_setlists_dir(dir: Option<&Path>) -> std::io::Result<()> {
-    if cfg!(test) {
-        return Ok(());
-    }
-    save_setlists_dir_to(&crate::config::config_path(), dir)
-}
-
-/// Sorted list of saved setlist names in `dir`.
-pub fn list_setlists(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.extension().is_some_and(|x| x == SETLIST_EXT) && p.is_dir() {
-                        p.file_stem().map(|s| s.to_string_lossy().into_owned())
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    names
-}
-
-/// Delete a saved setlist package by name from `dir`.
-pub fn delete_setlist(dir: &Path, name: &str) -> Result<()> {
-    let path = SavedSetlist::package_path(dir, name)?;
-    if !path.exists() {
-        bail!("setlist '{name}' does not exist");
     }
     fs::remove_dir_all(&path)?;
     Ok(())
@@ -3034,35 +2821,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// #273: a package written before levels existed. Its manifest is the
-    /// one this code writes for a session without sets or pins, so it is
-    /// edited into the old shape (no `levels`, no `sets`) and checked for it.
-    #[test]
-    fn a_session_saved_before_levels_loads_with_everything_at_show_level() {
-        use crate::setlist::{Level, Part, PartRig, Song};
-        let dir = test_dir("levels-v0.2");
-        let mut s = sample_session();
-        let bus = s.graph.add_node(crate::control::NodeKind::Dsp(crate::control::DspKind::Bus), crate::control::name_bytes("HALL"));
-        let plain = Session::package_path(&dir, "Plain").unwrap();
-        s.save(&plain).unwrap();
-        let loaded = Session::load(&plain).unwrap();
-        assert!(loaded.setlist.levels.is_empty() && loaded.setlist.sets.is_empty());
-        assert_eq!(loaded.setlist.rig_level(0), Level::Show);
-        assert_eq!(loaded.setlist.bus_level(bus), Level::Show);
-
-        s.setlist.songs.push(Song::new("Opener", vec![Part::new("Verse", vec![PartRig::new(0)])]));
-        let gig = Session::package_path(&dir, "Gig").unwrap();
-        s.save(&gig).unwrap();
-        let manifest = fs::read_to_string(gig.join(SESSION_FILE)).unwrap();
-        for key in ["\"levels\"", "\"sets\"", "\"buses\"", "\"set\""] {
-            assert!(!manifest.contains(key), "the setlist is in the old shape ({key} is new)");
-        }
-        let loaded = Session::load(&gig).unwrap();
-        assert_eq!(loaded.setlist.rig_level(0), Level::Song, "the rack its song plays stays song by song, as it played");
-        assert_eq!(loaded.setlist.bus_level(bus), Level::Show);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn rig_preset_midi_sources_round_trip_and_legacy_compat() {
         let dir = test_dir("rig-preset-midi-sources");
@@ -3266,135 +3024,6 @@ mod tests {
         assert_eq!(state_of(v2), b"KSV3-SONG2-STRINGS");
         assert_eq!(state_of(l1), b"LV2-SONG1-PLUCK");
         assert_eq!(state_of(l2), b"LV2-SONG2-BASS");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn saved_setlist_round_trips_all_gig_state_and_survives_failed_overwrite() {
-        use crate::control::{merge_rigs, ClapId, Rig};
-        use crate::setlist::{Part, PartRig, Setlist, SetlistPos, Song};
-        use crate::show::{ShowAction, ShowMsg};
-        use crate::transport::TimeSig;
-
-        let dir = test_dir("saved-setlist");
-        let make_rig = |label: &str| -> Rig {
-            let mut g = Graph::default();
-            g.reserve(8, 8);
-            let k = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-            let inst = g.add_node(NodeKind::Clap { plugin_id: ClapId::new(SURGE_ID) }, name_bytes(label));
-            let fx = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
-            let m = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-            g.connect_with_id(1, PortRef { node: k, port: 0 }, PortRef { node: inst, port: 0 }, PortKind::Midi);
-            g.connect_with_id(2, PortRef { node: inst, port: 0 }, PortRef { node: fx, port: 0 }, PortKind::Audio);
-            g.connect_with_id(3, PortRef { node: fx, port: 0 }, PortRef { node: m, port: 0 }, PortKind::Audio);
-            Rig::new(label, g, Some(0))
-        };
-        let rigs = vec![make_rig("PIANO"), make_rig("PAD")];
-        let g = merge_rigs(&rigs);
-        let inst_0 = g.nodes.iter().find(|n| n.rig == 0 && n.kind.is_hosted_voice()).unwrap().id;
-        let fx_0 = g.nodes.iter().find(|n| n.rig == 0 && matches!(n.kind, NodeKind::Dsp(DspKind::Delay))).unwrap().id;
-        let inst_1 = g.nodes.iter().find(|n| n.rig == 1 && n.kind.is_hosted_voice()).unwrap().id;
-
-        let mut s = Session::new("Scratch", g);
-        s.rig_names = vec!["Piano".into(), "Warm Pad".into()];
-        s.rig_devices = vec![Some(0), None];
-        s.hw_ports.insert(0, "Nord Stage:Nord Stage MIDI 1".into());
-        s.set_midi_sources(MidiSources {
-            node: inst_0,
-            keyboard: true,
-            hardware: true,
-            device: Some("Nord Stage:Nord Stage MIDI 1".into()),
-        });
-        s.set_param(fx_0, P_MIX, 0.42);
-        s.set_plugin_state(inst_0, SURGE_ID, b"PIANO-BLOB".to_vec());
-        s.set_plugin_state(inst_1, SURGE_ID, b"PAD-BLOB".to_vec());
-
-        let mut sl = Setlist::default();
-        let mut p1 = Part::new("Verse", vec![PartRig::new(0)]);
-        p1.set_param(fx_0, P_MIX, 0.25);
-        p1.set_fx(fx_0, true);
-        let mut p2 = Part::new("Chorus", vec![PartRig::new(0), PartRig { rig: 1, key_lo: 48, key_hi: 96, transpose: 12, level: 0.8, ..Default::default() }]);
-        p2.set_fx(fx_0, false);
-        let mut song1 = Song::new("Opener", vec![p1, p2]);
-        song1.bpm = Some(124.0);
-        song1.time_sig = Some(TimeSig::normalized(6, 8));
-        song1.notes = "{c: Verse}\n[Am]Hold on [G]tight".into();
-        song1.backing = Some("/tracks/opener.wav".into());
-        sl.songs = vec![song1, Song::new("Encore", vec![Part::new("Main", vec![PartRig::new(1)])])];
-        let set_id = sl.add_set("Set 1");
-        sl.assign_set(0, Some(set_id));
-        sl.learn(ShowAction::NextPart, Some(0), ShowMsg::Cc(64));
-        sl.active = Some(SetlistPos { song: 0, part: 1 });
-        sl.load_ahead = Some(2);
-        s.setlist = sl;
-
-        let pkg = SavedSetlist::package_path(&dir, "Tour 2026").unwrap();
-        let saved = SavedSetlist::new("  Tour 2026  ", s);
-        saved.save(&pkg).unwrap();
-        assert!(pkg.join(SETLIST_FILE).is_file());
-        assert_eq!(list_setlists(&dir), vec!["Tour 2026".to_string()]);
-
-        let loaded = SavedSetlist::load(&pkg).unwrap();
-        assert_eq!(loaded.name, "Tour 2026");
-        assert_eq!(loaded.session.name, "Tour 2026");
-        assert!(loaded.session.same_content(&saved.session));
-        assert_eq!(loaded.session.setlist.songs.len(), 2);
-        assert_eq!(loaded.session.setlist.sets.len(), 1);
-        assert_eq!(loaded.session.setlist.load_ahead, Some(2));
-        assert_eq!(loaded.session.setlist.songs[0].notes, "{c: Verse}\n[Am]Hold on [G]tight");
-        assert_eq!(loaded.session.setlist.songs[0].backing.as_deref(), Some("/tracks/opener.wav"));
-        assert_eq!(loaded.session.hw_ports().get(&0).map(String::as_str), Some("Nord Stage:Nord Stage MIDI 1"));
-
-        // Failed overwrite leaves the previous saved setlist intact.
-        let mut broken = saved.clone();
-        broken.session.states[0].plugin_id = "wrong.plugin".into();
-        assert!(broken.save(&pkg).is_err());
-        assert!(SavedSetlist::load(&pkg).unwrap().session.same_content(&saved.session));
-
-        // Corrupt manifest or bad name is refused cleanly.
-        assert!(SavedSetlist::package_path(&dir, "../escape").is_err());
-        assert!(SavedSetlist::new("   ", saved.session.clone()).validate().is_err());
-
-        delete_setlist(&dir, "Tour 2026").unwrap();
-        assert!(list_setlists(&dir).is_empty());
-        assert!(delete_setlist(&dir, "Tour 2026").is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn setlists_dir_normalization_and_config_round_trip() {
-        let dir = test_dir("setlists-cfg");
-        let cfg = dir.join("config.json");
-        fs::write(&cfg, r#"{"audio_buffer_frames": 256}"#).unwrap();
-
-        // Normalization accepts absolute paths, ~, quotes, and rejects relative or regular files.
-        let file = dir.join("not-a-folder");
-        fs::write(&file, b"hi").unwrap();
-        assert!(normalize_folder_path("").is_err());
-        assert!(normalize_folder_path("relative/path").is_err());
-        assert!(normalize_folder_path(file.to_str().unwrap()).is_err());
-        let target = dir.join("my setlists");
-        let quoted = format!("  \"{}/\"  ", target.display());
-        assert_eq!(normalize_folder_path(&quoted).unwrap(), target);
-        if let Ok(home) = std::env::var("HOME") {
-            assert_eq!(
-                normalize_folder_path("~/gig-setlists/").unwrap(),
-                PathBuf::from(home).join("gig-setlists")
-            );
-        }
-
-        // Config persistence saves, loads, preserves unrelated fields, and clears cleanly.
-        assert_eq!(load_setlists_dir_from(&cfg), None);
-        save_setlists_dir_to(&cfg, Some(&target)).unwrap();
-        assert_eq!(load_setlists_dir_from(&cfg), Some(target.clone()));
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(raw["audio_buffer_frames"], json!(256));
-
-        save_setlists_dir_to(&cfg, None).unwrap();
-        assert_eq!(load_setlists_dir_from(&cfg), None);
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(raw["audio_buffer_frames"], json!(256));
 
         let _ = fs::remove_dir_all(&dir);
     }

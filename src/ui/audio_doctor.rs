@@ -768,46 +768,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn preshow_audio_warning_links_directly_to_settings_audio_doctor() {
-        let mut app = DemoApp::new_with_sink(None);
-        let ctx = egui::Context::default();
-        let mut report = super::super::preshow::tests::a_report();
-        if let Some(row) = report.rows.iter_mut().find(|r| r.id == "render") {
-            row.status = crate::preshow::Status::Warning;
-            row.text = "256 frames at 48 kHz (5.3 ms): rendering takes 82 % of a buffer.".into();
-        }
-        app.stage_view = StageView::Setlist;
-        app.preshow.open = true;
-        app.preshow.report = Some(report);
-
-        let texts = frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
-        let btn_pos = texts
-            .iter()
-            .find(|(t, _)| t == "Open Audio Doctor")
-            .expect("Open Audio Doctor button on buffer warning")
-            .1
-            .center();
-        let evs = vec![
-            egui::Event::PointerMoved(btn_pos),
-            egui::Event::PointerButton {
-                pos: btn_pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos: btn_pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            },
-        ];
-        frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), evs);
-        assert_eq!(app.stage_view, StageView::Settings);
-        assert_eq!(app.settings_page, SettingsPage::Audio);
-    }
-
-    #[test]
     fn xrun_check_can_start_and_stop_early_with_diagnosis() {
         let mut app = DemoApp::new_with_sink(None);
         app.test_counters = Some(crate::engine_info::EngineCounters {

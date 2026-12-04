@@ -120,7 +120,7 @@ pub(crate) fn refused_while_paused(req: &Value) -> bool {
         || tool.starts_with("list_")
         || tool.starts_with("search_")
         || tool.starts_with("inspect_")
-        || matches!(tool, "preshow_check" | "audio_doctor");
+        || tool == "audio_doctor";
     op == Some("cmd") || (op == Some("ui") && !reads)
 }
 
@@ -486,10 +486,8 @@ fn handle_line_with_pub(
         Some("ui") => {
             let tool = req.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
             let args = req.get("args").cloned().unwrap_or(json!({}));
-            // The pre-show check probes every rig: seconds, not a frame.
-            let wait = Duration::from_secs(if tool == "preshow_check" {
-                60
-            } else if tool == "audio_doctor" {
+            // Audio doctor probes devices/engine: allow more than one frame.
+            let wait = Duration::from_secs(if tool == "audio_doctor" {
                 15
             } else {
                 5

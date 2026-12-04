@@ -7,11 +7,10 @@
 //! The UI sends the table (`Command::SetShowControls`), every part
 //! (`SetShowParts`) and the active part (`SetShowPart`); the engine publishes
 //! the part it stepped to (`GraphPub::show_part`, `show_steps`) and the UI
-//! sends the rest of that part a frame later: closed buses, pinned bindings,
-//! tempo, levels and knobs. The engine does Panic, tap tempo, master mute and
-//! the backing track itself; the tuner belongs to the app, which
-//! does it in its next frame from the presses the engine counted
-//! (`GraphPub::show_presses`).
+//! sends the rest of that part a frame later: tempo, levels and knobs. The
+//! engine does Panic, tap tempo, master mute and the backing track itself; the
+//! tuner belongs to the app, which does it in its next frame from the presses
+//! the engine counted (`GraphPub::show_presses`).
 
 use std::sync::Arc;
 
@@ -60,23 +59,15 @@ pub enum ShowAction {
     MasterMute,
     /// Start or stop the file player.
     BackingTrack,
-    /// The backing track jumps to its next marker (#291), on the bar line
-    /// when it is synced.
-    NextMarker,
-    PrevMarker,
-    /// Loop the backing track's section playing, on and off.
-    LoopSection,
-    /// Stop the backing track at the end of its section playing, on and off.
-    StopAtSection,
     /// The app opens or leaves Show mode (#437).
     ShowMode,
-    /// Program change N selects the first part of song N+1 (#208), also of
-    /// a song stepping skips. A program with no song, or a CC, selects nothing.
+    /// Program change N selects the first part of song N+1 (#208). A
+    /// program with no song, or a CC, selects nothing.
     SongOfProgram,
 }
 
 impl ShowAction {
-    pub const ALL: [ShowAction; 15] = [
+    pub const ALL: [ShowAction; 11] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -86,17 +77,13 @@ impl ShowAction {
         ShowAction::Tuner,
         ShowAction::MasterMute,
         ShowAction::BackingTrack,
-        ShowAction::NextMarker,
-        ShowAction::PrevMarker,
-        ShowAction::LoopSection,
-        ShowAction::StopAtSection,
         ShowAction::ShowMode,
         ShowAction::SongOfProgram,
     ];
 
     /// The actions one control each is learned for, in the order the app
     /// lists them. `SongOfProgram` is chosen per device instead.
-    pub const LEARNED: [ShowAction; 14] = [
+    pub const LEARNED: [ShowAction; 10] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -106,10 +93,6 @@ impl ShowAction {
         ShowAction::Tuner,
         ShowAction::MasterMute,
         ShowAction::BackingTrack,
-        ShowAction::NextMarker,
-        ShowAction::PrevMarker,
-        ShowAction::LoopSection,
-        ShowAction::StopAtSection,
         ShowAction::ShowMode,
     ];
 
@@ -125,10 +108,6 @@ impl ShowAction {
             ShowAction::Tuner => "tuner",
             ShowAction::MasterMute => "master_mute",
             ShowAction::BackingTrack => "backing_track",
-            ShowAction::NextMarker => "next_marker",
-            ShowAction::PrevMarker => "prev_marker",
-            ShowAction::LoopSection => "loop_section",
-            ShowAction::StopAtSection => "stop_at_section",
             ShowAction::ShowMode => "show_mode",
             ShowAction::SongOfProgram => "song_of_program",
         }
@@ -149,10 +128,6 @@ impl ShowAction {
             ShowAction::Tuner => "Tuner on/off",
             ShowAction::MasterMute => "Master mute",
             ShowAction::BackingTrack => "Backing track",
-            ShowAction::NextMarker => "Next marker",
-            ShowAction::PrevMarker => "Previous marker",
-            ShowAction::LoopSection => "Loop section",
-            ShowAction::StopAtSection => "Stop at section end",
             ShowAction::ShowMode => "Show mode",
             ShowAction::SongOfProgram => "Program change picks the song",
         }
@@ -190,9 +165,7 @@ impl ShowControl {
 pub struct ShowPart {
     /// Its song's index: stepping stays inside a song before it moves on.
     pub song: usize,
-    /// Its song's set is skipped: a step from another song passes over it.
-    pub skip: bool,
-    /// What every rig takes in this part, levels applied (`Setlist::zones_of`).
+    /// What every rig takes in this part (`Part::zones`).
     pub zones: [RigZone; MAX_RIGS],
 }
 
@@ -395,31 +368,12 @@ impl Show {
         Take::Part(part.zones)
     }
 
-    /// Part `n` of the song the active part belongs to, as a backing-track
-    /// marker selects it (#291). `None` when nothing moves: no part active,
-    /// the song has no such part, or it is the part already playing.
-    pub fn go_song_part(&mut self, n: usize) -> Option<[RigZone; MAX_RIGS]> {
-        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0[..]);
-        let now = self.part.filter(|&p| p < parts.len())?;
-        let song = parts[now].song;
-        let first = parts.iter().position(|p| p.song == song)?;
-        let to = first + n;
-        if to == now || parts.get(to).is_none_or(|p| p.song != song) {
-            return None;
-        }
-        match self.go(to) {
-            Take::Part(zones) => Some(zones),
-            _ => None,
-        }
-    }
-
     /// To the first part of the next (or previous) song, as
-    /// `Setlist::next_song`/`prev_song` step: past songs stepping skips, no
-    /// further than either end. With no part active, to the first part of
-    /// the first song stepping does not skip.
+    /// `Setlist::next_song`/`prev_song` step, no further than either end.
+    /// With no part active, to the first part of the first song.
     fn step_song(&mut self, forward: bool) -> Take {
         let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0[..]);
-        let starts = |q: &usize| !parts[*q].skip && (*q == 0 || parts[*q - 1].song != parts[*q].song);
+        let starts = |q: &usize| *q == 0 || parts[*q - 1].song != parts[*q].song;
         let to = match self.part.filter(|&p| p < parts.len()) {
             None => (0..parts.len()).find(starts),
             Some(p) if forward => (p + 1..parts.len()).find(starts),
@@ -432,22 +386,14 @@ impl Show {
     }
 
     /// One part on, as `Setlist::next_part`/`prev_part` step: inside the
-    /// song first, then to the next (or previous) song stepping does not
-    /// skip, and no further than either end. With no part active, to the
-    /// first part of the first such song.
+    /// song first, then to the next (or previous) song, no further than
+    /// either end. With no part active, to the first part.
     fn step(&mut self, forward: bool) -> Take {
         let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0[..]);
-        let playable = |q: &usize| !parts[*q].skip;
         let to = match self.part.filter(|&p| p < parts.len()) {
-            None => (0..parts.len()).find(playable),
-            Some(p) if forward => match parts.get(p + 1) {
-                Some(next) if next.song == parts[p].song => Some(p + 1),
-                _ => (p + 1..parts.len()).find(playable),
-            },
-            Some(p) => match p.checked_sub(1) {
-                Some(q) if parts[q].song == parts[p].song => Some(q),
-                _ => (0..p).rev().find(playable),
-            },
+            None => (!parts.is_empty()).then_some(0),
+            Some(p) if forward => (p + 1 < parts.len()).then_some(p + 1),
+            Some(p) => p.checked_sub(1),
         };
         match to {
             Some(to) => self.go(to),
@@ -516,7 +462,7 @@ mod tests {
 
     /// Each zone table as a one-part song.
     fn songs(zones: &[[RigZone; MAX_RIGS]]) -> ShowParts {
-        ShowParts::new(zones.iter().enumerate().map(|(song, &zones)| ShowPart { song, skip: false, zones }).collect())
+        ShowParts::new(zones.iter().enumerate().map(|(song, &zones)| ShowPart { song, zones }).collect())
     }
 
     fn show(controls: &[ShowControl]) -> Show {
@@ -663,16 +609,13 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_steps_as_the_setlist_does_past_a_skipped_set() {
+    fn the_engine_steps_as_the_setlist_does() {
         use crate::setlist::{Part, PartRig, Setlist, Song};
         let mut sl = Setlist::default();
         for (name, n) in [("A", 2), ("B", 1), ("C", 2), ("D", 1)] {
             let parts = (0..n).map(|i| Part::new(format!("{name}{i}"), vec![PartRig::new(0)])).collect();
             sl.songs.push(Song::new(name, parts));
         }
-        let encore = sl.add_set("Encore");
-        sl.assign_set(2, Some(encore));
-        sl.sets.iter_mut().for_each(|set| set.skip = true);
         let mut engine = show(&[NEXT, PREV]);
         engine.set_parts(ShowParts::new(sl.show_parts()));
         let tap = |engine: &mut Show, sl: &mut Setlist, forward: bool| {
@@ -683,7 +626,7 @@ mod tests {
             assert_eq!(matches!(took, Take::Part(_)), moved.is_some(), "a step where the setlist steps, at {:?}", sl.active);
             assert_eq!(engine.part(), sl.active_index(), "the same part as the setlist");
         };
-        for forward in [true, true, true, true, true, false, false, false, false, false] {
+        for forward in [true, true, true, true, true, true, false, false, false, false, false, false] {
             tap(&mut engine, &mut sl, forward);
         }
         sl.select(2, 0);
@@ -703,13 +646,13 @@ mod tests {
     fn a_program_change_selects_the_first_part_of_its_song_and_one_with_no_song_is_still_consumed() {
         let mut s = show(&[SONG_SELECT]);
         let zones = |n: u8| part(RigZone { transpose: n as i8, ..RigZone::OPEN }, OFF);
-        // Song 0 has two parts, song 1 one in a skipped set, song 2 none, song 3 one.
-        let parts = [(0, false, 0), (0, false, 1), (1, true, 2), (3, false, 3)];
-        s.set_parts(ShowParts::new(parts.iter().map(|&(song, skip, z)| ShowPart { song, skip, zones: zones(z) }).collect()));
+        // Song 0 has two parts, song 1 one, song 2 none, song 3 one.
+        let parts = [(0, 0), (0, 1), (1, 2), (3, 3)];
+        s.set_parts(ShowParts::new(parts.iter().map(|&(song, z)| ShowPart { song, zones: zones(z) }).collect()));
         assert_eq!(program(&mut s, PEDAL, 3), Take::Part(zones(3)), "program 3 is song 4");
         assert_eq!(program(&mut s, PEDAL, 0), Take::Part(zones(0)), "program 0 is song 1, at its first part");
         assert_eq!(program(&mut s, PEDAL, 0), Take::Part(zones(0)), "each program change acts: it has no release");
-        assert_eq!(program(&mut s, PEDAL, 1), Take::Part(zones(2)), "a song stepping skips is still selected");
+        assert_eq!(program(&mut s, PEDAL, 1), Take::Part(zones(2)), "program 1 selects song 2");
         assert_eq!((s.part(), s.steps()), (Some(2), 4));
         assert_eq!(program(&mut s, PEDAL, 2), Take::Consumed, "a song without parts selects nothing");
         assert_eq!(program(&mut s, PEDAL, 9), Take::Consumed, "nor does a program with no song");
@@ -736,24 +679,6 @@ mod tests {
         s.set_part(Some(7));
         cc(&mut s, 80, 0);
         assert_eq!(cc(&mut s, 80, 127), Take::Part(part(RigZone::OPEN, OFF)), "a part the table no longer has counts as none");
-    }
-
-    #[test]
-    fn a_marker_selects_a_part_of_the_song_playing_and_no_other() {
-        let mut s = show(&[]);
-        // Song 0: parts 0, 1, 2; song 1: parts 3, 4.
-        s.set_parts(songs_of(&[(0, false), (0, false), (0, false), (1, false), (1, false)]));
-        assert_eq!(s.go_song_part(1), None, "no part active: a marker moves nothing");
-        s.set_part(Some(4));
-        let zones = |i: usize| part(RigZone { transpose: i as i8, ..RigZone::OPEN }, OFF);
-        assert_eq!(s.go_song_part(0), Some(zones(3)), "part 1 of the second song");
-        assert_eq!((s.part(), s.steps()), (Some(3), 1));
-        assert_eq!(s.go_song_part(0), None, "already there: no second step");
-        assert_eq!(s.go_song_part(2), None, "the song has two parts");
-        s.set_part(Some(0));
-        assert_eq!(s.go_song_part(2), Some(zones(2)));
-        assert_eq!(s.go_song_part(3), None, "part 4 would be the next song's");
-        assert_eq!((s.part(), s.steps()), (Some(2), 2));
     }
 
     fn note(s: &mut Show, n: u8, on: bool) -> Take {
@@ -785,46 +710,45 @@ mod tests {
         assert_eq!(note(&mut s, 36, false), Take::Consumed);
     }
 
-    /// Parts as `(song, skip)`, each with zones that name its place.
-    fn songs_of(parts: &[(usize, bool)]) -> ShowParts {
+    /// Parts as `song`, each with zones that name its place.
+    fn songs_of(parts: &[usize]) -> ShowParts {
         let zones = |i: usize| part(RigZone { transpose: i as i8, ..RigZone::OPEN }, OFF);
-        ShowParts::new(parts.iter().enumerate().map(|(i, &(song, skip))| ShowPart { song, skip, zones: zones(i) }).collect())
+        ShowParts::new(parts.iter().enumerate().map(|(i, &song)| ShowPart { song, zones: zones(i) }).collect())
     }
 
     #[test]
-    fn song_steps_go_to_a_songs_first_part_past_skipped_songs() {
+    fn song_steps_go_to_a_songs_first_part() {
         let next = ShowControl { msg: ShowMsg::Cc(82), action: ShowAction::NextSong, ..NEXT };
         let prev = ShowControl { msg: ShowMsg::Cc(83), action: ShowAction::PrevSong, ..NEXT };
         let mut s = show(&[next, prev]);
-        // Song 0: parts 0, 1; song 1 (skipped): 2; song 2: 3, 4.
-        s.set_parts(songs_of(&[(0, false), (0, false), (1, true), (2, false), (2, false)]));
+        // Song 0: parts 0, 1; song 1: 2; song 2: 3, 4.
+        s.set_parts(songs_of(&[0, 0, 1, 2, 2]));
         let tap = |s: &mut Show, n: u8| {
             let took = cc(s, n, 127);
             cc(s, n, 0);
             (took != Take::Consumed).then(|| s.part()).flatten()
         };
         assert_eq!(tap(&mut s, 82), Some(0), "nothing active: the first song");
-        assert_eq!(tap(&mut s, 82), Some(3), "past the skipped song");
+        assert_eq!(tap(&mut s, 82), Some(2), "second song");
+        assert_eq!(tap(&mut s, 82), Some(3), "third song");
         assert_eq!(tap(&mut s, 82), None, "at the last song");
         s.set_part(Some(4));
-        assert_eq!(tap(&mut s, 83), Some(0), "from a later part, back to the song before, at its first part");
+        assert_eq!(tap(&mut s, 83), Some(2), "from a later part, back to the song before, at its first part");
+        assert_eq!(tap(&mut s, 83), Some(0), "back to the first song");
         assert_eq!(tap(&mut s, 83), None, "at the first song");
         let mut setlist = crate::setlist::Setlist::default();
         for (name, n) in [("A", 2), ("B", 1), ("C", 2)] {
             let parts = (0..n).map(|i| crate::setlist::Part::new(format!("{name}{i}"), vec![crate::setlist::PartRig::new(0)])).collect();
             setlist.songs.push(crate::setlist::Song::new(name, parts));
         }
-        let set = setlist.add_set("Encore");
-        setlist.assign_set(1, Some(set));
-        setlist.sets[0].skip = true;
         setlist.select(2, 1);
         setlist.prev_song();
-        assert_eq!(setlist.active_index(), Some(0), "the setlist's own song step lands where the engine's does");
+        assert_eq!(setlist.active_index(), Some(2), "the setlist's own song step lands where the engine's does");
     }
 
     #[test]
     fn every_other_action_is_handed_to_the_engine_once_per_press_and_counted() {
-        let others: Vec<ShowControl> = [ShowAction::Panic, ShowAction::TapTempo, ShowAction::Tuner, ShowAction::MasterMute, ShowAction::BackingTrack, ShowAction::NextMarker, ShowAction::PrevMarker, ShowAction::LoopSection, ShowAction::StopAtSection, ShowAction::ShowMode]
+        let others: Vec<ShowControl> = [ShowAction::Panic, ShowAction::TapTempo, ShowAction::Tuner, ShowAction::MasterMute, ShowAction::BackingTrack, ShowAction::ShowMode]
             .iter()
             .enumerate()
             .map(|(i, &action)| ShowControl { device: None, channel: None, msg: ShowMsg::Note(60 + i as u8), action })

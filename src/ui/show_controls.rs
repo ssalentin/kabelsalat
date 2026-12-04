@@ -1465,9 +1465,6 @@ mod tests {
         assert!(s.app.show_mode.is_none(), "second ShowMode press leaves Show mode");
         s.tap(&press_of(idx(ShowAction::BackingTrack)));
         assert_eq!(s.presses(ShowAction::BackingTrack), 1, "the backing track's press reached the engine");
-        for a in [ShowAction::NextMarker, ShowAction::PrevMarker, ShowAction::LoopSection, ShowAction::StopAtSection] {
-            s.tap(&press_of(idx(a)));
-        }
         for a in ShowAction::LEARNED {
             assert!(s.presses(a) >= 1, "{a:?} was never pressed");
         }

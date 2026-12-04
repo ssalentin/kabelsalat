@@ -49,7 +49,6 @@ struct Board {
     next: Option<String>,
     tempo: String,
     notes: Option<String>,
-    loading: bool,
     indicators: Vec<(&'static str, Color32)>,
     /// Live rigs: name and level (`rig_levels`, −48…0 dBFS).
     rigs: Vec<(String, f32)>,
@@ -350,18 +349,12 @@ impl DemoApp {
 
     fn board(&self) -> Board {
         let sl = &self.setlist;
-        let loading = self.active_song_loading_notice().is_some();
         let (caption, song, part) = match sl.current() {
-            Some((s, p, pos)) => {
-                let mut caption = format!("Song {} of {} · part {} of {}", pos.song + 1, sl.songs.len(), pos.part + 1, s.parts.len());
-                if let Some(set) = sl.set_of(pos.song) {
-                    caption = format!("{caption} · {}", set.name);
-                }
-                if loading {
-                    caption = format!("Loading… · {caption}");
-                }
-                (caption, s.name.clone(), Some(p.name.clone()))
-            }
+            Some((s, p, pos)) => (
+                format!("Song {} of {} · part {} of {}", pos.song + 1, sl.songs.len(), pos.part + 1, s.parts.len()),
+                s.name.clone(),
+                Some(p.name.clone()),
+            ),
             None if sl.songs.is_empty() => ("No setlist".into(), "Every rack plays".into(), None),
             None => ("Setlist not started · → or PageDown starts".into(), "Every rack plays".into(), None),
         };
@@ -399,7 +392,6 @@ impl DemoApp {
             next: sl.upcoming_song().map(|i| sl.songs[i].name.clone()),
             tempo: format!("{} BPM · {}", self.bpm.round() as u32, self.time_sig),
             notes,
-            loading,
             indicators,
             rigs,
             master: meter_db_pos(self.meter),
@@ -420,14 +412,6 @@ impl DemoApp {
             .take(cols * fit_rows)
             .collect();
         let mut reg = regions(screen, meters.len().div_ceil(cols));
-        // The backing track's waveform with its markers (#291): a strip
-        // under the hero while the song's track plays.
-        let track = self.track_view().filter(|_| reg.hero.height() > 260.0);
-        let track_strip = track.as_ref().map(|_| {
-            let strip = Rect::from_min_max(Pos2::new(reg.hero.left(), reg.hero.bottom() - 64.0), reg.hero.max);
-            reg.hero.max.y -= 64.0 + 12.0;
-            strip
-        });
 
         // Top: what this screen is, live status indicators, and the clock.
         let top_cap = caption(&p, reg.top.left_center() - Vec2::new(0.0, 9.0), "Show mode · editing locked", 18.0, theme::INK_2);
@@ -447,24 +431,6 @@ impl DemoApp {
                 p.galley(pill.center() - g.size() / 2.0, g, col);
                 ix = pill.right() + 8.0;
             }
-        }
-
-        if let (Some(view), Some(strip)) = (&track, track_strip) {
-            let markers = self.setlist.current().map(|(s, _, _)| s.markers.clone()).unwrap_or_default();
-            super::markers_ui::paint_waveform(&p, strip, view, &markers, true);
-            let (name, mode) = {
-                let sec = view.section.checked_sub(1).and_then(|i| markers.get(i)).map(|m| m.name.clone());
-                (sec.unwrap_or_else(|| "Start".into()), view.at_end)
-            };
-            let tag = match mode {
-                crate::markers::AtEnd::Loop => format!("{name} · LOOP"),
-                crate::markers::AtEnd::Stop => format!("{name} · STOPS AT END"),
-                crate::markers::AtEnd::Continue => name,
-            };
-            let g = p.layout_no_wrap(tag, theme::medium_font(14.0), theme::CREAM);
-            let r = Rect::from_min_size(Pos2::new(strip.right() - g.size().x - 14.0, strip.bottom() - g.size().y - 8.0), g.size() + Vec2::new(10.0, 4.0));
-            p.rect_filled(r, 4.0, theme::DARK_PANEL);
-            p.galley(r.min + Vec2::new(5.0, 2.0), g, theme::CREAM);
         }
 
         // The hero: song, part and tempo, as large as the panel allows,
@@ -499,8 +465,7 @@ impl DemoApp {
         }
         let HeroBlock { inner, height, gap, caption: cap, song, part, tempo, stacked } = block;
         let top = (hero.center().y - height / 2.0).max(inner.top());
-        let cap_col = if board.loading { theme::CABLE_AMBER } else { theme::CREAM_DIM };
-        theme::paint_tracked(&p, Pos2::new(inner.left(), top), &cap, cap_col);
+        theme::paint_tracked(&p, Pos2::new(inner.left(), top), &cap, theme::CREAM_DIM);
         let song_top = top + cap.size.y + gap;
         let line_top = song_top + song.size().y + gap;
         p.galley(Pos2::new(inner.left(), song_top), song, theme::CREAM);
@@ -714,7 +679,6 @@ impl DemoApp {
             "next_song": b.next,
             "tempo": b.tempo,
             "notes": b.notes,
-            "loading": b.loading,
             "live_rigs": b.rigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         })
     }

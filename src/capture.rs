@@ -327,11 +327,18 @@ pub fn run_test() -> anyhow::Result<()> {
             pid,
         )
     };
+    let sink_input_of = |app_name: &str| -> Option<u64> {
+        let json = pactl(&["-f", "json", "list", "sink-inputs"])?;
+        let v: serde_json::Value = serde_json::from_str(&json).ok()?;
+        v.as_array()?.iter().find_map(|i| {
+            let props = i.get("properties")?;
+            (props.get("application.name")?.as_str()? == app_name)
+                .then(|| i.get("index")?.as_u64())?
+        })
+    };
     let (ours, _) = until("our own stream in pactl's list", our_stream)?;
-    let theirs = until("the other app's stream", || {
-        scan_and_apply(Target::Follow).streams.into_iter().find(|s| &s.app == app)
-    })?;
-    println!("streams: ours = sink-input {ours}, the other app = sink-input {}", theirs.index);
+    let theirs = until("the other app's stream", || sink_input_of(app))?;
+    println!("streams: ours = sink-input {ours}, the other app = sink-input {theirs}");
 
     let sink_of = |input: u64| -> Option<String> {
         let inputs: serde_json::Value = serde_json::from_str(&pactl(&["-f", "json", "list", "sink-inputs"])?).ok()?;
@@ -348,7 +355,7 @@ pub fn run_test() -> anyhow::Result<()> {
     // The session manager puts a stream back on the sink a stream of its
     // name was last moved to, so both are placed here.
     move_to(ours, home)?;
-    move_to(theirs.index, home)?;
+    move_to(theirs, home)?;
 
     // Stereo to mono.
     fn mono(stereo: &[f32]) -> Vec<f32> {
@@ -382,7 +389,7 @@ pub fn run_test() -> anyhow::Result<()> {
     // server other programs play too, and what they play is not known.
     let pass = |feed: &mut CaptureFeed| {
         let st = scan_and_apply(Target::Follow);
-        let mine: Vec<u64> = st.capturable.iter().copied().filter(|i| *i == theirs.index).collect();
+        let mine: Vec<u64> = st.capturable.iter().copied().filter(|i| *i == theirs).collect();
         feed.sync(&mine);
         st
     };
@@ -406,7 +413,7 @@ pub fn run_test() -> anyhow::Result<()> {
     let check = |what: &str, capture: &mut SystemCapture, feed: &mut CaptureFeed| -> anyhow::Result<()> {
         let st = pass(feed);
         anyhow::ensure!(!st.capturable.contains(&ours), "{what}: our own stream {ours} is a capture target: {:?}", st.capturable);
-        anyhow::ensure!(feed.capturing() == vec![theirs.index], "{what}: the other app {} is a capture target and has a reader, got targets {:?}, readers {:?}", theirs.index, st.capturable, feed.capturing());
+        anyhow::ensure!(feed.capturing() == vec![theirs], "{what}: the other app {theirs} is a capture target and has a reader, got targets {:?}, readers {:?}", st.capturable, feed.capturing());
         listen(capture, 0.5);
         let heard = listen(capture, 1.5);
         // The median window of each: a dropout on a busy machine splatters
@@ -436,7 +443,7 @@ pub fn run_test() -> anyhow::Result<()> {
     check("our output moved to the other sink", &mut capture, &mut feed)?;
 
     // 4. The other app follows us there, and the default output changes too.
-    move_to(theirs.index, other)?;
+    move_to(theirs, other)?;
     cleanup.set_default_sink(other)?;
     check("both on the other sink, now the default", &mut capture, &mut feed)?;
 
@@ -477,14 +484,14 @@ pub fn run_test() -> anyhow::Result<()> {
     let helper_name = format!("Helper {pid}");
     let listed = until("the helper's stream in the scan", || {
         let st = scan_and_apply(Target::Follow);
-        let s = st.streams.iter().find(|s| s.app == helper_name)?.index;
+        let s = sink_input_of(&helper_name)?;
         Some((s, st.capturable))
     });
     let _ = helper.kill();
     let _ = helper.wait();
     let (helper_stream, targets) = listed?;
     anyhow::ensure!(!targets.contains(&helper_stream), "a process we started is a capture target: {helper_stream} in {targets:?}");
-    anyhow::ensure!(targets.contains(&theirs.index), "while the other app still is: {targets:?}");
+    anyhow::ensure!(targets.contains(&theirs), "while the other app still is: {targets:?}");
     println!("ok: a helper process of ours (sink-input {helper_stream}) is no target");
 
     // 7. The other app stops: its reader goes and the capture falls silent.
@@ -498,7 +505,7 @@ pub fn run_test() -> anyhow::Result<()> {
     cleanup.app = Some(tone_app(other, app, "Second video", THEIRS_HZ)?);
     until("a reader for the new stream", || {
         let st = scan_and_apply(Target::Follow);
-        let new: Vec<u64> = st.streams.iter().filter(|s| &s.app == app).map(|s| s.index).filter(|i| st.capturable.contains(i)).collect();
+        let new: Vec<u64> = sink_input_of(app).into_iter().filter(|i| st.capturable.contains(i)).collect();
         feed.sync(&new);
         (!feed.capturing().is_empty()).then_some(())
     })?;

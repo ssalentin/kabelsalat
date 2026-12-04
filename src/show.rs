@@ -9,8 +9,8 @@
 //! the part it stepped to (`GraphPub::show_part`, `show_steps`) and the UI
 //! sends the rest of that part a frame later: closed buses, pinned bindings,
 //! tempo, levels and knobs. The engine does Panic, tap tempo, master mute and
-//! the backing track itself; the tuner and recording belong to the app, which
-//! does them in its next frame from the presses the engine counted
+//! the backing track itself; the tuner belongs to the app, which
+//! does it in its next frame from the presses the engine counted
 //! (`GraphPub::show_presses`).
 
 use std::sync::Arc;
@@ -60,8 +60,6 @@ pub enum ShowAction {
     MasterMute,
     /// Start or stop the file player.
     BackingTrack,
-    /// The app starts or stops recording, as its REC button does.
-    Record,
     /// The backing track jumps to its next marker (#291), on the bar line
     /// when it is synced.
     NextMarker,
@@ -78,7 +76,7 @@ pub enum ShowAction {
 }
 
 impl ShowAction {
-    pub const ALL: [ShowAction; 16] = [
+    pub const ALL: [ShowAction; 15] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -88,7 +86,6 @@ impl ShowAction {
         ShowAction::Tuner,
         ShowAction::MasterMute,
         ShowAction::BackingTrack,
-        ShowAction::Record,
         ShowAction::NextMarker,
         ShowAction::PrevMarker,
         ShowAction::LoopSection,
@@ -99,7 +96,7 @@ impl ShowAction {
 
     /// The actions one control each is learned for, in the order the app
     /// lists them. `SongOfProgram` is chosen per device instead.
-    pub const LEARNED: [ShowAction; 15] = [
+    pub const LEARNED: [ShowAction; 14] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -109,7 +106,6 @@ impl ShowAction {
         ShowAction::Tuner,
         ShowAction::MasterMute,
         ShowAction::BackingTrack,
-        ShowAction::Record,
         ShowAction::NextMarker,
         ShowAction::PrevMarker,
         ShowAction::LoopSection,
@@ -129,7 +125,6 @@ impl ShowAction {
             ShowAction::Tuner => "tuner",
             ShowAction::MasterMute => "master_mute",
             ShowAction::BackingTrack => "backing_track",
-            ShowAction::Record => "record",
             ShowAction::NextMarker => "next_marker",
             ShowAction::PrevMarker => "prev_marker",
             ShowAction::LoopSection => "loop_section",
@@ -154,7 +149,6 @@ impl ShowAction {
             ShowAction::Tuner => "Tuner on/off",
             ShowAction::MasterMute => "Master mute",
             ShowAction::BackingTrack => "Backing track",
-            ShowAction::Record => "Record",
             ShowAction::NextMarker => "Next marker",
             ShowAction::PrevMarker => "Previous marker",
             ShowAction::LoopSection => "Loop section",
@@ -390,19 +384,6 @@ impl Show {
         match parts.iter().position(|p| p.song == song) {
             Some(to) => self.go(to),
             None => Take::Consumed,
-        }
-    }
-
-    /// To part `part` because a recorded take switched to it there
-    /// (Virtual Soundcheck, #400): the app follows, as it follows a step.
-    pub fn jump(&mut self, part: Option<usize>) -> Take {
-        match part {
-            Some(p) => self.go(p),
-            None => {
-                self.part = None;
-                self.steps += 1;
-                Take::Consumed
-            }
         }
     }
 
@@ -843,7 +824,7 @@ mod tests {
 
     #[test]
     fn every_other_action_is_handed_to_the_engine_once_per_press_and_counted() {
-        let others: Vec<ShowControl> = [ShowAction::Panic, ShowAction::TapTempo, ShowAction::Tuner, ShowAction::MasterMute, ShowAction::BackingTrack, ShowAction::Record, ShowAction::NextMarker, ShowAction::PrevMarker, ShowAction::LoopSection, ShowAction::StopAtSection, ShowAction::ShowMode]
+        let others: Vec<ShowControl> = [ShowAction::Panic, ShowAction::TapTempo, ShowAction::Tuner, ShowAction::MasterMute, ShowAction::BackingTrack, ShowAction::NextMarker, ShowAction::PrevMarker, ShowAction::LoopSection, ShowAction::StopAtSection, ShowAction::ShowMode]
             .iter()
             .enumerate()
             .map(|(i, &action)| ShowControl { device: None, channel: None, msg: ShowMsg::Note(60 + i as u8), action })

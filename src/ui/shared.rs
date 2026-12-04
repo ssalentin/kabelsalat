@@ -565,7 +565,6 @@ impl DemoApp {
         let song_idx = ns.setlist.songs.len() - 1;
 
         let saved_mix = self.rig_mix;
-        let saved_arms = self.arm_rigs;
         let active = self.active_rig;
         self.load_as_rigs = Some((list.clone(), active));
         self.apply_session(&ns).map_err(|e| format!("Import failed: {e}"))?;
@@ -584,7 +583,6 @@ impl DemoApp {
         for i in 0..first_new_rig.min(Self::MAX_RIGS) {
             self.rig_mix[i] = saved_mix[i];
             self.send_rig_mix(i);
-            self.set_record_arm(Some(i), saved_arms[i]);
         }
         self.active_rig = usize::MAX;
         self.set_active_rig(active);

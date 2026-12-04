@@ -1265,10 +1265,10 @@ mod tests {
         assert_eq!(sl.control_of(ShowAction::NextPart).map(|c| c.msg), Some(ShowMsg::Note(36)));
         assert_eq!(sl.learn(ShowAction::Panic, None, ShowMsg::Note(36)), Some(ShowAction::NextPart));
         assert_eq!(sl.control_of(ShowAction::NextPart), None);
-        sl.learn(ShowAction::Record, Some(2), ShowMsg::Note(37));
+        sl.learn(ShowAction::MasterMute, Some(2), ShowMsg::Note(37));
         assert_eq!(sl.learn(ShowAction::Tuner, Some(3), ShowMsg::Note(37)), None, "the same note on another device is another control");
         assert_eq!(sl.controls.len(), 3);
-        assert_eq!(sl.show_controls().iter().flatten().map(|c| c.action).collect::<Vec<_>>(), [ShowAction::Panic, ShowAction::Tuner, ShowAction::Record]);
+        assert_eq!(sl.show_controls().iter().flatten().map(|c| c.action).collect::<Vec<_>>(), [ShowAction::Panic, ShowAction::Tuner, ShowAction::MasterMute]);
     }
 
     /// A session saved before #277 kept two foot switches and a program_devices

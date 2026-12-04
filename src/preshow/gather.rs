@@ -138,7 +138,7 @@ fn power_in(root: &Path) -> Option<Power> {
 /// playing, at the app's buffer size and sample rate.
 pub fn complete(facts: &mut Facts, s: &Session, buffer_frames: u32, sample_rate: f64) {
     facts.files = files(s);
-    facts.disk = disk(&crate::record::record_dir());
+    facts.disk = disk(&crate::config::config_path());
     facts.power = power();
     // Without the scan the probe would take every plugin for missing.
     if let Some(installed) = &facts.plugins {

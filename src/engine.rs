@@ -28,7 +28,6 @@ use crate::matrix::{CcMapping, CcTarget, Matrix, MidiMsg, Rule, SourceId};
 use crate::capture::SystemCapture;
 use crate::meter::{MasterMeter, MasterTarget, MeterSnapshot};
 use crate::player::{read_frame, PlayerCfg, PlayerData};
-use crate::record::RecorderTap;
 use crate::transport::{next_bar_beats, CountInConfig, MasterClock, TimeSig, Transport};
 
 /// Max hardware MIDI device ids pre-routed in the matrix (per-rig filter selects).
@@ -781,7 +780,7 @@ pub struct AudioInSlot {
     device: Option<String>,
     /// Read end of the engine ring (None until the UI opens a capture).
     consumer: Option<rtrb::Consumer<f32>>,
-    /// Stereo-interleaved output buffer for this node this block.
+    /// Pre-gain stereo-interleaved input buffer (for pre-gain peak metering).
     raw: Vec<f32>,
     /// Post-gain stereo output (what the OUT jack + monitor carry).
     buf: Vec<f32>,
@@ -794,8 +793,6 @@ pub struct AudioInSlot {
     /// Counters for the UI status readout (test observability too).
     dropped: u64,
     starved: u64,
-    /// `raw` holds this block's input (a device or the soundcheck take).
-    fed: bool,
 }
 
 impl AudioInSlot {
@@ -814,7 +811,6 @@ impl AudioInSlot {
             drift: crate::audio_in::Drift::new(block.max(2)),
             dropped: 0,
             starved: 0,
-            fed: false,
         }
     }
 }
@@ -1807,7 +1803,6 @@ pub struct TransportPub {
     pub count_in_bars: u8,
     pub bpm: f32,
     pub time_sig: TimeSig,
-    pub record_sync: bool,
 }
 
 impl Default for TransportPub {
@@ -1820,7 +1815,6 @@ impl Default for TransportPub {
             count_in_bars: 1,
             bpm: 96.0,
             time_sig: TimeSig::FOUR_FOUR,
-            record_sync: false,
         }
     }
 }
@@ -2417,25 +2411,8 @@ pub struct GraphEngine {
     rig_wake_mask: u64,
     rig_cross_in: [u64; MAX_RIGS],
     rig_pre_audio_mask: u64,
-    // Master recording tap (the final output). None = recording unavailable
-    // (headless tests, silent demo). The tap's ring producer is pushed from
-    // the render path; its `recording` flag is the authority on start/stop.
-    recorder: Option<RecorderTap>,
-    /// Virtual Soundcheck (#400): a recorded take in place of the stage.
-    soundcheck: Option<crate::soundcheck::Feed>,
-    // Record-arm state: master mix + one stem per rig.
-    arm_master: bool,
-    arm_rigs: [bool; MAX_RIGS],
-    // Bar-quantized start/stop when record is pressed while transport rolls:
-    // Some((true, beat)) = start at `beat`, Some((false, beat)) = stop at `beat`.
-    record_pending: Option<(bool, f64)>,
     // Preallocated scratch buffer for each rig's post-fader sum (RT-safe).
     rig_buf: Vec<f32>,
-    // "Sync to transport": start recording on master Play, stop on Stop.
-    record_sync: bool,
-    // A synced take is armed but not started until the song clock reaches
-    // beat 0 (after any count-in); see render().
-    record_sync_pending: bool,
     // Master-bus meter (Bravo 1): fed the final stereo output every block.
     meter: MasterMeter,
     /// Delay lines that keep parallel paths in phase (`pdc`), replanned on
@@ -2633,14 +2610,7 @@ impl GraphEngine {
             rig_wake_mask: 0,
             rig_cross_in: [0; MAX_RIGS],
             rig_pre_audio_mask: 0,
-            recorder: None,
-            soundcheck: None,
-            arm_master: true,
-            arm_rigs: [false; MAX_RIGS],
-            record_pending: None,
             rig_buf: vec![0.0; 8192 * 2],
-            record_sync: false,
-            record_sync_pending: false,
             meter: MasterMeter::new(sample_rate),
             pdc: pdc::Pdc::default(),
             demo: None,
@@ -3641,177 +3611,6 @@ impl GraphEngine {
         }
     }
 
-    /// Attach the master recording tap (writer thread started elsewhere).
-    pub fn set_recorder(&mut self, tap: RecorderTap) {
-        tap.shared().set_arms(self.arm_master, &self.arm_rigs);
-        self.recorder = Some(tap);
-    }
-
-    /// Attach the Virtual Soundcheck feed (`soundcheck::channel`).
-    pub fn set_soundcheck(&mut self, feed: crate::soundcheck::Feed) {
-        self.soundcheck = Some(feed);
-    }
-
-    /// A played event into the running take, after the part it was played
-    /// in (#400). RT-safe.
-    fn log_played(&mut self, ev: crate::take::TakeEv) {
-        self.log_part();
-        if let Some(rec) = &mut self.recorder {
-            rec.event(ev);
-        }
-    }
-
-    /// The setlist part into the running take when it changed. RT-safe.
-    fn log_part(&mut self) {
-        let part = self.show.part();
-        if let Some(rec) = &mut self.recorder {
-            rec.log_part(part);
-        }
-    }
-
-    /// This block of the soundcheck take: the lanes mapped to the rack's
-    /// Audio In nodes, a jump released, the events applied as live.
-    fn soundcheck_block(&mut self, frames: usize) {
-        use crate::soundcheck::LANES;
-        let Some(feed) = self.soundcheck.as_mut() else { return };
-        let info = feed.begin_block(frames);
-        if info.remap {
-            let mut live = [crate::record::NO_INPUT; LANES];
-            let mut n = 0;
-            for a in &self.audio_in {
-                if n < LANES {
-                    live[n] = a.node;
-                    n += 1;
-                }
-            }
-            feed.lane_dest = crate::soundcheck::map_lanes(&feed.lane_nodes, &live[..n]);
-        }
-        let n = feed.n_events;
-        if info.release {
-            self.panic();
-        }
-        for i in 0..n {
-            let Some(t) = self.soundcheck.as_ref().and_then(|f| f.events[i]) else { continue };
-            match t.ev {
-                crate::take::TakeEv::Part { part } => {
-                    if let crate::show::Take::Part(zones) = self.show.jump(part) {
-                        self.set_rig_zones(zones);
-                    }
-                    self.mix_dirty = true;
-                }
-                ev => {
-                    if let Some(cmd) = ev.command() {
-                        self.apply(cmd);
-                    }
-                }
-            }
-        }
-    }
-
-    fn record_mask(&self) -> u64 {
-        let mut mask = if self.arm_master { crate::record::MASK_MASTER } else { 0 };
-        for rig in 0..MAX_RIGS as u8 {
-            if self.arm_rigs[rig as usize] && self.recorder.as_ref().is_some_and(|r| r.stem_ready(rig)) {
-                mask |= crate::record::mask_rig(rig);
-            }
-        }
-        mask
-    }
-
-    fn record_start_now(&mut self) {
-        self.record_pending = None;
-        let mask = self.record_mask();
-        // Every Audio In's raw input goes into the take (#400).
-        let mut inputs = [crate::record::NO_INPUT; crate::record::MAX_TAKE_INPUTS];
-        let n = self.audio_in.len().min(inputs.len());
-        for (d, a) in inputs.iter_mut().zip(&self.audio_in) {
-            *d = a.node;
-        }
-        if let Some(rec) = &mut self.recorder {
-            rec.set_pending(false);
-            if mask != 0 && rec.begin_with(mask, &inputs[..n]) {
-                rec.log_part(self.show.part());
-            }
-        }
-    }
-
-    fn record_stop_now(&mut self) {
-        self.record_pending = None;
-        if let Some(rec) = &mut self.recorder {
-            rec.set_pending(false);
-            rec.stop();
-        }
-    }
-
-    /// Start recording armed targets (bar-quantized when transport is rolling).
-    fn record_start(&mut self) {
-        let recording = self.recorder.as_ref().is_some_and(|r| r.shared().is_recording());
-        if recording {
-            if matches!(self.record_pending, Some((false, _))) {
-                self.record_pending = None;
-                if let Some(rec) = &mut self.recorder {
-                    rec.set_pending(false);
-                }
-            }
-            return;
-        }
-        if self.record_mask() == 0 {
-            return;
-        }
-        if self.master_clock == MasterClock::Playing {
-            if matches!(self.record_pending, Some((true, _))) {
-                return;
-            }
-            self.record_pending = Some((true, next_bar_beats(self.transport.beats, self.transport.sig)));
-            if let Some(rec) = &mut self.recorder {
-                rec.set_pending(true);
-            }
-        } else {
-            self.record_start_now();
-        }
-    }
-
-    /// Stop recording (bar-quantized when transport is rolling; double-stop stops immediately).
-    fn record_stop(&mut self) {
-        let recording = self.recorder.as_ref().is_some_and(|r| r.shared().is_recording());
-        if !recording {
-            if self.record_pending.is_some() {
-                self.record_pending = None;
-                if let Some(rec) = &mut self.recorder {
-                    rec.set_pending(false);
-                }
-            }
-            return;
-        }
-        if matches!(self.record_pending, Some((false, _))) || self.master_clock != MasterClock::Playing {
-            self.record_stop_now();
-        } else {
-            self.record_pending = Some((false, next_bar_beats(self.transport.beats, self.transport.sig)));
-            if let Some(rec) = &mut self.recorder {
-                rec.set_pending(true);
-            }
-        }
-    }
-
-    /// What `render`'s master chain (limiter, WARM, master volume) makes of
-    /// a summed rig signal, starting from a fresh limiter: the master output
-    /// of a take that began after silence with nothing else mixed in
-    /// (monitor, count-in, system audio, player, master inserts). `record-test` rebuilds the
-    /// master from the stems with it, sample for sample.
-    pub fn master_chain_from_silence(&self, sum: &[f32]) -> Vec<f32> {
-        let mut lim = MasterLimiter::new(self.sample_rate);
-        let (pre, post) = self.master_target.gains();
-        lim.snap_trim(pre, post);
-        let drive = 1.0 + self.master_warm * 3.0;
-        let mut out = Vec::with_capacity(sum.len());
-        for f in sum.chunks_exact(2) {
-            let (l, r) = lim.process(f[0], f[1], drive, self.master_vol);
-            out.push(l);
-            out.push(r);
-        }
-        out
-    }
-
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
@@ -3840,7 +3639,6 @@ impl GraphEngine {
             count_in_bars: self.count_in.bars,
             bpm: self.transport.bpm as f32,
             time_sig: self.transport.sig,
-            record_sync: self.record_sync,
         }
     }
 
@@ -5045,7 +4843,7 @@ impl GraphEngine {
             Take::Act(ShowAction::LoopSection) => self.player_marker(crate::markers::MarkerAction::Loop(None)),
             Take::Act(ShowAction::StopAtSection) => self.player_marker(crate::markers::MarkerAction::StopAtEnd(None)),
             // The app's own: done from the published presses.
-            Take::Act(ShowAction::Tuner | ShowAction::Record | ShowAction::ShowMode) => {}
+            Take::Act(ShowAction::Tuner | ShowAction::ShowMode) => {}
             Take::Act(ShowAction::NextSong | ShowAction::PrevSong | ShowAction::NextPart | ShowAction::PrevPart | ShowAction::SongOfProgram) => {}
         }
         true
@@ -6693,9 +6491,6 @@ impl GraphEngine {
             }
             Command::LoadGraph { graph } => {
                 self.arp_taken = [crate::control::EdgeId::MAX; 8];
-                if let Some(rec) = &self.recorder {
-                    rec.retro_restart_stems();
-                }
                 // Rare structural op (template load): rebuild graph, DSP, voice
                 // mapping, and MIDI matrix. Allocates — acceptable off the hot
                 // path; a future version can rebuild off-thread and swap.
@@ -6827,7 +6622,6 @@ impl GraphEngine {
                     self.transport.set_playing(false);
                     self.count_in_slot.set_playing(false);
                     self.last_count_in_beat = 0;
-                    self.record_sync_pending = false;
                     self.transport_dirty = true;
                 }
                 self.publish_rig_snapshot();
@@ -6904,7 +6698,6 @@ impl GraphEngine {
                 if self.show_takes(source, channel, crate::show::ShowMsg::Note(note & 0x7F), value) {
                     return;
                 }
-                self.log_played(crate::take::TakeEv::NoteOn { note, velocity, source, channel });
                 let msg = MidiMsg::note_on(channel & 0x0F, note, (velocity.clamp(0.0, 1.0) * 127.0) as u8);
                 self.matrix.route_into(source, msg, &mut self.route_out);
                 let mut heard = 0u64;
@@ -6935,7 +6728,6 @@ impl GraphEngine {
                 if self.show_takes(source, channel, crate::show::ShowMsg::Note(note & 0x7F), 0) {
                     return;
                 }
-                self.log_played(crate::take::TakeEv::NoteOff { note, source, channel });
                 let msg = MidiMsg::note_off(channel & 0x0F, note, 0);
                 self.matrix.route_into(source, msg, &mut self.route_out);
                 let bit = 1u128 << (note & 0x7F);
@@ -7146,7 +6938,6 @@ impl GraphEngine {
                 if self.show_takes(source, channel, crate::show::ShowMsg::Cc(cc), value) {
                     return;
                 }
-                self.log_played(crate::take::TakeEv::Cc { source, channel, cc, value });
                 let msg = MidiMsg::cc(channel, cc, value);
                 self.matrix.route_into(source, msg, &mut self.route_out);
                 if cc == 64 {
@@ -7367,11 +7158,9 @@ impl GraphEngine {
                 }
             }
             Command::PitchBend { source, channel, value } => {
-                self.log_played(crate::take::TakeEv::PitchBend { source, channel, value });
                 self.pass_to_instruments(source, MidiMsg::pitch_bend(channel, value));
             }
             Command::Pressure { source, channel, note, value } => {
-                self.log_played(crate::take::TakeEv::Pressure { source, channel, note, value });
                 let msg = match note {
                     None => MidiMsg::channel_aftertouch(channel, value),
                     Some(n) => MidiMsg::poly_aftertouch(channel, n, value),
@@ -7381,7 +7170,6 @@ impl GraphEngine {
             Command::Program { source, channel, program } => {
                 let program = program & 0x7F;
                 if !self.show_takes(source, channel, crate::show::ShowMsg::Program(program), 0) {
-                    self.log_played(crate::take::TakeEv::Program { source, channel, program });
                     self.pass_to_instruments(source, MidiMsg::program_change(channel, program));
                 }
             }
@@ -7568,33 +7356,10 @@ impl GraphEngine {
                     // the new signature.
                     if playing {
                         let next = next_bar_beats(self.transport.beats, sig);
-                        if let Some((_, at)) = &mut self.record_pending {
-                            *at = next;
-                        }
                         if let Some(p) = self.player.as_mut().filter(|p| p.pending) {
                             p.target_beats = next;
                         }
                     }
-                    self.transport_dirty = true;
-                }
-            }
-            Command::RecordStart => self.record_start(),
-            Command::RecordStop => self.record_stop(),
-            Command::SetRecordArm { rig, armed } => {
-                match rig {
-                    None => self.arm_master = armed,
-                    Some(r) => self.arm_rigs[(r as usize).min(MAX_RIGS - 1)] = armed,
-                }
-                if let Some(rec) = &self.recorder {
-                    rec.shared().set_arms(self.arm_master, &self.arm_rigs);
-                }
-            }
-            Command::SetRecordSync { on } => {
-                if !on {
-                    self.record_sync_pending = false; // a count-in still running must not start a take
-                }
-                if self.record_sync != on {
-                    self.record_sync = on;
                     self.transport_dirty = true;
                 }
             }
@@ -7707,27 +7472,6 @@ impl GraphEngine {
                 self.publish_graph();
             }
         }
-        // Sync-to-transport: recording follows the master transport. The take
-        // actually begins the block the song clock reaches beat 0 (render);
-        // play only arms it, stop cancels it and stops any running take.
-        if playing {
-            if self.record_sync {
-                self.record_sync_pending = true;
-            }
-        } else {
-            self.record_sync_pending = false;
-            if self.record_sync {
-                self.record_stop_now();
-            } else if self.record_pending.is_some() {
-                let stop_now = matches!(self.record_pending, Some((false, _)));
-                self.record_pending = None;
-                if stop_now {
-                    self.record_stop_now();
-                } else if let Some(rec) = &mut self.recorder {
-                    rec.set_pending(false);
-                }
-            }
-        }
     }
 
     /// Fill every AudioIn node's stereo buffer from its input ring: map the chosen
@@ -7740,49 +7484,31 @@ impl GraphEngine {
             for x in s.buf[..n2].iter_mut() {
                 *x = 0.0;
             }
-            // Virtual Soundcheck (#400): the take's raw input in place of
-            // the device's, through the same channel choice and gain.
-            let fed = self.soundcheck.as_ref().and_then(|f| f.input_for(s.node, frames));
-            s.fed = fed.is_some() || s.consumer.is_some();
-            if let Some(d) = fed {
-                s.raw[..n2].copy_from_slice(d);
-            }
-            let mut consumer = if fed.is_some() { None } else { s.consumer.as_mut() };
-            if fed.is_none() && consumer.is_none() {
+            let Some(consumer) = s.consumer.as_mut() else {
                 // No capture opened for this node yet: silent, no level.
                 continue;
-            }
+            };
             // One chunk read for the block: popping sample by sample cost two
             // atomics per sample. What the ring lacks reads as starved, the
             // way a failed pop did: past `k`, each channel repeats its last.
-            let chunk = consumer.as_mut().map(|c| {
-                let k = c.slots().min(n2);
-                c.read_chunk(k).expect("k <= slots")
-            });
-            let k = chunk.as_ref().map_or(0, |c| c.len());
-            let (head, tail) = chunk.as_ref().map_or((&[][..], &[][..]), |c| c.as_slices());
+            let k = consumer.slots().min(n2);
+            let chunk = consumer.read_chunk(k).expect("k <= slots");
+            let (head, tail) = chunk.as_slices();
             let at = |j: usize| if j < head.len() { head[j] } else { tail[j - head.len()] };
             for i in 0..frames {
-                let (l, r) = if chunk.is_none() {
-                    (s.raw[i * 2], s.raw[i * 2 + 1])
+                let l = if 2 * i < k {
+                    at(2 * i)
                 } else {
-                    let l = if 2 * i < k {
-                        at(2 * i)
-                    } else {
-                        s.starved += 1;
-                        s.last[0]
-                    };
-                    let r = if 2 * i + 1 < k {
-                        at(2 * i + 1)
-                    } else {
-                        s.starved += 1;
-                        s.last[1]
-                    };
-                    (l, r)
+                    s.starved += 1;
+                    s.last[0]
+                };
+                let r = if 2 * i + 1 < k {
+                    at(2 * i + 1)
+                } else {
+                    s.starved += 1;
+                    s.last[1]
                 };
                 s.last = [l, r];
-                s.raw[i * 2] = l;
-                s.raw[i * 2 + 1] = r;
                 let (ol, or) = match s.channels {
                     AudioInChannel::Stereo => (l, r),
                     AudioInChannel::MonoL => (l, l),
@@ -7791,14 +7517,10 @@ impl GraphEngine {
                 let g = s.gain;
                 s.buf[i * 2] = ol * g;
                 s.buf[i * 2 + 1] = or * g;
+                s.raw[i * 2] = l;
+                s.raw[i * 2 + 1] = r;
             }
-            if let Some(c) = chunk {
-                c.commit_all();
-            }
-            let Some(consumer) = consumer else {
-                self.audio_in_levels.store(s.node, block_peak(&s.raw[..n2]));
-                continue;
-            };
+            chunk.commit_all();
             // A backlog (capture ahead of its consumer) is cut to the target
             // fill in one go; the ring holds interleaved stereo, so every
             // discard is a whole frame (one sample would swap L and R).
@@ -7827,9 +7549,6 @@ impl GraphEngine {
 
     /// Render one device block, allocation-free.
     pub fn render(&mut self, data: &mut [f32], ch: usize) {
-        if let Some(rec) = &mut self.recorder {
-            rec.drain_stems();
-        }
         self.step_send_fades();
         // Drain newly-attached voices BEFORE commands so per-node setup
         // commands (SetParam P_LEVEL, SetRigSource, SetRigDevice) pushed in
@@ -7845,24 +7564,6 @@ impl GraphEngine {
             self.bind_free_voices();
         }
         self.drain_lv2_loader();
-        // Sync-to-transport: begin the take the block the song clock starts at
-        // beat 0 (immediately on play without a count-in, or right after one).
-        if self.record_sync_pending && self.master_clock == MasterClock::Playing {
-            self.record_sync_pending = false;
-            self.record_start_now();
-        }
-        // Bar-quantized start/stop when record was pressed while transport rolls.
-        if let Some((start, target_beat)) = self.record_pending {
-            if self.master_clock == MasterClock::Playing && self.transport.beats >= target_beat - 1e-9 {
-                if start {
-                    self.record_start_now();
-                } else {
-                    self.record_stop_now();
-                }
-            }
-        }
-        self.soundcheck_block(data.len() / ch.max(1));
-        self.log_part();
         self.drain_voice_msgs();
         self.publish_voices();
         self.publish_lv2();
@@ -8022,18 +7723,6 @@ impl GraphEngine {
         // 1a. Audio In nodes: pull the input ring into each node's stereo
         // buffer, map the chosen channel, apply gain. Allocation- and lock-free.
         self.fill_audio_in(frames);
-        // The take's raw input lanes: what each Audio In took from its
-        // device (or the soundcheck take), before channel choice and gain.
-        if let Some(rec) = &mut self.recorder {
-            let lanes = rec.take_inputs();
-            for (lane, node) in lanes.iter().enumerate() {
-                if *node == crate::record::NO_INPUT {
-                    break;
-                }
-                let raw = self.audio_in.iter().find(|s| s.node == *node).filter(|s| s.fed).map(|s| &s.raw[..n2]);
-                rec.push_input(lane, raw, frames);
-            }
-        }
         // A generator plays no notes, so a rig that is not live (#204) mutes
         // it here, at its own output: its effects ring out.
         for i in 0..self.audio_in.len() {
@@ -8155,9 +7844,6 @@ impl GraphEngine {
                         }
                     }
                     self.transport_dirty = true;
-                    if self.record_sync {
-                        self.record_sync_pending = true;
-                    }
                 } else {
                     self.master_clock = MasterClock::CountingIn { remaining_beats: rem, total_beats };
                     let beat = self.master_clock.count_in_beat(self.transport.sig);
@@ -8308,14 +7994,6 @@ impl GraphEngine {
                 if self.rig_is_sleeping(rig) {
                     let target = if live { (gl, gr) } else { (0.0, 0.0) };
                     self.rig_gain[rig] = gain_ramp::GainRamp::at_stereo(target.0, target.1);
-                    if let Some(rec) = &mut self.recorder {
-                        let rig_buf = &mut rig_v[..n2];
-                        rig_buf.fill(0.0);
-                        if rec.is_stem_active(rig as u8) {
-                            rec.push_rig_stereo(rig as u8, rig_buf);
-                        }
-                        rec.retro_rig(rig as u8, rig_buf);
-                    }
                     continue;
                 }
                 let rig_buf = &mut rig_v[..n2];
@@ -8380,12 +8058,6 @@ impl GraphEngine {
                     for i in 0..n2 {
                         dest[i] += rig_buf[i];
                     }
-                }
-                if let Some(rec) = &mut self.recorder {
-                    if rec.is_stem_active(rig as u8) {
-                        rec.push_rig_stereo(rig as u8, rig_buf);
-                    }
-                    rec.retro_rig(rig as u8, rig_buf);
                 }
             }
             // Aux buses (issue #5): each bus is what was sent to it, through
@@ -8572,11 +8244,6 @@ impl GraphEngine {
                     *s = 0.0;
                 }
             }
-            // Record tap: the final output (post master vol/warm), what the
-            // user hears. RT-safe — push never blocks; a full ring drops frames.
-            if let Some(rec) = &mut self.recorder {
-                rec.push_stereo(data, ch);
-            }
             // Meter tap: loudness/true-peak/bands (Bravo 1) on the same final
             // output the user hears.
             self.meter.process(data, ch);
@@ -8598,10 +8265,6 @@ impl GraphEngine {
             // No master wired: the output is silent. Keep the loudness windows
             // honest (they must decay, not hold stale energy).
             self.meter.process_silence(frames);
-        }
-        if let Some(rec) = &mut self.recorder {
-            rec.retro_block(data, ch);
-            rec.end_block(frames);
         }
         // The stage output matrix (#399), last: the taps above heard the
         // master on the first two channels, wherever it plays.
@@ -8787,6 +8450,7 @@ impl MasterLimiter {
     }
 
     /// Start with the trim already in place (an offline rebuild of the chain).
+    #[cfg(test)]
     fn snap_trim(&mut self, pre: f32, post: f32) {
         self.set_trim(pre, post);
         self.pre = pre;
@@ -8940,7 +8604,6 @@ pub mod setlist_switch_test;
 pub mod setlist_window_test;
 pub(crate) mod gain_ramp;
 pub mod levels_test;
-pub mod gig_test;
 #[cfg(test)]
 mod macros_test;
 

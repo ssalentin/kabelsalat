@@ -195,7 +195,6 @@ mod macros_ui;
 mod show_mode;
 mod preshow;
 mod stage_outputs;
-mod soundcheck_ui;
 mod audio_doctor;
 mod plugin_folders;
 mod setlist_files;
@@ -1915,16 +1914,7 @@ fn view_tooltip(view: StageView) -> &'static str {
         StageView::Plugins => "Plugins · key B",
         StageView::Settings => "Settings · key ,",
         StageView::Sessions => "Sessions",
-        StageView::Soundcheck => "Soundcheck · Ctrl+K",
     }
-}
-
-/// Open a folder in the desktop's file manager (detached; never in tests).
-fn open_folder(dir: &std::path::Path) {
-    if cfg!(test) { return; } // tests never touch the user's folders (rule 37)
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::process::Command::new("xdg-open").arg(dir)
-        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 /// 1px hairline vertical rule between top-bar clusters (§4.14).
@@ -2270,9 +2260,6 @@ fn paint_nav_demo_button(
     }
 }
 
-/// The REC chip: tomato fill + a filled dot only while recording (Hurricane:
-/// tomato is reserved for the active record state); a calm dark chip with a
-/// dim open dot when idle. `secs` shows elapsed time while recording.
 /// Microseconds for Engine Info: a decimal below 10, where it still says something.
 fn fmt_us(us: f64) -> String {
     if us < 10.0 { format!("{us:.1} µs") } else { format!("{us:.0} µs") }
@@ -2470,85 +2457,6 @@ struct DspChip {
 impl DspChip {
     const GAP: f32 = 5.0;
     const PAD_X: f32 = 8.0;
-}
-
-/// The REC menu's retrospective item: its label, and whether it can save.
-fn retro_save_item(status: &crate::record::RecordStatus) -> (String, bool) {
-    let retro = &status.retro;
-    if retro.length_seconds == 0 {
-        return ("Save the last minutes: off in Settings → Audio".into(), false);
-    }
-    if !status.armed_master && !status.armed_rigs.contains(&true) {
-        return ("Save the last minutes: nothing is armed".into(), false);
-    }
-    if status.recording {
-        return ("Save the last minutes: stop REC first".into(), false);
-    }
-    if retro.saving {
-        return ("Saving the last minutes…".into(), false);
-    }
-    let s = retro.kept_seconds.floor() as u64;
-    (format!("Save the last {}:{:02}", s / 60, s % 60), retro.kept_seconds > 0.0)
-}
-
-/// Layout helpers for [`rec_chip`]: vector-painted circle/dot prevents OS
-/// fallback tofu while keeping the exact `"REC..."` label test-discoverable.
-fn rec_chip_label(recording: bool, pending: bool, secs: f64) -> String {
-    if recording && pending {
-        format!("REC {}:{:02} · BAR", (secs as u64) / 60, (secs as u64) % 60)
-    } else if recording {
-        format!("REC {}:{:02}", (secs as u64) / 60, (secs as u64) % 60)
-    } else if pending {
-        "REC · BAR".to_string()
-    } else {
-        "REC".to_string()
-    }
-}
-
-fn rec_chip_width(ui: &egui::Ui, label: &str, recording: bool) -> f32 {
-    let font = if recording { FontId::monospace(11.5) } else { theme::medium_font(12.0) };
-    let tw = ui.painter().layout_no_wrap(label.to_owned(), font, theme::CREAM).size().x;
-    (tw + 28.0).ceil()
-}
-
-fn rec_chip(ui: &mut egui::Ui, recording: bool, pending: bool, secs: f64) -> egui::Response {
-    let label = rec_chip_label(recording, pending, secs);
-    let font = if recording { FontId::monospace(11.5) } else { theme::medium_font(12.0) };
-    let w = rec_chip_width(ui, &label, recording);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, theme::CONTROL_H), egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hov = resp.hovered();
-        let (fill, stroke, txt) = if recording {
-            let f = if hov { theme::mix(theme::ACCENT_DEEP, theme::INK, 0.08) } else { theme::ACCENT_DEEP };
-            (f, None, theme::ON_ACCENT)
-        } else if pending {
-            let f = if hov { theme::mix(theme::DARK_PANEL_HI, theme::CREAM, 0.06) } else { theme::DARK_PANEL_HI };
-            (f, Some(theme::ACCENT_DEEP), theme::CREAM)
-        } else if hov {
-            (theme::DARK_PANEL_HI, Some(theme::MUTED), theme::CREAM)
-        } else {
-            (theme::DARK_PANEL, Some(theme::HAIRLINE), theme::CREAM_MID)
-        };
-        let p = ui.painter();
-        p.rect_filled(rect, theme::RADIUS_CONTROL, fill);
-        if let Some(sc) = stroke {
-            p.rect_stroke(rect, theme::RADIUS_CONTROL, Stroke::new(1.0, sc), egui::StrokeKind::Inside);
-        }
-        let dot_c = Pos2::new(rect.left() + 10.5, rect.center().y);
-        if recording {
-            p.circle_filled(dot_c, 3.6, theme::ON_ACCENT);
-        } else if pending {
-            p.circle_stroke(dot_c, 3.6, Stroke::new(1.25, theme::ACCENT_BRIGHT));
-            p.circle_filled(dot_c, 1.8, theme::ACCENT_BRIGHT);
-        } else {
-            let ring_col = if hov { theme::ACCENT_BRIGHT } else { theme::CREAM_DIM };
-            p.circle_stroke(dot_c, 3.5, Stroke::new(1.25, ring_col));
-        }
-        let g = p.layout_no_wrap(label, font, txt);
-        p.galley(Pos2::new(rect.left() + 19.0, rect.center().y - g.size().y * 0.5), g, txt);
-    }
-    if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-    resp
 }
 
 /// Build a rack unit from a control-plane node. The face (jacks + knobs) is
@@ -2979,8 +2887,6 @@ enum StageView {
     Sessions,
     Plugins,
     Settings,
-    /// Virtual Soundcheck (#450): takes, transport, markers, export.
-    Soundcheck,
 }
 
 /// A page of the Settings view. The App pages change how kabelsalat plays
@@ -3041,7 +2947,6 @@ enum SettingsAction {
     SetCableTension(f32),
     ToggleAutosave,
     ToggleReopenLastSession,
-    ToggleRecordSync,
     SetUiScale(Option<f32>),
     ToggleCpuOverlay,
     ToggleSystemIme,
@@ -3058,7 +2963,6 @@ enum SettingsAction {
     SetAudioBackend(crate::audio_backend::AudioBackendChoice),
     SetAudioOutput(Option<String>),
     SetBufferSize(u32),
-    SetRetroMinutes(u32),
     SetSetlistsDir(Option<std::path::PathBuf>),
     Plugins(plugin_folders::FolderAction),
 }
@@ -3495,8 +3399,6 @@ struct UndoSnap {
     session: crate::session::Session,
     rigs: Vec<crate::control::RigMeta>,
     mix: [crate::engine::RigMix; crate::control::MAX_RIGS],
-    arm_master: bool,
-    arm_rigs: [bool; crate::control::MAX_RIGS],
     active: usize,
     /// Per-voice source switches, device and patch name (not in the session).
     voices: Vec<VoiceRow>,
@@ -3562,9 +3464,7 @@ const UI_BRIDGE_TOOLS: &[&str] = &[
     "save_setlist", "load_setlist", "list_setlists", "set_setlist_folder",
     "set_level", "set_setlist_set", "set_setlist_window",
     "inspect_plugin", "reset_params",
-    "record_save_last", "set_record_sync",
     "list_plugin_folders", "add_plugin_folder", "remove_plugin_folder",
-    "list_takes", "soundcheck_start", "soundcheck_seek", "soundcheck_loop", "soundcheck_stop", "soundcheck_status", "export_take",
     "get_config", "set_config",
 ];
 
@@ -3576,8 +3476,7 @@ const REMOTE_JOB_GAP: f32 = 3.0;
 /// Tools that only read: they never open an undo step.
 fn tool_is_read_only(name: &str) -> bool {
     name.starts_with("get_") || name.starts_with("list_") || name.starts_with("search_") || name.starts_with("inspect_")
-        || matches!(name, "record_status" | "measure_mix" | "preshow_check" | "audio_doctor" | "undo" | "redo")
-        || crate::soundcheck::is_read_only(name)
+        || matches!(name, "measure_mix" | "preshow_check" | "audio_doctor" | "undo" | "redo")
 }
 
 /// Tools that change the machine, not the patch: no agent undo snapshot (an
@@ -3607,15 +3506,8 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_rack_locked"
             | "set_plugin_favorite"
             | "panic"
-            | "record_save_last"
-            | "set_record_sync"
             | "add_plugin_folder"
             | "remove_plugin_folder"
-            | "soundcheck_start"
-            | "soundcheck_seek"
-            | "soundcheck_loop"
-            | "soundcheck_stop"
-            | "export_take"
             | "set_config"
     )
 }
@@ -3883,8 +3775,6 @@ struct DemoApp {
     undo_past: Vec<UndoSnap>,
     undo_future: Vec<UndoSnap>,
     undo_job: Option<(AgentOrigin, f32)>,
-    /// UI time until which the last take is playing (Play/Stop chip state).
-    take_play_until: f32,
     /// Top-bar groups (tests): the View segment and the Bottom panel toggles.
     view_group_rect: Rect,
     dock_group_rect: Rect,
@@ -4312,8 +4202,6 @@ struct DemoApp {
     /// The stage output matrix (#399): who plays on which channels of the
     /// audio interface (`ui/stage_outputs.rs`).
     stage_out: stage_outputs::StageOutputs,
-    /// The Soundcheck view (`ui/soundcheck_ui.rs`, #450).
-    soundcheck: soundcheck_ui::SoundcheckPanel,
     /// A local send edit is on its way: the engine's older table waits.
     ui_send_grace: f32,
     /// A send knob being dragged: its send and the fader position so far.
@@ -4541,8 +4429,6 @@ struct DemoApp {
     alsa_outputs: Arc<Mutex<Vec<crate::audio_out::OutputDevice>>>,
     buffer_frames: u32,
     buffer_size_err: Option<String>,
-    /// How many minutes retrospective recording keeps (0 = off, #215).
-    retro_minutes: u32,
     voice_tx: Option<rtrb::Producer<VoiceMsg>>,
     voice_retire_rx: Option<rtrb::Consumer<VoiceBack>>,
     audio_host: Option<AudioStreamHost>,
@@ -4626,17 +4512,6 @@ struct DemoApp {
     /// engine, never guessed locally). Read by get_status.
     player: crate::engine::PlayerPub,
     last_player_rev: u64,
-    /// Master recorder status (engine writes `recording`/`dropped`; the writer
-    /// thread owns the path/seconds). Read-only here — the REC button sends
-    /// RecordStart/Stop through the command bus, the engine stays authoritative.
-    recorder: Option<std::sync::Arc<crate::record::RecorderShared>>,
-    /// "Sync to transport" toggle mirror (the engine is authoritative via
-    /// Command::SetRecordSync; this only drives the chip's display).
-    record_sync: bool,
-    /// Record-arm mirror: master + per-rig stem arms (authoritative on engine).
-    arm_master: bool,
-    arm_rigs: [bool; crate::control::MAX_RIGS],
-    ui_arm_grace: f32,
     /// Signature of the living cable set behind `shared_graph` (change detect).
     graph_sig: Vec<(u32, u32, u8, u32, u8, CPortKind)>,
 
@@ -4766,7 +4641,6 @@ impl DemoApp {
             undo_past: Vec::new(),
             undo_future: Vec::new(),
             undo_job: None,
-            take_play_until: 0.0,
             view_group_rect: Rect::NOTHING,
             dock_group_rect: Rect::NOTHING,
             plugins_loaded: false,
@@ -5001,7 +4875,6 @@ impl DemoApp {
             sends: Vec::new(),
             bus_outs: Vec::new(),
             stage_out: Default::default(),
-            soundcheck: Default::default(),
             ui_send_grace: -1.0,
             send_drag: None,
             mixer_send_rects: Vec::new(),
@@ -5137,7 +5010,6 @@ impl DemoApp {
             alsa_outputs: Arc::new(Mutex::new(Vec::new())),
             buffer_frames: crate::config::load_buffer_frames(),
             buffer_size_err: None,
-            retro_minutes: crate::record::retro_minutes_setting(),
             voice_tx: None,
             voice_retire_rx: None,
             audio_host: None,
@@ -5179,11 +5051,6 @@ impl DemoApp {
             player_retire_rx: None,
             player: crate::engine::PlayerPub::default(),
             last_player_rev: 0,
-            recorder: None,
-            record_sync: crate::config::load_record_sync(),
-            arm_master: true,
-            arm_rigs: [false; crate::control::MAX_RIGS],
-            ui_arm_grace: 0.0,
             graph_sig: Vec::new(),
             editor_open: false,
             editor_rig: 0,
@@ -6521,9 +6388,6 @@ impl DemoApp {
                 bars: self.count_in_bars,
             });
         }
-        if self.record_sync {
-            let _ = bus.lock().unwrap().send(Command::SetRecordSync { on: true });
-        }
         self.attach_engine(mains, controllers, voice_ids, sample_rate, voice_tx, voice_retire_rx, bus);
         self.out_level = Some(level);
         self.start_input_device_scan();
@@ -6989,8 +6853,7 @@ impl DemoApp {
                     || bpm_diff
                     || g.transport.count_in_enabled != self.count_in_enabled
                     || g.transport.count_in_bars.clamp(1, crate::transport::MAX_COUNT_IN_BARS) != self.count_in_bars
-                    || g.transport.time_sig != self.time_sig
-                    || g.transport.record_sync != self.record_sync)
+                    || g.transport.time_sig != self.time_sig)
             {
                 transport_changed = true;
             }
@@ -6999,7 +6862,6 @@ impl DemoApp {
             self.count_in_enabled = g.transport.count_in_enabled;
             self.count_in_bars = g.transport.count_in_bars.clamp(1, crate::transport::MAX_COUNT_IN_BARS);
             self.time_sig = g.transport.time_sig;
-            self.record_sync = g.transport.record_sync;
             if !matches!(self.drag, Drag::Bpm { .. }) {
                 self.bpm = g.transport.bpm;
             }
@@ -7007,17 +6869,6 @@ impl DemoApp {
                 self.time = 0.0;
             }
             self.playing = now_playing;
-        }
-        if now >= self.ui_arm_grace {
-            if let Some(rec) = &self.recorder {
-                if rec.is_live() {
-                    let s = rec.snapshot();
-                    self.arm_master = s.armed_master;
-                    for (i, a) in s.armed_rigs.iter().enumerate().take(Self::MAX_RIGS) {
-                        self.arm_rigs[i] = *a;
-                    }
-                }
-            }
         }
         // File-player mirror (rule 33): settings can come from any frontend
         // (chat, MCP, CLI send) — the engine's publication is the truth.
@@ -7513,8 +7364,6 @@ impl DemoApp {
             session,
             rigs,
             mix: self.rig_mix,
-            arm_master: self.arm_master,
-            arm_rigs: self.arm_rigs,
             active: self.active_rig,
             voices: self.voice_rows(),
             is_agent: false,
@@ -7884,8 +7733,6 @@ impl DemoApp {
         let voice_rows = self.voice_rows();
         let keep_mix = self.rig_mix;
         let keep_active = self.active_rig;
-        let keep_arms = self.arm_rigs;
-        let keep_arm_master = self.arm_master;
 
         let (ns, new_id, new_voice_rows) = if n_rigs <= 1 {
             let mut ns = s.clone();
@@ -7953,9 +7800,7 @@ impl DemoApp {
         self.apply_session(&ns).map_err(|e| e.to_string())?;
         self.restore_voice_rows(&new_voice_rows);
         self.rig_mix = keep_mix;
-        self.set_record_arm(None, keep_arm_master);
         for i in 0..self.rig_count().min(Self::MAX_RIGS) {
-            self.set_record_arm(Some(i), keep_arms[i]);
             self.send_rig_mix(i);
         }
         self.active_rig = usize::MAX;
@@ -8539,11 +8384,6 @@ impl DemoApp {
         self.adopt_rig_devices();
         self.restore_voice_rows(&snap.voices);
         self.rig_mix = snap.mix;
-        self.set_record_arm(None, snap.arm_master);
-        for i in 0..list.len().min(Self::MAX_RIGS) {
-            self.set_record_arm(Some(i), snap.arm_rigs[i]);
-        }
-        self.sync_recorder_rig_names();
         self.active_rig = usize::MAX; // force set_active_rig to regroup
         self.set_active_rig(active);
         for i in 0..list.len() { self.send_rig_mix(i); }
@@ -8574,26 +8414,6 @@ impl DemoApp {
 
     fn undo_agent_tool(&mut self, undo: bool) -> String {
         match self.undo_agent(undo) { Ok(s) | Err(s) => s }
-    }
-
-    /// Play (or stop) the last recorded take through the file player.
-    fn toggle_take_playback(&mut self, path: &str, secs: f64) {
-        let playing = self.take_play_until > self.ui_time;
-        let gain = if playing { 0.0 } else { 0.8 };
-        if let Some(pc) = &self.player_ctrl {
-            if !playing {
-                pc.play(path);
-            }
-        }
-        if let Some(bus) = &self.bus {
-            // The play-enable is the engine's (AUM circular toggle): stopping
-            // disables it; the load from pc.play() enables and starts.
-            if playing {
-                let _ = bus.lock().unwrap().send(Command::SetPlayerEnable { on: false });
-            }
-            let _ = bus.lock().unwrap().send(Command::SetPlayer { gain });
-        }
-        self.take_play_until = if playing { 0.0 } else { self.ui_time + secs as f32 + 0.2 };
     }
 
     fn keyboard_open(&self) -> bool { self.dock == DockView::Keyboard }
@@ -9924,8 +9744,6 @@ impl DemoApp {
                         | "play"
                         | "stop"
                         | "tap_tempo"
-                        | "record_start"
-                        | "record_stop"
                 ))
                 || matches!(name, "undo" | "redo"))
         {
@@ -9952,7 +9770,6 @@ impl DemoApp {
                 "count_in_enabled": self.count_in_enabled,
                 "count_in_bars": self.count_in_bars,
                 "time_signature": self.time_sig.to_json(),
-                "record_sync": self.record_sync,
                 "bpm": self.bpm,
                 "player": serde_json::json!({
                     "loaded": self.player.loaded,
@@ -11335,89 +11152,6 @@ impl DemoApp {
                 let nodes: Vec<u32> = self.units.iter().filter(|u| u.transport).map(|u| u.node_id).collect();
                 self.agent_activity.record(origin, "Transport stop", nodes, now);
                 "master transport stopped (every metronome stops)".into()
-            }
-            "record_start" => {
-                if self.recorder.is_none() || self.bus.is_none() {
-                    return "recording unavailable: no audio engine (recorder/bus missing)".into();
-                }
-                self.sync_recorder_rig_names();
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::RecordStart);
-                }
-                let masters: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                self.agent_activity.record(origin, "Record start", masters, now);
-                "recording started (armed targets → ~/Music/kabelsalat/)".into()
-            }
-            "record_stop" => {
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::RecordStop);
-                }
-                let masters: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                self.agent_activity.record(origin, "Record stop", masters, now);
-                "recording stopped".into()
-            }
-            "record_save_last" => {
-                let secs = args.get("seconds").and_then(|v| v.as_f64());
-                match self.save_retro_take(secs) {
-                    Ok(seconds) => {
-                        let masters: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                        self.agent_activity.record(origin, "Save the last minutes", masters, now);
-                        serde_json::json!({
-                            "saving": true,
-                            "seconds": seconds,
-                            "into": crate::record::record_dir(),
-                            "next": "record_status names the take folder (retro.last_folder) once it is written",
-                        }).to_string()
-                    }
-                    Err(e) => format!("not saved: {e}"),
-                }
-            }
-            t if crate::soundcheck::TOOLS.contains(&t) => {
-                self.sync_recorder_rig_names(); // the device names a replay maps by
-                crate::soundcheck::tool(t, args, crate::soundcheck::LIVE.get(), &crate::record::record_dir()).to_string()
-            }
-            "record_status" => match &self.recorder {
-                Some(r) => serde_json::to_value(r.snapshot())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|e| format!("record status: {e}")),
-                None => "{\"recording\":false,\"available\":false}".into(),
-            },
-            "set_record_arm" => {
-                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                let rig_arg = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize);
-                let armed = args.get("armed").and_then(|v| v.as_bool()).unwrap_or(true);
-                let which: Option<usize> = if target.eq_ignore_ascii_case("master") || (rig_arg.is_none() && target.is_empty()) {
-                    None
-                } else {
-                    let r = rig_arg.unwrap_or(0);
-                    let n = self.rig_count();
-                    if r >= n {
-                        return format!("no rack {r}: there are {n}");
-                    }
-                    Some(r)
-                };
-                self.set_record_arm(which, armed);
-                let label = match which {
-                    None => "Master arm".to_string(),
-                    Some(r) => format!("Rack {} arm", r + 1),
-                };
-                self.agent_activity.record(origin, format!("{label} = {armed}"), vec![], now);
-                serde_json::json!({
-                    "target": match which { None => "master", Some(_) => "rig" },
-                    "rig": which,
-                    "armed": armed,
-                    "armed_master": self.arm_master,
-                    "armed_rigs": self.arm_rigs[..self.rig_count().min(Self::MAX_RIGS)],
-                }).to_string()
-            }
-            "set_record_sync" => {
-                let on = args.get("on").and_then(|v| v.as_bool()).unwrap_or(!self.record_sync);
-                self.set_record_sync(on);
-                if self.bus.is_some() && self.graph_pub.is_some() {
-                    self.pending_agent_origin = Some((origin, now + 1.0));
-                }
-                self.agent_activity.record(origin, format!("Record sync = {on}"), vec![], now);
-                serde_json::json!({"record_sync": self.record_sync}).to_string()
             }
             "set_node_playing" => {
                 let Some(node) = args.get("node").and_then(|v| v.as_u64()) else {
@@ -15895,54 +15629,6 @@ impl DemoApp {
         }
     }
 
-    fn set_record_arm(&mut self, rig: Option<usize>, armed: bool) {
-        self.ui_arm_grace = self.ui_time + 0.6;
-        match rig {
-            None => {
-                self.arm_master = armed;
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::SetRecordArm { rig: None, armed });
-                }
-            }
-            Some(r) => {
-                let r = r.min(Self::MAX_RIGS - 1);
-                self.arm_rigs[r] = armed;
-                if armed {
-                    if let Some(rec) = &self.recorder {
-                        rec.ensure_stem(r as u8);
-                    }
-                }
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap().send(Command::SetRecordArm { rig: Some(r as u8), armed });
-                }
-            }
-        }
-        self.sync_recorder_rig_names();
-    }
-
-    fn sync_recorder_rig_names(&self) {
-        if let Some(rec) = &self.recorder {
-            let n = self.rig_count();
-            let names: Vec<String> = (0..n).map(|i| self.rig_name(i)).collect();
-            rec.set_rig_names(names);
-            // What a gig take's manifest names (#400): its inputs, its
-            // song/part markers and its MIDI devices.
-            let inputs = self.units.iter()
-                .filter(|u| matches!(u.node_kind, UnitKind::AudioIn))
-                .map(|u| (u.node_id, sentence_case(&u.name)))
-                .collect();
-            rec.set_input_names(inputs);
-            let parts = self.setlist.songs.iter()
-                .flat_map(|s| s.parts.iter().map(move |p| (s.name.clone(), p.name.clone())))
-                .collect();
-            rec.set_part_names(parts);
-            rec.set_midi_ports(self.hw_devices.clone());
-        }
-        if let Some(sc) = crate::soundcheck::LIVE.get() {
-            sc.set_ports(self.hw_devices.clone());
-        }
-    }
-
     // -- mixer strips (#72–77) ----------------------------------------------
 
     /// One node's strip state (a default row when untouched).
@@ -18407,10 +18093,8 @@ impl DemoApp {
         // Mixer follows its rig; the new rig starts at unity (applied after
         // the reload — build_rack resets the mixer).
         let mut mix = [crate::engine::RigMix::DEFAULT; crate::control::MAX_RIGS];
-        let mut arms = [false; crate::control::MAX_RIGS];
         for (i, (k, _)) in rigs.iter().enumerate() {
             mix[i] = k.map_or(crate::engine::RigMix::DEFAULT, |o| self.rig_mix[o.min(Self::MAX_RIGS - 1)]);
-            arms[i] = k.map_or(false, |o| self.arm_rigs[o.min(Self::MAX_RIGS - 1)]);
         }
         let active = match delete {
             None => rigs.len() - 1,
@@ -18439,7 +18123,6 @@ impl DemoApp {
         self.active_rig = usize::MAX; // force set_active_rig to regroup
         self.set_active_rig(active);
         for i in 0..list.len() { self.send_rig_mix(i); }
-        for i in 0..Self::MAX_RIGS { self.set_record_arm(Some(i), if i < list.len() { arms[i] } else { false }); }
         self.session_msg = msg;
         self.editor_status.clear(); // not "rack reloaded" noise for a rig edit
     }
@@ -18570,8 +18253,6 @@ impl DemoApp {
 
         let mut mix = self.rig_mix;
         mix[new_rig.min(Self::MAX_RIGS - 1)] = self.rig_mix[rig.min(Self::MAX_RIGS - 1)];
-        let mut arms = self.arm_rigs;
-        arms[new_rig.min(Self::MAX_RIGS - 1)] = false;
 
         self.load_as_rigs = Some((list.clone(), new_rig));
         self.apply_session(&ns)?;
@@ -18599,9 +18280,6 @@ impl DemoApp {
         for i in 0..list.len() {
             self.ui_mix_grace[i.min(Self::MAX_RIGS - 1)] = self.ui_time + 0.6;
             self.send_rig_mix(i);
-        }
-        for i in 0..Self::MAX_RIGS {
-            self.set_record_arm(Some(i), if i < list.len() { arms[i] } else { false });
         }
         self.session_msg = format!("Cloned {} → {clone_name}", names[rig]);
         self.editor_status.clear();
@@ -19195,15 +18873,13 @@ impl DemoApp {
     /// document pill (`● Name ▾`) + inline compact rig pills (ONLY when the
     /// Left Rail is closed) + 4 live `View` tabs (`Rack`, `Mixer`, `Matrix`,
     /// `Plugins`). Right: bottom-dock toggles (`Keyboard`/`Assistant`), agent
-    /// status, `REC`/`SYNC`, `DSP` readout, and monochrome `Settings` icon.
+    /// status, `DSP` readout, and monochrome `Settings` icon.
     fn rig_inputs_panel(&mut self, root: &mut egui::Ui) {
         const ROW_H: f32 = 26.0;
         let mut switch_rig: Option<usize> = None;
         let mut add_rig = false;
         let mut clone_rig: Option<usize> = None;
         let mut inline_demo: Option<Command> = None;
-        let mut soundcheck_stop = false;
-        let mut open_soundcheck = false;
         let mut open_matrix_rig: Option<usize> = None;
         let n = self.rig_count();
         if !self.nav_open {
@@ -19244,30 +18920,10 @@ impl DemoApp {
                     (false, true) => ("●", "an external agent (MCP) is working on your racks — click to pause it"),
                 };
 
-                let recording = self.recorder.as_ref().map(|r| r.is_recording()).unwrap_or(false);
-                let snap = self.recorder.as_ref().map(|r| r.snapshot());
-                let pending = snap.as_ref().map(|s| s.pending).unwrap_or(false);
-                let secs = snap.as_ref().map(|s| s.seconds).unwrap_or(0.0);
-                let rec_err = snap.as_ref().and_then(|s| s.error.clone());
-                let show_sync = win_w >= 980.0 || (!agent_visible && win_w >= 880.0);
-                let take_path = snap.as_ref().and_then(|s| s.path.clone()).filter(|_| {
-                    !recording && win_w >= 1180.0 && snap.as_ref().is_some_and(|s| s.takes > 0 && s.finalized)
-                });
-                let show_retro = !recording
-                    && win_w >= 1180.0
-                    && snap.as_ref().is_some_and(|s| retro_save_item(s).1);
-
                 // Reserve width for transient right-side badges before picking
                 // full wordmark / dock labels so Lock and View never get overlapped.
-                // Virtual Soundcheck on: the inputs play a take (#450).
-                self.sc_refresh_engaged();
-                let sc_on = self.soundcheck.engaged;
-                let sc_lbl = if narrow { "Take" } else if compact { "■ Take" } else { "■ Soundcheck" };
-                let transient_w = if sc_on { 118.0 } else { 0.0 }
-                    + if agent_visible { 136.0 } else { 0.0 }
-                    + if self.demo_playing.is_some() { 102.0 } else { 0.0 }
-                    + if take_path.is_some() { 130.0 } else { 0.0 }
-                    + if show_retro { 58.0 } else { 0.0 };
+                let transient_w = if agent_visible { 136.0 } else { 0.0 }
+                    + if self.demo_playing.is_some() { 102.0 } else { 0.0 };
                 let eff_w = win_w - transient_w;
                 let show_wordmark = eff_w >= 1180.0 || (eff_w >= 1000.0 && self.nav_open);
                 let compact_docks = compact || eff_w < 1080.0;
@@ -19297,27 +18953,23 @@ impl DemoApp {
                 let kb_w = theme::segmented_item_width(ui, kb_lbl, dock_font.clone(), dock_pad_x);
                 let dock_w = theme::segmented_tray_width(&[kb_w]);
 
-                let rec_label = rec_chip_label(recording, pending, secs);
-                let rec_w = rec_chip_width(ui, &rec_label, recording);
-                let sync_w = if show_sync { theme::chip_button_width(ui, "SYNC") + gap } else { 0.0 };
                 let agent_w = if agent_visible { theme::chip_button_width(ui, agent_label) + gap } else { 0.0 };
-                let take_play_lbl = if self.take_play_until > self.ui_time { "■ Stop" } else { "▶ Play" };
-                let take_w = if take_path.is_some() {
-                    theme::chip_button_width(ui, "Folder") + theme::chip_button_width(ui, take_play_lbl) + gap * 2.0
-                } else {
-                    0.0
-                };
-                let retro_w = if show_retro { theme::chip_button_width(ui, "Retro") + gap } else { 0.0 };
                 let demo_lbl = if narrow { "■" } else if compact_docks { "■ Demo" } else { "■ Stop demo" };
                 let demo_w = if self.demo_playing.is_some() {
                     theme::chip_button_width(ui, demo_lbl) + gap
                 } else {
                     0.0
                 };
-                let right_sep_w = if narrow { 0.0 } else { (1.0 + gap) * 2.0 };
-                let sc_w = if sc_on { theme::chip_button_width(ui, sc_lbl) + gap } else { 0.0 };
-                let right_w = 26.0 /* settings */ + gap + dsp.width + gap + sync_w + rec_w + gap
-                    + retro_w + take_w + demo_w + sc_w + agent_w + right_sep_w + dock_w + 8.0;
+                let has_status_chip = self.demo_playing.is_some() || agent_visible;
+                let right_sep_w = if narrow {
+                    0.0
+                } else if has_status_chip {
+                    (1.0 + gap) * 2.0
+                } else {
+                    1.0 + gap
+                };
+                let right_w = 26.0 /* settings */ + gap + dsp.width + gap
+                    + demo_w + agent_w + right_sep_w + dock_w + 8.0;
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), ROW_H),
@@ -19613,7 +19265,7 @@ impl DemoApp {
                             });
                         }
 
-                        // ── Zone 3 (Right): Settings ⚙ ← DSP | SYNC REC ← Take/Retro/Demo/Agent | Dock ──
+                        // ── Zone 3 (Right): Settings ⚙ ← DSP | Demo/Agent | Dock ──
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = gap;
 
@@ -19632,81 +19284,7 @@ impl DemoApp {
                                 }
                             }
 
-                            if !narrow { nav_separator(ui); }
-
-                            if show_sync {
-                                let sync = self.record_sync;
-                                if theme::live_toggle_chip(ui, "SYNC", sync)
-                                    .on_hover_text("start/stop recording with the master transport (Space)")
-                                    .clicked()
-                                {
-                                    self.set_record_sync(!sync);
-                                }
-                            }
-
-                            let rec_resp = rec_chip(ui, recording, pending, secs)
-                                .on_hover_text("record armed targets to ~/Music/kabelsalat/ (bar-quantized while playing; right-click for Sync and to save the last minutes)");
-                            if rec_resp.clicked() {
-                                self.toggle_recording();
-                            }
-                            theme::Dropdown::new("rec_ctx", "")
-                                .popup_min_width(240.0)
-                                .text_size(12.0)
-                                .show_context_menu(&rec_resp, |menu| {
-                                    if menu.item(self.record_sync, "Sync with transport (Space)") {
-                                        self.set_record_sync(!self.record_sync);
-                                    }
-                                    if menu.item(false, "Soundcheck… (Ctrl+K)") {
-                                        open_soundcheck = true;
-                                    }
-                                    menu.separator();
-                                    let (label, can) = retro_save_item(&snap.clone().unwrap_or_default());
-                                    if menu.item_enabled(false, can, &label) {
-                                        let _ = self.save_retro_take(None);
-                                    }
-                                });
-                            if let Some(err) = rec_err {
-                                if win_w >= 1100.0 {
-                                    ui.label(egui::RichText::new(err).size(11.0).color(theme::ACCENT_BRIGHT))
-                                        .on_hover_text("recording failed to start or write");
-                                }
-                            }
-
-                            if show_retro {
-                                if theme::chip_button(ui, "Retro", false)
-                                    .on_hover_text("save the retrospective audio buffer to disk")
-                                    .clicked()
-                                {
-                                    let msg = match self.save_retro_take(None) {
-                                        Ok(s) => format!("Saved last {s:.0}s retrospective take"),
-                                        Err(e) => e,
-                                    };
-                                    self.session_msg = msg.clone();
-                                    self.notify_patch(&msg);
-                                }
-                            }
-
-                            if let Some(path) = take_path {
-                                if theme::chip_button(ui, "Folder", false).on_hover_text("open the recordings folder").clicked() {
-                                    open_folder(&crate::record::record_dir());
-                                }
-                                let playing = self.take_play_until > self.ui_time;
-                                if theme::chip_button(ui, take_play_lbl, playing)
-                                    .on_hover_text("play the last take through the master")
-                                    .clicked()
-                                {
-                                    self.toggle_take_playback(&path, secs);
-                                }
-                            }
-
-                            if sc_on {
-                                let r = theme::chip_button(ui, sc_lbl, true)
-                                    .on_hover_text("Virtual Soundcheck is on: the inputs play a recorded take, not the stage. Click to stop and go back to the stage.");
-                                ui.painter().rect_stroke(r.rect, theme::RADIUS_CONTROL, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
-                                if r.clicked() {
-                                    soundcheck_stop = true;
-                                }
-                            }
+                            if !narrow && has_status_chip { nav_separator(ui); }
 
                             if let Some(demo) = self.demo_playing {
                                 let rig_idx = demo.rig as usize;
@@ -19780,12 +19358,6 @@ impl DemoApp {
             } else if let Err(e) = self.clone_rig(r, None) {
                 self.session_msg = format!("Clone rack failed: {e}");
             }
-        }
-        if soundcheck_stop {
-            self.sc_stop();
-        }
-        if open_soundcheck {
-            self.open_soundcheck();
         }
         if let Some(cmd) = inline_demo {
             self.agent_demo_until = None;
@@ -20547,28 +20119,6 @@ impl DemoApp {
                                         *backing_open = None;
                                     }
                                 });
-                                let wavs: Vec<std::path::PathBuf> = std::fs::read_dir(crate::record::record_dir())
-                                    .ok()
-                                    .into_iter()
-                                    .flatten()
-                                    .flatten()
-                                    .map(|e| e.path())
-                                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
-                                    .take(8)
-                                    .collect();
-                                if !wavs.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        for wav in wavs {
-                                            let lbl = wav.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                            if theme::wrapped_chip_button(ui, &lbl, false).clicked() {
-                                                *set_backing = Some((si, Some(wav.to_string_lossy().into_owned())));
-                                                *backing_open = None;
-                                            }
-                                        }
-                                    });
-                                }
                             });
                     }
                     ui.add_space(6.0);
@@ -23510,29 +23060,6 @@ impl DemoApp {
             );
         }
         Self::settings_gap(ui);
-
-        let minutes = self.retro_minutes;
-        let fmt_len = |m: u32| if m == 0 { "Off".to_string() } else { format!("{m} min") };
-        let mb_per_min = sr * 2.0 * 4.0 * 60.0 / 1e6;
-        let desc = format!(
-            "Keeps what you play in memory, so you can save a take after the fact (right-click REC). \
-             {mb_per_min:.0}\u{a0}MB per minute for the master and for each armed stem; a new length starts over."
-        );
-        Self::settings_row(ui, "Keep the last", &desc, |ui| {
-            let dd_w = (ui.available_width() - 8.0).clamp(130.0, 220.0);
-            theme::Dropdown::new("dd_settings_retro", &fmt_len(minutes))
-                .width(dd_w)
-                .popup_min_width(140.0)
-                .text_size(12.0)
-                .show_ui(ui, |menu| {
-                    for &m in crate::retro::MINUTES_CHOICES {
-                        if menu.item(minutes == m, &fmt_len(m)) {
-                            actions.push(SettingsAction::SetRetroMinutes(m));
-                        }
-                    }
-                });
-        });
-        Self::settings_gap(ui);
         self.settings_audio_doctor_section(ui);
     }
 
@@ -23560,19 +23087,6 @@ impl DemoApp {
             |ui| {
                 if theme::chip_button(ui, if reopen_on { "On" } else { "Off" }, reopen_on).clicked() {
                     actions.push(SettingsAction::ToggleReopenLastSession);
-                }
-            },
-        );
-        Self::settings_gap(ui);
-
-        let sync_on = self.record_sync;
-        Self::settings_row(
-            ui,
-            "Sync recording with transport",
-            "Starts and stops recording automatically with master transport play/stop (Space). Remembered across restarts.",
-            |ui| {
-                if theme::chip_button(ui, if sync_on { "On" } else { "Off" }, sync_on).clicked() {
-                    actions.push(SettingsAction::ToggleRecordSync);
                 }
             },
         );
@@ -24032,15 +23546,6 @@ impl DemoApp {
                     (Ok(()), false) => "Reopening last session on launch disabled".into(),
                 };
             }
-            SettingsAction::ToggleRecordSync => {
-                let next = !self.record_sync;
-                self.set_record_sync(next);
-                self.settings_msg = if next {
-                    "Recording synced with transport".into()
-                } else {
-                    "Recording transport sync disabled".into()
-                };
-            }
             SettingsAction::SetUiScale(scale) => {
                 let norm = crate::config::normalize_ui_scale(scale);
                 self.ui_scale_pref = norm;
@@ -24146,17 +23651,6 @@ impl DemoApp {
                 Ok(msg) => self.settings_msg = msg,
                 Err(e) => self.settings_msg = format!("Buffer size failed: {e}"),
             },
-            SettingsAction::SetRetroMinutes(minutes) => {
-                self.retro_minutes = minutes;
-                if let Some(rec) = &self.recorder {
-                    rec.set_retro_seconds(minutes * 60);
-                }
-                self.settings_msg = match (crate::record::save_retro_minutes(minutes), minutes) {
-                    (Err(e), _) => format!("Saving the retrospective length failed: {e}"),
-                    (Ok(()), 0) => "Retrospective recording off".into(),
-                    (Ok(()), m) => format!("Keeping the last {m} min"),
-                };
-            }
             SettingsAction::Plugins(action) => self.apply_plugin_folder_action(action),
         }
     }
@@ -27100,29 +26594,6 @@ impl DemoApp {
         self.master_transport(self.playing);
     }
 
-    /// Toggle master/stem recording (REC chip). The engine is the authority: it
-    /// flips the recorder's recording flag and messages the writer thread.
-    /// Save what retrospective recording kept (the last `secs`, None = all)
-    /// as a new take; the writer thread writes it.
-    fn save_retro_take(&mut self, secs: Option<f64>) -> Result<f64, String> {
-        self.sync_recorder_rig_names();
-        let rec = self.recorder.as_ref().ok_or("recording unavailable: no audio engine")?;
-        rec.save_last(secs)
-    }
-
-    fn toggle_recording(&mut self) {
-        self.sync_recorder_rig_names();
-        let (recording, pending) = self
-            .recorder
-            .as_ref()
-            .map(|r| (r.is_recording(), r.is_pending()))
-            .unwrap_or((false, false));
-        if let Some(bus) = &self.bus {
-            let cmd = if recording || pending { Command::RecordStop } else { Command::RecordStart };
-            let _ = bus.lock().unwrap().send(cmd);
-        }
-    }
-
     /// Master transport (Space, masthead circle, transport window, assistant
     /// transport_play/stop): send TransportPlay/Stop. The engine sets every
     /// transport-capable node and publishes; faces follow via
@@ -28315,7 +27786,6 @@ impl DemoApp {
             || self.load_setlist_dialog.is_some()
             || self.rename_rig_dialog.is_some()
             || self.strip_rename.is_some()
-            || self.soundcheck.export_open
             // The quick-add picker owns keys and clicks while it is open (#307).
             || self.quick_add.is_some()
         {
@@ -28476,10 +27946,6 @@ impl DemoApp {
             if i.consume_key(Modifiers::NONE, Key::Comma) {
                 self.toggle_stage(StageView::Settings);
             }
-            // Virtual Soundcheck (#450).
-            if i.consume_key(Modifiers::COMMAND, Key::K) {
-                self.toggle_stage(StageView::Soundcheck);
-            }
             if self.cc_learn.as_ref().is_some_and(|l| l.capture.is_some())
                 && i.consume_key(Modifiers::NONE, Key::Enter)
             {
@@ -28499,8 +27965,7 @@ impl DemoApp {
                 || self.save_chain_dialog.is_some()
                 || self.load_rig_dialog.is_some()
                 || self.save_setlist_dialog.is_some()
-                || self.load_setlist_dialog.is_some()
-                || self.soundcheck.export_open;
+                || self.load_setlist_dialog.is_some();
             if !(self.popup_open_at_start && !self.show_help)
                 && (!modal_open || self.confirm_delete_rig_preset.is_some())
                 && i.consume_key(Modifiers::NONE, Key::Escape)
@@ -30367,8 +29832,6 @@ impl DemoApp {
         let mut m = self.rig_mix[rig.min(Self::MAX_RIGS - 1)];
         let mut vol = m.vol;
         let old = (m.vol, m.pan, m.mute, m.solo);
-        let armed = self.arm_rigs[rig.min(Self::MAX_RIGS - 1)];
-        let mut arm_toggle = false;
         // What MIDI learn binds on this bus (#75), keyed by the rig's Master node.
         let dest = |app: &Self, c: MixControl| app.rig_bus_node(rig).map(|n| (n, c.param(), CcTarget::Mix));
         let [vol_dest, pan_dest, mute_dest, solo_dest] = MixControl::ALL.map(|c| dest(self, c));
@@ -30400,8 +29863,8 @@ impl DemoApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                // M · S · R: three 26 px buttons, 4 px apart.
-                ui.add_space(((STRIP_W - 86.0) * 0.5).max(4.0));
+                // M · S: two 26 px buttons, 4 px apart.
+                ui.add_space(((STRIP_W - 56.0) * 0.5).max(4.0));
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let mb = egui::Button::new(egui::RichText::new("M").size(11.0)
                         .color(if m.mute { theme::DARK_PANEL } else { theme::CREAM_MID }))
@@ -30417,17 +29880,9 @@ impl DemoApp {
                 let sr = ui.add(sb);
                 self.mixer_learn_ui(ui, &sr, sr.rect, solo_dest);
                 if sr.on_hover_text("solo this rack (un-solos the others) · right-click: MIDI learn").clicked() { m.solo = !m.solo; }
-                let rb = egui::Button::new(egui::RichText::new("R").size(11.0)
-                        .color(if armed { theme::ON_ACCENT } else { theme::CREAM_MID }))
-                    .fill(if armed { theme::ACCENT_DEEP } else { theme::DARK_PANEL_HI })
-                    .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
-                if ui.add(rb).on_hover_text("arm this rack's post-fader stem for recording").clicked() { arm_toggle = true; }
             });
             self.send_rows_ui(ui, SendSource::Rig(rig as u8));
         });
-        if arm_toggle {
-            self.set_record_arm(Some(rig), !armed);
-        }
         if self.mixer_scroll_target == Some(NavJumpTarget::Rig(rig as u8)) {
             ui.scroll_to_rect_animation(bus_resp.response.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
             self.mixer_scroll_target = None;
@@ -30497,8 +29952,7 @@ impl DemoApp {
     }
 
     /// The master out strip (#72/#77): output device choice (#31), master
-    /// insert slots before the fixed limiter, recording arm, and aux bus
-    /// creation.
+    /// insert slots before the fixed limiter, and aux bus creation.
     #[allow(clippy::type_complexity)]
     fn master_strip_ui(
         &mut self,
@@ -30556,15 +30010,6 @@ impl DemoApp {
             };
             ui.label(egui::RichText::new(insert_note).size(10.5).color(theme::INK_2))
                 .on_hover_text("Master out → insert → … → limiter · warmth (fixed)");
-            ui.add_space(6.0);
-            let arm_m = self.arm_master;
-            let rmb = egui::Button::new(egui::RichText::new(if arm_m { "● ARM" } else { "○ ARM" }).size(11.0)
-                    .color(if arm_m { theme::ON_ACCENT } else { theme::CREAM_MID }))
-                .fill(if arm_m { theme::ACCENT_DEEP } else { theme::DARK_PANEL_HI })
-                .corner_radius(2.0).min_size(egui::vec2(58.0, 22.0));
-            if ui.add(rmb).on_hover_text("arm the master mix for recording").clicked() {
-                self.set_record_arm(None, !arm_m);
-            }
             // Aux buses return here; a new one is added here (issue #5). In
             // this column it costs the strips no width.
             ui.add_space(6.0);
@@ -32262,15 +31707,6 @@ impl DemoApp {
         }
     }
 
-    pub(super) fn set_record_sync(&mut self, on: bool) {
-        self.record_sync = on;
-        self.ui_transport_grace = self.ui_time + 0.6;
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap().send(Command::SetRecordSync { on });
-        }
-        let _ = crate::config::save_record_sync(on);
-    }
-
     pub(super) fn apply_startup_preferences(&mut self) {
         let last = crate::config::load_last_session();
         self.apply_startup_preferences_from(&Self::sessions_dir(), last.as_deref());
@@ -32298,8 +31734,6 @@ impl DemoApp {
                 "last_session": self.open_session.clone().or_else(crate::config::load_last_session),
                 "count_in_enabled": self.count_in_enabled,
                 "count_in_bars": self.count_in_bars,
-                "record_sync": self.record_sync,
-                "retro_minutes": self.retro_minutes,
             },
             "display": {
                 "reduce_motion": self.reduce_motion,
@@ -32384,17 +31818,6 @@ impl DemoApp {
 
         let autosave = obj.get("autosave").map(|v| parse_bool("autosave", v)).transpose()?;
         let reopen_last = obj.get("reopen_last_session").map(|v| parse_bool("reopen_last_session", v)).transpose()?;
-        let record_sync = obj.get("record_sync").map(|v| parse_bool("record_sync", v)).transpose()?;
-        let retro_minutes = match obj.get("retro_minutes") {
-            None => None,
-            Some(v) => {
-                let m = v.as_u64().ok_or("retro_minutes must be one of 0, 1, 2, 5, 10")? as u32;
-                if !crate::retro::MINUTES_CHOICES.contains(&m) {
-                    return Err("retro_minutes must be one of 0, 1, 2, 5, 10".into());
-                }
-                Some(m)
-            }
-        };
         let reduce_motion = obj.get("reduce_motion").map(|v| parse_bool("reduce_motion", v)).transpose()?;
         let ui_scale: Option<Option<f32>> = match obj.get("ui_scale") {
             None => None,
@@ -32474,18 +31897,6 @@ impl DemoApp {
             self.reopen_last_session = on;
             let _ = crate::config::save_reopen_last_session(on);
             changed.push("reopen_last_session");
-        }
-        if let Some(on) = record_sync {
-            self.set_record_sync(on);
-            changed.push("record_sync");
-        }
-        if let Some(mins) = retro_minutes {
-            self.retro_minutes = mins;
-            if let Some(rec) = &self.recorder {
-                rec.set_retro_seconds(mins * 60);
-            }
-            let _ = crate::record::save_retro_minutes(mins);
-            changed.push("retro_minutes");
         }
         if let Some(on) = reduce_motion {
             self.reduce_motion = on;
@@ -33057,19 +32468,11 @@ impl DemoApp {
             }
             // Tuner readout above the meter: note + cents (no signal → hint); clicking opens the tuner.
             let pitch = self.audio_in_tuners.get(&node).and_then(|(_, _, p)| *p);
-            // Virtual Soundcheck (#450): this input plays a take, not the device.
-            let from_take = self.soundcheck.engaged;
-            let text = if from_take {
-                "FROM TAKE".to_string()
-            } else {
-                match pitch {
-                    Some(p) => format!("{} {:+.0}¢", crate::audio_in::note_name(p.note), p.cents),
-                    None => "TUNE".into(),
-                }
+            let text = match pitch {
+                Some(p) => format!("{} {:+.0}¢", crate::audio_in::note_name(p.note), p.cents),
+                None => "TUNE".into(),
             };
-            let tcol = if from_take {
-                theme::ACCENT_BRIGHT
-            } else if self.tuner_on {
+            let tcol = if self.tuner_on {
                 theme::LIVE_TEAL
             } else if self.audio_in_tuner_rect(unit).is_some_and(|tr| self.face_hovered(painter, unit, tr)) {
                 theme::ACCENT_BRIGHT
@@ -36543,7 +35946,6 @@ impl DemoApp {
                 StageView::Sessions => self.sessions_stage(ui),
                 StageView::Plugins => self.plugins_stage(ui),
                 StageView::Settings => self.settings_stage(ui),
-                StageView::Soundcheck => self.soundcheck_stage(ui),
             }
         } else {
             self.back_controls_rect = Rect::NOTHING;
@@ -36573,7 +35975,6 @@ impl DemoApp {
         self.save_rig_modal(&ctx);
         self.save_chain_modal(&ctx);
         self.load_rig_modal(&ctx);
-        self.soundcheck_modal(&ctx);
         self.save_setlist_modal(&ctx);
         self.load_setlist_modal(&ctx);
         self.param_editor_window(&ctx);
@@ -36818,11 +36219,6 @@ impl eframe::App for DemoApp {
         }
         self.editor_open = false;
         self.editor_params.clear();
-        // Drain + finalize any take in flight and join the writer thread, so a
-        // clean exit never leaves a RIFF=36/data_size=0 shell behind.
-        if let Some(r) = self.recorder.take() {
-            r.shutdown();
-        }
     }
 }
 
@@ -37288,7 +36684,6 @@ struct BuiltAudio {
     player_ctrl: crate::player::PlayerControl,
     /// Retired player buffers to free on this (UI) thread.
     player_retire_rx: rtrb::Consumer<Arc<[f32]>>,
-    recorder: std::sync::Arc<crate::record::RecorderShared>,
     rig_snapshot: Arc<Mutex<crate::control::RigSnapshot>>,
     graph_pub: Arc<Mutex<crate::engine::GraphPub>>,
     edge_levels: Arc<EdgeLevels>,
@@ -37358,16 +36753,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let (player_back_tx, player_retire_rx) = rtrb::RingBuffer::<Arc<[f32]>>::new(4);
     engine.set_player_channels(player_rx, player_back_tx);
     let player_ctrl = crate::player::start(player_tx);
-    // Master recorder: writer thread + ring; engine holds the tap, the UI (and
-    // the bridge via LIVE_RECORDER) hold the shared status.
-    let (recorder_tap, recorder) = crate::record::start(crate::record::record_dir(), sample_rate as u32, 2);
-    engine.set_recorder(recorder_tap);
-    let _ = crate::record::LIVE_RECORDER.set(recorder.clone());
-    // Virtual Soundcheck (#400): its chunk pool is allocated here, off the
-    // audio thread.
-    let (soundcheck_feed, soundcheck) = crate::soundcheck::channel(sample_rate as u32);
-    engine.set_soundcheck(soundcheck_feed);
-    let _ = crate::soundcheck::LIVE.set(soundcheck);
     let (voice_tx, voice_rx) = rtrb::RingBuffer::<VoiceMsg>::new(VOICE_RING);
     let (voice_retire_tx, voice_retire_rx) = rtrb::RingBuffer::<VoiceBack>::new(VOICE_RING);
     engine.set_voice_channels(voice_rx, voice_retire_tx);
@@ -37446,7 +36831,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
         sample_rate,
         player_ctrl,
         player_retire_rx,
-        recorder,
         rig_snapshot,
         graph_pub,
         edge_levels,
@@ -37554,7 +36938,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                             sample_rate,
                             player_ctrl,
                             player_retire_rx,
-                            recorder,
                             rig_snapshot,
                             graph_pub,
                             edge_levels,
@@ -37615,7 +36998,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                             shared_graph,
                             player_ctrl,
                             player_retire_rx,
-                            recorder,
                             rig_snapshot,
                             graph_pub,
                             edge_levels,
@@ -37650,7 +37032,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                     shared_graph,
                     player_ctrl,
                     player_retire_rx,
-                    recorder,
                     rig_snapshot,
                     graph_pub,
                     edge_levels,
@@ -37670,8 +37051,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                     app.remote = crate::bridge::remote();
                     app.player_ctrl = Some(player_ctrl);
                     app.player_retire_rx = Some(player_retire_rx);
-                    recorder.set_retro_seconds(app.retro_minutes * 60);
-                    app.recorder = Some(recorder);
                     app.audio_in_tx = Some(audio_in_tx);
                     app.audio_in_levels = Some(audio_in_levels);
                     app.lv2_loader_client = lv2_loader_client;
@@ -42536,74 +41915,6 @@ mod split_bpm_tests {
         assert_eq!(st["bpm"], serde_json::json!(120.0));
     }
 
-    #[test]
-    fn record_tools_parity_and_failure_surfacing() {
-        // Rule 6 + finding #10: record tools exist in MCP AND
-        // exec_tool, and record_start does not claim success without a recorder.
-        for t in ["record_start", "record_stop", "record_status", "record_save_last", "set_record_sync", "set_record_arm"] {
-            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
-        }
-
-        // No audio engine (bus/recorder absent): record_start must fail loudly.
-        let mut app = DemoApp::new_with_sink(None);
-        assert!(app.bus.is_none() && app.recorder.is_none());
-        let r = app.exec_tool("record_start", &serde_json::json!({}));
-        assert!(r.contains("unavailable"), "record_start must not claim success without a recorder: {r}");
-        assert!(app.exec_tool("record_stop", &serde_json::json!({})).contains("stopped"));
-        assert!(app.exec_tool("record_status", &serde_json::json!({})).contains("\"available\":false"));
-
-        // set_record_sync flips the mirror and, with a bus, sends the command.
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        let r = app.exec_tool("set_record_sync", &serde_json::json!({"on": true}));
-        assert!(r.contains("\"record_sync\":true"), "{r}");
-        assert!(app.record_sync, "exec_tool mirrors record_sync");
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetRecordSync { on: true })), "sent SetRecordSync: {cmds:?}");
-
-        // set_record_arm: rig 0 arms its stem, master can be disarmed, and a
-        // rig that does not exist is refused (never clamped onto another rig).
-        let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 0, "armed": true}));
-        assert!(r.contains("\"armed\":true"), "{r}");
-        assert!(app.arm_rigs[0]);
-        app.exec_tool("set_record_arm", &serde_json::json!({"target": "master", "armed": false}));
-        assert!(!app.arm_master);
-        let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 9, "armed": true}));
-        assert!(r.contains("no rack 9"), "{r}");
-        assert!(!app.arm_rigs[7], "an out-of-range rack never arms the last slot");
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetRecordArm { rig: Some(0), armed: true })), "{cmds:?}");
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetRecordArm { rig: None, armed: false })), "{cmds:?}");
-    }
-
-    #[test]
-    fn record_arms_survive_a_rig_add_and_its_undo() {
-        // Rule 59/106: arm state is per rig and follows it through a rig add
-        // (renumbering reload) and an undo of a LATER job. Non-default values
-        // (rig armed, master disarmed) so a reset would show.
-        let (mut app, ctx) = demo();
-        app.undo_job = None;
-        app.exec_tool("set_record_arm", &serde_json::json!({"rig": 0, "armed": true}));
-        app.exec_tool("set_record_arm", &serde_json::json!({"target": "master", "armed": false}));
-        app.undo_job = None;
-        app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rig_count(), 2);
-        assert!(app.arm_rigs[0], "rack A stays armed across the rack add");
-        assert!(!app.arm_rigs[1], "the new rack starts disarmed");
-        assert!(!app.arm_master);
-        app.exec_tool("undo", &serde_json::json!({}));
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rig_count(), 1, "the rack add was undone");
-        assert!(app.arm_rigs[0], "undoing the later job keeps rack A armed");
-        assert!(!app.arm_master, "and the master disarmed");
-        app.exec_tool("undo", &serde_json::json!({}));
-        frame(&mut app, &ctx, vec![]);
-        assert!(!app.arm_rigs[0] && app.arm_master, "undoing the arm job restores the defaults");
-    }
-
     /// #87: the time signature is an agent tool, reaches the engine, is
     /// refused when the clock cannot count it, is undone, and travels with
     /// the session (a session that states none leaves it alone, rule 165).
@@ -47025,108 +46336,6 @@ mod settings_and_dropdown_tests {
         assert!(!texts.iter().any(|(t, _)| t.contains("overriding")), "{texts:?}");
     }
 
-    #[test]
-    fn the_keep_the_last_dropdown_sets_how_far_back_a_save_reaches() {
-        let dir = std::env::temp_dir().join(format!("ksalat-retro-ui-{}", std::process::id()));
-        let (tap, recorder) = crate::record::start(dir.clone(), 48_000, 2);
-        let mut app = DemoApp::new_with_sink(None);
-        app.recorder = Some(recorder.clone());
-        app.retro_minutes = 0;
-        app.stage_view = StageView::Settings;
-        assert!(app.exec_tool("record_save_last", &serde_json::json!({})).contains("retrospective recording is off"));
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 900.0);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        let title = texts.iter().find(|(t, _)| t == "Keep the last").expect("the row on the Audio page").1;
-        let trigger = texts.iter()
-            .find(|(t, r)| t == "Off" && (r.center().y - title.center().y).abs() < 12.0)
-            .expect("its dropdown, showing Off").1.center();
-        let (texts, _, _) = open_dropdown(&mut app, &ctx, size, trigger);
-        let opt = texts.iter().find(|(t, _)| t == "1 min").expect("the 1 min choice").1.center();
-        click_at(&mut app, &ctx, size, opt);
-        assert_eq!(app.retro_minutes, 1);
-        assert_eq!(recorder.snapshot().retro.length_seconds, 60, "the recorder keeps what the dropdown says");
-        assert!(app.settings_msg.contains("1 min"), "{}", app.settings_msg);
-        let r = app.exec_tool("record_save_last", &serde_json::json!({}));
-        assert!(r.contains("nothing has been played"), "no engine renders here: {r}");
-        drop(tap);
-        recorder.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #215: the Audio page's "Keep the last" row, and REC's right-click
-    /// menu offering what a recorder kept of 30 s rendered offline.
-    #[test]
-    #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat retro_shots -- --ignored"]
-    fn retro_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (w, h, name) in [(1280.0, 800.0, "retro-settings.png"), (781.0, 950.0, "retro-settings-781x950.png")] {
-            let mut app = DemoApp::new_with_sink(None);
-            app.retro_minutes = 2;
-            app.stage_view = StageView::Settings;
-            super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(name));
-        }
-        let takes = std::env::temp_dir().join(format!("ksalat-retro-shots-{}", std::process::id()));
-        let (tap, recorder) = crate::record::start(takes.clone(), 48_000, 2);
-        recorder.set_retro_seconds(120);
-        let (_bus, drain) = crate::control::command_bus();
-        let mut engine = crate::engine::GraphEngine::new(Graph::demo_patch(), drain, 48000.0, vec![]);
-        engine.set_recorder(tap);
-        let mut buf = vec![0.0f32; 512 * 2];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while recorder.snapshot().retro.kept_seconds == 0.0 {
-            assert!(std::time::Instant::now() < deadline, "the ring was never allocated");
-            engine.render(&mut buf, 2);
-        }
-        for _ in 0..(30 * 48000 / 512) {
-            engine.render(&mut buf, 2);
-        }
-        let size = Vec2::new(1280.0, 800.0);
-        let rec_at = {
-            let mut probe = DemoApp::new_with_sink(None);
-            probe.recorder = Some(recorder.clone());
-            let ctx = egui::Context::default();
-            let (texts, _, _) = warm(&mut probe, &ctx, size);
-            texts.iter().find(|(t, _)| t.ends_with("REC")).expect("the REC chip").1.center()
-        };
-        let mut app = DemoApp::new_with_sink(None);
-        app.recorder = Some(recorder.clone());
-        let press = |pressed| egui::Event::PointerButton {
-            pos: rec_at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
-        };
-        super::offline_shots::shot_with(&mut app, size, &dir.join("retro-rec-menu.png"), |_, i| match i {
-            2 => vec![egui::Event::PointerMoved(rec_at)],
-            3 => vec![press(true)],
-            4 => vec![press(false)],
-            _ => Vec::new(),
-        });
-        drop(engine);
-        recorder.shutdown();
-        let _ = std::fs::remove_dir_all(&takes);
-    }
-
-    #[test]
-    fn the_rec_menu_says_what_a_retrospective_save_holds() {
-        let mut r = crate::record::RecordStatus { armed_master: true, ..Default::default() };
-        assert_eq!(retro_save_item(&r), ("Save the last minutes: off in Settings → Audio".to_string(), false));
-        r.retro.length_seconds = 120;
-        assert!(!retro_save_item(&r).1, "nothing kept yet");
-        r.retro.kept_seconds = 83.6;
-        assert_eq!(retro_save_item(&r), ("Save the last 1:23".to_string(), true));
-        r.armed_master = false;
-        r.armed_rigs = vec![false, false];
-        assert_eq!(retro_save_item(&r), ("Save the last minutes: nothing is armed".to_string(), false));
-        r.armed_rigs[1] = true;
-        assert!(retro_save_item(&r).1, "an armed stem is enough");
-        r.recording = true;
-        assert_eq!(retro_save_item(&r), ("Save the last minutes: stop REC first".to_string(), false));
-        r.recording = false;
-        assert!(tool_changes_only_system("record_save_last"), "a save changes no patch: no undo step");
-        r.retro.saving = true;
-        assert!(!retro_save_item(&r).1, "one save at a time");
-    }
-
     // ---- #147: a bus on its own output ------------------------------------
 
     const M2: &str = "alsa_output.m2";
@@ -47350,7 +46559,7 @@ mod settings_and_dropdown_tests {
         let ctx = egui::Context::default();
         let size = Vec2::new(1280.0, 900.0);
 
-        // Session page: Reopen last session & Sync recording with transport.
+        // Session page: Reopen last session.
         let (texts, _, _) = open_settings_page(&mut app, &ctx, size, SettingsPage::Session.label());
         assert_settings_text_layout(&app, &texts, size);
         let chip_right_of = |texts: &[(String, Rect)], row_title: &str| {
@@ -47364,9 +46573,6 @@ mod settings_and_dropdown_tests {
         };
         click_at(&mut app, &ctx, size, chip_right_of(&texts, "Reopen last session"));
         assert!(app.reopen_last_session);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        click_at(&mut app, &ctx, size, chip_right_of(&texts, "Sync recording with transport"));
-        assert!(app.record_sync);
 
         // Display page: UI scale dropdown, Rack CPU overlay, System IME.
         let (texts, _, _) = open_settings_page(&mut app, &ctx, size, SettingsPage::Display.label());
@@ -50730,7 +49936,7 @@ mod window_size_layout_tests {
         assert!(bad.is_empty(), "{} layout defects:\n{}", bad.len(), bad.join("\n"));
     }
 
-    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 51] = [
+    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 48] = [
             ("rack", &|_| {}),
             ("rack back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -50820,9 +50026,6 @@ mod window_size_layout_tests {
             }),
             ("sessions", &|a| a.stage_view = StageView::Sessions),
             ("sessions-installed", &|a| { a.stage_view = StageView::Sessions; template_plugins_installed(a) }),
-            ("soundcheck", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Empty)),
-            ("soundcheck-takes", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Ready)),
-            ("soundcheck-playing", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Playing)),
             ("settings", &|a| a.stage_view = StageView::Settings),
             ("settings-audio-doctor", &|a| {
                 a.stage_view = StageView::Settings;
@@ -51629,7 +50832,7 @@ mod offline_shots {
     fn window_size_shots() {
         let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
         std::fs::create_dir_all(&dir).unwrap();
-        let views: [(&str, &dyn Fn(&mut DemoApp)); 29] = [
+        let views: [(&str, &dyn Fn(&mut DemoApp)); 24] = [
             ("rack", &|_| {}),
             ("back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -51639,11 +50842,6 @@ mod offline_shots {
             ("twentyrigs-rail", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.nav_open = true }),
             ("twentyrigs-mixer", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.stage_view = StageView::Mixer }),
             ("mixer", &|a| { a.load_multi_rig_demo(); a.stage_view = StageView::Mixer }),
-            ("armed", &|a| {
-                a.load_multi_rig_demo();
-                a.stage_view = StageView::Mixer;
-                a.set_record_arm(Some(1), true);
-            }),
             ("matrix", &|a| a.stage_view = StageView::Matrix),
             ("matrix-clock", &|a| {
                 a.stage_view = StageView::Matrix;
@@ -51694,10 +50892,6 @@ mod offline_shots {
             ("settings-mcp", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Mcp }),
             ("sessions", &|a| a.stage_view = StageView::Sessions),
             ("sessions-installed", &|a| { a.stage_view = StageView::Sessions; template_plugins_installed(a) }),
-            ("soundcheck", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Empty)),
-            ("soundcheck-takes", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Ready)),
-            ("soundcheck-playing", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Playing)),
-            ("soundcheck-export", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Export)),
             ("agent", &|a| a.stage_demo_agent(false)),
         ];
         let only = std::env::var("KABELSALAT_SHOTS_ONLY").ok();
@@ -52239,11 +51433,8 @@ mod navigator_tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         app.exec_tool("set_rig_mix", &serde_json::json!({"rig": 19, "vol": 0.4, "pan": 0.5}));
-        let r = app.exec_tool("set_record_arm", &serde_json::json!({"rig": 19, "armed": true}));
-        assert!(r.contains("\"armed\":true"), "{r}");
         assert_eq!((app.rig_mix[19].vol, app.rig_mix[19].pan), (0.4, 0.5));
         assert_eq!(app.rig_mix[7], crate::engine::RigMix::DEFAULT, "rack 8 keeps its own fader");
-        assert!(app.arm_rigs[19] && !app.arm_rigs[7], "rack 20 arms its own stem");
         let sel = app.exec_tool("select_setlist_part", &serde_json::json!({"song": 0, "part": 0}));
         assert!(sel.contains("\"song_name\":\"Encore\""), "{sel}");
         assert_eq!(app.rig_mix[19].vol, 0.3, "the saved part sets rack 20's level");

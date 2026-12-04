@@ -96,10 +96,6 @@ struct State {
     device_instruments: std::collections::BTreeMap<u32, String>,
     /// Headless: the CC bindings those profiles hold in `cc_maps`.
     instrument_bound: Vec<crate::instruments::Bound>,
-    /// Recorder status (headless): the shared handle the engine's tap writes.
-    record: Arc<crate::record::RecorderShared>,
-    /// "Sync to transport" mirror (the engine is authoritative via SetRecordSync).
-    record_sync: bool,
     /// Single-rig preset directory (isolated in unit tests).
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
@@ -124,7 +120,6 @@ struct State {
     system_ime: bool,
     reduce_motion: bool,
     autosave: bool,
-    retro_minutes: u32,
     cable_opacity: f32,
     cable_tension: f32,
     cpu_overlay: bool,
@@ -674,8 +669,6 @@ fn headless_config_json(st: &State) -> Value {
             "last_session": crate::config::load_last_session(),
             "count_in_enabled": st.count_in_enabled,
             "count_in_bars": st.count_in_bars,
-            "record_sync": st.record_sync,
-            "retro_minutes": st.retro_minutes,
         },
         "display": {
             "reduce_motion": st.reduce_motion,
@@ -765,17 +758,6 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
         .get("reopen_last_session")
         .map(|v| parse_bool("reopen_last_session", v))
         .transpose()?;
-    let record_sync = obj.get("record_sync").map(|v| parse_bool("record_sync", v)).transpose()?;
-    let retro_minutes = match obj.get("retro_minutes") {
-        None => None,
-        Some(v) => {
-            let m = v.as_u64().ok_or("retro_minutes must be one of 0, 1, 2, 5, 10")? as u32;
-            if !crate::retro::MINUTES_CHOICES.contains(&m) {
-                return Err("retro_minutes must be one of 0, 1, 2, 5, 10".into());
-            }
-            Some(m)
-        }
-    };
     let reduce_motion = obj.get("reduce_motion").map(|v| parse_bool("reduce_motion", v)).transpose()?;
     let ui_scale: Option<Option<f32>> = match obj.get("ui_scale") {
         None => None,
@@ -831,12 +813,6 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
         .map(|v| parse_bool("midi_through", v))
         .transpose()?;
 
-    if let Some(on) = record_sync {
-        send_cmd(st, Command::SetRecordSync { on })?;
-        st.record_sync = on;
-        let _ = crate::config::save_record_sync(on);
-    }
-
     let mut changed: Vec<&'static str> = Vec::new();
     let mut show_mode_dirty = false;
     if let Some(secs) = leave_hold {
@@ -876,14 +852,6 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
         st.reopen_last_session = on;
         let _ = crate::config::save_reopen_last_session(on);
         changed.push("reopen_last_session");
-    }
-    if record_sync.is_some() {
-        changed.push("record_sync");
-    }
-    if let Some(mins) = retro_minutes {
-        st.retro_minutes = mins;
-        let _ = crate::record::save_retro_minutes(mins);
-        changed.push("retro_minutes");
     }
     if let Some(on) = reduce_motion {
         st.reduce_motion = on;
@@ -1596,7 +1564,7 @@ struct SetCuesArgs {
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 struct SetShowControlArgs {
     /// next_song | prev_song | next_part | prev_part | panic | tap_tempo |
-    /// tuner | master_mute | backing_track | record | next_marker | prev_marker |
+    /// tuner | master_mute | backing_track | next_marker | prev_marker |
     /// loop_section | stop_at_section | show_mode | song_of_program.
     action: String,
     /// A CC (0..127): acts when it rises to 64 or above.
@@ -1660,12 +1628,6 @@ struct SetConfigArgs {
     /// Reopen the last saved/opened session automatically on launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reopen_last_session: Option<bool>,
-    /// Sync recording start/stop with master transport play/stop (Space).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    record_sync: Option<bool>,
-    /// Retrospective recording ring buffer length in minutes (0, 1, 2, 5, or 10).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    retro_minutes: Option<u32>,
     /// Snap rack animations and stop pulsing indicators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reduce_motion: Option<bool>,
@@ -1737,69 +1699,6 @@ struct SetMidiClockArgs {
     /// The MIDI in port to follow, by (part of) the name `get_midi_clock`
     /// lists under follow.inputs; "" clears.
     input: Option<String>,
-}
-
-/// Arguments for `set_record_sync`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct RecordSyncArgs {
-    /// Whether recording follows the master transport (play starts, stop stops).
-    on: bool,
-}
-
-/// Arguments for `set_record_arm`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SetRecordArmArgs {
-    /// Target: "master" or "rig" (defaults to "rig" when `rig` is set, else "master").
-    target: Option<String>,
-    /// 0-based rig index when arming a rig stem.
-    rig: Option<u8>,
-    /// True to arm, false to disarm (defaults to true).
-    armed: Option<bool>,
-}
-
-/// Arguments for `record_save_last`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct RecordSaveLastArgs {
-    /// How many seconds back to save (default: everything retrospective recording kept).
-    seconds: Option<f64>,
-}
-
-/// Arguments of the gig-take tools (#400): `list_takes`, `soundcheck_*`,
-/// `export_take`. Each tool reads the fields it names.
-#[derive(Debug, Default, Deserialize, JsonSchema, serde::Serialize)]
-struct TakeArgs {
-    /// Take folder: a name under ~/Music/kabelsalat or a full path (default: the newest take).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    take: Option<String>,
-    /// 0-based song/part marker (soundcheck_status lists them): its section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    marker: Option<u64>,
-    /// Position in the take, in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    seconds: Option<f64>,
-    /// A range instead of a marker: its start and end in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    start_seconds: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    end_seconds: Option<f64>,
-    /// soundcheck_start: loop the marker's section (or the whole take).
-    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
-    looped: Option<bool>,
-    /// soundcheck_loop: true plays on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    off: Option<bool>,
-    /// export_take: the full show mixdown (default true).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mixdown: Option<bool>,
-    /// export_take: "all" (default), "none", or 0-based rigs like "0,2".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    stems: Option<String>,
-    /// export_take: the raw inputs too.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    inputs: Option<bool>,
-    /// export_take: pcm24 (default), pcm16 or float32.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    format: Option<String>,
 }
 
 /// Arguments for `set_master_target`.
@@ -2894,9 +2793,9 @@ impl McpServer {
             .as_ref()
             .and_then(|p| p.lock().ok())
             .map(|g| g.transport);
-        let (playing, counting_in, count_in_beat, count_in_enabled, count_in_bars, bpm, record_sync) = match tp {
-            Some(t) => (t.playing, t.counting_in, t.count_in_beat, t.count_in_enabled, t.count_in_bars, t.bpm, t.record_sync),
-            None => (st.playing, false, 0, st.count_in_enabled, st.count_in_bars, 96.0, st.record_sync),
+        let (playing, counting_in, count_in_beat, count_in_enabled, count_in_bars, bpm) = match tp {
+            Some(t) => (t.playing, t.counting_in, t.count_in_beat, t.count_in_enabled, t.count_in_bars, t.bpm),
+            None => (st.playing, false, 0, st.count_in_enabled, st.count_in_bars, 96.0),
         };
         let time_sig = tp.map_or(crate::transport::TimeSig::FOUR_FOUR, |t| t.time_sig);
         let meter = st
@@ -2930,7 +2829,6 @@ impl McpServer {
             "count_in_enabled": count_in_enabled,
             "count_in_bars": count_in_bars,
             "time_signature": time_sig.to_json(),
-            "record_sync": record_sync,
             "bpm": bpm,
             "buffer_frames": counters.buffer_frames(),
             "buffer_latency_ms": counters.buffer_frames() as f64 / st.sample_rate * 1000.0,
@@ -6249,7 +6147,7 @@ impl McpServer {
     }
 
     /// Read permanent configuration in `~/.config/kabelsalat/config.json` (#437).
-    #[tool(name = "get_config", description = "Read kabelsalat's permanent configuration (~/.config/kabelsalat/config.json) and live settings: Show mode prefs (leave_hold_secs, clock_24h, show_notes, show_rig_meters, start_in_show_mode), MIDI Show controls, session prefs (autosave, reopen_last_session, last_session, count_in, record_sync, retro_minutes), display prefs (reduce_motion, ui_scale, cable_opacity, cable_tension, cpu_overlay, system_ime), plugins (sandbox), midi (midi_through), and audio prefs.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "get_config", description = "Read kabelsalat's permanent configuration (~/.config/kabelsalat/config.json) and live settings: Show mode prefs (leave_hold_secs, clock_24h, show_notes, show_rig_meters, start_in_show_mode), MIDI Show controls, session prefs (autosave, reopen_last_session, last_session, count_in), display prefs (reduce_motion, ui_scale, cable_opacity, cable_tension, cpu_overlay, system_ime), plugins (sandbox), midi (midi_through), and audio prefs.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_config(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6260,7 +6158,7 @@ impl McpServer {
     }
 
     /// Update permanent configuration in `~/.config/kabelsalat/config.json` (#437).
-    #[tool(name = "set_config", description = "Update one or more permanent configuration options in ~/.config/kabelsalat/config.json and apply them immediately: show_leave_hold_secs (0.25..=5.0), show_clock_24h, show_notes, show_rig_meters, start_in_show_mode (or nested show_mode object), autosave, reopen_last_session, record_sync, retro_minutes (0|1|2|5|10), reduce_motion, ui_scale (1.0..=3.0 or null for Auto), cable_opacity (0.3..=1.0), cable_tension (0.0..=1.0), cpu_overlay, system_ime, plugin_sandbox, midi_through.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "set_config", description = "Update one or more permanent configuration options in ~/.config/kabelsalat/config.json and apply them immediately: show_leave_hold_secs (0.25..=5.0), show_clock_24h, show_notes, show_rig_meters, start_in_show_mode (or nested show_mode object), autosave, reopen_last_session, reduce_motion, ui_scale (1.0..=3.0 or null for Auto), cable_opacity (0.3..=1.0), cable_tension (0.0..=1.0), cpu_overlay, system_ime, plugin_sandbox, midi_through.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_config(&self, Parameters(args): Parameters<SetConfigArgs>) -> Result<CallToolResult, McpError> {
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
         let mut st = self.state.lock().unwrap();
@@ -6494,202 +6392,6 @@ impl McpServer {
         st.count_in_bars = bars;
         let _ = crate::config::save_count_in(enabled, bars);
         ok_json(json!({"enabled": enabled, "bars": bars}))
-    }
-
-    /// Start recording armed targets (master mix and/or armed rig stems).
-    #[tool(name = "record_start", description = "Start recording armed targets (master mix and/or armed rig stems) to a new timestamped take folder under ~/Music/kabelsalat/ (Command::RecordStart). Bar-quantized when the transport rolls. Idempotent.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn record_start(&self) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Local(_)) && !st.record.is_live() {
-            return tool_err("recording unavailable: no audio engine (recorder not attached)");
-        }
-        if matches!(st.backend, Backend::Local(_)) {
-            let names: Vec<String> = st.rigs.lock().map(|s| s.rigs.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
-            st.record.set_rig_names(names);
-        }
-        if let Err(e) = send_cmd(&mut st, Command::RecordStart) {
-            return tool_err(e);
-        }
-        ok_json(json!({"recording": true}))
-    }
-
-    /// Stop recording.
-    #[tool(name = "record_stop", description = "Stop recording (Command::RecordStop): the writer drains the rings and finalizes all WAV headers. Bar-quantized when the transport rolls (a second stop stops immediately). Idempotent.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn record_stop(&self) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if let Err(e) = send_cmd(&mut st, Command::RecordStop) {
-            return tool_err(e);
-        }
-        ok_json(json!({"recording": false}))
-    }
-
-    /// Save the last minutes retrospective recording kept as a new take.
-    #[tool(name = "record_save_last", description = "Save what was just played, after the fact: retrospective recording keeps the last minutes of the master mix and of every armed rig's stem in memory, and this writes them as a new take folder under ~/Music/kabelsalat/, like a recording that had been running. seconds: how far back (default: everything kept, up to the length set in Settings → Audio). Returns the take folder once it is written.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
-    fn record_save_last(&self, Parameters(args): Parameters<RecordSaveLastArgs>) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        let remote = matches!(st.backend, Backend::Remote);
-        let local = (!remote).then(|| {
-            let names: Vec<String> = st.rigs.lock().map(|s| s.rigs.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
-            st.record.set_rig_names(names);
-            st.record.clone()
-        });
-        drop(st);
-        let status = || -> Result<Value, String> {
-            match &local {
-                Some(r) => serde_json::to_value(r.snapshot()).map_err(|e| format!("record status: {e}")),
-                None => {
-                    let reply = bridge::request(&json!({"op": "query", "name": "get_record"})).map_err(|e| format!("{e:#}"))?;
-                    Ok(reply.get("data").cloned().unwrap_or(Value::Null))
-                }
-            }
-        };
-        let before = match status() {
-            Ok(s) => s["retro"]["last_folder"].clone(),
-            Err(e) => return tool_err(e),
-        };
-        let asked = match &local {
-            Some(r) => r.save_last(args.seconds),
-            None => match bridge::request(&json!({"op": "ui", "tool": "record_save_last", "args": {"seconds": args.seconds}})) {
-                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                    let text = reply.get("data").and_then(Value::as_str).unwrap_or_default().to_string();
-                    match text.strip_prefix("not saved: ") {
-                        Some(e) => Err(e.to_string()),
-                        None => serde_json::from_str::<Value>(&text).ok().and_then(|v| v["seconds"].as_f64()).ok_or(text),
-                    }
-                }
-                Ok(reply) => Err(reply.get("error").and_then(Value::as_str).unwrap_or("ui tool failed").to_string()),
-                Err(e) => Err(format!("record_save_last needs the running app (attach): {e:#}")),
-            },
-        };
-        let seconds = match asked {
-            Ok(s) => s,
-            Err(e) => return tool_err(e),
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let snap = loop {
-            match status() {
-                Ok(s) if s["retro"]["saving"] != json!(true) || std::time::Instant::now() >= deadline => break s,
-                Ok(_) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => return tool_err(e),
-            }
-        };
-        let folder = &snap["retro"]["last_folder"];
-        if folder.is_string() && *folder != before {
-            return ok_json(json!({"folder": folder, "seconds": seconds}));
-        }
-        tool_err(snap["error"].as_str().unwrap_or("the take was not written in 10 s").to_string())
-    }
-
-    /// Recording status: path, folder, elapsed seconds, dropped frames, stems, armed targets.
-    /// A gig-take tool: on the engine here, or the attached app's.
-    fn take_tool(&self, name: &str, args: TakeArgs, remote: impl FnOnce(Value) -> Result<CallToolResult, McpError>) -> Result<CallToolResult, McpError> {
-        let args = serde_json::to_value(&args).unwrap_or(Value::Null);
-        let local = !matches!(self.state.lock().unwrap().backend, Backend::Remote);
-        if !local {
-            return remote(args);
-        }
-        let v = crate::soundcheck::tool(name, &args, crate::soundcheck::LIVE.get(), &crate::record::record_dir());
-        match v.get("error").and_then(Value::as_str) {
-            Some(e) => tool_err(e.to_string()),
-            None => ok_json(v),
-        }
-    }
-
-    #[tool(name = "list_takes", description = "List recorded gig takes under ~/Music/kabelsalat, newest first: folder, seconds, stems, raw inputs, song/part markers and MIDI events of each.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn list_takes(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
-        self.take_tool("list_takes", args, |a| Self::ui_bridge_tool("list_takes", a))
-    }
-
-    #[tool(name = "soundcheck_start", description = "Virtual Soundcheck: play a recorded take through the live rack. Every Audio In hears its recorded raw input instead of the stage, the recorded MIDI plays the instruments and the recorded song/part switches step the setlist; knob, fader and preset changes are heard at once. take (default newest), marker (start at its section) or seconds, loop=true loops the section (or the whole take).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn soundcheck_start(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
-        self.take_tool("soundcheck_start", args, |a| Self::ui_bridge_tool("soundcheck_start", a))
-    }
-
-    #[tool(name = "soundcheck_seek", description = "Jump the Virtual Soundcheck take to a song/part marker (0-based) or to seconds.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn soundcheck_seek(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
-        self.take_tool("soundcheck_seek", args, |a| Self::ui_bridge_tool("soundcheck_seek", a))
-    }
-
-    #[tool(name = "soundcheck_loop", description = "Loop a marker's section (marker) or a range (start_seconds, end_seconds) of the Virtual Soundcheck take; off=true plays on.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn soundcheck_loop(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
-        self.take_tool("soundcheck_loop", args, |a| Self::ui_bridge_tool("soundcheck_loop", a))
-    }
-
-    #[tool(name = "soundcheck_stop", description = "End Virtual Soundcheck: the inputs hear the stage again.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn soundcheck_stop(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
-        self.take_tool("soundcheck_stop", args, |a| Self::ui_bridge_tool("soundcheck_stop", a))
-    }
-
-    #[tool(name = "soundcheck_status", description = "Virtual Soundcheck state: take, position, current marker, markers with times, loop, inputs, underruns; also last_export of export_take.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn soundcheck_status(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
-        self.take_tool("soundcheck_status", args, |a| Self::ui_bridge_tool("soundcheck_status", a))
-    }
-
-    #[tool(name = "export_take", description = "Export a take after the gig: the full show mixdown (mixdown, default true), rig stems (stems: all, none or 0-based rigs like \"0,2\") and raw inputs (inputs), of the whole take, a marker's section or a seconds range, as 24-bit (default), 16-bit or float32 WAV into <take>/export. Runs in the background; soundcheck_status shows last_export.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
-    fn export_take(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
-        self.take_tool("export_take", args, |a| Self::ui_bridge_tool("export_take", a))
-    }
-
-    #[tool(name = "record_status", description = "Get recording status: recording (bool), pending (bool), path, folder, seconds, dropped_frames, finalized, stems, armed_master, armed_rigs, retro (retrospective recording: length_seconds, kept_seconds, saving, last_folder).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn record_status(&self) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            let reply = match bridge::request(&json!({"op": "query", "name": "get_record"})) {
-                Ok(r) => r,
-                Err(e) => return tool_err(format!("{e:#}")),
-            };
-            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-                return tool_err(reply.get("error").and_then(Value::as_str).unwrap_or("bridge query failed"));
-            }
-            return ok_json(reply.get("data").cloned().unwrap_or(Value::Null));
-        }
-        ok_json(serde_json::to_value(st.record.snapshot()).unwrap_or(json!({})))
-    }
-
-    /// Arm or disarm a recording target (master mix or a rig's post-fader stem).
-    #[tool(name = "set_record_arm", description = "Arm or disarm a recording target (Command::SetRecordArm): target='master' (or omit target and rig) for the master mix, or rig=<0-based index> for a rig's post-fader stem. Armed targets record simultaneously into the same take folder.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_record_arm(&self, Parameters(args): Parameters<SetRecordArmArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        let armed = args.armed.unwrap_or(true);
-        let rig = if args.target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("master"))
-            || (args.rig.is_none() && args.target.is_none())
-        {
-            None
-        } else {
-            let r = args.rig.unwrap_or(0);
-            if r as usize >= control::MAX_RIGS {
-                return tool_err(format!("no rig {r}: stems exist for rigs 0..{}", control::MAX_RIGS - 1));
-            }
-            if matches!(st.backend, Backend::Local(_)) && armed {
-                st.record.ensure_stem(r);
-            }
-            Some(r)
-        };
-        if let Err(e) = send_cmd(&mut st, Command::SetRecordArm { rig, armed }) {
-            return tool_err(e);
-        }
-        ok_json(json!({
-            "target": if rig.is_none() { "master" } else { "rig" },
-            "rig": rig,
-            "armed": armed,
-        }))
-    }
-
-    /// Toggle sync-to-transport recording.
-    #[tool(name = "set_record_sync", description = "Toggle 'sync to transport' (Command::SetRecordSync): while on, master transport play starts a recording and stop stops it. The take begins at song beat 0 (after any count-in). Remembered in config.json.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_record_sync(&self, Parameters(args): Parameters<RecordSyncArgs>) -> Result<CallToolResult, McpError> {
-        let on = args.on;
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("set_record_sync", json!({"on": on}));
-        }
-        if let Err(e) = send_cmd(&mut st, Command::SetRecordSync { on }) {
-            return tool_err(e);
-        }
-        st.record_sync = on;
-        let _ = crate::config::save_record_sync(on);
-        ok_json(json!({"record_sync": on}))
     }
 
     /// Read the hot-wire MIDI matrix (sources x instrument sinks, MIDI cables, hardware devices, splits, and rules).
@@ -7391,7 +7093,6 @@ struct AudioHandles {
     node_times: Arc<crate::engine_info::NodeTimes>,
     sample_rate: f64,
     live: bool,
-    record: Arc<crate::record::RecorderShared>,
     /// Plays buses routed to their own output (#147); stops when dropped.
     _bus_outs: Option<crate::audio_out::BusOutputs>,
 }
@@ -7449,12 +7150,6 @@ fn try_build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> anyhow::Result<AudioHandles
     engine.set_rig_snapshot(rigs);
     let graph_pub = Arc::new(Mutex::new(GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
     engine.set_graph_pub(graph_pub.clone());
-    let (recorder_tap, record) = crate::record::start(crate::record::record_dir(), sample_rate as u32, 2);
-    record.set_retro_seconds(crate::record::retro_minutes_setting() * 60);
-    engine.set_recorder(recorder_tap);
-    let (soundcheck_feed, soundcheck) = crate::soundcheck::channel(sample_rate as u32);
-    engine.set_soundcheck(soundcheck_feed);
-    let _ = crate::soundcheck::LIVE.set(soundcheck);
     let level = engine.level_handle();
     let node_times = engine.node_times_handle();
     bridge::SAMPLE_RATE.store(sample_rate as u32, Ordering::Relaxed);
@@ -7474,7 +7169,7 @@ fn try_build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> anyhow::Result<AudioHandles
         None,
     )?;
     stream.play()?;
-    Ok(AudioHandles { mains, stream: Some(stream), bus, level, graph_pub, node_times, sample_rate, live: true, record, _bus_outs: bus_outs })
+    Ok(AudioHandles { mains, stream: Some(stream), bus, level, graph_pub, node_times, sample_rate, live: true, _bus_outs: bus_outs })
 }
 
 /// No audio device (or plugin failure): keep the engine rendering into a
@@ -7487,12 +7182,6 @@ fn dummy_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
     engine.set_rig_snapshot(rigs);
     let graph_pub = Arc::new(Mutex::new(GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
     engine.set_graph_pub(graph_pub.clone());
-    let (recorder_tap, record) = crate::record::start(crate::record::record_dir(), sample_rate as u32, 2);
-    record.set_retro_seconds(crate::record::retro_minutes_setting() * 60);
-    engine.set_recorder(recorder_tap);
-    let (soundcheck_feed, soundcheck) = crate::soundcheck::channel(sample_rate as u32);
-    engine.set_soundcheck(soundcheck_feed);
-    let _ = crate::soundcheck::LIVE.set(soundcheck);
     let level = engine.level_handle();
     let node_times = engine.node_times_handle();
     std::thread::Builder::new()
@@ -7505,7 +7194,7 @@ fn dummy_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
             }
         })
         .expect("spawning dummy audio thread");
-    AudioHandles { mains: vec![], stream: None, bus, level, graph_pub, node_times, sample_rate, live: false, record, _bus_outs: None }
+    AudioHandles { mains: vec![], stream: None, bus, level, graph_pub, node_times, sample_rate, live: false, _bus_outs: None }
 }
 
 fn build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
@@ -7584,7 +7273,6 @@ pub fn run() -> anyhow::Result<()> {
     if ci_enabled || ci_bars != 1 {
         let _ = audio.bus.send(Command::SetCountIn { enabled: ci_enabled, bars: ci_bars });
     }
-    let recorder = audio.record.clone(); // shut it down after the session ends
     let state = Arc::new(Mutex::new(State {
         graph: Graph::demo_patch(),
         backend: Backend::Local(audio.bus),
@@ -7600,8 +7288,6 @@ pub fn run() -> anyhow::Result<()> {
         cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
-        record: audio.record,
-        record_sync: crate::config::load_record_sync(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         setlists_dir_default: crate::session::default_setlists_dir(),
@@ -7616,21 +7302,15 @@ pub fn run() -> anyhow::Result<()> {
         system_ime: crate::config::load_system_ime(),
         reduce_motion: crate::config::load_reduce_motion(),
         autosave: crate::config::load_session_autosave(),
-        retro_minutes: crate::record::retro_minutes_setting(),
         cable_opacity: crate::config::load_cable_opacity(),
         cable_tension: crate::config::load_cable_tension(),
         cpu_overlay: crate::config::load_config_value("ui_cpu_overlay").and_then(|v| v.as_bool()).unwrap_or(false),
     }));
-    if state.lock().unwrap().record_sync {
-        let _ = send_cmd(&mut state.lock().unwrap(), Command::SetRecordSync { on: true });
-    }
     let server = McpServer { state, tool_router: McpServer::tool_router() };
     let result = serve_stdio(server, rpc_stdout, &mut audio.mains);
 
     // The stream and the CLAP main-thread handles stayed alive on this (the
-    // creating) thread for the whole session; tear them down last. Stop + join
-    // the recorder writer first so a take in flight is drained and finalized.
-    recorder.shutdown();
+    // creating) thread for the whole session; tear them down last.
     drop(audio.stream);
     drop(audio.mains);
     result
@@ -7657,8 +7337,6 @@ pub fn run_attach() -> anyhow::Result<()> {
         cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
-        record: Arc::new(crate::record::RecorderShared::new()),
-        record_sync: crate::config::load_record_sync(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         setlists_dir_default: crate::session::default_setlists_dir(),
@@ -7673,7 +7351,6 @@ pub fn run_attach() -> anyhow::Result<()> {
         system_ime: crate::config::load_system_ime(),
         reduce_motion: crate::config::load_reduce_motion(),
         autosave: crate::config::load_session_autosave(),
-        retro_minutes: crate::record::retro_minutes_setting(),
         cable_opacity: crate::config::load_cable_opacity(),
         cable_tension: crate::config::load_cable_tension(),
         cpu_overlay: crate::config::load_config_value("ui_cpu_overlay").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -7729,16 +7406,6 @@ mod tests {
         assert_ne!(v.get("isError").and_then(Value::as_bool), Some(true), "tool error: {v}");
         let text = v.pointer("/content/0/text").and_then(Value::as_str).expect("text content");
         serde_json::from_str(text).unwrap()
-    }
-
-    #[test]
-    fn a_rig_past_the_eighth_arms_its_stem() {
-        // #205: the tool refused rigs 8 and up.
-        let (server, _engine) = local_server();
-        let arm = |rig: u8| server.set_record_arm(Parameters(SetRecordArmArgs { target: None, rig: Some(rig), armed: Some(true) }));
-        assert_eq!(tool_json(&arm(19))["rig"], 19);
-        let past = arm(control::MAX_RIGS as u8).unwrap();
-        assert_eq!(past.is_error, Some(true), "{past:?}");
     }
 
     #[test]
@@ -7815,8 +7482,6 @@ mod tests {
             cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
-            record: Arc::new(crate::record::RecorderShared::new()),
-            record_sync: crate::config::load_record_sync(),
             rig_presets_dir: std::env::var_os("CARGO_TARGET_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
@@ -7852,7 +7517,6 @@ mod tests {
             system_ime: crate::config::load_system_ime(),
             reduce_motion: crate::config::load_reduce_motion(),
             autosave: crate::config::load_session_autosave(),
-            retro_minutes: crate::record::retro_minutes_setting(),
             cable_opacity: crate::config::load_cable_opacity(),
             cable_tension: crate::config::load_cable_tension(),
             cpu_overlay: false,
@@ -8631,25 +8295,6 @@ mod tests {
     }
 
     #[test]
-    fn record_start_fails_without_engine_and_set_record_sync_mirrors() {
-        // Finding #9/#10: headless local_server has a dummy (non-live) recorder,
-        // so record_start must report unavailable, not claim success. And
-        // set_record_sync exists + mirrors into State.
-        let (server, mut engine) = local_server();
-        let is_err = |res: Result<CallToolResult, McpError>| {
-            let v = serde_json::to_value(res.unwrap()).unwrap();
-            v.get("isError").and_then(Value::as_bool) == Some(true)
-        };
-        assert!(is_err(server.record_start()), "record_start must not claim success without a recorder");
-        assert!(is_err(server.record_save_last(Parameters(RecordSaveLastArgs { seconds: None }))), "nor record_save_last");
-        let mut buf = vec![0.0f32; 480 * 2];
-        let r = tool_json(&server.set_record_sync(Parameters(RecordSyncArgs { on: true })));
-        assert_eq!(r, json!({"record_sync": true}));
-        engine.render(&mut buf, 2); // drain SetRecordSync into the engine
-        assert!(engine.transport_pub().record_sync, "engine adopted record_sync");
-    }
-
-    #[test]
     fn strip_knob_tools_require_attached_app_when_headless() {
         let (server, _engine) = local_server();
         let is_err = |res: Result<CallToolResult, McpError>| {
@@ -9004,7 +8649,6 @@ mod tests {
             show_rig_meters: Some(false),
             start_in_show_mode: Some(true),
             reopen_last_session: Some(true),
-            record_sync: Some(true),
             ui_scale: Some(json!(1.75)),
             plugin_sandbox: Some(false),
             midi_through: Some(true),
@@ -9016,7 +8660,6 @@ mod tests {
         assert_eq!(updated["plugins"]["sandbox"], json!(false));
         assert_eq!(updated["midi"]["midi_through"], json!(true));
         engine.render(&mut buf, 2);
-        assert!(engine.transport_pub().record_sync);
 
         // Explicit `ui_scale: null` resets back to Auto (null).
         let reset = tool_json(&server.set_config(Parameters(SetConfigArgs {

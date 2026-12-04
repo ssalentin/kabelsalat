@@ -948,7 +948,7 @@ impl Rig {
 }
 
 /// Most rigs one session holds (#205). Every per-rig table (the engine's mix
-/// and zones, the recorder's stems and take mask, the UI mirrors) is a fixed
+/// and zones, the UI mirrors) is a fixed
 /// array of this size, so the audio thread never allocates for a rig.
 pub const MAX_RIGS: usize = 32;
 const _: () = assert!(MAX_RIGS <= 64, "per-rig bit masks are u64");
@@ -1541,21 +1541,6 @@ pub enum Command {
     /// Send a MIDI programme change (0..=127) to ONE instrument node: how an
     /// instrument with built-in programmes (setBfree) changes its sound.
     ProgramChange { node: NodeId, program: u8 },
-    /// Start recording the final master output to a new timestamped WAV under
-    /// ~/Music/kabelsalat/. Idempotent — a second start while recording is a
-    /// no-op. The writer thread generates the path, so no path crosses the
-    /// fixed-size bus.
-    RecordStart,
-    /// Stop recording: the writer drains the ring and finalizes the WAV header.
-    /// Idempotent — a stop while idle is a no-op.
-    RecordStop,
-    /// "Sync to transport": while on, master TransportPlay starts a recording
-    /// and TransportStop stops it (recording follows the master transport).
-    SetRecordSync { on: bool },
-    /// Arm or disarm a recording target (`rig: None` = master mix, `Some(r)` =
-    /// rig `r`'s post-fader stem). Armed targets are captured together in the
-    /// next take.
-    SetRecordArm { rig: Option<u8>, armed: bool },
     /// Reset the master-bus loudness meter (Bravo 1 "measure loop"): clears
     /// the integrated-loudness gate, windows, true-peak hold and band/LFE
     /// accumulators so a fresh integrated measurement starts now.
@@ -1702,10 +1687,6 @@ impl Command {
             | Command::LoadLv2Preset { .. }
             | Command::LoadLv2State { .. }
             | Command::ProgramChange { .. }
-            | Command::RecordStart
-            | Command::RecordStop
-            | Command::SetRecordSync { .. }
-            | Command::SetRecordArm { .. }
             | Command::ResetMeter
             | Command::SetMasterTarget { .. }
             | Command::RestoreMasterTarget { .. }
@@ -1897,11 +1878,6 @@ mod tests {
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 7, param: Some(0), target: crate::matrix::CcTarget::Knob, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: None, target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
-            Command::RecordStart,
-            Command::RecordStop,
-            Command::SetRecordSync { on: true },
-            Command::SetRecordArm { rig: None, armed: true },
-            Command::SetRecordArm { rig: Some(1), armed: true },
             Command::ResetMeter,
             Command::SetMasterTarget { lufs: Some(-14.0) },
             Command::SetMasterTarget { lufs: None },

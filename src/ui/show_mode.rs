@@ -93,10 +93,19 @@ fn regions(screen: Rect, meter_rows: usize) -> Regions {
     Regions { top, hero, next, meters, bottom }
 }
 
+/// Seconds east of UTC for `secs` in the system time zone (0 if unknown).
+fn local_utc_offset(secs: i64) -> i64 {
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r writes only into `tm`; both pointers are valid.
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok { tm.tm_gmtoff as i64 } else { 0 }
+}
+
 /// The local wall-clock time: `"21:47"` in 24-hour mode or `"9:47 PM"` in 12-hour mode (rule 54).
 fn clock_now(clock_24h: bool) -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let day = (secs + crate::record::local_utc_offset(secs)).rem_euclid(86_400);
+    let day = (secs + local_utc_offset(secs)).rem_euclid(86_400);
     let hour = day / 3600;
     let min = day % 3600 / 60;
     if clock_24h {
@@ -367,9 +376,6 @@ impl DemoApp {
         };
         let next_part = sl.current().and_then(|(s, _, pos)| s.parts.get(pos.part + 1).map(|p| p.name.clone()));
         let mut indicators = Vec::new();
-        if self.recorder.as_ref().is_some_and(|r| r.is_recording()) {
-            indicators.push(("● REC", theme::CLIP_BRIGHT));
-        }
         if self.player.playing || self.player.pending {
             indicators.push(("♫ TRACK", theme::LIVE_TEAL));
         }

@@ -462,9 +462,6 @@ impl DemoApp {
         if moved(ShowAction::Tuner) % 2 == 1 {
             self.tuner_on = !self.tuner_on;
         }
-        if moved(ShowAction::Record) % 2 == 1 {
-            self.toggle_recording();
-        }
         if moved(ShowAction::ShowMode) % 2 == 1 {
             let next = self.show_mode.is_none();
             self.set_show_mode(next);
@@ -1461,9 +1458,6 @@ mod tests {
         assert!(s.app.tuner_on, "the tuner opens");
         s.tap(&press_of(idx(ShowAction::Tuner)));
         assert!(!s.app.tuner_on, "and closes");
-        s.sent.clear();
-        s.tap(&press_of(idx(ShowAction::Record)));
-        assert!(s.sent.iter().any(|c| matches!(c, Command::RecordStart)), "the app starts recording: {:?}", s.sent);
         assert!(s.app.show_mode.is_none());
         s.tap(&press_of(idx(ShowAction::ShowMode)));
         assert!(s.app.show_mode.is_some(), "ShowMode control opens Show mode");
@@ -1568,8 +1562,8 @@ mod tests {
         }
         assert!(!UI_BRIDGE_TOOLS.contains(&"set_setlist_footswitch"), "one tool for every action");
         let mut app = DemoApp::new_with_sink(None);
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_control", &serde_json::json!({"action": "record", "note": 40, "device": 0}))).unwrap();
-        assert_eq!(v["actions"].as_array().unwrap().iter().find(|r| r["action"] == "record").unwrap()["control"]["note"], 40, "{v}");
+        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_control", &serde_json::json!({"action": "master_mute", "note": 40, "device": 0}))).unwrap();
+        assert_eq!(v["actions"].as_array().unwrap().iter().find(|r| r["action"] == "master_mute").unwrap()["control"]["note"], 40, "{v}");
         app.exec_tool("set_show_control", &serde_json::json!({"action": "song_of_program", "device": 3}));
         assert!(app.effective_program_selects_song(3));
         let v: serde_json::Value = serde_json::from_str(&app.exec_tool("get_show_controls", &serde_json::json!({}))).unwrap();
@@ -1649,7 +1643,6 @@ mod tests {
                 (ShowAction::NextSong, 0, ShowMsg::Note(36)),
                 (ShowAction::Panic, 0, ShowMsg::Note(37)),
                 (ShowAction::Tuner, 1, ShowMsg::Program(9)),
-                (ShowAction::Record, 1, ShowMsg::Cc(85)),
                 (ShowAction::ShowMode, 1, ShowMsg::Cc(86)),
             ] {
                 app.persist_show_control(action, Some(dev), None, None, msg);
@@ -1833,7 +1826,6 @@ mod tests {
             "show_rig_meters": false,
             "start_in_show_mode": true,
             "reopen_last_session": true,
-            "record_sync": true,
             "ui_scale": 1.5,
             "cpu_overlay": true,
             "system_ime": true,
@@ -1846,7 +1838,6 @@ mod tests {
         assert_eq!(updated["show_mode"]["show_rig_meters"], false);
         assert_eq!(updated["show_mode"]["start_in_show_mode"], true);
         assert_eq!(updated["session"]["reopen_last_session"], true);
-        assert_eq!(updated["session"]["record_sync"], true);
         assert_eq!(updated["display"]["ui_scale"], 1.5);
         assert_eq!(updated["display"]["cpu_overlay"], true);
         assert_eq!(updated["display"]["system_ime"], true);
@@ -1892,7 +1883,6 @@ mod tests {
                 (ShowAction::NextSong, 0, None, ShowMsg::Note(36)),
                 (ShowAction::Panic, 0, Some(0), ShowMsg::Note(37)),
                 (ShowAction::Tuner, 1, None, ShowMsg::Program(9)),
-                (ShowAction::Record, 1, None, ShowMsg::Cc(85)),
                 (ShowAction::ShowMode, 1, None, ShowMsg::Cc(86)),
             ] {
                 app.persist_show_control(action, Some(dev), None, ch, msg);

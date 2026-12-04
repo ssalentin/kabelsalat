@@ -120,7 +120,7 @@ pub(crate) fn refused_while_paused(req: &Value) -> bool {
         || tool.starts_with("list_")
         || tool.starts_with("search_")
         || tool.starts_with("inspect_")
-        || matches!(tool, "preshow_check" | "audio_doctor" | "record_status" | "soundcheck_status");
+        || matches!(tool, "preshow_check" | "audio_doctor");
     op == Some("cmd") || (op == Some("ui") && !reads)
 }
 
@@ -440,17 +440,6 @@ fn handle_line_with_pub(
                 Ok(c) => c,
                 Err(e) => return err_reply(format!("invalid Command: {e}")),
             };
-            if let Some(rec) = crate::record::LIVE_RECORDER.get() {
-                match cmd {
-                    Command::SetRecordArm { rig: Some(r), armed: true } => rec.ensure_stem(r),
-                    Command::RecordStart => {
-                        if let Ok(s) = rigs.lock() {
-                            rec.set_rig_names(s.rigs.iter().map(|m| m.name.clone()).collect());
-                        }
-                    }
-                    _ => {}
-                }
-            }
             // Agent undo: let the app snapshot BEFORE the engine applies the
             // edit (best effort — an idle/absent UI must not block the bus).
             // Never while holding the bus lock: the UI frame may need it.
@@ -576,7 +565,6 @@ fn handle_line_with_pub(
                     "count_in_enabled": tp.count_in_enabled,
                     "count_in_bars": tp.count_in_bars,
                     "time_signature": tp.time_sig.to_json(),
-                    "record_sync": tp.record_sync,
                     "bpm": tp.bpm,
                     "buffer_frames": c.buffer_frames(),
                     "buffer_latency_ms": c.buffer_frames() as f64 / sample_rate * 1000.0,
@@ -592,18 +580,8 @@ fn handle_line_with_pub(
                     "meter": meter,
                 }})
             }
-            Some("get_record") => {
-                let rec = match crate::record::LIVE_RECORDER.get() {
-                    Some(r) => r.snapshot(),
-                    None => crate::record::RecordStatus::default(),
-                };
-                match serde_json::to_value(rec) {
-                    Ok(data) => json!({"ok": true, "data": data}),
-                    Err(e) => err_reply(format!("serializing record status: {e}")),
-                }
-            }
             other => err_reply(format!(
-                "unknown query '{}' (use get_graph|get_status|get_rigs|get_record)",
+                "unknown query '{}' (use get_graph|get_status|get_rigs)",
                 other.unwrap_or("<missing>")
             )),
         },
@@ -876,7 +854,6 @@ mod tests {
                 count_in_bars: 2,
                 bpm: 124.0,
                 time_sig: crate::transport::TimeSig { num: 6, den: 8 },
-                record_sync: false,
             },
             ..Default::default()
         }));

@@ -55,16 +55,11 @@ mod preshow;
 mod plugin_dirs;
 mod plugins;
 mod plugin_window;
-mod preview;
-mod record;
-mod retro;
 mod rope;
 mod session;
 mod setlist;
 mod show;
-mod soundcheck;
 mod sounds;
-mod take;
 mod theme;
 mod transport;
 mod ui;
@@ -73,7 +68,7 @@ mod vital;
 mod vst3;
 mod watchdog;
 
-const MODES: &str = "app [--headless], crash-test, sandbox-test, preview, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, guitar-rig-test, midi-test, host-test, ui-demo, mcp [--attach], send, session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, record-test, cc-map-test, meter-test, target-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, sound-library-test, many-voices-test, arp-test, demo-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, setlist-window-test, levels-test [--save <dir>], preshow-check <session.ksalat>, send-test, lv2-async-test, organ-test, editor-test [plugin-id...], catalog-install-test [id...]";
+const MODES: &str = "app [--headless], crash-test, sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, guitar-rig-test, midi-test, host-test, ui-demo, mcp [--attach], send, session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, meter-test, target-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, sound-library-test, many-voices-test, arp-test, demo-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, setlist-window-test, levels-test [--save <dir>], preshow-check <session.ksalat>, send-test, lv2-async-test, organ-test, editor-test [plugin-id...], catalog-install-test [id...]";
 
 fn main() -> anyhow::Result<()> {
     plugin_window::ensure_x11_egl_platform();
@@ -89,7 +84,6 @@ fn run() -> anyhow::Result<()> {
     match mode.as_str() {
         "app" => watchdog::run_app(std::env::args().any(|a| a == "--headless")),
         "crash-test" => watchdog::run_test(),
-        "preview" => preview::run(),
         "audio-test" => audio::run_test(),
         "factory-test" => factory::run_test(),
         "first-run-test" => firstrun::run_test(),
@@ -206,8 +200,6 @@ fn run() -> anyhow::Result<()> {
         "main-controls-test" => engine::main_controls_test(),
         "meter-test" => engine::meter_test(),
         "target-test" => engine::target_test(),
-        "record-test" => record::run_test(),
-        "gig-test" => engine::gig_test::run(std::env::args().any(|a| a == "--keep")),
         "audio-in-test" => audio_in::run_test(),
         "audio-out-test" => audio_out::run_test(),
         "hotplug-test" => audio_recover::run_test(),

@@ -954,10 +954,21 @@ impl ClapVoice {
     }
 
     /// Push a command directly from the audio thread (lock-free, allocation-free).
+    /// Never drops a release command (note-off, pedal release, All Notes Off)
+    /// when `rt_cmds` is full: evicts the oldest non-release entry instead.
     pub fn push_rt(&mut self, cmd: VoiceCmd) {
         if self.rt_cmds.len() < self.rt_cmds.capacity() {
             self.rt_cmds.push(cmd);
+        } else if sandbox::is_release_cmd(cmd) {
+            if let Some(pos) = self.rt_cmds.iter().position(|&c| !sandbox::is_release_cmd(c)) {
+                self.rt_cmds.remove(pos);
+                self.rt_cmds.push(cmd);
+            }
         }
+    }
+
+    pub(crate) fn remaining_rt_capacity(&self) -> usize {
+        self.rt_cmds.capacity().saturating_sub(self.rt_cmds.len())
     }
 
     /// Native `(min, max)` range for `id`, if reported by the plugin.
@@ -1047,6 +1058,7 @@ impl ClapVoice {
         }
         if let Some(sb) = &mut self.sandbox {
             return sb.take_wake_request()
+                || sb.has_pending_events()
                 || !self.rt_cmds.is_empty()
                 || !self.cmds_rx.is_empty()
                 || self.sched_idx < self.schedule.len();
@@ -1075,8 +1087,9 @@ impl ClapVoice {
         if let Some(f) = &self.factory {
             return f.sounding() || !self.rt_cmds.is_empty() || !self.cmds_rx.is_empty() || self.sched_idx < self.schedule.len();
         }
-        if self.sandbox.is_some() {
-            return !self.rt_cmds.is_empty()
+        if let Some(sb) = &self.sandbox {
+            return sb.has_pending_events()
+                || !self.rt_cmds.is_empty()
                 || !self.cmds_rx.is_empty()
                 || self.sched_idx < self.schedule.len();
         }
@@ -1142,58 +1155,32 @@ impl ClapVoice {
         }
     }
 
+    fn drain_rt_cmds(&mut self, n: usize) {
+        while self.rt_cmds.len() < self.rt_cmds.capacity() {
+            let Ok(cmd) = self.cmds_rx.pop() else { break };
+            self.rt_cmds.push(cmd);
+        }
+        while self.sched_idx < self.schedule.len()
+            && self.schedule[self.sched_idx].0 < self.frame + n as u64
+        {
+            if self.rt_cmds.len() >= self.rt_cmds.capacity() {
+                break;
+            }
+            self.rt_cmds.push(self.schedule[self.sched_idx].1);
+            self.sched_idx += 1;
+        }
+    }
+
     fn render_block(&mut self, n: usize, inp: Option<&[f32]>, out: &mut [f32], transport: &Transport) {
-        if let Some(f) = &mut self.factory {
-            while let Ok(cmd) = self.cmds_rx.pop() {
-                if self.rt_cmds.len() < self.rt_cmds.capacity() {
-                    self.rt_cmds.push(cmd);
-                }
+        if self.factory.is_some() || self.sandbox.is_some() || self.vst3.is_some() {
+            self.drain_rt_cmds(n);
+            if let Some(f) = &mut self.factory {
+                f.render_block(&mut out[..n * 2], &self.rt_cmds);
+            } else if let Some(sb) = &mut self.sandbox {
+                sb.render_block(n, inp, out, transport, &self.rt_cmds);
+            } else if let Some(v) = &mut self.vst3 {
+                v.render_block(n, inp, out, transport, &self.rt_cmds);
             }
-            while self.sched_idx < self.schedule.len() && self.schedule[self.sched_idx].0 < self.frame + n as u64 {
-                if self.rt_cmds.len() < self.rt_cmds.capacity() {
-                    self.rt_cmds.push(self.schedule[self.sched_idx].1);
-                }
-                self.sched_idx += 1;
-            }
-            f.render_block(&mut out[..n * 2], &self.rt_cmds);
-            self.rt_cmds.clear();
-            self.frame += n as u64;
-            return;
-        }
-        if let Some(sb) = &mut self.sandbox {
-            while let Ok(cmd) = self.cmds_rx.pop() {
-                if self.rt_cmds.len() < self.rt_cmds.capacity() {
-                    self.rt_cmds.push(cmd);
-                }
-            }
-            while self.sched_idx < self.schedule.len()
-                && self.schedule[self.sched_idx].0 < self.frame + n as u64
-            {
-                if self.rt_cmds.len() < self.rt_cmds.capacity() {
-                    self.rt_cmds.push(self.schedule[self.sched_idx].1);
-                }
-                self.sched_idx += 1;
-            }
-            sb.render_block(n, inp, out, transport, &self.rt_cmds);
-            self.rt_cmds.clear();
-            self.frame += n as u64;
-            return;
-        }
-        if let Some(v) = &mut self.vst3 {
-            while let Ok(cmd) = self.cmds_rx.pop() {
-                if self.rt_cmds.len() < self.rt_cmds.capacity() {
-                    self.rt_cmds.push(cmd);
-                }
-            }
-            while self.sched_idx < self.schedule.len()
-                && self.schedule[self.sched_idx].0 < self.frame + n as u64
-            {
-                if self.rt_cmds.len() < self.rt_cmds.capacity() {
-                    self.rt_cmds.push(self.schedule[self.sched_idx].1);
-                }
-                self.sched_idx += 1;
-            }
-            v.render_block(n, inp, out, transport, &self.rt_cmds);
             self.rt_cmds.clear();
             self.frame += n as u64;
             return;
@@ -4658,6 +4645,44 @@ mod patch_search_tests {
         }
         assert!(peak > 1e-4, "reused Dexed should render non-zero audio (peak={peak})");
         main.retire(voice);
+    }
+
+    #[test]
+    fn push_rt_never_drops_note_off_and_cmds_rx_retains_overflow_across_blocks() {
+        let (mut voice, _main) = ClapVoice::from_factory(crate::factory::Kind::Piano, 48000.0);
+        for i in 0..EVENT_CAP {
+            voice.push_rt(VoiceCmd::Param(ClapId::new(i), 0.25));
+        }
+        assert_eq!(voice.remaining_rt_capacity(), 0);
+        voice.push_rt(VoiceCmd::NoteOff(69));
+        assert_eq!(voice.rt_cmds.len(), EVENT_CAP as usize);
+        assert!(
+            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))),
+            "NoteOff must evict a non-release entry instead of being dropped"
+        );
+        voice.rt_cmds.clear();
+
+        let ctrl = voice.controller();
+        for i in 0..300u32 {
+            ctrl.set_param(ClapId::new(i), 0.5);
+        }
+        ctrl.note_off(69);
+
+        voice.drain_rt_cmds(256);
+        assert_eq!(voice.rt_cmds.len(), EVENT_CAP as usize);
+        assert!(
+            voice.has_pending_work(),
+            "overflow commands past EVENT_CAP must stay queued in cmds_rx"
+        );
+        voice.rt_cmds.clear();
+
+        voice.drain_rt_cmds(256);
+        assert_eq!(voice.rt_cmds.len(), 301 - EVENT_CAP as usize);
+        assert!(
+            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))),
+            "queued NoteOff must drain on the following block"
+        );
+        assert!(voice.cmds_rx.is_empty());
     }
 }
 

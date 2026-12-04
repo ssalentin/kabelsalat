@@ -12,6 +12,7 @@
 //!   worker with the unit's last saved state, and hot-swaps the new shared
 //!   memory handle into the audio thread via a wait-free `rtrb` ring.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -49,9 +50,41 @@ pub fn sandbox_enabled() -> bool {
 }
 
 const SHM_MAGIC: u32 = 0x4B53_4C54; // "KSLT"
-const SHM_VERSION: u32 = 1;
+const SHM_VERSION: u32 = 2;
 pub const MAX_SHM_FRAMES: usize = 512;
-const MAX_SHM_EVENTS: usize = 256;
+const SHM_EVENT_RING_CAP: usize = 512;
+const _: () = assert!(SHM_EVENT_RING_CAP.is_power_of_two());
+const SHM_RELEASE_RESERVE: usize = 64;
+const PENDING_CMD_CAP: usize = 512;
+
+/// True when a raw 3-byte MIDI channel message releases sound (note-off,
+/// velocity-0 note-on, pedal release on CC 64/66/69, or All Sound/Notes Off).
+pub(crate) fn is_midi_release(status: u8, d1: u8, d2: u8) -> bool {
+    match status & 0xF0 {
+        0x80 => true,
+        0x90 => d2 == 0,
+        0xB0 => (matches!(d1, 64 | 66 | 69) && d2 < 64) || matches!(d1, 120 | 121 | 123),
+        _ => false,
+    }
+}
+
+/// True when `cmd` releases held notes/pedals and must never be dropped when
+/// a sandboxed worker falls behind or an event queue fills.
+pub(crate) fn is_release_cmd(cmd: VoiceCmd) -> bool {
+    match cmd {
+        VoiceCmd::NoteOff(_) => true,
+        VoiceCmd::Midi([s, d1, d2]) => is_midi_release(s, d1, d2),
+        _ => false,
+    }
+}
+
+fn is_note_on_cmd(cmd: VoiceCmd) -> bool {
+    match cmd {
+        VoiceCmd::NoteOn(_, _) => true,
+        VoiceCmd::Midi([s, _, d2]) => (s & 0xF0) == 0x90 && d2 > 0,
+        _ => false,
+    }
+}
 
 /// Consecutive deadline misses before the audio side stops waiting on a hung
 /// worker and lets the supervisor restart it.
@@ -127,6 +160,21 @@ impl ShmEvent {
     }
 }
 
+#[repr(C)]
+struct ShmPayload {
+    frames: u32,
+    has_input: u32,
+    transport_playing: u32,
+    transport_sig_num: u8,
+    transport_sig_den: u8,
+    _pad: [u8; 2],
+    transport_bpm: f64,
+    transport_beats: f64,
+    transport_seconds: f64,
+    in_buf: [f32; MAX_SHM_FRAMES * 2],
+    out_buf: [f32; MAX_SHM_FRAMES * 2],
+}
+
 #[repr(C, align(64))]
 struct ShmBlock {
     magic: u32,
@@ -141,19 +189,10 @@ struct ShmBlock {
     wake_requested: AtomicU32,
     param_edits_pending: AtomicU32,
     sample_rate: f64,
-    frames: u32,
-    has_input: u32,
-    transport_playing: u32,
-    transport_sig_num: u8,
-    transport_sig_den: u8,
-    _pad: [u8; 2],
-    transport_bpm: f64,
-    transport_beats: f64,
-    transport_seconds: f64,
-    event_count: u32,
-    events: [ShmEvent; MAX_SHM_EVENTS],
-    in_buf: [f32; MAX_SHM_FRAMES * 2],
-    out_buf: [f32; MAX_SHM_FRAMES * 2],
+    event_head: AtomicU32,
+    event_tail: AtomicU32,
+    events: [UnsafeCell<ShmEvent>; SHM_EVENT_RING_CAP],
+    payload: UnsafeCell<ShmPayload>,
 }
 
 fn encode_status(s: ProcessStatus) -> u32 {
@@ -325,6 +364,8 @@ impl ShmRegion<ShmBlock> {
         blk.wake_requested.store(0, Ordering::Relaxed);
         blk.param_edits_pending.store(0, Ordering::Relaxed);
         blk.sample_rate = sample_rate;
+        blk.event_head.store(0, Ordering::Relaxed);
+        blk.event_tail.store(0, Ordering::Relaxed);
         Ok(region)
     }
 
@@ -340,16 +381,32 @@ impl ShmRegion<ShmBlock> {
 }
 
 const LV2_SHM_MAGIC: u32 = 0x4B53_4C32; // "KSL2"
-const LV2_SHM_VERSION: u32 = 1;
+const LV2_SHM_VERSION: u32 = 2;
 pub const MAX_LV2_SHM_FRAMES: usize = 512;
 const MAX_LV2_CONTROLS: usize = 512;
 const MAX_LV2_MIDI_EVENTS: usize = 256;
+const LV2_MIDI_RING_CAP: usize = 512;
+const _: () = assert!(LV2_MIDI_RING_CAP.is_power_of_two());
+const LV2_RELEASE_RESERVE: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Lv2ShmMidiEvent {
     len: u8,
     bytes: [u8; 3],
+}
+
+#[repr(C)]
+struct Lv2ShmPayload {
+    frames: u32,
+    is_midi_fx: u32,
+    control_count: u32,
+    controls_dirty: u32,
+    controls: [f32; MAX_LV2_CONTROLS],
+    midi_out_count: u32,
+    midi_out: [Lv2ShmMidiEvent; MAX_LV2_MIDI_EVENTS],
+    in_buf: [f32; MAX_LV2_SHM_FRAMES * 2],
+    out_buf: [f32; MAX_LV2_SHM_FRAMES * 2],
 }
 
 #[repr(C, align(64))]
@@ -363,17 +420,10 @@ struct Lv2ShmBlock {
     latency_frames: AtomicU32,
     pending_worker_resp: AtomicU32,
     sample_rate: f64,
-    frames: u32,
-    is_midi_fx: u32,
-    control_count: u32,
-    controls_dirty: u32,
-    controls: [f32; MAX_LV2_CONTROLS],
-    midi_in_count: u32,
-    midi_in: [Lv2ShmMidiEvent; MAX_LV2_MIDI_EVENTS],
-    midi_out_count: u32,
-    midi_out: [Lv2ShmMidiEvent; MAX_LV2_MIDI_EVENTS],
-    in_buf: [f32; MAX_LV2_SHM_FRAMES * 2],
-    out_buf: [f32; MAX_LV2_SHM_FRAMES * 2],
+    midi_in_head: AtomicU32,
+    midi_in_tail: AtomicU32,
+    midi_in: [UnsafeCell<Lv2ShmMidiEvent>; LV2_MIDI_RING_CAP],
+    payload: UnsafeCell<Lv2ShmPayload>,
 }
 
 type Lv2ShmRegion = ShmRegion<Lv2ShmBlock>;
@@ -391,10 +441,12 @@ impl Lv2ShmRegion {
         blk.latency_frames.store(0, Ordering::Relaxed);
         blk.pending_worker_resp.store(0, Ordering::Relaxed);
         blk.sample_rate = sample_rate;
-        blk.is_midi_fx = u32::from(is_midi_fx);
-        blk.controls_dirty = 0;
-        blk.midi_in_count = 0;
-        blk.midi_out_count = 0;
+        blk.midi_in_head.store(0, Ordering::Relaxed);
+        blk.midi_in_tail.store(0, Ordering::Relaxed);
+        let payload = blk.payload.get_mut();
+        payload.is_midi_fx = u32::from(is_midi_fx);
+        payload.controls_dirty = 0;
+        payload.midi_out_count = 0;
         Ok(region)
     }
 
@@ -407,6 +459,332 @@ impl Lv2ShmRegion {
         }
         Ok(region)
     }
+}
+
+trait PendingItem: Copy {
+    fn dummy() -> Self;
+    fn is_release(self) -> bool;
+    fn is_note_on(self) -> bool;
+    fn supports_coalesce(self) -> bool;
+    fn same_coalesce_key(self, other: Self) -> bool;
+    fn release_note(self) -> Option<u16>;
+    fn from_note_off(note: u16) -> Self;
+    fn all_notes_off() -> Self;
+}
+
+impl PendingItem for VoiceCmd {
+    fn dummy() -> Self {
+        VoiceCmd::NoteOff(0)
+    }
+
+    fn is_release(self) -> bool {
+        is_release_cmd(self)
+    }
+
+    fn is_note_on(self) -> bool {
+        is_note_on_cmd(self)
+    }
+
+    fn supports_coalesce(self) -> bool {
+        matches!(self, VoiceCmd::Param(_, _))
+    }
+
+    fn same_coalesce_key(self, other: Self) -> bool {
+        matches!((self, other), (VoiceCmd::Param(a, _), VoiceCmd::Param(b, _)) if a == b)
+    }
+
+    fn release_note(self) -> Option<u16> {
+        match self {
+            VoiceCmd::NoteOff(n) => Some(n),
+            VoiceCmd::Midi([s, d1, d2])
+                if (s & 0xF0) == 0x80 || ((s & 0xF0) == 0x90 && d2 == 0) =>
+            {
+                Some((d1 & 0x7F) as u16)
+            }
+            _ => None,
+        }
+    }
+
+    fn from_note_off(note: u16) -> Self {
+        VoiceCmd::NoteOff(note)
+    }
+
+    fn all_notes_off() -> Self {
+        VoiceCmd::Midi([0xB0, 123, 0])
+    }
+}
+
+impl PendingItem for Lv2ShmMidiEvent {
+    fn dummy() -> Self {
+        Self::default()
+    }
+
+    fn is_release(self) -> bool {
+        self.len >= 3 && is_midi_release(self.bytes[0], self.bytes[1], self.bytes[2])
+    }
+
+    fn is_note_on(self) -> bool {
+        self.len >= 3 && (self.bytes[0] & 0xF0) == 0x90 && self.bytes[2] > 0
+    }
+
+    fn supports_coalesce(self) -> bool {
+        false
+    }
+
+    fn same_coalesce_key(self, _other: Self) -> bool {
+        false
+    }
+
+    fn release_note(self) -> Option<u16> {
+        if self.len >= 3
+            && ((self.bytes[0] & 0xF0) == 0x80
+                || ((self.bytes[0] & 0xF0) == 0x90 && self.bytes[2] == 0))
+        {
+            Some((self.bytes[1] & 0x7F) as u16)
+        } else {
+            None
+        }
+    }
+
+    fn from_note_off(note: u16) -> Self {
+        Lv2ShmMidiEvent { len: 3, bytes: [0x80, (note & 0x7F) as u8, 0] }
+    }
+
+    fn all_notes_off() -> Self {
+        Lv2ShmMidiEvent { len: 3, bytes: [0xB0, 123, 0] }
+    }
+}
+
+/// Fixed-size inline RT overflow ring that never drops release commands
+/// (note-offs, sustain/pedal releases, All Notes Off).
+struct PendingReleaseQueue<T: PendingItem> {
+    buf: [T; PENDING_CMD_CAP],
+    head: usize,
+    len: usize,
+    note_on_count: usize,
+    overflow_note_offs: [u64; 2],
+    overflow_all_notes_off: bool,
+}
+
+type PendingCmdQueue = PendingReleaseQueue<VoiceCmd>;
+type PendingLv2MidiQueue = PendingReleaseQueue<Lv2ShmMidiEvent>;
+
+impl<T: PendingItem> PendingReleaseQueue<T> {
+    fn new() -> Self {
+        Self {
+            buf: [T::dummy(); PENDING_CMD_CAP],
+            head: 0,
+            len: 0,
+            note_on_count: 0,
+            overflow_note_offs: [0; 2],
+            overflow_all_notes_off: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.note_on_count = 0;
+        self.overflow_note_offs = [0; 2];
+        self.overflow_all_notes_off = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.overflow_note_offs == [0; 2] && !self.overflow_all_notes_off
+    }
+
+    fn has_any_note_on(&self) -> bool {
+        self.note_on_count > 0
+    }
+
+    fn push(&mut self, item: T) {
+        if self.len < PENDING_CMD_CAP {
+            let idx = (self.head + self.len) % PENDING_CMD_CAP;
+            self.buf[idx] = item;
+            self.len += 1;
+            if item.is_note_on() {
+                self.note_on_count += 1;
+            }
+            return;
+        }
+        if item.supports_coalesce() {
+            for pos in (0..self.len).rev() {
+                let idx = (self.head + pos) % PENDING_CMD_CAP;
+                if self.buf[idx].same_coalesce_key(item) {
+                    self.buf[idx] = item;
+                    return;
+                }
+            }
+            return;
+        }
+        if item.is_release() {
+            let victim_pos = (0..self.len).find(|&pos| {
+                !self.buf[(self.head + pos) % PENDING_CMD_CAP].is_release()
+            });
+            if let Some(pos) = victim_pos {
+                let victim = self.buf[(self.head + pos) % PENDING_CMD_CAP];
+                if victim.is_note_on() {
+                    self.note_on_count = self.note_on_count.saturating_sub(1);
+                }
+                for k in pos..(self.len - 1) {
+                    let dst = (self.head + k) % PENDING_CMD_CAP;
+                    let src = (self.head + k + 1) % PENDING_CMD_CAP;
+                    self.buf[dst] = self.buf[src];
+                }
+                let back = (self.head + self.len - 1) % PENDING_CMD_CAP;
+                self.buf[back] = item;
+            } else if let Some(note) = item.release_note().filter(|&n| (n as usize) < 128) {
+                let idx = note as usize;
+                self.overflow_note_offs[idx >> 6] |= 1u64 << (idx & 63);
+            } else {
+                self.overflow_all_notes_off = true;
+            }
+        }
+    }
+
+    fn peek_front(&self) -> Option<T> {
+        if self.len > 0 {
+            return Some(self.buf[self.head]);
+        }
+        for (word_idx, &word) in self.overflow_note_offs.iter().enumerate() {
+            if word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                return Some(T::from_note_off((word_idx * 64 + bit) as u16));
+            }
+        }
+        if self.overflow_all_notes_off {
+            return Some(T::all_notes_off());
+        }
+        None
+    }
+
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len > 0 {
+            let item = self.buf[self.head];
+            self.head = (self.head + 1) % PENDING_CMD_CAP;
+            self.len -= 1;
+            if item.is_note_on() {
+                self.note_on_count = self.note_on_count.saturating_sub(1);
+            }
+            return Some(item);
+        }
+        for (word_idx, word) in self.overflow_note_offs.iter_mut().enumerate() {
+            if *word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                *word &= !(1u64 << bit);
+                return Some(T::from_note_off((word_idx * 64 + bit) as u16));
+            }
+        }
+        if self.overflow_all_notes_off {
+            self.overflow_all_notes_off = false;
+            return Some(T::all_notes_off());
+        }
+        None
+    }
+}
+
+/// Flush pending and incoming events into a lock-free SPSC SHM ring without
+/// touching the payload block, reserving `reserve` tail slots for releases.
+fn flush_to_shm_ring<T: PendingItem, E, const CAP: usize>(
+    head_atom: &AtomicU32,
+    tail_atom: &AtomicU32,
+    ring: &[UnsafeCell<E>; CAP],
+    reserve: usize,
+    pending: &mut PendingReleaseQueue<T>,
+    incoming: &[T],
+    encode: impl Fn(T) -> E,
+) {
+    debug_assert!(CAP.is_power_of_two());
+    let mask = CAP - 1;
+    let initial_head = head_atom.load(Ordering::Relaxed);
+    let tail = tail_atom.load(Ordering::Acquire);
+    let mut head = initial_head;
+    let mut free = CAP.saturating_sub(head.wrapping_sub(tail) as usize);
+
+    while let Some(front) = pending.peek_front() {
+        let limit = if front.is_release() { 0 } else { reserve };
+        if free <= limit {
+            break;
+        }
+        let item = pending.pop_front().unwrap();
+        // SAFETY: SPSC ring; host exclusively writes slots in `[head, tail + CAP)`.
+        unsafe { *ring[(head as usize) & mask].get() = encode(item) };
+        head = head.wrapping_add(1);
+        free -= 1;
+    }
+
+    for &item in incoming {
+        let can_bypass = if item.is_release() {
+            !pending.has_any_note_on() && free > 0
+        } else {
+            pending.is_empty() && free > reserve
+        };
+        if can_bypass {
+            // SAFETY: SPSC ring; slot is ahead of worker's `tail` and below `CAP`.
+            unsafe { *ring[(head as usize) & mask].get() = encode(item) };
+            head = head.wrapping_add(1);
+            free -= 1;
+        } else {
+            pending.push(item);
+        }
+    }
+
+    if head != initial_head {
+        head_atom.store(head, Ordering::Release);
+    }
+}
+
+#[inline]
+fn take_wait_budget(first_block: &mut bool, deadline_ns: u64) -> u64 {
+    if *first_block {
+        *first_block = false;
+        FIRST_BLOCK_DEADLINE_US * 1_000
+    } else {
+        deadline_ns
+    }
+}
+
+#[inline]
+fn wait_until_idle(
+    worker_seq: &AtomicU32,
+    worker_alive: &AtomicU32,
+    in_flight_seq: u32,
+    total_wait_ns: u64,
+) -> Option<Option<Instant>> {
+    if worker_seq.load(Ordering::Acquire) == in_flight_seq {
+        return Some(None);
+    }
+    let start = Instant::now();
+    let became_idle = wait_for_worker_seq(
+        worker_seq,
+        worker_alive,
+        in_flight_seq.wrapping_sub(1),
+        in_flight_seq,
+        &mut false,
+        total_wait_ns,
+    );
+    if became_idle {
+        Some(Some(start))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn record_deadline_miss(
+    worker_seq: &AtomicU32,
+    worker_alive: &AtomicU32,
+    progress_seq: &mut u32,
+    consecutive_misses: &mut u32,
+) -> bool {
+    crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
+    let ws = worker_seq.load(Ordering::Acquire);
+    if ws != *progress_seq {
+        *progress_seq = ws;
+        *consecutive_misses = 0;
+    }
+    *consecutive_misses += 1;
+    worker_alive.load(Ordering::Acquire) == 0 || *consecutive_misses >= DEAD_MISS_THRESHOLD
 }
 
 /// Give a worker's audio thread the realtime priority the host's render
@@ -886,7 +1264,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
         .name("kabelsalat-worker-audio".into())
         .spawn(move || {
             let _rt = promote_worker_audio_thread(sample_rate);
-            let blk = unsafe { &mut *(shm_ptr as *mut ShmBlock) };
+            let blk = unsafe { &*(shm_ptr as *const ShmBlock) };
             ready_bg.store(true, Ordering::Release);
             worker_audio_loop(worker_audio, blk, &stop_bg);
         })
@@ -957,7 +1335,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-fn worker_audio_loop(mut audio: WorkerAudio, blk: &mut ShmBlock, stop: &AtomicBool) {
+fn worker_audio_loop(mut audio: WorkerAudio, blk: &ShmBlock, stop: &AtomicBool) {
     let mut last_seq = 0u32;
     let mut out_tmp = [0.0f32; MAX_SHM_FRAMES * 2];
     let mut in_tmp = [0.0f32; MAX_SHM_FRAMES * 2];
@@ -980,28 +1358,43 @@ fn worker_audio_loop(mut audio: WorkerAudio, blk: &mut ShmBlock, stop: &AtomicBo
         }
         last_seq = seq;
 
-        let frames = (blk.frames as usize).min(MAX_SHM_FRAMES);
-        let n2 = frames * 2;
-        let has_input = blk.has_input != 0;
-        let ev_count = (blk.event_count as usize).min(MAX_SHM_EVENTS);
-        let transport = Transport {
-            playing: blk.transport_playing != 0,
-            bpm: blk.transport_bpm,
-            beats: blk.transport_beats,
-            seconds: blk.transport_seconds,
-            sig: TimeSig::normalized(blk.transport_sig_num, blk.transport_sig_den),
+        let (frames, has_input, transport) = {
+            // SAFETY: `host_seq` Acquire observed `seq != last_seq`; host does not
+            // touch `payload` again until we publish `worker_seq = seq`.
+            let p = unsafe { &*blk.payload.get() };
+            let frames = (p.frames as usize).min(MAX_SHM_FRAMES);
+            let n2 = frames * 2;
+            let has_input = p.has_input != 0;
+            let transport = Transport {
+                playing: p.transport_playing != 0,
+                bpm: p.transport_bpm,
+                beats: p.transport_beats,
+                seconds: p.transport_seconds,
+                sig: TimeSig::normalized(p.transport_sig_num, p.transport_sig_den),
+            };
+            if has_input {
+                in_tmp[..n2].copy_from_slice(&p.in_buf[..n2]);
+            }
+            (frames, has_input, transport)
         };
-
-        if has_input {
-            in_tmp[..n2].copy_from_slice(&blk.in_buf[..n2]);
-        }
+        let n2 = frames * 2;
 
         match &mut audio {
             WorkerAudio::Clap(voice) => {
-                for i in 0..ev_count {
-                    if let Some(cmd) = blk.events[i].to_cmd() {
+                let mut ev_tail = blk.event_tail.load(Ordering::Relaxed);
+                let ev_head = blk.event_head.load(Ordering::Acquire);
+                let avail = ev_head.wrapping_sub(ev_tail) as usize;
+                let take = avail.min(voice.remaining_rt_capacity());
+                for _ in 0..take {
+                    // SAFETY: SPSC ring; worker exclusively reads slots in `[ev_tail, ev_head)`.
+                    let ev = unsafe { *blk.events[(ev_tail as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
+                    ev_tail = ev_tail.wrapping_add(1);
+                    if let Some(cmd) = ev.to_cmd() {
                         voice.push_rt(cmd);
                     }
+                }
+                if take > 0 {
+                    blk.event_tail.store(ev_tail, Ordering::Release);
                 }
                 if has_input {
                     voice.process(&in_tmp[..n2], &mut out_tmp[..n2], transport);
@@ -1021,10 +1414,19 @@ fn worker_audio_loop(mut audio: WorkerAudio, blk: &mut ShmBlock, stop: &AtomicBo
             }
             WorkerAudio::TestSynth(shared) => {
                 if let Ok(mut st) = shared.lock() {
-                    for i in 0..ev_count {
-                        if let Some(cmd) = blk.events[i].to_cmd() {
+                    let mut ev_tail = blk.event_tail.load(Ordering::Relaxed);
+                    let ev_head = blk.event_head.load(Ordering::Acquire);
+                    let avail = (ev_head.wrapping_sub(ev_tail) as usize).min(SHM_EVENT_RING_CAP);
+                    for _ in 0..avail {
+                        // SAFETY: SPSC ring; worker exclusively reads slots in `[ev_tail, ev_head)`.
+                        let ev = unsafe { *blk.events[(ev_tail as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
+                        ev_tail = ev_tail.wrapping_add(1);
+                        if let Some(cmd) = ev.to_cmd() {
                             st.apply_cmd(cmd);
                         }
+                    }
+                    if avail > 0 {
+                        blk.event_tail.store(ev_tail, Ordering::Release);
                     }
                     st.render(&mut out_tmp[..n2]);
                 } else {
@@ -1034,7 +1436,11 @@ fn worker_audio_loop(mut audio: WorkerAudio, blk: &mut ShmBlock, stop: &AtomicBo
             }
         }
 
-        blk.out_buf[..n2].copy_from_slice(&out_tmp[..n2]);
+        {
+            // SAFETY: still inside worker-owned `payload` window before publishing `worker_seq`.
+            let p = unsafe { &mut *blk.payload.get() };
+            p.out_buf[..n2].copy_from_slice(&out_tmp[..n2]);
+        }
         blk.worker_seq.store(seq, Ordering::Release);
         futex_wake(&blk.worker_seq);
     }
@@ -1254,14 +1660,15 @@ fn run_lv2_worker(
 
     {
         let blk = shm.block_mut();
-        blk.is_midi_fx = u32::from(is_midi_fx);
         blk.latency_frames.store(latency, Ordering::Release);
         blk.pending_worker_resp
             .store(u32::from(plugin.has_pending_worker_response()), Ordering::Release);
+        let p = blk.payload.get_mut();
+        p.is_midi_fx = u32::from(is_midi_fx);
         let cc = controls.len().min(MAX_LV2_CONTROLS);
-        blk.control_count = cc as u32;
+        p.control_count = cc as u32;
         for (i, d) in controls.iter().take(cc).enumerate() {
-            blk.controls[i] = d.value;
+            p.controls[i] = d.value;
         }
     }
 
@@ -1279,7 +1686,7 @@ fn run_lv2_worker(
         .name("kabelsalat-worker-audio".into())
         .spawn(move || {
             let _rt = promote_worker_audio_thread(sample_rate);
-            let blk = unsafe { &mut *(shm_ptr as *mut Lv2ShmBlock) };
+            let blk = unsafe { &*(shm_ptr as *const Lv2ShmBlock) };
             ready_bg.store(true, Ordering::Release);
             lv2_worker_audio_loop(
                 plugin_bg,
@@ -1579,7 +1986,7 @@ fn pump_lv2_editor(
 #[allow(clippy::too_many_arguments)]
 fn lv2_worker_audio_loop(
     plugin: Arc<std::sync::Mutex<Lv2Plugin>>,
-    blk: &mut Lv2ShmBlock,
+    blk: &Lv2ShmBlock,
     stop: &AtomicBool,
     ui_active: &AtomicBool,
     mut ui_ctrl_rx: rtrb::Consumer<(usize, f32)>,
@@ -1612,24 +2019,34 @@ fn lv2_worker_audio_loop(
         }
         last_seq = seq;
 
-        let frames = (blk.frames as usize).min(MAX_LV2_SHM_FRAMES);
+        let (frames, is_midi_fx) = {
+            // SAFETY: worker-owned `payload` window after observing `host_seq = seq`.
+            let p = unsafe { &*blk.payload.get() };
+            let frames = (p.frames as usize).min(MAX_LV2_SHM_FRAMES);
+            let n2 = frames * 2;
+            let is_midi_fx = p.is_midi_fx != 0;
+            if !is_midi_fx && n2 > 0 {
+                in_tmp[..n2].copy_from_slice(&p.in_buf[..n2]);
+            }
+            (frames, is_midi_fx)
+        };
         let n2 = frames * 2;
-        let is_midi_fx = blk.is_midi_fx != 0;
-        if !is_midi_fx && n2 > 0 {
-            in_tmp[..n2].copy_from_slice(&blk.in_buf[..n2]);
-        }
 
         let mut guard = plugin.lock().unwrap_or_else(|e| e.into_inner());
-        if blk.controls_dirty != 0 {
-            let cc = (blk.control_count as usize).min(MAX_LV2_CONTROLS);
-            for i in 0..cc {
-                let val = blk.controls[i];
-                guard.set_control_native(i, val);
-                if let Some(a) = ctrl_in_shadow.get(i) {
-                    a.store(val.to_bits(), Ordering::Release);
+        {
+            // SAFETY: still inside worker-owned `payload` window before publishing `worker_seq`.
+            let p = unsafe { &mut *blk.payload.get() };
+            if p.controls_dirty != 0 {
+                let cc = (p.control_count as usize).min(MAX_LV2_CONTROLS);
+                for i in 0..cc {
+                    let val = p.controls[i];
+                    guard.set_control_native(i, val);
+                    if let Some(a) = ctrl_in_shadow.get(i) {
+                        a.store(val.to_bits(), Ordering::Release);
+                    }
                 }
+                p.controls_dirty = 0;
             }
-            blk.controls_dirty = 0;
         }
         while let Ok((nth, val)) = ui_ctrl_rx.pop() {
             guard.set_control_native(nth, val);
@@ -1640,32 +2057,43 @@ fn lv2_worker_audio_loop(
         while let Ok((port_idx, atom_bytes)) = ui_atom_rx.pop() {
             guard.push_atom_in_raw(port_idx as usize, &atom_bytes);
         }
-        let mc = (blk.midi_in_count as usize).min(MAX_LV2_MIDI_EVENTS);
-        for i in 0..mc {
-            let ev = blk.midi_in[i];
+        let mut midi_tail = blk.midi_in_tail.load(Ordering::Relaxed);
+        let midi_head = blk.midi_in_head.load(Ordering::Acquire);
+        let mc = (midi_head.wrapping_sub(midi_tail) as usize).min(MAX_LV2_MIDI_EVENTS);
+        for _ in 0..mc {
+            // SAFETY: SPSC ring; worker exclusively reads slots in `[midi_tail, midi_head)`.
+            let ev = unsafe { *blk.midi_in[(midi_tail as usize) & (LV2_MIDI_RING_CAP - 1)].get() };
+            midi_tail = midi_tail.wrapping_add(1);
             let len = (ev.len as usize).min(3);
             if len > 0 {
                 guard.midi(&ev.bytes[..len]);
             }
+        }
+        if mc > 0 {
+            blk.midi_in_tail.store(midi_tail, Ordering::Release);
         }
         if is_midi_fx {
             fx_out.clear();
             guard.process(&[], &mut [], frames);
             guard.read_midi_out(&mut fx_out);
             let out_n = fx_out.len().min(MAX_LV2_MIDI_EVENTS);
-            blk.midi_out_count = out_n as u32;
+            // SAFETY: worker-owned `payload` window.
+            let p = unsafe { &mut *blk.payload.get() };
+            p.midi_out_count = out_n as u32;
             for (i, ev) in fx_out.iter().take(out_n).enumerate() {
                 let bytes = match *ev {
                     FxOutEvent::NoteOn { channel, note, velocity } => [0x90 | (channel & 0x0F), note, velocity],
                     FxOutEvent::NoteOff { channel, note } => [0x80 | (channel & 0x0F), note, 0],
                     FxOutEvent::Midi(d) => d,
                 };
-                blk.midi_out[i] = Lv2ShmMidiEvent { len: 3, bytes };
+                p.midi_out[i] = Lv2ShmMidiEvent { len: 3, bytes };
             }
         } else {
             guard.process(&in_tmp[..n2], &mut out_tmp[..n2], frames);
-            blk.out_buf[..n2].copy_from_slice(&out_tmp[..n2]);
-            blk.midi_out_count = 0;
+            // SAFETY: worker-owned `payload` window.
+            let p = unsafe { &mut *blk.payload.get() };
+            p.out_buf[..n2].copy_from_slice(&out_tmp[..n2]);
+            p.midi_out_count = 0;
         }
         if ui_active.load(Ordering::Relaxed) {
             if !ctrl_out_shadow.is_empty() {
@@ -1704,10 +2132,12 @@ pub(crate) struct SandboxVoice {
     param_ranges: HashMap<u32, (f64, f64)>,
     deadline_ns: u64,
     first_block: bool,
+    in_flight_seq: u32,
     consecutive_misses: u32,
     /// Worker seq seen at the last miss: a worker that still finishes blocks,
     /// only late, is slow, not hung, and a restart would not make it faster.
     progress_seq: u32,
+    pending: PendingCmdQueue,
     crashed: Arc<AtomicBool>,
     latency: Arc<AtomicU32>,
     param_edits_pending: Arc<AtomicBool>,
@@ -1732,6 +2162,28 @@ impl SandboxVoice {
         self.shm.block().wake_requested.swap(0, Ordering::AcqRel) != 0
     }
 
+    pub(crate) fn has_pending_events(&self) -> bool {
+        let blk = self.shm.block();
+        if self.crashed.load(Ordering::Acquire) || blk.worker_alive.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        !self.pending.is_empty()
+            || blk.event_head.load(Ordering::Relaxed) != blk.event_tail.load(Ordering::Acquire)
+    }
+
+    fn push_events_to_shm(&mut self, cmds: &[VoiceCmd]) {
+        let blk = self.shm.block();
+        flush_to_shm_ring(
+            &blk.event_head,
+            &blk.event_tail,
+            &blk.events,
+            SHM_RELEASE_RESERVE,
+            &mut self.pending,
+            cmds,
+            |cmd| ShmEvent::from_cmd(0, cmd),
+        );
+    }
+
     /// Adopt any restarted worker's shared memory region without blocking or
     /// freeing on the audio thread.
     fn adopt_swap(&mut self) {
@@ -1743,7 +2195,9 @@ impl SandboxVoice {
             }
             self.consecutive_misses = 0;
             self.progress_seq = 0;
+            self.in_flight_seq = 0;
             self.first_block = true;
+            self.pending.clear();
             self.crashed.store(false, Ordering::Release);
             self.param_edits_pending.store(false, Ordering::Release);
             self.last_status = ProcessStatus::Continue;
@@ -1768,40 +2222,67 @@ impl SandboxVoice {
             return;
         }
 
-        let blk = self.shm.block_mut();
-        blk.frames = n as u32;
-        blk.has_input = u32::from(inp.is_some());
-        blk.transport_playing = u32::from(transport.playing);
-        blk.transport_bpm = transport.bpm;
-        blk.transport_beats = transport.beats;
-        blk.transport_seconds = transport.seconds;
-        blk.transport_sig_num = transport.sig.num;
-        blk.transport_sig_den = transport.sig.den;
+        // Push commands straight into the lock-free SHM SPSC ring even while
+        // the worker is still finishing an earlier block: a late worker never
+        // drops or races commands (#517).
+        self.push_events_to_shm(cmds);
 
-        let ev_n = cmds.len().min(MAX_SHM_EVENTS);
-        blk.event_count = ev_n as u32;
-        for i in 0..ev_n {
-            blk.events[i] = ShmEvent::from_cmd(0, cmds[i]);
-        }
-        if let Some(src) = inp {
-            blk.in_buf[..n2].copy_from_slice(&src[..n2]);
-        }
-
-        let prev_seq = blk.worker_seq.load(Ordering::Acquire);
-        let seq = blk.host_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        futex_wake(&blk.host_seq);
-
-        let ready = wait_for_worker_seq(
-            &blk.worker_seq,
-            &blk.worker_alive,
-            prev_seq,
-            seq,
-            &mut self.first_block,
-            self.deadline_ns,
+        let total_wait_ns = take_wait_budget(&mut self.first_block, self.deadline_ns);
+        let idle = wait_until_idle(
+            &self.shm.block().worker_seq,
+            &self.shm.block().worker_alive,
+            self.in_flight_seq,
+            total_wait_ns,
         );
 
+        let ready = if let Some(block_start) = idle {
+            if block_start.is_some() {
+                self.push_events_to_shm(&[]);
+            }
+            let blk = self.shm.block();
+            {
+                // SAFETY: `worker_seq == in_flight_seq`, so worker is asleep on `host_seq`.
+                let p = unsafe { &mut *blk.payload.get() };
+                p.frames = n as u32;
+                p.has_input = u32::from(inp.is_some());
+                p.transport_playing = u32::from(transport.playing);
+                p.transport_bpm = transport.bpm;
+                p.transport_beats = transport.beats;
+                p.transport_seconds = transport.seconds;
+                p.transport_sig_num = transport.sig.num;
+                p.transport_sig_den = transport.sig.den;
+                if let Some(src) = inp {
+                    p.in_buf[..n2].copy_from_slice(&src[..n2]);
+                }
+            }
+
+            let prev_seq = self.in_flight_seq;
+            let next_seq = prev_seq.wrapping_add(1);
+            self.in_flight_seq = next_seq;
+            blk.host_seq.store(next_seq, Ordering::Release);
+            futex_wake(&blk.host_seq);
+
+            let rem_ns = block_start
+                .map_or(total_wait_ns, |s| total_wait_ns.saturating_sub(s.elapsed().as_nanos() as u64));
+            wait_for_worker_seq(
+                &blk.worker_seq,
+                &blk.worker_alive,
+                prev_seq,
+                next_seq,
+                &mut false,
+                rem_ns,
+            )
+        } else {
+            false
+        };
+
+        let blk = self.shm.block();
         if ready {
-            out[..n2].copy_from_slice(&blk.out_buf[..n2]);
+            {
+                // SAFETY: `worker_seq == in_flight_seq`, so worker owns nothing in `payload`.
+                let p = unsafe { &*blk.payload.get() };
+                out[..n2].copy_from_slice(&p.out_buf[..n2]);
+            }
             let lat = blk.latency_frames.load(Ordering::Acquire);
             self.latency.store(lat, Ordering::Relaxed);
             self.last_status = decode_status(blk.last_status.load(Ordering::Acquire));
@@ -1809,19 +2290,16 @@ impl SandboxVoice {
             if blk.param_edits_pending.swap(0, Ordering::AcqRel) != 0 {
                 self.param_edits_pending.store(true, Ordering::Release);
             }
+            self.progress_seq = self.in_flight_seq;
             self.consecutive_misses = 0;
         } else {
             out[..n2].fill(0.0);
-            crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
-            let ws = blk.worker_seq.load(Ordering::Acquire);
-            if ws != self.progress_seq {
-                self.progress_seq = ws;
-                self.consecutive_misses = 0;
-            }
-            self.consecutive_misses += 1;
-            if blk.worker_alive.load(Ordering::Acquire) == 0
-                || self.consecutive_misses >= DEAD_MISS_THRESHOLD
-            {
+            if record_deadline_miss(
+                &blk.worker_seq,
+                &blk.worker_alive,
+                &mut self.progress_seq,
+                &mut self.consecutive_misses,
+            ) {
                 self.crashed.store(true, Ordering::Release);
             }
         }
@@ -1989,8 +2467,10 @@ pub fn spawn_sandboxed_clap(
         param_ranges: w.param_ranges,
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
+        in_flight_seq: 0,
         consecutive_misses: 0,
         progress_seq: 0,
+        pending: PendingCmdQueue::new(),
         crashed: crashed.clone(),
         latency: latency_atom.clone(),
         param_edits_pending: param_edits_pending.clone(),
@@ -2469,13 +2949,14 @@ pub struct SandboxLv2Audio {
     controls_by_symbol: HashMap<String, usize>,
     controls_shadow: Arc<Vec<AtomicU32>>,
     controls_dirty: bool,
-    midi_in_q: Vec<Lv2ShmMidiEvent>,
+    midi_in_q: PendingLv2MidiQueue,
     midi_out_q: Vec<Lv2ShmMidiEvent>,
     last_event: Option<[u8; 3]>,
     latency: u32,
     pending_worker_resp: bool,
     deadline_ns: u64,
     first_block: bool,
+    in_flight_seq: u32,
     consecutive_misses: u32,
     /// Worker seq seen at the last miss: a worker that still finishes blocks,
     /// only late, is slow, not hung, and a restart would not make it faster.
@@ -2492,6 +2973,28 @@ impl SandboxLv2Audio {
         self.shm.block().worker_pid.load(Ordering::Relaxed)
     }
 
+    pub fn has_pending_midi(&self) -> bool {
+        if self.is_crashed_now() {
+            return false;
+        }
+        let blk = self.shm.block();
+        !self.midi_in_q.is_empty()
+            || blk.midi_in_head.load(Ordering::Relaxed) != blk.midi_in_tail.load(Ordering::Acquire)
+    }
+
+    fn push_midi_to_shm(&mut self) {
+        let blk = self.shm.block();
+        flush_to_shm_ring(
+            &blk.midi_in_head,
+            &blk.midi_in_tail,
+            &blk.midi_in,
+            LV2_RELEASE_RESERVE,
+            &mut self.midi_in_q,
+            &[],
+            |ev| ev,
+        );
+    }
+
     fn adopt_swap(&mut self) {
         while let Ok((new_gen, new_shm)) = self.swap_rx.pop() {
             let old = std::mem::replace(&mut self.shm, new_shm);
@@ -2501,7 +3004,9 @@ impl SandboxLv2Audio {
             self.current_gen = new_gen;
             self.consecutive_misses = 0;
             self.progress_seq = 0;
+            self.in_flight_seq = 0;
             self.first_block = true;
+            self.midi_in_q.clear();
             self.pending_worker_resp = false;
             self.controls_dirty = true;
         }
@@ -2523,9 +3028,7 @@ impl SandboxLv2Audio {
         let mut bytes = [0u8; 3];
         bytes[..msg.len()].copy_from_slice(msg);
         self.last_event = Some(bytes);
-        if self.midi_in_q.len() < self.midi_in_q.capacity() {
-            self.midi_in_q.push(Lv2ShmMidiEvent { len: msg.len() as u8, bytes });
-        }
+        self.midi_in_q.push(Lv2ShmMidiEvent { len: msg.len() as u8, bytes });
     }
 
     pub fn uri(&self) -> &str {
@@ -2680,6 +3183,8 @@ impl SandboxLv2Audio {
             return;
         }
 
+        self.push_midi_to_shm();
+
         let mut offset = 0usize;
         let mut chunk_idx = 0usize;
         while offset < frames || (frames == 0 && chunk_idx == 0) {
@@ -2690,85 +3195,94 @@ impl SandboxLv2Audio {
             };
             let n2 = chunk * 2;
             let sent_controls = chunk_idx == 0 && self.controls_dirty;
-            let sent_midi = chunk_idx == 0;
 
-            {
-                let blk = self.shm.block_mut();
-                blk.frames = chunk as u32;
-                blk.is_midi_fx = u32::from(self.is_midi_fx);
-                if sent_controls {
-                    let cc = self.controls_shadow.len().min(MAX_LV2_CONTROLS);
-                    blk.control_count = cc as u32;
-                    for (i, atom) in self.controls_shadow.iter().take(cc).enumerate() {
-                        blk.controls[i] = f32::from_bits(atom.load(Ordering::Relaxed));
-                    }
-                    blk.controls_dirty = 1;
-                } else {
-                    blk.controls_dirty = 0;
-                }
-                if sent_midi {
-                    let mc = self.midi_in_q.len().min(MAX_LV2_MIDI_EVENTS);
-                    blk.midi_in_count = mc as u32;
-                    if mc > 0 {
-                        blk.midi_in[..mc].copy_from_slice(&self.midi_in_q[..mc]);
-                    }
-                } else {
-                    blk.midi_in_count = 0;
-                }
-                if !self.is_midi_fx && n2 > 0 {
-                    let src_start = offset * 2;
-                    let avail = input.len().saturating_sub(src_start).min(n2);
-                    if avail > 0 {
-                        blk.in_buf[..avail].copy_from_slice(&input[src_start..src_start + avail]);
-                    }
-                    if avail < n2 {
-                        blk.in_buf[avail..n2].fill(0.0);
-                    }
-                }
-            }
+            let total_wait_ns = take_wait_budget(&mut self.first_block, self.deadline_ns);
+            let idle = wait_until_idle(
+                &self.shm.block().worker_seq,
+                &self.shm.block().worker_alive,
+                self.in_flight_seq,
+                total_wait_ns,
+            );
 
-            let prev_seq = self.shm.block().worker_seq.load(Ordering::Acquire);
-            let seq = self.shm.block().host_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            futex_wake(&self.shm.block().host_seq);
-
-            let ready = {
+            let ready = if let Some(block_start) = idle {
+                if block_start.is_some() {
+                    self.push_midi_to_shm();
+                }
                 let blk = self.shm.block();
+                {
+                    // SAFETY: `worker_seq == in_flight_seq`, so worker is asleep on `host_seq`.
+                    let p = unsafe { &mut *blk.payload.get() };
+                    p.frames = chunk as u32;
+                    p.is_midi_fx = u32::from(self.is_midi_fx);
+                    if sent_controls {
+                        let cc = self.controls_shadow.len().min(MAX_LV2_CONTROLS);
+                        p.control_count = cc as u32;
+                        for (i, atom) in self.controls_shadow.iter().take(cc).enumerate() {
+                            p.controls[i] = f32::from_bits(atom.load(Ordering::Relaxed));
+                        }
+                        p.controls_dirty = 1;
+                    } else {
+                        p.controls_dirty = 0;
+                    }
+                    if !self.is_midi_fx && n2 > 0 {
+                        let src_start = offset * 2;
+                        let avail = input.len().saturating_sub(src_start).min(n2);
+                        if avail > 0 {
+                            p.in_buf[..avail].copy_from_slice(&input[src_start..src_start + avail]);
+                        }
+                        if avail < n2 {
+                            p.in_buf[avail..n2].fill(0.0);
+                        }
+                    }
+                }
+
+                let prev_seq = self.in_flight_seq;
+                let next_seq = prev_seq.wrapping_add(1);
+                self.in_flight_seq = next_seq;
+                blk.host_seq.store(next_seq, Ordering::Release);
+                futex_wake(&blk.host_seq);
+
+                let rem_ns = block_start
+                    .map_or(total_wait_ns, |s| total_wait_ns.saturating_sub(s.elapsed().as_nanos() as u64));
                 wait_for_worker_seq(
                     &blk.worker_seq,
                     &blk.worker_alive,
                     prev_seq,
-                    seq,
-                    &mut self.first_block,
-                    self.deadline_ns,
+                    next_seq,
+                    &mut false,
+                    rem_ns,
                 )
+            } else {
+                false
             };
 
+            let blk = self.shm.block();
             if ready {
-                let blk = self.shm.block();
                 if sent_controls {
                     self.controls_dirty = false;
                 }
-                if sent_midi {
-                    self.midi_in_q.clear();
-                }
-                if !self.is_midi_fx && n2 > 0 {
-                    let dst_start = offset * 2;
-                    let avail = output.len().saturating_sub(dst_start).min(n2);
-                    if avail > 0 {
-                        output[dst_start..dst_start + avail].copy_from_slice(&blk.out_buf[..avail]);
+                {
+                    // SAFETY: `worker_seq == in_flight_seq`, so worker owns nothing in `payload`.
+                    let p = unsafe { &*blk.payload.get() };
+                    if !self.is_midi_fx && n2 > 0 {
+                        let dst_start = offset * 2;
+                        let avail = output.len().saturating_sub(dst_start).min(n2);
+                        if avail > 0 {
+                            output[dst_start..dst_start + avail].copy_from_slice(&p.out_buf[..avail]);
+                        }
                     }
-                }
-                let moc = (blk.midi_out_count as usize).min(MAX_LV2_MIDI_EVENTS);
-                for ev in &blk.midi_out[..moc] {
-                    if self.midi_out_q.len() < self.midi_out_q.capacity() {
-                        self.midi_out_q.push(*ev);
+                    let moc = (p.midi_out_count as usize).min(MAX_LV2_MIDI_EVENTS);
+                    for ev in &p.midi_out[..moc] {
+                        if self.midi_out_q.len() < self.midi_out_q.capacity() {
+                            self.midi_out_q.push(*ev);
+                        }
                     }
                 }
                 self.latency = blk.latency_frames.load(Ordering::Acquire);
                 self.pending_worker_resp = blk.pending_worker_resp.load(Ordering::Acquire) != 0;
+                self.progress_seq = self.in_flight_seq;
                 self.consecutive_misses = 0;
             } else {
-                self.midi_in_q.clear();
                 if !self.is_midi_fx {
                     let dst_start = offset * 2;
                     if dst_start < output.len() {
@@ -2777,16 +3291,12 @@ impl SandboxLv2Audio {
                     }
                 }
                 self.pending_worker_resp = false;
-                crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
-                let ws = self.shm.block().worker_seq.load(Ordering::Acquire);
-                if ws != self.progress_seq {
-                    self.progress_seq = ws;
-                    self.consecutive_misses = 0;
-                }
-                self.consecutive_misses += 1;
-                if self.shm.block().worker_alive.load(Ordering::Acquire) == 0
-                    || self.consecutive_misses >= DEAD_MISS_THRESHOLD
-                {
+                if record_deadline_miss(
+                    &blk.worker_seq,
+                    &blk.worker_alive,
+                    &mut self.progress_seq,
+                    &mut self.consecutive_misses,
+                ) {
                     self.mark_crashed_now();
                 }
                 break;
@@ -3090,13 +3600,14 @@ pub fn spawn_sandboxed_lv2(
         controls_by_symbol,
         controls_shadow: controls_shadow.clone(),
         controls_dirty: false,
-        midi_in_q: Vec::with_capacity(MAX_LV2_MIDI_EVENTS),
+        midi_in_q: PendingLv2MidiQueue::new(),
         midi_out_q: Vec::with_capacity(MAX_LV2_MIDI_EVENTS),
         last_event: None,
         latency: w.latency,
         pending_worker_resp: false,
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
+        in_flight_seq: 0,
         consecutive_misses: 0,
         progress_seq: 0,
         crashed_gen: crashed_gen.clone(),
@@ -3316,6 +3827,13 @@ impl HostedLv2 {
         match self {
             Self::InProcess(p) => p.has_pending_worker_response(),
             Self::Sandbox(s) => s.has_pending_worker_response(),
+        }
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        match self {
+            Self::InProcess(p) => p.has_pending_worker_response(),
+            Self::Sandbox(s) => s.has_pending_worker_response() || s.has_pending_midi(),
         }
     }
 
@@ -3661,11 +4179,11 @@ mod tests {
             assert!(main.poll_recovery().is_none(), "a slow worker was restarted as hung");
         }
         // Once it is fast again it plays on, in the same process.
-        // Sent with every block: a command sent with a block the late worker
-        // skips is lost (#517), and this test is about restarts, not that.
+        // Sent once after the slow loop: commands sent with a skipped block
+        // must survive in the SPSC SHM event ring (#517).
+        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
         let mut sounding = false;
         for _ in 0..24 {
-            voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
             voice.render(&mut buf, t);
             assert!(main.poll_recovery().is_none());
             sounding |= buf.iter().any(|x| x.abs() > 0.1);
@@ -3827,5 +4345,272 @@ mod tests {
         main.shutdown();
         crate::lv2::remove_bundle(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_off_sent_with_a_skipped_block_still_silences_the_note() {
+        let (mut voice, mut main) = spawn_sandboxed_clap(48000.0, SANDBOX_TEST_PLUGIN_ID, None).unwrap();
+        let peak = |b: &[f32]| b.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let mut buf = [0.0f32; 256 * 2];
+        let t = Transport::default();
+
+        voice.note_on(69, 0.8);
+        voice.render(&mut buf, t);
+        assert!(peak(&buf) > 0.1, "note 69 should sound before slow block");
+
+        voice.sandbox.as_mut().expect("a sandboxed voice").deadline_ns = 40_000_000;
+        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 60_000.0));
+        voice.render(&mut buf, t);
+        assert!(main.poll_recovery().is_none());
+
+        // Worker is busy on the 60 ms block; send NoteOff + speed restore ONCE.
+        voice.push_rt(VoiceCmd::NoteOff(69));
+        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
+        voice.render(&mut buf, t);
+
+        for _ in 0..24 {
+            voice.render(&mut buf, t);
+            assert!(main.poll_recovery().is_none());
+            assert_eq!(peak(&buf), 0.0, "note 69 must not drone after catch-up");
+        }
+        assert_eq!(main.crash_count(), 0);
+
+        voice.note_on(60, 0.8);
+        voice.render(&mut buf, t);
+        assert!(peak(&buf) > 0.1, "fresh note 60 should sound again after recovery");
+        main.shutdown();
+    }
+
+    #[test]
+    fn a_note_off_survives_a_full_event_queue_while_worker_is_late() {
+        let (mut voice, mut main) = spawn_sandboxed_clap(48000.0, SANDBOX_TEST_PLUGIN_ID, None).unwrap();
+        let peak = |b: &[f32]| b.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let mut buf = [0.0f32; 256 * 2];
+        let t = Transport::default();
+
+        voice.note_on(69, 0.8);
+        voice.render(&mut buf, t);
+        assert!(peak(&buf) > 0.1, "note 69 should sound initially");
+
+        {
+            let sb = voice.sandbox.as_mut().expect("a sandboxed voice");
+            sb.deadline_ns = 40_000_000;
+            sb.render_block(256, None, &mut buf, &t, &[VoiceCmd::Param(ClapId::new(2), 60_000.0)]);
+            assert!(main.poll_recovery().is_none());
+
+            let mut flood: Vec<VoiceCmd> = (0..1_200u32)
+                .map(|i| VoiceCmd::Param(ClapId::new(100 + i), 0.5))
+                .collect();
+            flood.push(VoiceCmd::NoteOff(69));
+            sb.render_block(256, None, &mut buf, &t, &flood);
+
+            for _ in 0..24 {
+                sb.render_block(256, None, &mut buf, &t, &[VoiceCmd::Param(ClapId::new(2), 0.0)]);
+                assert!(main.poll_recovery().is_none());
+                assert_eq!(peak(&buf), 0.0, "note 69 must stay silenced after 1,200-param flood");
+            }
+            for _ in 0..4 {
+                sb.render_block(256, None, &mut buf, &t, &[]);
+                assert!(main.poll_recovery().is_none());
+                assert_eq!(peak(&buf), 0.0, "note 69 must stay silenced after catch-up");
+            }
+            assert!(!sb.has_pending_events());
+        }
+        assert_eq!(main.crash_count(), 0);
+
+        voice.note_on(60, 0.8);
+        voice.render(&mut buf, t);
+        assert!(peak(&buf) > 0.1, "fresh note 60 should sound after flood recovery");
+        main.shutdown();
+    }
+
+    #[test]
+    fn pending_cmd_queue_coalesces_params_evicts_non_releases_and_tracks_overflow() {
+        // 1. Param coalescing when full + non-coalescible overflow drop.
+        let mut q = PendingCmdQueue::new();
+        for i in 0..PENDING_CMD_CAP as u32 {
+            q.push(VoiceCmd::Param(ClapId::new(i), 0.1));
+        }
+        q.push(VoiceCmd::Param(ClapId::new(5), 0.99));
+        q.push(VoiceCmd::Param(ClapId::new(9_999), 0.5));
+        let mut drained = Vec::new();
+        while let Some(c) = q.pop_front() {
+            drained.push(c);
+        }
+        assert_eq!(drained.len(), PENDING_CMD_CAP);
+        assert!(matches!(drained[5], VoiceCmd::Param(id, v) if id.get() == 5 && (v - 0.99).abs() < 1e-9));
+        assert!(!drained.iter().any(|c| matches!(c, VoiceCmd::Param(id, _) if id.get() == 9_999)));
+
+        // 2. Evicting non-release entries (including NoteOn) when full so NoteOff survives.
+        q.clear();
+        q.push(VoiceCmd::NoteOn(60, 0.8));
+        for i in 0..(PENDING_CMD_CAP as u32 - 1) {
+            q.push(VoiceCmd::Param(ClapId::new(i), 0.2));
+        }
+        assert!(q.has_any_note_on());
+        q.push(VoiceCmd::NoteOff(69));
+        assert!(!q.has_any_note_on(), "evicting oldest non-release NoteOn clears note_on_count");
+        q.push(VoiceCmd::Midi([0xB0, 64, 0]));
+        let mut released = Vec::new();
+        while let Some(c) = q.pop_front() {
+            released.push(c);
+        }
+        assert_eq!(released.len(), PENDING_CMD_CAP);
+        assert!(released.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))));
+        assert!(released.iter().any(|c| matches!(c, VoiceCmd::Midi([0xB0, 64, 0]))));
+
+        // 3. 128-bit overflow_note_offs + overflow_all_notes_off when all 512 slots are releases.
+        q.clear();
+        for i in 0..PENDING_CMD_CAP {
+            q.push(VoiceCmd::NoteOff((i % 120) as u16));
+        }
+        q.push(VoiceCmd::NoteOff(125));
+        q.push(VoiceCmd::Midi([0xB0, 64, 0]));
+        for _ in 0..PENDING_CMD_CAP {
+            assert!(q.pop_front().is_some());
+        }
+        assert!(!q.is_empty());
+        assert!(matches!(q.pop_front(), Some(VoiceCmd::NoteOff(125))));
+        assert!(matches!(q.pop_front(), Some(VoiceCmd::Midi([0xB0, 123, 0]))));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn pending_lv2_midi_queue_preserves_releases_under_overflow() {
+        let mut q = PendingLv2MidiQueue::new();
+        for i in 0..PENDING_CMD_CAP {
+            q.push(Lv2ShmMidiEvent { len: 3, bytes: [0xB0, 1, (i % 127) as u8] });
+        }
+        q.push(Lv2ShmMidiEvent { len: 3, bytes: [0x80, 69, 0] });
+        q.push(Lv2ShmMidiEvent { len: 3, bytes: [0x90, 60, 0] });
+        q.push(Lv2ShmMidiEvent { len: 3, bytes: [0xB0, 64, 0] });
+
+        let mut drained = Vec::new();
+        while let Some(ev) = q.pop_front() {
+            drained.push(ev.bytes);
+        }
+        assert_eq!(drained.len(), PENDING_CMD_CAP);
+        assert!(drained.contains(&[0x80, 69, 0]));
+        assert!(drained.contains(&[0x90, 60, 0]));
+        assert!(drained.contains(&[0xB0, 64, 0]));
+
+        q.clear();
+        for _ in 0..PENDING_CMD_CAP {
+            q.push(Lv2ShmMidiEvent { len: 3, bytes: [0x80, 1, 0] });
+        }
+        q.push(Lv2ShmMidiEvent { len: 3, bytes: [0x80, 72, 0] });
+        q.push(Lv2ShmMidiEvent { len: 3, bytes: [0xB0, 64, 0] });
+        for _ in 0..PENDING_CMD_CAP {
+            assert!(q.pop_front().is_some());
+        }
+        assert_eq!(q.pop_front().map(|e| e.bytes), Some([0x80, 72, 0]));
+        assert_eq!(q.pop_front().map(|e| e.bytes), Some([0xB0, 123, 0]));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn shm_spsc_ring_reserves_release_slots_and_preserves_causal_order() {
+        // 1. Release-reserve immediate delivery when no NoteOn is pending.
+        let shm = ShmRegion::<ShmBlock>::create(48000.0).unwrap();
+        let blk = shm.block();
+        let mut pending = PendingCmdQueue::new();
+        let params: Vec<VoiceCmd> = (0..512u32).map(|i| VoiceCmd::Param(ClapId::new(i), 0.5)).collect();
+        flush_to_shm_ring(
+            &blk.event_head,
+            &blk.event_tail,
+            &blk.events,
+            SHM_RELEASE_RESERVE,
+            &mut pending,
+            &params,
+            |c| ShmEvent::from_cmd(0, c),
+        );
+        let head = blk.event_head.load(Ordering::Acquire);
+        let tail = blk.event_tail.load(Ordering::Acquire);
+        assert_eq!(head.wrapping_sub(tail) as usize, SHM_EVENT_RING_CAP - SHM_RELEASE_RESERVE);
+        assert!(!pending.is_empty());
+        assert!(!pending.has_any_note_on());
+
+        flush_to_shm_ring(
+            &blk.event_head,
+            &blk.event_tail,
+            &blk.events,
+            SHM_RELEASE_RESERVE,
+            &mut pending,
+            &[VoiceCmd::NoteOff(69)],
+            |c| ShmEvent::from_cmd(0, c),
+        );
+        let head2 = blk.event_head.load(Ordering::Acquire);
+        assert_eq!(head2.wrapping_sub(tail) as usize, SHM_EVENT_RING_CAP - SHM_RELEASE_RESERVE + 1);
+        let last_slot = unsafe { *blk.events[(head as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
+        assert!(matches!(last_slot.to_cmd(), Some(VoiceCmd::NoteOff(69))));
+
+        // Drain all 449 SHM events, then flush remaining 64 Params from pending.
+        blk.event_tail.store(head2, Ordering::Release);
+        flush_to_shm_ring(
+            &blk.event_head,
+            &blk.event_tail,
+            &blk.events,
+            SHM_RELEASE_RESERVE,
+            &mut pending,
+            &[],
+            |c| ShmEvent::from_cmd(0, c),
+        );
+        assert!(pending.is_empty());
+        assert_eq!(
+            blk.event_head.load(Ordering::Acquire).wrapping_sub(head2) as usize,
+            64
+        );
+
+        // 2. Causal ordering: when NoteOn(69) sits in pending, NoteOff(69) must stay behind it.
+        let shm2 = ShmRegion::<ShmBlock>::create(48000.0).unwrap();
+        let blk2 = shm2.block();
+        pending.clear();
+        let fill: Vec<VoiceCmd> = (0..(SHM_EVENT_RING_CAP - SHM_RELEASE_RESERVE) as u32)
+            .map(|i| VoiceCmd::Param(ClapId::new(i), 0.25))
+            .collect();
+        flush_to_shm_ring(
+            &blk2.event_head,
+            &blk2.event_tail,
+            &blk2.events,
+            SHM_RELEASE_RESERVE,
+            &mut pending,
+            &fill,
+            |c| ShmEvent::from_cmd(0, c),
+        );
+        let base_head = blk2.event_head.load(Ordering::Acquire);
+        flush_to_shm_ring(
+            &blk2.event_head,
+            &blk2.event_tail,
+            &blk2.events,
+            SHM_RELEASE_RESERVE,
+            &mut pending,
+            &[VoiceCmd::NoteOn(69, 0.8), VoiceCmd::NoteOff(69)],
+            |c| ShmEvent::from_cmd(0, c),
+        );
+        assert_eq!(
+            blk2.event_head.load(Ordering::Acquire),
+            base_head,
+            "NoteOff must not bypass NoteOn in pending"
+        );
+        assert!(pending.has_any_note_on());
+
+        // Worker drains the 448 Params, then host flushes pending.
+        blk2.event_tail.store(base_head, Ordering::Release);
+        flush_to_shm_ring(
+            &blk2.event_head,
+            &blk2.event_tail,
+            &blk2.events,
+            SHM_RELEASE_RESERVE,
+            &mut pending,
+            &[],
+            |c| ShmEvent::from_cmd(0, c),
+        );
+        assert!(pending.is_empty());
+        let final_head = blk2.event_head.load(Ordering::Acquire);
+        assert_eq!(final_head.wrapping_sub(base_head), 2);
+        let first = unsafe { *blk2.events[(base_head as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
+        let second = unsafe { *blk2.events[((base_head + 1) as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
+        assert!(matches!(first.to_cmd(), Some(VoiceCmd::NoteOn(69, _))));
+        assert!(matches!(second.to_cmd(), Some(VoiceCmd::NoteOff(69))));
     }
 }

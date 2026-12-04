@@ -3469,7 +3469,7 @@ impl GraphEngine {
         }
         for i in 0..self.lv2.len() {
             let node = self.lv2[i].node;
-            if self.node_is_sleeping(node) && self.lv2[i].plugin.has_pending_worker_response() {
+            if self.node_is_sleeping(node) && self.lv2[i].plugin.has_pending_work() {
                 self.wake_node(node);
             }
         }
@@ -3477,7 +3477,7 @@ impl GraphEngine {
             let node = self.midi_fx[i].node;
             if self.node_is_sleeping(node) {
                 let pending = !self.midi_fx[i].in_q.is_empty()
-                    || matches!(&self.midi_fx[i].proc, Some(MidiFxProc::Lv2(s)) if s.plugin.has_pending_worker_response());
+                    || matches!(&self.midi_fx[i].proc, Some(MidiFxProc::Lv2(s)) if s.plugin.has_pending_work());
                 if pending {
                     self.wake_node(node);
                 }
@@ -3593,7 +3593,7 @@ impl GraphEngine {
         for fx in &self.midi_fx {
             if !self.always_hosted_nodes.contains(&fx.node)
                 && (!fx.in_q.is_empty()
-                    || matches!(&fx.proc, Some(MidiFxProc::Lv2(s)) if s.plugin.has_pending_worker_response()))
+                    || matches!(&fx.proc, Some(MidiFxProc::Lv2(s)) if s.plugin.has_pending_work()))
             {
                 if let Some(r) = self.graph.node(fx.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
                     active_rigs |= 1u64 << r;
@@ -3619,7 +3619,7 @@ impl GraphEngine {
         }
         for s in &self.lv2 {
             if !self.always_hosted_nodes.contains(&s.node)
-                && (s.wet.is_ramping() || s.plugin.has_pending_worker_response())
+                && (s.wet.is_ramping() || s.plugin.has_pending_work())
             {
                 if let Some(r) = self.graph.node(s.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
                     active_rigs |= 1u64 << r;

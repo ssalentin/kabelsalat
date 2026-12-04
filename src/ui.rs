@@ -4055,6 +4055,10 @@ struct DemoApp {
     /// Bridge/MCP sound-tool calls waiting for a background library scan to
     /// finish (with a deadline inside the bridge's 5 s timeout).
     pending_ui_requests: Vec<(crate::bridge::UiRequest, std::time::Instant)>,
+    /// True when `eframe::App::logic` already drained `frame_feeds` for this
+    /// frame (so `frame_ui` / `show_frame` does not double-run it on visible
+    /// frames, while direct `frame_ui` calls in tests still run it).
+    logic_ran: bool,
     /// Current patch per synth voice slot (None = Surge's init patch).
     /// A slot table like `rig_sources`.
     patch_names: Vec<Option<String>>,
@@ -4855,6 +4859,7 @@ impl DemoApp {
             // Tests never scan the machine's patch folders.
             sounds: if cfg!(test) { crate::sounds::Libraries::blocking(|_| Default::default()) } else { crate::sounds::Libraries::installed() },
             pending_ui_requests: Vec::new(),
+            logic_ran: false,
             patch_names: Default::default(),
             sound_filter: String::new(),
             matrix_block_w: 0.0,
@@ -36479,7 +36484,9 @@ impl DemoApp {
                 }
             }
         }
-        self.frame_feeds(&ctx);
+        if !std::mem::take(&mut self.logic_ran) {
+            self.frame_feeds(&ctx);
+        }
 
         let rect = ui.available_rect_before_wrap();
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 1.0 / 20.0);
@@ -36733,6 +36740,31 @@ impl DemoApp {
             ctx.output_mut(|o| o.ime = None);
         }
     }
+    /// Non-painting per-frame work: MCP UI-bridge inbox, engine/MIDI/plugin
+    /// feeds, and publishing state edits back to the engine. Called from
+    /// `eframe::App::logic` so MCP control, hardware MIDI, Show foot-switches,
+    /// and plugin main-thread pumps keep running when Wayland withholds frame
+    /// callbacks from an occluded or off-workspace window (`PassMode::LogicOnly`).
+    fn run_logic(&mut self, ctx: &egui::Context) {
+        self.frame_feeds(ctx);
+        self.sync_main_knobs();
+        self.sync_midi_knobs();
+        self.sync_aeolus_faces();
+        self.publish_patch();
+        self.publish_focus();
+        self.publish_macros();
+        self.publish_pins();
+        self.publish_show();
+        // Keep eframe's redraw timer armed while occluded: when the compositor
+        // withholds `RedrawRequested`, eframe falls back to `App::logic` after
+        // `MISSED_REDRAW_TIMEOUT` (250 ms) instead of sleeping forever.
+        if !self.pending_ui_requests.is_empty() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        self.logic_ran = true;
+    }
 }
 
 impl eframe::App for DemoApp {
@@ -36756,11 +36788,17 @@ impl eframe::App for DemoApp {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.run_logic(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame_ui(ui);
     }
 
     fn on_exit(&mut self) {
+        crate::bridge::clear_ui_waker();
+        crate::bridge::UI_ATTACHED.store(false, Ordering::Relaxed);
         if self.autosave.enabled {
             self.autosave_now(&Self::sessions_dir());
         }
@@ -37495,6 +37533,8 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
             cc.egui_ctx.set_visuals(theme::visuals());
             theme::install_spacing(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
+            let wake_ctx = cc.egui_ctx.clone();
+            crate::bridge::set_ui_waker(move || wake_ctx.request_repaint());
 
             let mut sink = sink;
             let mut audio = None;
@@ -44863,6 +44903,40 @@ mod ui_polish_agent_tests {
         let _ = run_unfocused(&mut app);
         let settled_delay = run_unfocused(&mut app);
         assert!(settled_delay >= std::time::Duration::from_millis(30), "settled delay: {settled_delay:?}");
+    }
+
+    #[test]
+    fn occluded_logic_only_pass_serves_mcp_requests_and_arms_repaint() {
+        let mut app = DemoApp::new_with_sink(None);
+        let (bus, _drain) = crate::control::command_bus();
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.focused = false;
+
+        // Queue a UI-bridge MCP request (just like `kabelsalat mcp --attach`).
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_ui_requests.push((
+            ("get_rigs".into(), serde_json::json!({}), tx),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        ));
+
+        // Simulate eframe's Wayland PassMode::LogicOnly (app.ui is NOT called).
+        let _logic_out = ctx.run_logic(&raw, |c| app.run_logic(c));
+
+        let reply = rx.try_recv().expect("LogicOnly pass must answer MCP UI-bridge requests");
+        assert!(reply.contains("rigs"), "unexpected reply: {reply}");
+        assert!(app.logic_ran, "run_logic marks logic_ran so a same-frame UI pass skips duplicate feeds");
+        assert!(ctx.has_requested_repaint(), "LogicOnly pass must re-arm repaint so eframe keeps ticking while occluded");
+
+        // Followed by a visible frame_ui: consumes `logic_ran` cleanly.
+        let mut frame_raw = egui::RawInput::default();
+        frame_raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)));
+        let mut out = ctx.run_ui(frame_raw, |ui| app.frame_ui(ui));
+        out.textures_delta.clear();
+        assert!(!app.logic_ran);
     }
 
     #[test]

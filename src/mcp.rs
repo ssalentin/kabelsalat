@@ -110,6 +110,7 @@ struct State {
     /// Permanent MIDI show controls (#437).
     show_controls_cfg: crate::config::ShowControlsConfig,
     reopen_last_session: bool,
+    reopen_last_rig: bool,
     ui_scale: Option<f32>,
     system_ime: bool,
     reduce_motion: bool,
@@ -911,6 +912,9 @@ struct AudioSettingsArgs {
     /// `set_config`: reopen last session on startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reopen_last_session: Option<bool>,
+    /// `set_config`: reopen last rack on startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reopen_last_rig: Option<bool>,
     /// `set_config`: reduce UI animations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reduce_motion: Option<bool>,
@@ -1199,6 +1203,8 @@ fn headless_config_json(st: &State) -> Value {
             "autosave": st.autosave,
             "reopen_last_session": st.reopen_last_session,
             "last_session": crate::config::load_last_session(),
+            "reopen_last_rig": st.reopen_last_rig,
+            "last_rig": crate::config::load_last_rig(),
             "count_in_enabled": st.count_in_enabled,
             "count_in_bars": st.count_in_bars,
         },
@@ -1289,6 +1295,10 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     let reopen_last = obj
         .get("reopen_last_session")
         .map(|v| parse_bool("reopen_last_session", v))
+        .transpose()?;
+    let reopen_last_rig = obj
+        .get("reopen_last_rig")
+        .map(|v| parse_bool("reopen_last_rig", v))
         .transpose()?;
     let reduce_motion = obj.get("reduce_motion").map(|v| parse_bool("reduce_motion", v)).transpose()?;
     let ui_scale: Option<Option<f32>> = match obj.get("ui_scale") {
@@ -1384,6 +1394,11 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
         st.reopen_last_session = on;
         let _ = crate::config::save_reopen_last_session(on);
         changed.push("reopen_last_session");
+    }
+    if let Some(on) = reopen_last_rig {
+        st.reopen_last_rig = on;
+        let _ = crate::config::save_reopen_last_rig(on);
+        changed.push("reopen_last_rig");
     }
     if let Some(on) = reduce_motion {
         st.reduce_motion = on;
@@ -6634,6 +6649,7 @@ pub fn run() -> anyhow::Result<()> {
         show_mode_cfg: crate::config::load_show_mode(),
         show_controls_cfg: crate::config::load_show_controls(),
         reopen_last_session: crate::config::load_reopen_last_session(),
+        reopen_last_rig: crate::config::load_reopen_last_rig(),
         ui_scale: crate::config::load_ui_scale(),
         system_ime: crate::config::load_system_ime(),
         reduce_motion: crate::config::load_reduce_motion(),
@@ -6680,6 +6696,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         show_mode_cfg: crate::config::load_show_mode(),
         show_controls_cfg: crate::config::load_show_controls(),
         reopen_last_session: crate::config::load_reopen_last_session(),
+        reopen_last_rig: crate::config::load_reopen_last_rig(),
         ui_scale: crate::config::load_ui_scale(),
         system_ime: crate::config::load_system_ime(),
         reduce_motion: crate::config::load_reduce_motion(),
@@ -6806,6 +6823,7 @@ mod tests {
             show_mode_cfg: crate::config::load_show_mode(),
             show_controls_cfg: crate::config::load_show_controls(),
             reopen_last_session: crate::config::load_reopen_last_session(),
+            reopen_last_rig: crate::config::load_reopen_last_rig(),
             ui_scale: crate::config::load_ui_scale(),
             system_ime: crate::config::load_system_ime(),
             reduce_motion: crate::config::load_reduce_motion(),
@@ -7821,6 +7839,7 @@ mod tests {
 
         let initial = tool_json(&server.inspect(Parameters(InspectArgs::what("config"))));
         assert_eq!(initial["show_mode"]["clock_24h"], json!(true));
+        assert_eq!(initial["session"]["reopen_last_rig"], json!(true));
         assert_eq!(initial["display"]["ui_scale"], Value::Null);
 
         let updated = tool_json(&server.audio_settings(Parameters(AudioSettingsArgs {
@@ -7831,6 +7850,7 @@ mod tests {
             show_rig_meters: Some(false),
             start_in_show_mode: Some(true),
             reopen_last_session: Some(true),
+            reopen_last_rig: Some(false),
             ui_scale: Some(json!(1.75)),
             plugin_sandbox: Some(false),
             midi_through: Some(true),
@@ -7838,6 +7858,7 @@ mod tests {
         })));
         assert_eq!(updated["show_mode"]["leave_hold_secs"], json!(2.5));
         assert_eq!(updated["show_mode"]["clock_24h"], json!(false));
+        assert_eq!(updated["session"]["reopen_last_rig"], json!(false));
         assert_eq!(updated["display"]["ui_scale"], json!(1.75));
         assert_eq!(updated["plugins"]["sandbox"], json!(false));
         assert_eq!(updated["midi"]["midi_through"], json!(true));

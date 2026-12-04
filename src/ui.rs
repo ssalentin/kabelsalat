@@ -2798,6 +2798,7 @@ enum SettingsAction {
     SetCableTension(f32),
     ToggleAutosave,
     ToggleReopenLastSession,
+    ToggleReopenLastRig,
     SetUiScale(Option<f32>),
     ToggleCpuOverlay,
     ToggleSystemIme,
@@ -4036,6 +4037,8 @@ struct DemoApp {
     show_control_edit: Option<show_controls::ShowControlEdit>,
     /// Reopen the last saved/opened session at startup (`config.json`).
     reopen_last_session: bool,
+    /// Reopen the last saved/opened rack at startup (`config.json`).
+    reopen_last_rig: bool,
     /// Explicit UI scale override from `config.json` (`None` = Auto).
     ui_scale_pref: Option<f32>,
     /// Process-wide plugin sandboxing preference (`config.json`).
@@ -4644,6 +4647,7 @@ impl DemoApp {
             config_show_controls: crate::config::load_show_controls(),
             show_control_edit: None,
             reopen_last_session: crate::config::load_reopen_last_session(),
+            reopen_last_rig: crate::config::load_reopen_last_rig(),
             ui_scale_pref: crate::config::load_ui_scale(),
             plugin_sandbox_pref: crate::config::plugin_sandbox(),
             midi_through_pref: crate::config::midi_through(),
@@ -16035,7 +16039,11 @@ impl DemoApp {
             }
         }
         if let Some(name) = delete_rig_preset {
-            let _ = crate::session::delete_rig_preset(&presets_dir, &name);
+            if crate::session::delete_rig_preset(&presets_dir, &name).is_ok()
+                && crate::config::load_last_rig().as_deref() == Some(name.trim())
+            {
+                let _ = crate::config::save_last_rig(None);
+            }
         }
         if load_tpl.is_some() || load_demo || load_multi {
             if self.rack_locked {
@@ -17109,6 +17117,7 @@ impl DemoApp {
         let preset = self.capture_rig_preset(rig, name)?;
         let path = crate::session::RigPreset::package_path(dir, name)?;
         preset.save(&path)?;
+        let _ = crate::config::save_last_rig(Some(name));
         Ok(path)
     }
 
@@ -17120,7 +17129,9 @@ impl DemoApp {
     ) -> anyhow::Result<usize> {
         let path = crate::session::RigPreset::package_path(dir, name)?;
         let preset = crate::session::RigPreset::load(&path)?;
-        self.apply_rig_preset(&preset, target_rig)
+        let idx = self.apply_rig_preset(&preset, target_rig)?;
+        let _ = crate::config::save_last_rig(Some(name));
+        Ok(idx)
     }
 
     /// "Save rig preset" dialog: Enter saves, Esc cancels.
@@ -17254,7 +17265,12 @@ impl DemoApp {
         }
         if let Some(name) = delete_name {
             match crate::session::delete_rig_preset(&dir, &name) {
-                Ok(()) => self.session_msg = format!("Deleted saved rack '{name}'"),
+                Ok(()) => {
+                    if crate::config::load_last_rig().as_deref() == Some(name.trim()) {
+                        let _ = crate::config::save_last_rig(None);
+                    }
+                    self.session_msg = format!("Deleted saved rack '{name}'");
+                }
                 Err(e) => self.session_msg = format!("Delete failed: {e}"),
             }
             self.saved_racks = None;
@@ -20696,6 +20712,19 @@ impl DemoApp {
         );
         Self::settings_gap(ui);
 
+        let reopen_rig_on = self.reopen_last_rig;
+        Self::settings_row(
+            ui,
+            "Reopen last rack",
+            "Loads the last saved or opened rack automatically when kabelsalat starts.",
+            |ui| {
+                if theme::chip_button(ui, if reopen_rig_on { "On" } else { "Off" }, reopen_rig_on).clicked() {
+                    actions.push(SettingsAction::ToggleReopenLastRig);
+                }
+            },
+        );
+        Self::settings_gap(ui);
+
         let (enabled, bars) = (self.count_in_enabled, self.count_in_bars);
         let bars_label = |b: u8| if b == 1 { "1 bar".to_string() } else { format!("{b} bars") };
         Self::settings_row(ui, "Count-in", "Plays metronome clicks before master playback starts.", |ui| {
@@ -21147,6 +21176,15 @@ impl DemoApp {
                     (Err(e), _) => format!("Saving startup session preference failed: {e}"),
                     (Ok(()), true) => "Reopening last session on launch enabled".into(),
                     (Ok(()), false) => "Reopening last session on launch disabled".into(),
+                };
+            }
+            SettingsAction::ToggleReopenLastRig => {
+                self.reopen_last_rig = !self.reopen_last_rig;
+                let saved = crate::config::save_reopen_last_rig(self.reopen_last_rig);
+                self.settings_msg = match (saved, self.reopen_last_rig) {
+                    (Err(e), _) => format!("Saving startup rack preference failed: {e}"),
+                    (Ok(()), true) => "Reopening last rack on launch enabled".into(),
+                    (Ok(()), false) => "Reopening last rack on launch disabled".into(),
                 };
             }
             SettingsAction::SetUiScale(scale) => {
@@ -28411,13 +28449,39 @@ impl DemoApp {
 
     pub(super) fn apply_startup_preferences(&mut self) {
         let last = crate::config::load_last_session();
-        self.apply_startup_preferences_from(&Self::sessions_dir(), last.as_deref());
+        let last_rig = crate::config::load_last_rig();
+        let rig_dir = self.rig_presets_dir.clone();
+        self.apply_startup_preferences_with(
+            &Self::sessions_dir(),
+            last.as_deref(),
+            &rig_dir,
+            last_rig.as_deref(),
+        );
     }
 
     pub(super) fn apply_startup_preferences_from(&mut self, sessions_dir: &std::path::Path, last_session: Option<&str>) {
+        let rig_dir = self.rig_presets_dir.clone();
+        self.apply_startup_preferences_with(sessions_dir, last_session, &rig_dir, None);
+    }
+
+    pub(super) fn apply_startup_preferences_with(
+        &mut self,
+        sessions_dir: &std::path::Path,
+        last_session: Option<&str>,
+        rig_presets_dir: &std::path::Path,
+        last_rig: Option<&str>,
+    ) {
+        let mut loaded_session = false;
         if self.reopen_last_session {
             if let Some(name) = last_session.map(str::trim).filter(|n| !n.is_empty() && *n != AUTOSAVE_NAME) {
-                let _ = self.open_saved_session(sessions_dir, name);
+                if self.open_saved_session(sessions_dir, name).is_ok() {
+                    loaded_session = true;
+                }
+            }
+        }
+        if !loaded_session && self.reopen_last_rig {
+            if let Some(name) = last_rig.map(str::trim).filter(|n| !n.is_empty()) {
+                let _ = self.load_rig_preset_from_dir(rig_presets_dir, name, Some(0));
             }
         }
         if self.show_mode_cfg.start_in_show_mode {
@@ -28434,6 +28498,8 @@ impl DemoApp {
                 "autosave": self.autosave.enabled,
                 "reopen_last_session": self.reopen_last_session,
                 "last_session": self.open_session.clone().or_else(crate::config::load_last_session),
+                "reopen_last_rig": self.reopen_last_rig,
+                "last_rig": crate::config::load_last_rig(),
                 "count_in_enabled": self.count_in_enabled,
                 "count_in_bars": self.count_in_bars,
             },
@@ -28520,6 +28586,7 @@ impl DemoApp {
 
         let autosave = obj.get("autosave").map(|v| parse_bool("autosave", v)).transpose()?;
         let reopen_last = obj.get("reopen_last_session").map(|v| parse_bool("reopen_last_session", v)).transpose()?;
+        let reopen_last_rig = obj.get("reopen_last_rig").map(|v| parse_bool("reopen_last_rig", v)).transpose()?;
         let reduce_motion = obj.get("reduce_motion").map(|v| parse_bool("reduce_motion", v)).transpose()?;
         let ui_scale: Option<Option<f32>> = match obj.get("ui_scale") {
             None => None,
@@ -28599,6 +28666,11 @@ impl DemoApp {
             self.reopen_last_session = on;
             let _ = crate::config::save_reopen_last_session(on);
             changed.push("reopen_last_session");
+        }
+        if let Some(on) = reopen_last_rig {
+            self.reopen_last_rig = on;
+            let _ = crate::config::save_reopen_last_rig(on);
+            changed.push("reopen_last_rig");
         }
         if let Some(on) = reduce_motion {
             self.reduce_motion = on;
@@ -41623,6 +41695,13 @@ mod settings_and_dropdown_tests {
         };
         click_at(&mut app, &ctx, size, chip_right_of(&texts, "Reopen last session"));
         assert!(app.reopen_last_session);
+        assert!(app.reopen_last_rig, "reopen last rack is enabled by default");
+        let (texts, _, _) = warm(&mut app, &ctx, size);
+        click_at(&mut app, &ctx, size, chip_right_of(&texts, "Reopen last rack"));
+        assert!(!app.reopen_last_rig);
+        let (texts, _, _) = warm(&mut app, &ctx, size);
+        click_at(&mut app, &ctx, size, chip_right_of(&texts, "Reopen last rack"));
+        assert!(app.reopen_last_rig);
 
         // Display page: UI scale dropdown, Rack CPU overlay, System IME.
         let (texts, _, _) = open_settings_page(&mut app, &ctx, size, SettingsPage::Display.label());
@@ -41668,6 +41747,36 @@ mod settings_and_dropdown_tests {
         assert_eq!(fresh.time_sig, crate::transport::TimeSig { num: 6, den: 8 });
         assert!(fresh.rack_locked);
         assert!(fresh.show_mode.is_some());
+
+        // Startup preferences: reopen last saved rack by default, toggleable off,
+        // and session reopen takes precedence over rack reopen.
+        let rig_dir = tmp.join("rigs");
+        std::fs::create_dir_all(&rig_dir).unwrap();
+        let mut src = DemoApp::new_with_sink(None);
+        src.rename_rig(0, "Stage Piano").unwrap();
+        src.save_rig_preset_to_dir(&rig_dir, 0, "Stage Piano").unwrap();
+
+        let mut reopen_rig_app = DemoApp::new_with_sink(None);
+        assert!(reopen_rig_app.reopen_last_rig);
+        reopen_rig_app.apply_startup_preferences_with(&tmp, None, &rig_dir, Some("Stage Piano"));
+        assert_eq!(reopen_rig_app.rig_name(0), "Stage Piano");
+
+        let mut disabled_rig_app = DemoApp::new_with_sink(None);
+        let default_name = disabled_rig_app.rig_name(0);
+        disabled_rig_app.reopen_last_rig = false;
+        disabled_rig_app.apply_startup_preferences_with(&tmp, None, &rig_dir, Some("Stage Piano"));
+        assert_eq!(disabled_rig_app.rig_name(0), default_name);
+
+        let mut missing_rig_app = DemoApp::new_with_sink(None);
+        missing_rig_app.apply_startup_preferences_with(&tmp, None, &rig_dir, Some("DoesNotExist"));
+        assert_eq!(missing_rig_app.rig_name(0), default_name);
+
+        let mut session_wins_app = DemoApp::new_with_sink(None);
+        session_wins_app.reopen_last_session = true;
+        session_wins_app.apply_startup_preferences_with(&tmp, Some("LiveSet"), &rig_dir, Some("Stage Piano"));
+        assert_eq!(session_wins_app.open_session.as_deref(), Some("LiveSet"));
+        assert_ne!(session_wins_app.rig_name(0), "Stage Piano");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -126,8 +126,8 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `MasterMute`, `BackingTrack`, `ShowMode`, `SongOfProgram`).
 - `config.rs` — permanent user settings in `~/.config/kabelsalat/config.json`
   (`ShowModeConfig`, port-keyed `ShowControlsConfig`, `audio_backend`,
-  `plugin_sandbox`, `midi_through`, `reopen_last_session`, `ui_scale`,
-  `system_ime`, `plugin_dirs`, `plugin_favorites`, `plugin_recents`).
+  `plugin_sandbox`, `midi_through`, `reopen_last_session`, `reopen_last_rig`,
+  `ui_scale`, `system_ime`, `plugin_dirs`, `plugin_favorites`, `plugin_recents`).
 - `audio_doctor.rs` & `ui/audio_doctor.rs` — non-blocking Linux audio health
   probes (PipeWire quantum/rate, `rtkit`/`RLIMIT_RTPRIO`, CPU governor, USB
   autosuspend, xruns), one-click fixes, round-trip latency test, and live

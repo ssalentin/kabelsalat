@@ -8384,9 +8384,9 @@ impl DemoApp {
             }
         }
         if self.voice_tx.is_some() {
-            for (_, pid) in missing {
+            for (node, pid) in missing {
                 match self.host_voice(&pid) {
-                    Ok(_) => plays.push(None),
+                    Ok(_) => plays.push(Some(node)),
                     Err(e) => self.plugin_msg = e,
                 }
             }
@@ -44652,6 +44652,45 @@ mod voice_host_tests {
         send(&mut rig, Command::AddNode { kind: NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, name: name_bytes("SURGE C"), rig: 0, wire: false });
         assert_voiced(&mut rig, 2, "after a remote AddNode");
         assert_marks(&marks(&mut rig, &p)[..1], &own[1..], "the surviving unit after an add");
+    }
+
+    /// Regression test for #516 (`fb7a6b3`): newly hosted CLAP voices must be
+    /// bound to their node in `clap_slot_map` rather than left as `None` and
+    /// immediately retired in a spawn/retire loop. Uses the built-in factory
+    /// piano so it always runs without external plugins.
+    #[test]
+    fn sync_clap_slots_maps_newly_hosted_voice_without_retiring_it() {
+        let mut graph = Graph::default();
+        let node = graph.add_node(
+            NodeKind::Clap { plugin_id: crate::control::ClapId::new(crate::factory::PIANO_ID) },
+            name_bytes("Factory Piano"),
+        );
+        let (voice_tx, mut voice_rx) = rtrb::RingBuffer::new(VOICE_RING);
+        let (_retire_tx, retire_rx) = rtrb::RingBuffer::new(VOICE_RING);
+        let mut app = DemoApp::new_app(None, false);
+        app.build_rack(&graph, &[]);
+        app.sample_rate = 48_000.0;
+        app.voice_tx = Some(voice_tx);
+        app.voice_retire_rx = Some(retire_rx);
+
+        app.sync_clap_slots(&graph, None);
+
+        assert_eq!(app.clap_rigs(), vec![(0, node)], "rack has one CLAP unit for the factory piano");
+        assert_eq!(app.clap_voice_ids.len(), 1, "one voice should be hosted");
+        assert_eq!(app.clap_slot_map, vec![Some(0)], "newly hosted voice must be mapped in clap_slot_map");
+        assert!(app.clap_leaving.is_empty(), "newly hosted voice must not be immediately retired");
+
+        let mut adds = 0usize;
+        let mut retires = 0usize;
+        while let Ok(msg) = voice_rx.pop() {
+            match msg {
+                VoiceMsg::Add(_) | VoiceMsg::AddBound { .. } => adds += 1,
+                VoiceMsg::Retire(_) => retires += 1,
+                VoiceMsg::Grow(_) => {}
+            }
+        }
+        assert_eq!(adds, 1, "engine should receive one VoiceMsg::Add");
+        assert_eq!(retires, 0, "engine must not receive VoiceMsg::Retire for a newly hosted voice");
     }
 }
 

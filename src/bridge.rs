@@ -112,15 +112,11 @@ pub fn now_ms() -> u64 {
 }
 
 /// While paused: commands and changing UI tools are refused; queries and
-/// read-only UI tools (get_/list_/search_) still answer.
+/// read-only UI tools (`inspect`, `audio_doctor`) still answer.
 pub(crate) fn refused_while_paused(req: &Value) -> bool {
     let op = req.get("op").and_then(Value::as_str);
     let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
-    let reads = tool.starts_with("get_")
-        || tool.starts_with("list_")
-        || tool.starts_with("search_")
-        || tool.starts_with("inspect_")
-        || tool == "audio_doctor";
+    let reads = matches!(tool, "inspect" | "audio_doctor");
     op == Some("cmd") || (op == Some("ui") && !reads)
 }
 
@@ -871,8 +867,11 @@ mod tests {
     #[test]
     fn pausing_external_agents_blocks_changes_not_reads() {
         assert!(refused_while_paused(&json!({"op": "cmd", "cmd": {"SetBpm": {"bpm": 90.0}}})));
-        assert!(refused_while_paused(&json!({"op": "ui", "tool": "add_rig", "args": {}})));
-        assert!(!refused_while_paused(&json!({"op": "ui", "tool": "list_sounds"})));
+        assert!(refused_while_paused(&json!({"op": "ui", "tool": "manage_racks", "args": {"action": "add"}})));
+        assert!(refused_while_paused(&json!({"op": "ui", "tool": "patch", "args": {"action": "add_node"}})));
+        assert!(refused_while_paused(&json!({"op": "ui", "tool": "get_graph", "args": {}})));
+        assert!(!refused_while_paused(&json!({"op": "ui", "tool": "inspect", "args": {"what": "graph"}})));
+        assert!(!refused_while_paused(&json!({"op": "ui", "tool": "audio_doctor", "args": {}})));
         assert!(!refused_while_paused(&json!({"op": "query", "name": "get_graph"})));
     }
 

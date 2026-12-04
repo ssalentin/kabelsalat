@@ -346,11 +346,16 @@ mod tests {
         let out = tool(&mut app, "set_output_route", serde_json::json!({ "source": "click", "output": null }));
         assert!(out.contains("plays on the master mix"), "{out}");
         assert_eq!(app.out_route_of(OutSource::Click), None);
-        for t in ["set_output_route", "get_output_routes"] {
+        for t in ["inspect", "mix"] {
             assert!(UI_BRIDGE_TOOLS.contains(&t), "{t} is served to attached agents (rule 66)");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP misses {t}");
         }
-        assert!(tool_is_read_only("get_output_routes") && !tool_is_read_only("set_output_route"));
+        assert!(
+            tool_action_is_read_only("inspect", &serde_json::json!({ "what": "output_routes" }))
+                && !tool_action_is_read_only("mix", &serde_json::json!({ "action": "set_output_route" }))
+        );
+        let coarse: serde_json::Value = serde_json::from_str(&tool(&mut app, "inspect", serde_json::json!({ "what": "output_routes" }))).unwrap();
+        assert!(coarse["sources"].is_array(), "{coarse}");
     }
 
     #[test]

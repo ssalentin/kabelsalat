@@ -1189,12 +1189,14 @@ pub(super) mod tests {
 
     #[test]
     fn the_show_tools_are_in_every_table() {
-        for name in ["set_show_mode", "panic"] {
+        for name in ["manage_setlist", "play_notes"] {
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS miss {name}");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP misses {name}");
         }
+        assert!(tool_action_changes_only_system("manage_setlist", &serde_json::json!({"action": "set_show_mode"})));
+        assert!(tool_action_changes_only_system("play_notes", &serde_json::json!({"action": "panic"})));
         let mut app = gig();
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_mode", &serde_json::json!({"on": true}))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("manage_setlist", &serde_json::json!({"action": "set_show_mode", "on": true}))).unwrap();
         assert_eq!((v["show_mode"].as_bool(), v["song"].as_str(), v["part"].as_str(), v["next_song"].as_str()), (Some(true), Some("Moonlight Drive"), Some("Verse"), Some("Riders on the Storm")), "{v}");
         let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_mode", &serde_json::json!({"on": false}))).unwrap();
         assert_eq!(v["show_mode"], false);

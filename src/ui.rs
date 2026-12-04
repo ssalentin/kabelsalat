@@ -3257,33 +3257,18 @@ fn sentence_first(s: &str) -> String {
 /// bridge (they need the app's UI-thread state). Every MCP tool that calls
 /// `ui_bridge_tool("…")` must be listed — `ui_bridge_tools_cover_mcp` checks.
 const UI_BRIDGE_TOOLS: &[&str] = &[
-    "list_params", "set_param", "list_cc_maps", "set_cc_map", "clear_cc_map",
-    "list_macros", "set_macro", "delete_macro", "set_morph",
-    "learn_cc", "get_matrix", "set_matrix_cell", "undo", "redo", "rename_rig", "select_rig", "flip_rack", "set_octave", "play_note",
-    "save_session", "load_session", "list_sessions",
-    "list_audio_outputs",
-    "set_audio_output", "set_audio_backend", "add_rig", "clone_rig", "delete_rig",
-    "save_rig", "load_rig", "list_rig_presets", "load_template",
-    "save_fx_chain", "insert_fx_chain", "list_fx_chains",
-    "play_file", "stop_file",
-    "set_scale", "set_arp",
-    "set_strip_mix", "set_node_bypass", "duplicate_node", "reset_node_params", "randomize_node_params",
-    "add_insert", "remove_insert",
-    "rename_strip", "set_strip_color", "move_strip", "collapse_strip",
-    "get_engine_info", "reset_engine_peaks", "set_buffer_size",
-    "get_strip_knobs", "set_strip_knob",
-    "add_bus", "remove_bus", "set_send", "get_sends",
-    "set_output_route", "get_output_routes",
-    "list_channels",
-    "get_midi_clock", "set_midi_clock",
-    "get_keyboard_state", "set_keyboard_mode",
-    "set_time_signature",
-    "list_instrument_profiles", "set_device_instrument",
-    "set_show_mode", "set_rack_locked", "panic", "set_plugin_favorite",
-    "get_setlist", "set_setlist_song", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control", "audio_doctor",
-    "inspect_plugin", "reset_params",
-    "list_plugin_folders", "add_plugin_folder", "remove_plugin_folder",
-    "get_config", "set_config",
+    "inspect",
+    "patch",
+    "manage_racks",
+    "manage_session",
+    "mix",
+    "route_midi",
+    "manage_setlist",
+    "transport",
+    "play_notes",
+    "macros",
+    "audio_settings",
+    "audio_doctor",
 ];
 
 /// Agent undo depth (snapshots hold plugin states — keep it bounded).
@@ -3291,10 +3276,66 @@ const UNDO_LIMIT: usize = 32;
 /// Remote (MCP) calls closer than this belong to one job / one undo step.
 const REMOTE_JOB_GAP: f32 = 3.0;
 
+/// Action-aware read-only check: read-only calls (and undo/redo) never open a new undo step.
+fn tool_action_is_read_only(name: &str, args: &serde_json::Value) -> bool {
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "inspect" | "audio_doctor" => true,
+        "manage_session" => matches!(act, "undo" | "redo"),
+        _ => tool_is_read_only(name),
+    }
+}
+
 /// Tools that only read: they never open an undo step.
 fn tool_is_read_only(name: &str) -> bool {
-    name.starts_with("get_") || name.starts_with("list_") || name.starts_with("search_") || name.starts_with("inspect_")
-        || matches!(name, "audio_doctor" | "undo" | "redo")
+    matches!(name, "inspect" | "audio_doctor" | "undo" | "redo")
+        || name.starts_with("get_")
+        || name.starts_with("list_")
+        || name.starts_with("search_")
+        || name.starts_with("inspect_")
+}
+
+/// Action-aware system-only check: changes the machine/view rather than the
+/// patch, so no agent undo snapshot is recorded.
+fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool {
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "audio_settings" => true,
+        "patch" => matches!(act, "flip_rack" | "set_plugin_favorite" | "save_fx_chain"),
+        "manage_racks" => matches!(act, "select" | "save_preset"),
+        "manage_session" => matches!(act, "save" | "set_rack_locked"),
+        "route_midi" => act == "set_device_instrument",
+        "manage_setlist" => match act {
+            "set_show_mode" => true,
+            "set_show_control" => {
+                args.get("scope")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().eq_ignore_ascii_case("session"))
+                    != Some(true)
+            }
+            _ => false,
+        },
+        "set_show_control" => {
+            args.get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().eq_ignore_ascii_case("session"))
+                != Some(true)
+        }
+        "transport" => matches!(
+            act,
+            "play"
+                | "stop"
+                | "set_node_playing"
+                | "set_bpm"
+                | "set_count_in"
+                | "play_file"
+                | "stop_file"
+                | "set_player"
+                | "tap_tempo"
+        ),
+        "play_notes" => matches!(act, "play_note" | "note_on" | "note_off" | "panic" | "set_octave"),
+        _ => tool_changes_only_system(name),
+    }
 }
 
 /// Tools that change the machine, not the patch: no agent undo snapshot,
@@ -3303,12 +3344,14 @@ fn tool_is_read_only(name: &str) -> bool {
 fn tool_changes_only_system(name: &str) -> bool {
     matches!(
         name,
-        "save_session"
+        "audio_settings"
+            | "save_session"
             | "save_rig"
             | "save_fx_chain"
             | "reset_engine_peaks"
             | "set_buffer_size"
             | "set_audio_backend"
+            | "set_audio_output"
             | "set_midi_clock"
             | "set_device_instrument"
             | "play_note"
@@ -3322,7 +3365,52 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "add_plugin_folder"
             | "remove_plugin_folder"
             | "set_config"
+            | "transport_play"
+            | "transport_stop"
+            | "set_node_playing"
+            | "set_bpm"
+            | "set_count_in"
+            | "play_file"
+            | "stop_file"
+            | "set_player"
+            | "tap_tempo"
     )
+}
+
+fn tool_action_allowed_when_locked(name: &str, args: &serde_json::Value) -> bool {
+    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "patch" => act == "flip_rack",
+        "manage_racks" => act == "select",
+        "manage_session" => act == "set_rack_locked",
+        "manage_setlist" => act == "select_part",
+        "transport" => matches!(act, "play" | "stop" | "tap_tempo"),
+        "play_notes" => matches!(
+            act,
+            "play_note" | "note_on" | "note_off" | "panic" | "set_octave" | "set_keyboard_mode"
+        ),
+        _ => matches!(
+            name,
+            "flip_rack"
+                | "select_rig"
+                | "set_octave"
+                | "set_keyboard_mode"
+                | "select_setlist_part"
+                | "play_note"
+                | "play"
+                | "stop"
+                | "tap_tempo"
+                | "transport_play"
+                | "transport_stop"
+                | "set_rack_locked"
+        ),
+    }
+}
+
+fn is_undo_or_redo_action(name: &str, args: &serde_json::Value) -> bool {
+    matches!(name, "undo" | "redo")
+        || (name == "manage_session"
+            && matches!(args.get("action").and_then(|v| v.as_str()), Some("undo" | "redo")))
 }
 
 /// File-player settings carried by play_file/set_player args (AUM
@@ -9156,25 +9244,257 @@ impl DemoApp {
     fn exec_tool_with_origin(&mut self, name: &str, args: &serde_json::Value, origin: AgentOrigin) -> String {
         let now = self.ui_time;
         if self.rack_locked
-            && ((!tool_is_read_only(name)
-                && !tool_changes_only_system(name)
-                && !matches!(
-                    name,
-                    "flip_rack"
-                        | "select_rig"
-                        | "set_octave"
-                        | "set_keyboard_mode"
-                        | "select_setlist_part"
-                        | "play_note"
-                        | "play"
-                        | "stop"
-                        | "tap_tempo"
-                ))
-                || matches!(name, "undo" | "redo"))
+            && ((!tool_action_is_read_only(name, args)
+                && !tool_action_changes_only_system(name, args)
+                && !tool_action_allowed_when_locked(name, args))
+                || is_undo_or_redo_action(name, args))
         {
             return "error: rack is locked for editing — unlock it first (Ctrl+L or set_rack_locked)".into();
         }
-        if !tool_is_read_only(name) && !tool_changes_only_system(name) { self.note_agent_change(origin); }
+        let (resolved_name, resolved_args) = match Self::resolve_coarse_tool(name, args) {
+            Ok(pair) => pair,
+            Err(err) => return err,
+        };
+        if !tool_action_is_read_only(name, args) && !tool_action_changes_only_system(name, args) {
+            self.note_agent_change(origin);
+        }
+        self.exec_resolved_tool(resolved_name, resolved_args.as_ref(), origin, now)
+    }
+
+    /// Map the 12 coarse MCP UI-bridge tools (`{what|action, ...}`) onto the
+    /// app's internal handlers while preserving legacy direct names for tests.
+    fn resolve_coarse_tool<'a>(
+        name: &'a str,
+        args: &'a serde_json::Value,
+    ) -> Result<(&'a str, std::borrow::Cow<'a, serde_json::Value>), String> {
+        use std::borrow::Cow;
+        let action_of = || -> Result<&'a str, String> {
+            args.get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("error: {name} needs 'action'"))
+        };
+        match name {
+            "audio_doctor" => Ok(("audio_doctor", Cow::Borrowed(args))),
+            "inspect" => {
+                let what = args
+                    .get("what")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "error: inspect needs 'what'".to_string())?;
+                let legacy = match what {
+                    "engine_info" => "get_engine_info",
+                    "channels" => "list_channels",
+                    "plugin_details" => "inspect_plugin",
+                    "params" => "list_params",
+                    "sessions" => "list_sessions",
+                    "rig_presets" => "list_rig_presets",
+                    "fx_chains" => "list_fx_chains",
+                    "sends" => "get_sends",
+                    "output_routes" => "get_output_routes",
+                    "strip_knobs" => "get_strip_knobs",
+                    "matrix" => "get_matrix",
+                    "cc_maps" => "list_cc_maps",
+                    "instrument_profiles" => "list_instrument_profiles",
+                    "setlist" => "get_setlist",
+                    "show_controls" => "get_show_controls",
+                    "keyboard" => "get_keyboard_state",
+                    "macros" => "list_macros",
+                    "audio_outputs" => "list_audio_outputs",
+                    "midi_clock" => "get_midi_clock",
+                    "plugin_folders" => "list_plugin_folders",
+                    "config" => "get_config",
+                    "graph" => "get_graph",
+                    "status" => "get_status",
+                    "rigs" => "get_rigs",
+                    "plugins" => "list_plugins",
+                    "midi_fx" => "list_midi_fx",
+                    "audio_devices" => "list_audio_devices",
+                    other => return Err(format!("error: inspect: unknown target '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "patch" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "duplicate_node" => "duplicate_node",
+                    "rename_node" | "rename_strip" => "rename_strip",
+                    "set_bypass" | "set_node_bypass" => "set_node_bypass",
+                    "add_insert" => "add_insert",
+                    "remove_insert" => "remove_insert",
+                    "save_fx_chain" => "save_fx_chain",
+                    "insert_fx_chain" => "insert_fx_chain",
+                    "set_param" => "set_param",
+                    "reset_params" => {
+                        let knob_target = args.get("target").and_then(|v| v.as_str()) == Some("knob");
+                        let no_mod = args.get("module").and_then(|v| v.as_str()).is_none();
+                        let no_q = args.get("query").and_then(|v| v.as_str()).is_none();
+                        if knob_target && no_mod && no_q {
+                            "reset_node_params"
+                        } else {
+                            "reset_params"
+                        }
+                    }
+                    "reset_node_params" => "reset_node_params",
+                    "randomize_params" | "randomize_node_params" => "randomize_node_params",
+                    "set_plugin_favorite" => "set_plugin_favorite",
+                    "flip_rack" => "flip_rack",
+                    "add_node" => "add_node",
+                    "remove_node" => "remove_node",
+                    "connect" => "connect",
+                    "disconnect" => "disconnect",
+                    "set_audio_in" => "set_audio_in",
+                    other => return Err(format!("error: patch: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "manage_racks" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "add" => "add_rig",
+                    "clone" => "clone_rig",
+                    "rename" => "rename_rig",
+                    "delete" => "delete_rig",
+                    "select" => "select_rig",
+                    "save_preset" => "save_rig",
+                    "load_preset" => "load_rig",
+                    other => return Err(format!("error: manage_racks: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "manage_session" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "save" => "save_session",
+                    "load" => "load_session",
+                    "load_template" => "load_template",
+                    "undo" => "undo",
+                    "redo" => "redo",
+                    "set_rack_locked" => "set_rack_locked",
+                    other => return Err(format!("error: manage_session: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "mix" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set_strip_mix" => "set_strip_mix",
+                    "add_bus" => "add_bus",
+                    "remove_bus" => "remove_bus",
+                    "set_send" => "set_send",
+                    "set_output_route" => "set_output_route",
+                    "set_strip_color" => "set_strip_color",
+                    "move_strip" => "move_strip",
+                    "collapse_strip" => "collapse_strip",
+                    "set_strip_knob" => "set_strip_knob",
+                    "set_rig_mix" => "set_rig_mix",
+                    "set_system_audio" => "system_audio",
+                    other => return Err(format!("error: mix: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "route_midi" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set_cell" => "set_matrix_cell",
+                    "set_cc_map" => "set_cc_map",
+                    "clear_cc_map" => "clear_cc_map",
+                    "learn_cc" => "learn_cc",
+                    "set_device_instrument" => "set_device_instrument",
+                    "set_rule" => "set_matrix_rule",
+                    "set_rig_source" => "set_rig_source",
+                    "set_rig_device" => "set_rig_device",
+                    other => return Err(format!("error: route_midi: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "manage_setlist" => {
+                let act = action_of()?;
+                match act {
+                    "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
+                    "select_part" => {
+                        let mut fwd = args.clone();
+                        if let Some(obj) = fwd.as_object_mut() {
+                            obj.remove("action");
+                            if let Some(step) = obj.remove("step").filter(|v| !v.is_null()) {
+                                obj.insert("action".into(), step);
+                            }
+                        }
+                        Ok(("select_setlist_part", Cow::Owned(fwd)))
+                    }
+                    "add_song_from_session" => Ok(("add_song_from_session", Cow::Borrowed(args))),
+                    "set_show_mode" => Ok(("set_show_mode", Cow::Borrowed(args))),
+                    "set_show_control" => {
+                        let mut fwd = args.clone();
+                        if let Some(obj) = fwd.as_object_mut() {
+                            obj.remove("action");
+                            if let Some(sa) = obj.remove("show_action").filter(|v| !v.is_null()) {
+                                obj.insert("action".into(), sa);
+                            }
+                        }
+                        Ok(("set_show_control", Cow::Owned(fwd)))
+                    }
+                    other => Err(format!("error: manage_setlist: unknown action '{other}'")),
+                }
+            }
+            "transport" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "play_file" => "play_file",
+                    "stop_file" => "stop_file",
+                    "play" => "transport_play",
+                    "stop" => "transport_stop",
+                    "set_node_playing" => "set_node_playing",
+                    "set_bpm" => "set_bpm",
+                    "set_count_in" => "set_count_in",
+                    "set_time_signature" => "set_time_signature",
+                    "set_player" => "set_player",
+                    other => return Err(format!("error: transport: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "play_notes" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "play_note" => "play_note",
+                    "panic" => "panic",
+                    "set_octave" => "set_octave",
+                    "set_keyboard_mode" => "set_keyboard_mode",
+                    "set_scale" => "set_scale",
+                    "set_arp" => "set_arp",
+                    "set_split" => "set_split",
+                    other => return Err(format!("error: play_notes: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "macros" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set" => "set_macro",
+                    "delete" => "delete_macro",
+                    "set_morph" => "set_morph",
+                    other => return Err(format!("error: macros: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            "audio_settings" => {
+                let act = action_of()?;
+                let legacy = match act {
+                    "set_output" => "set_audio_output",
+                    "set_backend" => "set_audio_backend",
+                    "set_buffer_size" => "set_buffer_size",
+                    "set_midi_clock" => "set_midi_clock",
+                    "reset_peaks" => "reset_engine_peaks",
+                    "add_plugin_folder" => "add_plugin_folder",
+                    "remove_plugin_folder" => "remove_plugin_folder",
+                    "set_config" => "set_config",
+                    other => return Err(format!("error: audio_settings: unknown action '{other}'")),
+                };
+                Ok((legacy, Cow::Borrowed(args)))
+            }
+            _ => Ok((name, Cow::Borrowed(args))),
+        }
+    }
+
+    fn exec_resolved_tool(&mut self, name: &str, args: &serde_json::Value, origin: AgentOrigin, now: f32) -> String {
         match name {
             "undo" => return self.undo_agent_tool(true),
             "redo" => return self.undo_agent_tool(false),
@@ -9260,9 +9580,14 @@ impl DemoApp {
             "play_note" => {
                 let note = args.get("note").and_then(|v| v.as_u64()).unwrap_or(60).min(127);
                 let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(10000);
+                let velocity = args
+                    .get("velocity")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| (v as f32).clamp(0.01, 1.0))
+                    .unwrap_or(0.8);
                 let semi = note as usize;
                 self.current_source = SourceId::Keys;
-                self.fire_keys(semi, 0.8);
+                self.fire_keys(semi, velocity);
                 self.note_offs.push((
                     std::time::Instant::now() + std::time::Duration::from_millis(ms),
                     semi,
@@ -9295,7 +9620,7 @@ impl DemoApp {
                 serde_json::json!({"panic": true}).to_string()
             }
             "set_octave" => {
-                let oct = args.get("octave").and_then(|v| v.as_u64()).unwrap_or(4).clamp(1, 7) as u8;
+                let oct = args.get("octave").and_then(|v| v.as_i64()).unwrap_or(4).clamp(1, 7) as u8;
                 self.octave = oct;
                 if let Some(k) = self.keys_unit.and_then(|u| self.units.get(u)).map(|u| u.node_id) {
                     self.agent_activity.record(origin, format!("Octave C{oct}"), vec![k], now);
@@ -35048,9 +35373,9 @@ mod rig_switch_tests {
             app.serve_ui_inbox();
             rx.recv().unwrap()
         };
-        let missing = ask(&mut app, "play_file", serde_json::json!({"path": "/nonexistent/take.wav"}));
+        let missing = ask(&mut app, "transport", serde_json::json!({"action": "play_file", "path": "/nonexistent/take.wav"}));
         assert!(missing.contains("no file"), "{missing}");
-        let stopped = ask(&mut app, "stop_file", serde_json::json!({}));
+        let stopped = ask(&mut app, "transport", serde_json::json!({"action": "stop_file"}));
         assert_eq!(stopped, "file player stopped");
         let mut cmds = Vec::new();
         drain.drain(|c| cmds.push(c));
@@ -35062,6 +35387,24 @@ mod rig_switch_tests {
         // Rule 6 for the attached path: an MCP tool forwarded to the app that
         // the app does not serve answers "not served over the UI bridge"
         // (list_instruments/install_instrument shipped like that once).
+        assert_eq!(
+            UI_BRIDGE_TOOLS,
+            &[
+                "inspect",
+                "patch",
+                "manage_racks",
+                "manage_session",
+                "mix",
+                "route_midi",
+                "manage_setlist",
+                "transport",
+                "play_notes",
+                "macros",
+                "audio_settings",
+                "audio_doctor",
+            ],
+            "UI_BRIDGE_TOOLS must list only the 12 coarse MCP tools"
+        );
         let src = include_str!("mcp.rs");
         let mut missing = Vec::new();
         for part in src.split("ui_bridge_tool(\"").skip(1).chain(src.split("ui_bridge_tool_within(\"").skip(1)) {
@@ -35069,6 +35412,154 @@ mod rig_switch_tests {
             if !name.is_empty() && !UI_BRIDGE_TOOLS.contains(&name) { missing.push(name.to_string()); }
         }
         assert!(missing.is_empty(), "MCP forwards these to the app, which does not serve them: {missing:?}");
+        for name in UI_BRIDGE_TOOLS {
+            assert!(src.contains(&format!("#[tool(name = \"{name}\"")), "MCP server missing {name}");
+        }
+    }
+
+    #[test]
+    fn coarse_tools_dispatch_classification_and_rack_locked_rules() {
+        use serde_json::json;
+        assert!(tool_action_is_read_only("inspect", &json!({"what": "engine_info"})));
+        assert!(tool_action_is_read_only("audio_doctor", &json!({})));
+        assert!(tool_action_is_read_only("manage_session", &json!({"action": "undo"})));
+        assert!(tool_action_is_read_only("manage_session", &json!({"action": "redo"})));
+        assert!(!tool_action_is_read_only("manage_session", &json!({"action": "load"})));
+
+        assert!(tool_action_changes_only_system("audio_settings", &json!({"action": "set_config"})));
+        assert!(tool_action_changes_only_system("patch", &json!({"action": "flip_rack"})));
+        assert!(tool_action_changes_only_system("patch", &json!({"action": "set_plugin_favorite"})));
+        assert!(tool_action_changes_only_system("patch", &json!({"action": "save_fx_chain"})));
+        assert!(!tool_action_changes_only_system("patch", &json!({"action": "set_param"})));
+        assert!(tool_action_changes_only_system("manage_racks", &json!({"action": "select"})));
+        assert!(tool_action_changes_only_system("manage_racks", &json!({"action": "save_preset"})));
+        assert!(!tool_action_changes_only_system("manage_racks", &json!({"action": "add"})));
+        assert!(tool_action_changes_only_system("manage_session", &json!({"action": "save"})));
+        assert!(tool_action_changes_only_system("manage_session", &json!({"action": "set_rack_locked"})));
+        assert!(tool_action_changes_only_system("route_midi", &json!({"action": "set_device_instrument"})));
+        assert!(!tool_action_changes_only_system("route_midi", &json!({"action": "set_cell"})));
+        assert!(tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_mode"})));
+        assert!(tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "global"})));
+        assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "session"})));
+        assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "select_part"})));
+        assert!(tool_action_changes_only_system("transport", &json!({"action": "play_file"})));
+        assert!(!tool_action_changes_only_system("transport", &json!({"action": "set_time_signature"})));
+        assert!(tool_action_changes_only_system("play_notes", &json!({"action": "play_note"})));
+        assert!(tool_action_changes_only_system("play_notes", &json!({"action": "set_octave"})));
+        assert!(!tool_action_changes_only_system("play_notes", &json!({"action": "set_keyboard_mode"})));
+        assert!(!tool_action_changes_only_system("play_notes", &json!({"action": "set_scale"})));
+
+        let (mut app, _) = two_rigs();
+        let setup_song = app.exec_tool("manage_setlist", &json!({
+            "action": "set_song",
+            "name": "Encore",
+            "parts": [{"name": "A", "rigs": [{"rig": 0}]}, {"name": "B", "rigs": [{"rig": 1}]}]
+        }));
+        assert!(!setup_song.starts_with("error:"), "{setup_song}");
+        let undo_before = app.undo_past.len();
+
+        app.set_rack_locked(true);
+        assert!(app.exec_tool("manage_session", &json!({"action": "undo"})).contains("locked"));
+        assert!(app.exec_tool("manage_session", &json!({"action": "redo"})).contains("locked"));
+        assert!(app.exec_tool("manage_session", &json!({"action": "load", "name": "x"})).contains("locked"));
+        assert!(app.exec_tool("patch", &json!({"action": "set_param", "node": 2, "name": "MIX", "value": 0.5})).contains("locked"));
+        assert!(app.exec_tool("manage_racks", &json!({"action": "add", "name": "Locked"})).contains("locked"));
+        assert!(app.exec_tool("mix", &json!({"action": "add_bus"})).contains("locked"));
+        assert!(app.exec_tool("route_midi", &json!({"action": "set_cell", "node": 1, "source": "keys", "on": false})).contains("locked"));
+        assert!(app.exec_tool("manage_setlist", &json!({"action": "set_song", "name": "Blocked"})).contains("locked"));
+        assert!(app.exec_tool("manage_setlist", &json!({"action": "set_show_control", "show_action": "master_mute", "cc": 64, "scope": "session"})).contains("locked"));
+        assert!(app.exec_tool("transport", &json!({"action": "set_time_signature", "numerator": 3, "denominator": 4})).contains("locked"));
+        assert!(app.exec_tool("play_notes", &json!({"action": "set_scale", "key": "D"})).contains("locked"));
+        assert!(app.exec_tool("macros", &json!({"action": "set", "node": 2, "name": "M"})).contains("locked"));
+
+        // Exempt / read / system actions while locked:
+        assert!(!app.exec_tool("inspect", &json!({"what": "setlist"})).starts_with("error:"));
+        assert!(!app.exec_tool("patch", &json!({"action": "flip_rack"})).contains("locked"));
+        assert!(!app.exec_tool("manage_racks", &json!({"action": "select", "rig": 1})).contains("locked"));
+        assert!(!app.exec_tool("play_notes", &json!({"action": "set_octave", "octave": 3})).contains("locked"));
+        assert!(!app.exec_tool("play_notes", &json!({"action": "set_keyboard_mode", "mode": "drums"})).contains("locked"));
+        assert!(!app.exec_tool("audio_settings", &json!({"action": "reset_peaks"})).contains("locked"));
+        let sel = app.exec_tool("manage_setlist", &json!({"action": "select_part", "song": 0, "part": 0}));
+        assert!(!sel.starts_with("error:") && !sel.contains("locked"), "{sel}");
+        let step = app.exec_tool("manage_setlist", &json!({"action": "select_part", "step": "next_part"}));
+        assert!(!step.starts_with("error:") && !step.contains("locked"), "{step}");
+        assert!(!app.exec_tool("transport", &json!({"action": "stop_file"})).contains("locked"));
+        assert!(!app.exec_tool("audio_doctor", &json!({})).contains("locked"));
+        assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 1 }));
+        assert_eq!(app.undo_past.len(), undo_before, "same-job part select & system actions add no extra undo snapshot");
+
+        let unlocked = app.exec_tool("manage_session", &json!({"action": "set_rack_locked", "locked": false}));
+        assert!(unlocked.contains("false"), "{unlocked}");
+        assert!(!app.rack_locked);
+    }
+
+    #[test]
+    fn coarse_tools_roundtrip_all_twelve_domains() {
+        use serde_json::json;
+        let mut app = DemoApp::new_with_sink(None);
+        let (bus, _drain) = crate::control::command_bus();
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+
+        // inspect
+        assert!(app.exec_tool("inspect", &json!({})).starts_with("error:"));
+        assert!(app.exec_tool("inspect", &json!({"what": "bogus"})).starts_with("error:"));
+        let eng: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect", &json!({"what": "engine_info"}))).unwrap();
+        assert!(eng["sample_rate"].is_number(), "{eng}");
+        let det: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect", &json!({"what": "plugin_details", "query": "delay"}))).unwrap();
+        assert_eq!(det["matches"][0]["kind"], "delay");
+
+        // patch (including reset_params knob vs plugin branch)
+        assert!(app.exec_tool("patch", &json!({"action": "rename_node", "node": 2, "name": "Echo"})).starts_with("renamed node 2"));
+        assert!(app.exec_tool("patch", &json!({"action": "set_bypass", "node": 2, "bypass": true})).contains("bypass true"));
+        let rnd: serde_json::Value = serde_json::from_str(&app.exec_tool("patch", &json!({"action": "randomize_params", "node": 2, "seed": 7}))).unwrap();
+        assert!(rnd["randomized_count"].as_u64().unwrap_or(0) > 0, "{rnd}");
+        let rst_knob: serde_json::Value = serde_json::from_str(&app.exec_tool("patch", &json!({"action": "reset_params", "node": 2, "target": "knob"}))).unwrap();
+        assert!(rst_knob["knobs"].is_array(), "{rst_knob}");
+        let rst_param: serde_json::Value = serde_json::from_str(&app.exec_tool("patch", &json!({"action": "reset_params", "node": 2}))).unwrap();
+        assert_eq!(rst_param["ok"], true, "{rst_param}");
+
+        // manage_racks + manage_session undo/redo
+        app.undo_job = None;
+        let undo_before = app.undo_past.len();
+        assert!(app.exec_tool("manage_racks", &json!({"action": "add", "name": "Lead"})).contains("Added Lead"));
+        assert_eq!(app.rig_count(), 2);
+        assert_eq!(app.undo_past.len(), undo_before + 1);
+        assert!(app.exec_tool("manage_racks", &json!({"action": "rename", "rig": 1, "name": "Solo"})).contains("'Solo'"));
+        assert!(app.exec_tool("manage_racks", &json!({"action": "select", "rig": 0})).contains("showing rig 0"));
+        assert!(app.exec_tool("manage_session", &json!({"action": "undo"})).contains("undid"));
+        assert_eq!(app.rig_count(), 1);
+        assert_eq!(app.undo_past.len(), undo_before);
+        assert!(app.exec_tool("manage_session", &json!({"action": "redo"})).contains("redid"));
+        assert_eq!(app.rig_count(), 2);
+
+        // mix
+        assert!(app.exec_tool("mix", &json!({"action": "add_bus", "rig": 0, "name": "Verb"})).starts_with("added aux bus"));
+        assert!(app.exec_tool("mix", &json!({"action": "set_strip_color", "node": 2, "color": "amber"})).contains("colour #"));
+        assert!(app.exec_tool("mix", &json!({"action": "collapse_strip", "node": 2, "collapsed": true})).contains("collapsed"));
+        assert!(app.exec_tool("mix", &json!({"action": "set_strip_knob", "node": 2, "knob": "MIX"})).contains("quick knob set to"));
+
+        // route_midi
+        assert!(app.exec_tool("route_midi", &json!({"action": "set_cell", "node": 1, "source": "keys", "on": true})).contains("matrix cell"));
+        assert!(app.exec_tool("route_midi", &json!({"action": "set_cc_map", "node": 1, "source": "keys", "cc": 74, "param": 55})).contains("\"cc\":74"));
+        assert!(app.exec_tool("route_midi", &json!({"action": "clear_cc_map", "node": 1, "source": "keys", "cc": 74})).contains("\"cc_map\":[]"));
+
+        // manage_setlist (show_action & step collision guards)
+        let sc: serde_json::Value = serde_json::from_str(&app.exec_tool("manage_setlist", &json!({
+            "action": "set_show_control", "show_action": "master_mute", "note": 42, "device": 0
+        }))).unwrap();
+        assert_eq!(sc["actions"].as_array().unwrap().iter().find(|r| r["action"] == "master_mute").unwrap()["control"]["note"], 42);
+        assert!(app.exec_tool("manage_setlist", &json!({"action": "set_show_control"})).starts_with("error:"));
+
+        // transport + play_notes + macros + audio_settings + audio_doctor
+        assert_eq!(app.exec_tool("transport", &json!({"action": "stop_file"})), "file player stopped");
+        assert_eq!(app.exec_tool("play_notes", &json!({"action": "set_octave", "octave": -1})), "octave set to C1");
+        assert!(app.exec_tool("play_notes", &json!({"action": "play_note", "note": 60, "ms": 20, "velocity": 0.5})).contains("played note 60"));
+        let mac: serde_json::Value = serde_json::from_str(&app.exec_tool("macros", &json!({"action": "set", "node": 2, "name": "Mix"}))).unwrap();
+        let mac_id = mac["id"].as_u64().unwrap();
+        let del: serde_json::Value = serde_json::from_str(&app.exec_tool("macros", &json!({"action": "delete", "macro": mac_id}))).unwrap();
+        assert_eq!(del["deleted"], mac_id);
+        assert!(app.exec_tool("audio_settings", &json!({"action": "reset_peaks"})).starts_with("reset:"));
+        assert_eq!(app.exec_tool("audio_doctor", &json!({})), "running Audio Doctor");
     }
 
     #[test]
@@ -35180,7 +35671,7 @@ mod rig_switch_tests {
         assert!((slot1_vol - 0.42).abs() < 1e-5);
         assert_eq!(app.rule_edits.get(&(crate::matrix::SourceId::Keys, slot1_surge)).unwrap().transpose, -5);
 
-        for name in ["save_rig", "load_rig", "list_rig_presets"] {
+        for name in ["inspect", "manage_racks"] {
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
         }
@@ -35297,9 +35788,9 @@ mod rig_switch_tests {
         assert_eq!(app.rig_name(5), "Pad Copy");
         assert_eq!(app.active_rig, 5);
 
-        // Parity check: MCP + UI_BRIDGE_TOOLS both list clone_rig.
-        assert!(UI_BRIDGE_TOOLS.contains(&"clone_rig"), "UI_BRIDGE_TOOLS missing clone_rig");
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"clone_rig\""), "MCP missing clone_rig");
+        // Parity check: MCP + UI_BRIDGE_TOOLS both list manage_racks (clone).
+        assert!(UI_BRIDGE_TOOLS.contains(&"manage_racks"), "UI_BRIDGE_TOOLS missing manage_racks");
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"manage_racks\""), "MCP missing manage_racks");
     }
 
     #[test]
@@ -35827,7 +36318,8 @@ mod transport_tests {
     #[test]
     fn set_node_playing_tool_parity() {
         // Rule 6: the tool exists in MCP AND exec_tool.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_node_playing\""));
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"transport\""));
+        assert!(UI_BRIDGE_TOOLS.contains(&"transport"));
         let (mut app, _ctx, m) = metro_app();
         let r = app.exec_tool("set_node_playing", &serde_json::json!({"node": m, "playing": true}));
         assert!(!r.starts_with("unknown tool"), "{r}");
@@ -36292,8 +36784,9 @@ mod split_bpm_tests {
     #[test]
     fn agent_operates_on_all_rigs() {
         // Rule 6: every rig tool exists in MCP AND in exec_tool.
-        for t in ["get_rigs", "add_rig", "delete_rig", "select_rig"] {
+        for t in ["inspect", "manage_racks"] {
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP has {t}");
+            assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS has {t}");
         }
         let mut app = DemoApp::new_with_sink(None);
         let r = app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
@@ -36319,7 +36812,8 @@ mod split_bpm_tests {
     #[test]
     fn set_split_tool_parity() {
         // Rule 6: MCP AND exec_tool.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_split\""));
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"play_notes\""));
+        assert!(UI_BRIDGE_TOOLS.contains(&"play_notes"));
         let (mut app, _ctx) = demo();
         let r = app.exec_tool("set_split", &serde_json::json!({"point": 64}));
         assert!(r.contains("split at note 64"), "{r}");
@@ -36553,7 +37047,7 @@ mod split_bpm_tests {
 
     #[test]
     fn cc_tools_parity_and_roundtrip() {
-        for t in ["set_cc_map", "clear_cc_map", "list_cc_maps", "list_params", "learn_cc"] {
+        for t in ["inspect", "route_midi"] {
             assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
         }
@@ -37459,8 +37953,9 @@ mod split_bpm_tests {
         drain.drain(|c| cmds.push(c));
         assert!(cmds.iter().any(|c| matches!(c, Command::SetBpm { bpm } if (*bpm - 120.0).abs() < 1e-3)));
 
-        // MCP set_count_in + get_status tool parity.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_count_in\""), "MCP missing set_count_in");
+        // MCP transport (set_count_in) + inspect (status) tool parity.
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"transport\""), "MCP missing transport");
+        assert!(UI_BRIDGE_TOOLS.contains(&"transport"));
         let res = app.exec_tool("set_count_in", &serde_json::json!({"enabled": true, "bars": 2}));
         assert!(res.contains("\"enabled\":true") && res.contains("\"bars\":2"), "{res}");
         let st: serde_json::Value = serde_json::from_str(&app.exec_tool("get_status", &serde_json::json!({}))).unwrap();
@@ -37475,9 +37970,9 @@ mod split_bpm_tests {
     #[test]
     fn the_time_signature_tool_sets_undoes_and_travels_with_the_session() {
         use crate::transport::TimeSig;
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_time_signature\""), "MCP missing set_time_signature");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_time_signature"));
-        assert!(!tool_is_read_only("set_time_signature"));
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"transport\""), "MCP missing transport");
+        assert!(UI_BRIDGE_TOOLS.contains(&"transport"));
+        assert!(!tool_action_is_read_only("transport", &serde_json::json!({"action": "set_time_signature"})));
 
         let mut app = DemoApp::new_with_sink(None);
         let (tx, mut drain) = crate::control::command_bus();
@@ -38416,13 +38911,16 @@ mod ui_polish_agent_tests {
     /// them back.
     #[test]
     fn an_agent_picks_a_devices_instrument_profile_like_the_matrix_picker() {
-        for t in ["list_instrument_profiles", "set_device_instrument"] {
+        for t in ["inspect", "route_midi"] {
             assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "{t} missing in mcp.rs");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "{t} is not served to attached agents");
         }
-        assert!(tool_is_read_only("list_instrument_profiles"));
-        assert!(!tool_is_read_only("set_device_instrument") && tool_changes_only_system("set_device_instrument"),
-            "a port's instrument is the machine's setup (config.json), not an undo step of the patch");
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "instrument_profiles"})));
+        assert!(
+            !tool_action_is_read_only("route_midi", &serde_json::json!({"action": "set_device_instrument"}))
+                && tool_action_changes_only_system("route_midi", &serde_json::json!({"action": "set_device_instrument"})),
+            "a port's instrument is the machine's setup (config.json), not an undo step of the patch"
+        );
 
         let rigs = vec![instrument_rig("Synth", &[(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, "SURGE")])];
         let mut app = DemoApp::new_with_sink(None);
@@ -39862,9 +40360,9 @@ mod main_control_tests {
     #[test]
     fn set_param_tool_parity_dsp_lv2_and_errors() {
         let mcp_src = include_str!("mcp.rs");
-        assert!(mcp_src.contains("#[tool(name = \"set_param\""), "MCP server exposes set_param");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_param"), "UI bridge serves set_param");
-        assert!(!tool_is_read_only("set_param"), "set_param opens an undo step");
+        assert!(mcp_src.contains("#[tool(name = \"patch\""), "MCP server exposes patch");
+        assert!(UI_BRIDGE_TOOLS.contains(&"patch"), "UI bridge serves patch");
+        assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": "set_param"})), "set_param opens an undo step");
 
         // DSP Delay: edit by name and by id, syncs face knob + sends Command::SetParam.
         let mut app = DemoApp::new_with_sink(None);
@@ -40539,7 +41037,7 @@ mod settings_and_dropdown_tests {
 
         // Both tool tables offer both (rule 6).
         let mcp_src = include_str!("mcp.rs");
-        for t in ["list_audio_outputs", "set_audio_output"] {
+        for t in ["inspect", "audio_settings"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "attached MCP agents reach {t}");
         }
@@ -41541,7 +42039,7 @@ mod mixer_parity_tests {
         assert!(out.contains("cannot send into a bus"), "{out}");
         // Every tool exists in MCP (rule 6) and is served to attached clients (rule 66).
         let mcp_src = include_str!("mcp.rs");
-        for t in ["add_bus", "set_send", "get_sends", "remove_bus"] {
+        for t in ["inspect", "mix"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "the bridge serves {t}");
         }
@@ -42379,12 +42877,12 @@ mod mixer_parity_tests {
         assert!(bad_node.contains("no unit with node id 999"), "{bad_node}");
 
         let mcp_src = include_str!("mcp.rs");
-        for name in ["get_strip_knobs", "set_strip_knob"] {
+        for name in ["inspect", "mix"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
         }
-        assert!(tool_is_read_only("get_strip_knobs"));
-        assert!(!tool_is_read_only("set_strip_knob"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "strip_knobs"})));
+        assert!(!tool_action_is_read_only("mix", &serde_json::json!({"action": "set_strip_knob"})));
     }
 
     #[test]
@@ -43428,12 +43926,13 @@ mod engine_info_tests {
     #[test]
     fn the_engine_info_tools_return_the_snapshot_and_reset_it() {
         let mcp_src = include_str!("mcp.rs");
-        for tool in ["get_engine_info", "reset_engine_peaks"] {
+        for tool in ["inspect", "audio_settings"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
         }
-        assert!(tool_is_read_only("get_engine_info"));
-        assert!(!tool_is_read_only("reset_engine_peaks") && tool_changes_only_system("reset_engine_peaks"), "a reset is no rack edit: no undo step");
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "engine_info"})));
+        let reset_args = serde_json::json!({"action": "reset_peaks"});
+        assert!(!tool_action_is_read_only("audio_settings", &reset_args) && tool_action_changes_only_system("audio_settings", &reset_args), "a reset is no rack edit: no undo step");
 
         let (mut app, ctx) = app_at(EngineCounters { render_max_us: 2310, render_late: 4, xruns: 3, midi_latency_us: 420, ..counters(22.0) }, SIZE);
         run_frame(&mut app, &ctx, SIZE, vec![]);
@@ -43469,9 +43968,10 @@ mod engine_info_tests {
     #[test]
     fn set_audio_backend_tool_validates_updates_and_is_in_all_tables() {
         let mcp_src = include_str!("mcp.rs");
-        assert!(mcp_src.contains("#[tool(name = \"set_audio_backend\""), "MCP missing set_audio_backend");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_audio_backend"), "UI_BRIDGE_TOOLS missing set_audio_backend");
-        assert!(!tool_is_read_only("set_audio_backend") && tool_changes_only_system("set_audio_backend"));
+        assert!(mcp_src.contains("#[tool(name = \"audio_settings\""), "MCP missing audio_settings");
+        assert!(UI_BRIDGE_TOOLS.contains(&"audio_settings"), "UI_BRIDGE_TOOLS missing audio_settings");
+        let backend_args = serde_json::json!({"action": "set_backend"});
+        assert!(!tool_action_is_read_only("audio_settings", &backend_args) && tool_action_changes_only_system("audio_settings", &backend_args));
 
         let (mut app, _ctx) = app_at(counters(22.0), SIZE);
         let bad = app.exec_tool("set_audio_backend", &serde_json::json!({"backend": "oss"}));
@@ -43531,9 +44031,10 @@ mod engine_info_tests {
     #[test]
     fn set_buffer_size_tool_validates_updates_and_is_in_all_tables() {
         let mcp_src = include_str!("mcp.rs");
-        assert!(mcp_src.contains("#[tool(name = \"set_buffer_size\""), "MCP missing set_buffer_size");
-        assert!(UI_BRIDGE_TOOLS.contains(&"set_buffer_size"), "UI_BRIDGE_TOOLS missing set_buffer_size");
-        assert!(!tool_is_read_only("set_buffer_size") && tool_changes_only_system("set_buffer_size"));
+        assert!(mcp_src.contains("#[tool(name = \"audio_settings\""), "MCP missing audio_settings");
+        assert!(UI_BRIDGE_TOOLS.contains(&"audio_settings"), "UI_BRIDGE_TOOLS missing audio_settings");
+        let buf_args = serde_json::json!({"action": "set_buffer_size"});
+        assert!(!tool_action_is_read_only("audio_settings", &buf_args) && tool_action_changes_only_system("audio_settings", &buf_args));
 
         let (mut app, ctx) = app_at(EngineCounters { xruns: 3, ..counters(22.0) }, SIZE);
         run_frame(&mut app, &ctx, SIZE, vec![]);
@@ -45700,7 +46201,7 @@ mod navigator_tests {
         app.nav_folded.insert(na);
         assert_eq!(app.nav_rows(NavFilter::Plugins), pl);
 
-        assert!(tool_is_read_only("list_channels"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "channels"})));
         let json: serde_json::Value = serde_json::from_str(&app.exec_tool("list_channels", &serde_json::json!({"filter": "plugins"}))).unwrap();
         assert_eq!(json["rows"].as_array().unwrap().len(), app.nav_rows(NavFilter::Plugins).len());
     }
@@ -46256,13 +46757,13 @@ mod navigator_tests {
     fn setlist_ui_tests_tools_persistence_rig_edits_undo_and_footswitch() {
         // 1. MCP parity (rules 6, 23).
         let mcp_src = include_str!("mcp.rs");
-        for name in ["get_setlist", "set_setlist_song", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control"] {
+        for name in ["inspect", "manage_setlist"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
         }
-        assert!(tool_is_read_only("get_setlist"));
-        assert!(!tool_is_read_only("set_setlist_song"));
-        assert!(!tool_is_read_only("select_setlist_part"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "setlist"})));
+        assert!(!tool_action_is_read_only("manage_setlist", &serde_json::json!({"action": "set_song"})));
+        assert!(!tool_action_is_read_only("manage_setlist", &serde_json::json!({"action": "select_part"})));
 
         // 2. Build a 2-rig app and create a song with two parts via exec_tool.
         let (mut app, _) = two_rigs_with_inserts(true);
@@ -46405,14 +46906,14 @@ mod navigator_tests {
     fn assistant_plugin_intelligence_inspect_list_set_reset_and_session_persist() {
         // 1. Tool parity: MCP + UI_BRIDGE_TOOLS + read-only classification.
         let mcp_src = include_str!("mcp.rs");
-        for t in ["inspect_plugin", "list_params", "set_param", "reset_params"] {
+        for t in ["inspect", "patch"] {
             assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
         }
-        assert!(tool_is_read_only("inspect_plugin"));
-        assert!(tool_is_read_only("list_params"));
-        assert!(!tool_is_read_only("set_param"));
-        assert!(!tool_is_read_only("reset_params"));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "plugin_details"})));
+        assert!(tool_action_is_read_only("inspect", &serde_json::json!({"what": "params"})));
+        assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": "set_param"})));
+        assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": "reset_params"})));
 
         let mut app = DemoApp::new_with_sink(None);
         let (bus, mut drain) = crate::control::command_bus();
@@ -46548,10 +47049,10 @@ mod navigator_tests {
     fn unit_context_menu_and_bypass_faces_work_front_back_shortcuts_undo_and_parity() {
         // 1. Parity: MCP tools + UI_BRIDGE_TOOLS + undoable (not read-only).
         let mcp_src = include_str!("mcp.rs");
-        for t in ["set_node_bypass", "duplicate_node", "reset_node_params", "randomize_node_params"] {
-            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
-            assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
-            assert!(!tool_is_read_only(t), "{t} must record undo");
+        assert!(mcp_src.contains("#[tool(name = \"patch\""), "MCP missing patch");
+        assert!(UI_BRIDGE_TOOLS.contains(&"patch"), "UI_BRIDGE_TOOLS missing patch");
+        for act in ["set_bypass", "duplicate_node", "reset_params", "randomize_params"] {
+            assert!(!tool_action_is_read_only("patch", &serde_json::json!({"action": act})), "{act} must record undo");
         }
 
         let ctx = egui::Context::default();

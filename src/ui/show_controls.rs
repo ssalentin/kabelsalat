@@ -1553,19 +1553,19 @@ mod tests {
 
     #[test]
     fn the_show_control_tools_are_in_every_table_and_cover_program_devices() {
-        for name in ["get_show_controls", "set_show_control", "get_config", "set_config"] {
+        for name in ["inspect", "manage_setlist", "audio_settings"] {
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS miss {name}");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP misses {name}");
         }
         assert!(!UI_BRIDGE_TOOLS.contains(&"set_setlist_footswitch"), "one tool for every action");
         let mut app = DemoApp::new_with_sink(None);
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_control", &serde_json::json!({"action": "master_mute", "note": 40, "device": 0}))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("manage_setlist", &serde_json::json!({"action": "set_show_control", "show_action": "master_mute", "note": 40, "device": 0}))).unwrap();
         assert_eq!(v["actions"].as_array().unwrap().iter().find(|r| r["action"] == "master_mute").unwrap()["control"]["note"], 40, "{v}");
         app.exec_tool("set_show_control", &serde_json::json!({"action": "song_of_program", "device": 3}));
         assert!(app.effective_program_selects_song(3));
-        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("get_show_controls", &serde_json::json!({}))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect", &serde_json::json!({"what": "show_controls"}))).unwrap();
         assert!(v["song_of_program"].as_array().unwrap().iter().any(|r| r["device"] == 3 && r["on"] == true), "{v}");
-        assert!(app.exec_tool("set_show_control", &serde_json::json!({"action": "nope"})).starts_with("error"));
+        assert!(app.exec_tool("manage_setlist", &serde_json::json!({"action": "set_show_control", "show_action": "nope"})).starts_with("error"));
     }
 
     /// An Audio In unit whose tuner hears a steady 442 Hz sine (A4, +8 ¢),

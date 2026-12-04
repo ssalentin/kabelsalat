@@ -249,7 +249,9 @@ impl DemoApp {
     pub(super) fn show_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.flip_requested = false;
-        self.frame_feeds(&ctx);
+        if !std::mem::take(&mut self.logic_ran) {
+            self.frame_feeds(&ctx);
+        }
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 1.0 / 20.0);
         self.sync_main_knobs();
         self.sync_midi_knobs();

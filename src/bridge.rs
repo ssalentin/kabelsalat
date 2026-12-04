@@ -49,11 +49,42 @@ pub static UI_ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// the UI frame loop to adopt non-GraphPub updates (SetParam, SetRigSource/Device)
 /// and surface live agent activity in the rack.
 pub static REMOTE_CMDS: Mutex<Vec<Command>> = Mutex::new(Vec::new());
+/// Optional UI event-loop waker (`egui::Context::request_repaint`), registered
+/// once by the GUI app so incoming bridge requests wake an idle or occluded
+/// Wayland event loop immediately.
+static UI_WAKER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Register a callback that wakes the UI event loop when a bridge request
+/// arrives. Cloned out of the mutex before invoking so it can never deadlock
+/// against bridge locks.
+pub fn set_ui_waker(waker: impl Fn() + Send + Sync + 'static) {
+    if let Ok(mut slot) = UI_WAKER.lock() {
+        *slot = Some(Arc::new(waker));
+    }
+}
+
+/// Remove the registered UI event-loop waker (called on app exit).
+pub fn clear_ui_waker() {
+    if let Ok(mut slot) = UI_WAKER.lock() {
+        *slot = None;
+    }
+}
+
+/// Wake the UI event loop if a waker is registered.
+pub fn wake_ui() {
+    let waker = UI_WAKER.lock().ok().and_then(|slot| slot.clone());
+    if let Some(w) = waker {
+        w();
+    }
+}
 
 fn ui_call_within(tool: String, args: Value, wait: Duration) -> Result<String, String> {
     if !UI_ATTACHED.load(Ordering::Relaxed) { return Err("no app UI attached".into()); }
     let (tx, rx) = std::sync::mpsc::channel();
-    UI_INBOX.lock().map_err(|_| "ui inbox poisoned".to_string())?.push((tool, args, tx));
+    {
+        UI_INBOX.lock().map_err(|_| "ui inbox poisoned".to_string())?.push((tool, args, tx));
+    }
+    wake_ui();
     rx.recv_timeout(wait).map_err(|_| format!("the app did not answer in {} ms", wait.as_millis()))
 }
 
@@ -442,11 +473,14 @@ fn handle_line_with_pub(
                 return err_reply("command bus full — try again");
             }
             if UI_ATTACHED.load(Ordering::Relaxed) {
-                if let Ok(mut q) = REMOTE_CMDS.lock() {
-                    if q.len() < 128 {
-                        q.push(cmd);
+                {
+                    if let Ok(mut q) = REMOTE_CMDS.lock() {
+                        if q.len() < 128 {
+                            q.push(cmd);
+                        }
                     }
                 }
+                wake_ui();
             }
             if let Some((p, rev0)) = wait_from {
                 // A rejected edit (duplicate cable, unknown id) never bumps
@@ -888,5 +922,25 @@ mod tests {
         // Non-standard value snaps to nearest strictly smaller/larger choice.
         assert_eq!(step_buffer_frames(300, -1), Some(256));
         assert_eq!(step_buffer_frames(300, 1), Some(512));
+    }
+
+    #[test]
+    fn ui_waker_fires_when_ui_request_is_queued() {
+        let prev_attached = UI_ATTACHED.swap(true, Ordering::SeqCst);
+        let woke = Arc::new(AtomicU32::new(0));
+        let woke_cb = woke.clone();
+        set_ui_waker(move || {
+            woke_cb.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut inbox) = UI_INBOX.lock() {
+                for (tool, _args, reply) in inbox.drain(..) {
+                    let _ = reply.send(format!("served:{tool}"));
+                }
+            }
+        });
+        let res = ui_call_within("select_rig".into(), json!({"rig": 0}), Duration::from_millis(500));
+        clear_ui_waker();
+        UI_ATTACHED.store(prev_attached, Ordering::SeqCst);
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
+        assert_eq!(res.as_deref(), Ok("served:select_rig"));
     }
 }

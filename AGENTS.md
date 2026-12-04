@@ -2197,3 +2197,15 @@ Learned so far (2026-11-15, UI polish pass):
     shows as "Rack B" (`display_rack_name`). Check a renamed UI string with
     `grep` for code that matches it (`starts_with("Loaded template 'Guitar
     Rack'")` broke silently once).
+243. **Implement `eframe::App::logic` and wake the UI on bridge arrival so
+    occluded Wayland windows still serve MCP:** on Wayland/Hyprland, when
+    another window (such as a fullscreen AI client) covers `kabelsalat` or it
+    sits on another workspace, the compositor withholds `wl_surface::frame`
+    callbacks and `eframe 0.37` falls back after 250 ms to `PassMode::LogicOnly`
+    (`App::logic` only, skipping `App::ui`). `DemoApp::logic` must run
+    `frame_feeds`, sync knobs, publish patch/show state, and re-arm
+    `request_repaint_after`, and `bridge::ui_call_within` must call
+    `bridge::wake_ui()` (`egui::Context::request_repaint`) so MCP UI-bridge
+    tools never time out while occluded
+    (`occluded_logic_only_pass_serves_mcp_requests_and_arms_repaint`,
+    `ui_waker_fires_when_ui_request_is_queued`).

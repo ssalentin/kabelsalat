@@ -294,3 +294,24 @@ jobs:
           gh release create nightly dist/* --prerelease --latest=false \
             --target "$GITHUB_SHA" --title "kabelsalat nightly $VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md"
+
+  nightly-alert:
+    # A failed nightly opens (or comments on) one `nightly-failed` issue; the
+    # next green nightly closes it. prepare-release.yml refuses while it is
+    # open: packaging that broke on main breaks the release too.
+    if: ${{ always() && github.event_name == 'schedule' && needs.version.outputs.skip != 'true' }}
+    needs: [version, binaries, flatpak, arch-package, nightly]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RESULTS: ${{ toJSON(needs) }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Open, update or close the nightly-failed issue
+        run: python3 scripts/ci/nightly-alert.py

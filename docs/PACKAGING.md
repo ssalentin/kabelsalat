@@ -6,20 +6,28 @@ script that also runs on a developer machine (in docker).
 
 ## CI on pull requests and releases
 
-`.github/workflows/ci.yml` runs on every pull request (`pull_request`), when
-called by `release.yml` on a `v*` tag release (`workflow_call`), or by hand
-(`workflow_dispatch`). Regular PRs run only the fast non-build `ci` check
-(`scripts/check-images.sh` and `scripts/release.py check`), which finishes in
-seconds. The full cross-arch build, unit suite and performance budget checks
-(`test (x86_64)` on `ubuntu-24.04` and `test (aarch64)` on `ubuntu-24.04-arm`,
-gating `ci`) run only for releases (`release-*` PRs, `v*` tag releases via
-`release.yml`, and manual `workflow_dispatch`). Packaging is checked by the
-nightly build and tag releases, not per PR.
+`.github/workflows/ci.yml` runs on every pull request (`pull_request`), on
+every push to `main`, when called by `release.yml` on a `v*` tag release
+(`workflow_call`), or by hand (`workflow_dispatch`). Every run builds and runs
+the whole unit suite on both architectures, each split into three shards
+(`test (x86_64, I/3)` on `ubuntu-24.04`, `test (aarch64, I/3)` on
+`ubuntu-24.04-arm`). The `ci` job gates on them: x86_64 always, aarch64 on
+`release-*` PRs and release runs (on other PRs an aarch64 shard is
+`continue-on-error`, so it shows red without blocking). Performance budgets
+run only on release and manual runs; packaging is checked by the nightly
+build and tag releases, not per PR. Public repositories run GitHub-hosted
+runners without a minute limit, so the per-PR suite costs nothing but time.
 
-- On release and manual runs, `test` runs `cargo build --locked`, then
-  `scripts/ci/test.sh` (`cargo test --bin kabelsalat`, green only when cargo
-  exits 0 and prints `test result: ok`, AGENTS.md rule 50), and then
+- Shard 1 runs `cargo build --locked` (the app binary, for the perf budgets
+  and to check that the non-test build compiles); every shard runs
+  `scripts/ci/test.sh --shard I/3`, which builds the test harness itself: it lists the tests, takes every third of the sorted list and runs
+  those by exact name in one `cargo test --bin kabelsalat` process (green
+  only when cargo exits 0 and prints `test result: ok`, AGENTS.md rule 50).
+  The first shard of a release or manual run also runs
   `scripts/ci/perf-budget.py --selftest` and `--check`.
+- The build cache (`Swatinem/rust-cache`, one per arch, shared by its
+  shards) is saved only by the first shard of a push to `main`; PR runs
+  restore it from there, so a PR builds only what it changed.
 - The runners have no sound card, display, MIDI device or plugin, and the
   suite needs none (rule 37). Ubuntu's `setbfree` package is installed so
   `lv2::tests::setbfree_plays_a_note` plays a real LV2 instrument through
@@ -82,9 +90,10 @@ this; releases do (below).
 
 `main` requires `ci`, but not that a branch is up to date: with several
 agents' PRs open, "up to date" made every merge re-run every other PR's checks,
-one after another. Regular PRs run only the fast `ci` hygiene checks
-(images and changelog fragments) and merge as soon as `ci` is green;
-`release-*` PRs also gate `ci` on `test (x86_64)` and `test (aarch64)`.
+one after another. `ci` needs the hygiene checks (images and changelog
+fragments) and every x86_64 test shard, on `release-*` PRs also every aarch64
+shard; a PR merges as soon as it is green. Two PRs green on their own can
+still break `main` together, so every push to `main` runs the suite again.
 
 ### Conflicts between parallel PRs
 
@@ -245,7 +254,31 @@ included, with them. Its notes are `scripts/release.py notes`: what the next
 release will say. A pre-release is never "latest", so the fixed
 `releases/latest/download/…` links and AppImage self-updates keep serving the
 last stable release. A failed nightly is a packaging bug to fix before the
-next release.
+next release: its `nightly-alert` job (`scripts/ci/nightly-alert.py`,
+`--selftest` without the network) opens one issue labelled `nightly-failed`
+with each failed job, its failed step and the log lines up to the error, or
+comments on the one already open; the next green nightly closes it, and
+`prepare-release.yml` refuses while it is open.
+
+## Bot token
+
+`GITHUB_TOKEN` cannot start workflows: a PR it opens has its `pull_request`
+runs held for approval, and a tag it pushes starts no `push` workflow. With a
+GitHub App of your own installed on the repository (permissions: contents,
+pull requests and actions read & write), `prepare-release.yml` and
+`tag-release.yml` act as the App instead: the release PR's CI starts at once,
+its auto-merge push reaches `push` workflows, and the release tag starts
+`release.yml` by itself. Set it up once:
+
+1. Settings → Developer settings → GitHub Apps → New GitHub App (no
+   webhook), the permissions above, then install it on this repository.
+2. Repository variable `BOT_APP_ID` = the App's id; repository secret
+   `BOT_APP_KEY` = a private key generated for it.
+
+Without them both workflows use `GITHUB_TOKEN` as before.
+`resolve-conflicts.yml` stays read-only either way: it labels conflicting PRs
+and never pushes to an agent's branch (AGENTS.md, "Rebase before every
+push").
 
 ## Releases
 
@@ -268,9 +301,10 @@ gh workflow run prepare-release.yml -f bump=minor   # patch | minor | major | X.
    `Cargo.toml` and `Cargo.lock`, folds the fragments and the Unreleased
    block into `## [X.Y.Z] — <date>` (with compare links), adds the metainfo
    `<release>` entry and deletes the fragments. It opens the PR
-   `release-X.Y.Z` and queues it for auto-merge; because it is opened with
-   `GITHUB_TOKEN`, a maintainer clicks **Approve and run** on its
-   `pull_request` workflow runs so CI runs and satisfies the required checks.
+   `release-X.Y.Z` and queues it for auto-merge. It also refuses while a
+   `nightly-failed` issue is open. Opened with the bot App (above), its CI
+   starts at once; opened with `GITHUB_TOKEN`, a maintainer clicks
+   **Approve and run** on its `pull_request` workflow runs first.
 2. When it merges, `tag-release.yml` tags the merge commit `vX.Y.Z` and
    dispatches `release.yml` on it. It triggers via `workflow_run` when `CI`
    completes on `release-*` (waiting for auto-merge to land, including bot

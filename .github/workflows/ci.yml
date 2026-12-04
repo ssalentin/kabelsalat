@@ -1,12 +1,16 @@
 name: CI
 
-# Regular PRs run only fast non-build checks (`scripts/check-images.sh` and
-# `scripts/release.py check`) via the `ci` gate job. Full builds, the unit
-# suite and performance budgets (`test (x86_64)` and `test (aarch64)`) run only
-# for releases (`release-*` PRs, `workflow_call` from `release.yml` on `v*`
-# tags) or manual `workflow_dispatch`.
+# Every PR builds and runs the unit suite, split into three shards per arch
+# (`scripts/ci/test.sh --shard I/3`). The required `ci` gate fails on a red
+# x86_64 shard; aarch64 shards report but do not block regular PRs (they block
+# `release-*` PRs and release runs). Performance budgets run only on releases
+# (`release-*` PRs, `workflow_call` from `release.yml` on `v*` tags) and manual
+# `workflow_dispatch`. Every push to main runs the suite too and saves the
+# build cache that PR runs start from.
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
   workflow_call:
 
@@ -17,25 +21,30 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # A release run: a release PR, release.yml's call on a `v*` tag, or a manual
+  # run. (A called workflow sees the caller's event, so the tag decides there.)
+  RELEASE_RUN: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || startsWith(github.head_ref, 'release-') }}
+
 jobs:
   test:
-    name: test (${{ matrix.arch }})
-    if: ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'release-') }}
+    name: test (${{ matrix.arch }}, ${{ matrix.shard }}/3)
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
+        shard: [1, 2, 3]
         include:
           - arch: x86_64
             runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    # aarch64 is advisory on regular PRs: its result shows, the gate ignores it.
+    continue-on-error: ${{ matrix.arch == 'aarch64' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-') }}
     steps:
       - uses: actions/checkout@v7
-      - name: Every image is reviewed (AGENTS.md rule 108)
-        run: scripts/check-images.sh
-      - name: Changelog fragments are well-formed
-        run: python3 scripts/release.py check
       # setbfree: a real LV2 instrument, so lv2::tests::setbfree_plays_a_note
       # runs through lilv instead of skipping.
       - name: Cache downloaded packages
@@ -46,12 +55,23 @@ jobs:
       - name: Install build dependencies and test plugins
         run: APT_DEB_CACHE=$HOME/.cache/apt-debs scripts/ci/ubuntu-deps.sh setbfree
       - uses: dtolnay/rust-toolchain@stable
+      # One cache per arch, shared by its shards, written only from main
+      # (PR runs read main's cache; their own would never be read again).
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      # The app binary (dev profile): shard 1 only. `cargo test` builds its
+      # own harness, so the other shards would compile the crate twice for
+      # nothing; shard 1 keeps the check that the non-test build compiles
+      # and feeds the perf budgets.
       - name: Build
+        if: ${{ matrix.shard == 1 }}
         run: cargo build --locked
       - name: Test
-        run: scripts/ci/test.sh
+        run: scripts/ci/test.sh --shard ${{ matrix.shard }}/3
       - name: Performance budgets
+        if: ${{ env.RELEASE_RUN == 'true' && matrix.shard == 1 }}
         run: |
           python3 scripts/ci/perf-budget.py --selftest
           python3 scripts/ci/perf-budget.py --check --binary ./target/debug/kabelsalat
@@ -67,18 +87,11 @@ jobs:
         run: scripts/check-images.sh
       - name: Changelog fragments are well-formed
         run: python3 scripts/release.py check
-      - name: Verify build tests on release runs
+      - name: Build and unit tests passed
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_REF: ${{ github.head_ref }}
           TEST_RESULT: ${{ needs.test.result }}
         run: |
-          if [ "$EVENT_NAME" != pull_request ] || [[ "$HEAD_REF" == release-* ]]; then
-            if [ "$TEST_RESULT" != success ]; then
-              echo "::error::build tests did not succeed (result: $TEST_RESULT)"
-              exit 1
-            fi
-          elif [ "$TEST_RESULT" != skipped ] && [ "$TEST_RESULT" != success ]; then
-            echo "::error::unexpected build test result: $TEST_RESULT"
+          if [ "$TEST_RESULT" != success ]; then
+            echo "::error::build tests did not succeed (result: $TEST_RESULT)"
             exit 1
           fi

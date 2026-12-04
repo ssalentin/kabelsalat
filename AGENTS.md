@@ -4,7 +4,7 @@
 
 - **One worktree and branch per session:** never edit on `main`. Create a worktree (`git worktree add ../kabelsalat-<topic> -b <topic> main`) and run every edit, build, and git command inside it (`git branch --show-current` and `pwd` before editing). Never use `git stash` across worktrees.
 - **Rebase before every push via `scripts/sync-branch.sh --push`:** run `scripts/sync-branch.sh` before gate tests and `--push` after. On exit 2, resolve conflicts, rerun gate tests, and continue; on exit 3, rerun affected test modules and push again. Never merge `main` into a feature branch or force-push without `--force-with-lease`.
-- **Open a PR by default:** commit finished work with evidence, open a PR (`gh pr create`) referencing its issue and `## Bench test`, and queue auto-merge (`gh pr merge --auto --squash`). `main` requires `ci`; never merge around red/pending checks or without `--auto`.
+- **Open a PR by default:** commit finished work with evidence, open a PR (`gh pr create`) referencing its issue and `## Bench test`, and queue auto-merge (`gh pr merge --auto --squash`). `main` requires `ci` (hygiene, build and the whole unit suite in three shards per arch: `test (x86_64, I/3)` gates every PR, `test (aarch64, I/3)` gates `release-*` PRs and is advisory elsewhere); never merge around red/pending checks or without `--auto`.
 - **Least expensive model for the job:** pick the lowest-tier model capable of the slice (cheap for docs/tests/well-scoped bugs, middle for features, top only for RT audio/routing/cross-cutting engine work). Subagents build with `CARGO_TARGET_DIR=$HOME/.cache/ksalat-*-target` (never `/tmp` tmpfs). The lead owns git commits and `Cargo.toml`.
 - **Hurricane design language:** `docs/design-reference-analysis.md` is the spec and `src/theme.rs` is the single palette source — all-dark warm chrome (`#151412`), near-black hero rack (`#1C1C1C`), warm audio vs. cool MIDI cable palettes, tomato accent (`#EF4825`) for CTA/selection only.
 - **Separate plugin GUI windows:** main window is native Wayland; plugin editors open in separate XWayland `PluginWindow` dialogs (`kabelsalat editor-test`).
@@ -19,7 +19,7 @@
 
 ## Testing (local vs CI)
 
-- **Never run locally:** unfiltered `cargo test --bin kabelsalat`, `scripts/ci/test.sh`, `cargo build --release`, or packaging builds (unless reproducing a CI failure of that exact step). CI runs the full cross-arch suite (`test (x86_64)`, `test (aarch64)`) and `scripts/ci/perf-budget.py` on `release-*` PRs, `v*` tags, and manual dispatches.
+- **Never run locally:** unfiltered `cargo test --bin kabelsalat`, `scripts/ci/test.sh`, `cargo build --release`, or packaging builds (unless reproducing a CI failure of that exact step). CI runs the full cross-arch suite (`scripts/ci/test.sh --shard I/3`) on every PR and every push to `main`; `scripts/ci/perf-budget.py` and packages run on `release-*` PRs, `v*` tags, manual dispatches and the nightly. A failed nightly opens a `nightly-failed` issue (`scripts/ci/nightly-alert.py`), and `prepare-release.yml` refuses while it is open.
 - **Run locally:** `cargo build` (debug) + targeted `cargo test --bin kabelsalat <filter>` for touched modules/rules + CLI self-tests (`--help` lists modes; run plugin/hardware tests CI cannot run). On red CI, read `gh run view --log-failed` and fix that failure.
 
 ## Bench tests

@@ -6,7 +6,13 @@ name: Prepare release
 # tag-release.yml tags it and release.yml publishes every package.
 # Refuses while bench issues are open: merged changes nobody has tested on
 # real hardware yet (AGENTS.md, "Bench tests"). `-f skip_bench=true`
-# releases anyway.
+# releases anyway. Also refuses while the nightly build of main fails (an
+# open `nightly-failed` issue, release.yml's nightly-alert job).
+#
+# With the bot GitHub App configured (repository variable BOT_APP_ID, secret
+# BOT_APP_KEY; docs/PACKAGING.md, "Bot token"), the release PR is pushed and
+# opened as the App, so its CI starts at once. Without it, GITHUB_TOKEN does
+# it and the PR's CI runs wait for a maintainer's approval.
 on:
   workflow_dispatch:
     inputs:
@@ -35,12 +41,29 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       BUMP: ${{ inputs.bump }}
     steps:
+      - id: app
+        name: Bot App token (optional)
+        if: ${{ vars.BOT_APP_ID != '' }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_KEY }}
       - uses: actions/checkout@v7
         with:
           ref: main
+          token: ${{ steps.app.outputs.token || github.token }}
       - name: Every merged change is tested on real hardware
         if: ${{ !inputs.skip_bench }}
         run: python3 scripts/ci/bench.py gate
+      - name: The nightly build of main is green
+        run: |
+          open=$(gh issue list --state open --label nightly-failed --json number,title \
+            --jq '.[] | "#\(.number) \(.title)"')
+          if [ -n "$open" ]; then
+            echo "$open"
+            echo "::error::the nightly build of main fails; fix it first (release.yml builds the same packages)"
+            exit 1
+          fi
       - name: Bump version, CHANGELOG and metainfo
         id: bump
         run: |
@@ -55,6 +78,8 @@ jobs:
       - name: Open the release PR and queue it
         env:
           VERSION: ${{ steps.bump.outputs.version }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          AS_APP: ${{ steps.app.outputs.token != '' }}
         run: |
           branch=release-$VERSION
           git config user.name "github-actions[bot]"
@@ -65,7 +90,9 @@ jobs:
           git push -u origin "$branch"
           {
             echo "Release **v$VERSION**, prepared by \`prepare-release.yml\` (bump: \`$BUMP\`)."
-            echo "Approve the pending \`pull_request\` workflow runs on this PR to run CI and let auto-merge land it."
+            if [ "$AS_APP" != true ]; then
+              echo "Approve the pending \`pull_request\` workflow runs on this PR to run CI and let auto-merge land it."
+            fi
             echo "Merging tags it and publishes every package (\`tag-release.yml\` → \`release.yml\`)."
             echo
             echo "## Notes"

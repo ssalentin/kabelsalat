@@ -644,7 +644,7 @@ impl TestSynthState {
                 } else if id.get() == 1 {
                     self.freq_hz = v.clamp(20.0, 4000.0);
                 } else if id.get() == 2 {
-                    self.work_us = v.clamp(0.0, 20_000.0) as u64;
+                    self.work_us = v.clamp(0.0, 200_000.0) as u64;
                 }
             }
             VoiceCmd::Midi([status, d1, d2]) => {
@@ -3649,16 +3649,23 @@ mod tests {
         let mut buf = [0.0f32; 256 * 2];
         let t = Transport::default();
         voice.render(&mut buf, t);
-        // 6 ms of work per block against the 4 ms deadline.
-        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 6_000.0));
+        // Work 1.5x the deadline per block, at ten times the real scale
+        // (60 ms against 40 ms): what is tested is that a worker still
+        // finishing blocks is never "hung", and at 6 ms against 4 ms a
+        // non-realtime worker on a busy CI runner stalled past the 12 ms of
+        // three misses (#493).
+        voice.sandbox.as_mut().expect("a sandboxed voice").deadline_ns = 40_000_000;
+        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 60_000.0));
         for _ in 0..24 {
             voice.render(&mut buf, t);
             assert!(main.poll_recovery().is_none(), "a slow worker was restarted as hung");
         }
         // Once it is fast again it plays on, in the same process.
-        voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
+        // Sent with every block: a command sent with a block the late worker
+        // skips is lost (#517), and this test is about restarts, not that.
         let mut sounding = false;
         for _ in 0..24 {
+            voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
             voice.render(&mut buf, t);
             assert!(main.poll_recovery().is_none());
             sounding |= buf.iter().any(|x| x.abs() > 0.1);

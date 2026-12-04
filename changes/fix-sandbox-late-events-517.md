@@ -1,0 +1,2 @@
+### Fixed
+- **Sandboxed plugins no longer lose commands or note-offs on late blocks (#517):** replaced the overwritten per-block command array in `ShmBlock` and `Lv2ShmBlock` with lock-free SPSC shared-memory event rings, eliminated the payload data race by waiting for worker ownership before touching shared buffers, and added release-preserving overflow queues across host and worker so note-offs and pedal releases survive full queues and skipped blocks.

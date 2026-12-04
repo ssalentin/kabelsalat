@@ -10,7 +10,7 @@
 //! - `routing`: the same rack with every effect a Gain: what the engine
 //!   itself costs around the units (routing, strips, publication, master).
 //! - `idle`: 1 live rig vs 1 live + 7 idle rigs (real Surge XT + Reverb, #206).
-//! - one line per built-in unit, the master meter and the master limiter.
+//! - one line per built-in unit and the master limiter.
 //!
 //! Times are per frame (median of `REPS` runs, with the range) and per block:
 //! `worst` is the slowest block of a run, the lowest of the runs (what the
@@ -212,8 +212,6 @@ struct EngineBenchReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     units: Option<Vec<UnitRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    meter: Option<UnitRow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     shared: Option<SharedReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     idle: Option<IdleReport>,
@@ -385,37 +383,6 @@ fn bench_unit(kind: DspKind, reps: usize, print_human: bool) -> UnitRow {
         println!("unit    {name:<12} median={med:7.2} ns/frame  range={lo:.2}..{hi:.2}  hash={hash_hex}");
     }
     UnitRow { name, median_ns_per_frame: med, min_ns_per_frame: lo, max_ns_per_frame: hi, hash: hash_hex }
-}
-
-/// The master meter (loudness, true peak, bands) on a chord.
-fn bench_meter(reps: usize, print_human: bool) -> UnitRow {
-    let frames = crate::bridge::BUFFER_FRAMES as usize;
-    let blocks = SECONDS * SR as usize / frames / 4;
-    let input: Vec<f32> = probe::chord(0.1).take(blocks * frames).flat_map(|s| [s, s * 0.7]).collect();
-    let mut runs = Vec::with_capacity(reps);
-    let mut hash = 0u64;
-    for _ in 0..reps {
-        let mut meter = crate::meter::MasterMeter::new(SR);
-        let t = std::time::Instant::now();
-        for block in input.chunks_exact(frames * 2) {
-            meter.process(std::hint::black_box(block), 2);
-        }
-        runs.push(t.elapsed().as_nanos() as f64 / (blocks * frames) as f64);
-        let m = meter.snapshot();
-        hash = 0xcbf29ce484222325;
-        for v in [m.momentary_lufs, m.short_term_lufs, m.integrated_lufs, m.true_peak_db, m.true_peak_max_db] {
-            fnv(&mut hash, v);
-        }
-        for v in m.band_db {
-            fnv(&mut hash, v);
-        }
-    }
-    let (med, lo, hi) = median(runs);
-    let hash_hex = format!("{hash:016x}");
-    if print_human {
-        println!("meter   {:<12} median={med:7.2} ns/frame  range={lo:.2}..{hi:.2}  hash={hash_hex}", "master");
-    }
-    UnitRow { name: "master".into(), median_ns_per_frame: med, min_ns_per_frame: lo, max_ns_per_frame: hi, hash: hash_hex }
 }
 
 struct IdleRep {
@@ -671,7 +638,6 @@ fn bench_with_args(args: &[String]) -> anyhow::Result<()> {
         session: None,
         routing: None,
         units: None,
-        meter: None,
         shared: None,
         idle: None,
     };
@@ -692,7 +658,6 @@ fn bench_with_args(args: &[String]) -> anyhow::Result<()> {
             units.push(bench_unit(kind, opts.reps, print_human));
         }
         report.units = Some(units);
-        report.meter = Some(bench_meter(opts.reps, print_human));
     }
     if opts.wants("shared") {
         report.shared = Some(bench_shared(print_human)?);
@@ -1195,7 +1160,6 @@ mod tests {
             }),
             routing: None,
             units: None,
-            meter: None,
             shared: None,
             idle: None,
         };

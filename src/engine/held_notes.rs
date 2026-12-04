@@ -87,8 +87,6 @@ pub(super) enum Kind {
     Fx,
     /// A rig source switch (keyboard / hardware) of an instrument.
     Source,
-    /// Starting or stopping a rig demo phrase (#200).
-    Demo,
     /// A song switch (`SetRigZones`).
     Zone,
     /// Toggling unit bypass (`SetStripBypass`, #305).
@@ -152,10 +150,6 @@ enum Edit {
     RemoveFx,
     /// SetRigSource on Surge A: keyboard on/off.
     Source { keyboard: bool },
-    /// Start a demo phrase on rig 0 (#200).
-    DemoPlay(crate::demo::PhraseKind),
-    /// Stop the running demo phrase (#200).
-    DemoStop,
     /// SetRigZones with `SONGS[n]` for rigs 0 (Surge A) and 1 (Surge B).
     Zones(u8),
     /// SetRigZones with `LAYER_SONGS[n]`, like `Zones`.
@@ -175,15 +169,14 @@ enum Edit {
     Focus(Option<u8>),
 }
 
-/// Which scenario a search runs: the plain rack, the arp (#90), the rack
-/// with a MIDI strip (#86), or the rig demo phrase player (#200).
+/// Which scenario a search runs: the plain rack, the arp (#90), or the rack
+/// with a MIDI strip (#86).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     Routing,
     Arp,
     RoutingWithStrip,
     Fx,
-    Demo,
     Zones,
     Layers,
     Bypass,
@@ -391,23 +384,6 @@ const BYPASS_EDITS: [Edit; 9] = [
     Edit::RemoveFx,
 ];
 
-/// Edits of the rig demo scenario (#200): demo start/stop, time, and one
-/// edit of each routing kind (split, zone octave, scale, matrix rule, cable,
-/// node removal, arp take-over, source switch, template load).
-const DEMO_EDITS: [Edit; 11] = [
-    Edit::DemoPlay(crate::demo::PhraseKind::Lead),
-    Edit::DemoStop,
-    Edit::Split(Some(72)),
-    Edit::ZoneOctave { zone: 0, octave: 1 },
-    Edit::Scale(Some(PENTATONIC)),
-    Edit::Rule { dest: SURGE_A, transpose: 12, enabled: true },
-    Edit::Unplug(1),
-    Edit::Plug { id: 1, port: 0, dest: SURGE_A },
-    Edit::Remove(SURGE_B),
-    Edit::AddArp,
-    Edit::Source { keyboard: false },
-];
-
 impl Edit {
     fn kind(self) -> Kind {
         match self {
@@ -421,7 +397,6 @@ impl Edit {
             Edit::Wire { .. } => Kind::Cable,
             Edit::FxSemis(_) | Edit::RuleFxIn { .. } | Edit::RuleFxOut { .. } | Edit::PlugFx(_) | Edit::RemoveFx => Kind::Fx,
             Edit::Source { .. } => Kind::Source,
-            Edit::DemoPlay(_) | Edit::DemoStop => Kind::Demo,
             Edit::Zones(_) | Edit::Layers(_) | Edit::Switch(_) | Edit::Program(_) | Edit::LearnPad(_) | Edit::HostedRigs(_) | Edit::Focus(_) => Kind::Zone,
             Edit::Bypass(..) => Kind::Bypass,
         }
@@ -501,8 +476,6 @@ impl Edit {
             },
             Edit::RemoveFx => Command::RemoveNode(FX),
             Edit::Source { keyboard } => Command::SetRigSource { node: SURGE_A, keyboard, hardware: true },
-            Edit::DemoPlay(phrase) => Command::DemoPlay { rig: 0, phrase },
-            Edit::DemoStop => Command::DemoStop,
             Edit::Zones(n) => {
                 let mut zones = [RigZone::OPEN; crate::control::MAX_RIGS];
                 zones[..2].copy_from_slice(&SONGS[n as usize]);
@@ -620,7 +593,7 @@ fn start_graph_shared() -> Graph {
 fn start_graph_for(scn: Scenario) -> Graph {
     match scn {
         Scenario::RoutingWithStrip | Scenario::Fx | Scenario::Bypass => start_graph_with_strip(),
-        Scenario::Routing | Scenario::Arp | Scenario::Demo => start_graph(),
+        Scenario::Routing | Scenario::Arp => start_graph(),
         Scenario::Zones | Scenario::FootSwitch | Scenario::Layers | Scenario::Pedal => start_graph_two_rigs(),
         Scenario::Shared => start_graph_shared(),
     }
@@ -909,13 +882,10 @@ impl Run {
             Step::Off(k) => {
                 self.held.remove(&k);
                 // The released key's own notes must be gone; when it was the
-                // last key held and no demo is playing, so must everything
-                // the arp or demo generated.
+                // last key held, so must everything the arp generated.
                 let left: Vec<(u32, u8)> = self.sounding.iter()
                     .filter(|s| if self.arp_scenario {
                         self.held.is_empty()
-                    } else if self.scn == Scenario::Demo {
-                        (self.held.is_empty() && self.engine.demo.is_none()) || s.2 == k
                     } else {
                         s.2 == k
                     })
@@ -928,31 +898,19 @@ impl Run {
                     Edit::LoadStart => self.arp_added = false,
                     _ => {}
                 }
-                // The MIDI-FX and demo searches record every edit as one kind:
+                // The MIDI-FX search records every edit as one kind:
                 // which kinds a key saw is part of the state, and nine kinds
                 // would multiply it past what a test can exhaust.
                 let kind = match self.scn {
                     Scenario::Fx => Kind::Fx,
-                    Scenario::Demo => Kind::Demo,
                     _ => e.kind(),
                 };
                 for kinds in self.held.values_mut() {
                     kinds.insert(kind);
                 }
-                // Invariant for the demo phrase player: once the demo is
-                // stopped (by DemoStop or by any routing edit) and all keys
-                // are released, nothing sounds at all.
-                if self.scn == Scenario::Demo && self.held.is_empty() && self.engine.demo.is_none() {
-                    return self.sounding.iter().map(|s| (s.0, s.1)).collect();
-                }
                 Vec::new()
             }
-            Step::Tick => {
-                if self.scn == Scenario::Demo && self.held.is_empty() && self.engine.demo.is_none() {
-                    return self.sounding.iter().map(|s| (s.0, s.1)).collect();
-                }
-                Vec::new()
-            }
+            Step::Tick => Vec::new(),
             Step::Pad(_) => unreachable!("a pad step plays as its key"),
         }
     }
@@ -968,13 +926,12 @@ impl Run {
         let arps: Vec<String> = self.engine.arp.iter().map(|a| a.fingerprint()).collect();
         let fx: Vec<i8> = self.engine.midi_fx.iter().map(|s| s.semis).collect();
         let bypassed: Vec<u32> = self.engine.strips.iter().filter(|(_, m)| m.bypass).map(|(n, _)| *n).collect();
-        let demo = self.engine.demo.as_ref().map(|d| d.fingerprint());
         // Hashed: 100k states of a kilobyte of JSON each is memory the check
         // does not need to keep. Of the show state only the part counts: the
         // switches are tapped (never left down) and the step counter only grows.
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!(
-            "{routing}|{fx:?}|{bypassed:?}|{:?}|{:?}|{arps:?}|{demo:?}|{}|{:?}|{:?}|{:?}|{}",
+            "{routing}|{fx:?}|{bypassed:?}|{:?}|{:?}|{arps:?}|{}|{:?}|{:?}|{:?}|{}",
             self.held, self.sounding, self.arp_added, self.engine.rig_zones, self.engine.show.part(), self.engine.zone_hands, self.engine.show.edges(),
         )
         .hash(&mut h);
@@ -1021,8 +978,6 @@ fn describe(step: Step) -> String {
         Step::Edit(Edit::PlugFx(_)) => "Connect cable 9 MIDI-FX → Surge A".to_string(),
         Step::Edit(Edit::RemoveFx) => "RemoveNode MIDI-FX".to_string(),
         Step::Edit(Edit::Source { keyboard }) => format!("SetRigSource Surge A keyboard {keyboard}"),
-        Step::Edit(Edit::DemoPlay(kind)) => format!("DemoPlay rig 0 {kind:?}"),
-        Step::Edit(Edit::DemoStop) => "DemoStop".to_string(),
         Step::Edit(Edit::Zones(n)) => format!("SetRigZones (rig 0, rig 1) = {:?}", SONGS[n as usize]),
         Step::Edit(Edit::Layers(n)) => format!("SetRigZones (rig 0, rig 1) = {:?}", LAYER_SONGS[n as usize]),
         Step::Edit(Edit::Bypass(node, on)) => format!("SetStripBypass node {node} = {on}"),
@@ -1083,16 +1038,6 @@ pub(super) fn explore_fx(max_states: usize) -> Report {
     alphabet.extend(FX_EDITS.iter().map(|&e| Step::Edit(e)));
     alphabet.push(Step::Edit(Edit::LoadStart));
     explore_with(&alphabet, max_states, Scenario::Fx)
-}
-
-/// The rig demo phrase player (issue #200): demo start/stop, time, held key,
-/// and routing edits of every kind. Invariant: whenever the demo is stopped
-/// and all keys are released, nothing sounds.
-pub(super) fn explore_demo(max_states: usize) -> Report {
-    let mut alphabet: Vec<Step> = vec![Step::On(60), Step::Off(60), Step::Tick];
-    alphabet.extend(DEMO_EDITS.iter().map(|&e| Step::Edit(e)));
-    alphabet.push(Step::Edit(Edit::LoadStart));
-    explore_with(&alphabet, max_states, Scenario::Demo)
 }
 
 /// Song switches over two rigs (#204).
@@ -1375,21 +1320,6 @@ fn held_notes_are_released_under_every_routing_edit() {
     assert!(report.complete, "state bound hit before fixpoint: the alphabet's state space grew");
     let fixed: Vec<_> = known.iter().filter(|k| !found.contains(k)).collect();
     assert!(fixed.is_empty(), "known finding(s) {fixed:?} no longer reproduce: remove from KNOWN");
-}
-
-#[test]
-fn held_notes_and_demo_phrases_are_released_under_routing_edits() {
-    let report = explore_demo(100_000);
-    let reach = if report.complete { "explored to fixpoint" } else { "explored, STOPPED AT BOUND" };
-    eprintln!("held-notes (demo): {} reachable states {reach}", report.states);
-    for s in &report.stuck {
-        eprintln!("VIOLATION {:?}: still sounding (instrument, pitch) {:?}", s.kinds, s.left);
-        for (i, line) in s.trace.iter().enumerate() {
-            eprintln!("  {}. {line}", i + 1);
-        }
-    }
-    assert!(report.stuck.is_empty(), "stuck notes with the demo phrase player (traces above)");
-    assert!(report.complete, "state bound hit before fixpoint: the demo alphabet's state space grew");
 }
 
 #[test]

@@ -12,8 +12,6 @@
 //! touches: see [`levels`] (#273).
 
 mod controls;
-mod cues;
-pub use cues::lines_of as cue_lines_of;
 mod instances;
 mod levels;
 mod scene;
@@ -175,9 +173,6 @@ pub struct Part {
     /// level the sending rig lives at. `None` leaves them alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SendScene>,
-    /// Messages sent when the setlist enters this part (#401).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cues: Vec<crate::cues::Cue>,
 }
 
 impl Part {
@@ -190,7 +185,6 @@ impl Part {
             fx: Vec::new(),
             buses: Vec::new(),
             scene: None,
-            cues: Vec::new(),
         }
     }
 
@@ -271,13 +265,9 @@ pub struct Song {
     /// file's cue points when the track first loads, and edited in the app.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<crate::markers::Marker>,
-    /// Optional lyrics, cues, or ChordPro chart shown in Show mode.
+    /// Optional lyrics or ChordPro chart shown in Show mode.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// Messages sent when the setlist enters this song (#401), before its
-    /// part's own.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cues: Vec<crate::cues::Cue>,
 }
 
 impl Song {
@@ -291,7 +281,6 @@ impl Song {
             backing: None,
             markers: Vec::new(),
             notes: String::new(),
-            cues: Vec::new(),
         }
     }
 }
@@ -533,22 +522,11 @@ impl Setlist {
             .collect()
     }
 
-    /// The cues of every part in `show_parts` order (#401); a cue's data
-    /// bytes and channel are made sendable (`Cue::normalized`).
-    pub fn cue_table(&self) -> Vec<crate::cues::CueSlot> {
-        let norm = |c: &[crate::cues::Cue]| c.iter().cloned().map(crate::cues::Cue::normalized).collect::<Vec<_>>();
-        self.songs
-            .iter()
-            .enumerate()
-            .flat_map(|(i, song)| {
-                let song_cues = norm(&song.cues);
-                song.parts.iter().map(move |part| crate::cues::CueSlot {
-                    song: i,
-                    song_cues: song_cues.clone(),
-                    part_cues: norm(&part.cues),
-                })
-            })
-            .collect()
+    /// Replace a song's parts.
+    pub fn replace_parts(&mut self, song: usize, parts: Vec<Part>) {
+        if let Some(s) = self.songs.get_mut(song) {
+            s.parts = parts;
+        }
     }
 
     /// The active part's index in `show_parts`.

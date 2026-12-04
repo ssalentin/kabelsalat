@@ -382,9 +382,6 @@ impl DemoApp {
         if self.playing {
             indicators.push(("CLICK", theme::CREAM_META));
         }
-        if self.recovery.has_notice() {
-            indicators.push(("Restarted after crash", theme::ACCENT_BRIGHT));
-        }
         indicators.extend(self.hotplug_indicators());
         let (song_idx, notes) = sl.current().map_or((None, None), |(s, _, pos)| {
             let notes = if self.show_mode_cfg.show_notes && !s.notes.trim().is_empty() {

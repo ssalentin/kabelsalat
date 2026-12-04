@@ -1541,42 +1541,12 @@ pub enum Command {
     /// Send a MIDI programme change (0..=127) to ONE instrument node: how an
     /// instrument with built-in programmes (setBfree) changes its sound.
     ProgramChange { node: NodeId, program: u8 },
-    /// Reset the master-bus loudness meter (Bravo 1 "measure loop"): clears
-    /// the integrated-loudness gate, windows, true-peak hold and band/LFE
-    /// accumulators so a fresh integrated measurement starts now.
-    ResetMeter,
-    /// Aim the master at an integrated loudness (#12): the engine moves the
-    /// trim in front of the limiter by what its meter says is missing and
-    /// starts a fresh measurement for the "after" reading. `None` = off.
-    SetMasterTarget { lufs: Option<f32> },
-    /// Put a saved loudness target back as it was (session load, undo): no
-    /// measuring, and a no-op when the engine already holds it.
-    RestoreMasterTarget { target: crate::meter::MasterTarget },
     /// Mute or unmute everything coming from kabelsalat to Master out.
     SetMasterMute { muted: bool },
-    /// Play a demo phrase (#200) through rig `rig` as if it were played on
-    /// that rig's Keys, looping on the engine's clock until `DemoStop` or a
-    /// routing edit ends it (`Command::demo_effect`). One demo at a time: a
-    /// second `DemoPlay` releases the first one's notes, then starts.
-    DemoPlay { rig: u8, phrase: crate::demo::PhraseKind },
-    DemoStop,
-    /// Silence every rig (#210): a demo phrase stops, and every instrument,
-    /// arp and MIDI-FX unit lets go of its pedals and releases every note.
-    /// Routing, the mix and the setlist stay as they are.
+    /// Silence every rig (#210): every instrument, arp and MIDI-FX unit lets go
+    /// of its pedals and releases every note. Routing, the mix and the setlist
+    /// stay as they are.
     Panic,
-}
-
-/// What a command does to a running demo phrase. A demo note's note-off
-/// takes the routes its note-on took (rule 41), so every command that can
-/// move one ends the demo first, releasing its notes while those routes
-/// still exist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DemoEffect {
-    Keeps,
-    Ends,
-    /// Ends it when this cable is a MIDI cable that exists: an audio cable,
-    /// or the UI's re-send of a cable already gone, moves no note.
-    EndsIfMidiCable(EdgeId),
 }
 
 /// Lock-free UI/frontend → engine command bus (rtrb SPSC ring).
@@ -1609,98 +1579,9 @@ impl Command {
     }
 }
 
-impl Command {
-    /// Rule 41 for the demo phrase, decided per command (no wildcard: a new
-    /// command must be classified). Connect only ever adds a route — a
-    /// demo note's off then also reaches a dest that never sounded, like a
-    /// key's (`held_notes`) — and so does an instrument added to a rig. The
-    /// source switches and the matrix gate the keys, not the demo, but they
-    /// end it as any routing edit does.
-    pub fn demo_effect(&self) -> DemoEffect {
-        use DemoEffect::{Ends, Keeps};
-        match self {
-            Command::AddNode { kind, .. } => match kind {
-                NodeKind::Arp | NodeKind::MidiFx { .. } => Ends,
-                NodeKind::Keys
-                | NodeKind::Clap { .. }
-                | NodeKind::Vst3 { .. }
-                | NodeKind::Lv2 { .. }
-                | NodeKind::Dsp(_)
-                | NodeKind::MasterOut
-                | NodeKind::SystemAudio
-                | NodeKind::AudioIn { .. } => Keeps,
-            },
-            Command::Disconnect(id) => DemoEffect::EndsIfMidiCable(*id),
-            Command::RemoveNode(_)
-            | Command::LoadGraph { .. }
-            | Command::LoadRigs { .. }
-            | Command::SetRigSource { .. }
-            | Command::SetRigDevice { .. }
-            | Command::SetNodeSplit { .. }
-            | Command::SetKeysScale { .. }
-            | Command::SetZoneOctave { .. }
-            | Command::MatrixRule { .. }
-            | Command::Panic => Ends,
-            Command::Connect { .. }
-            | Command::SetParam { .. }
-            | Command::NoteOn { .. }
-            | Command::NoteOff { .. }
-            | Command::RenameRig { .. }
-            | Command::SetRigMix { .. }
-            // Zones gate live input; the demo plays past them.
-            | Command::SetRigZones { .. }
-            | Command::SetFocusRig { .. }
-            | Command::ClearShowGates
-            | Command::SetBusLive { .. }
-            | Command::SetBindingLive { .. }
-            | Command::SetShowControls { .. }
-            | Command::SetShowParts { .. }
-            | Command::SetShowPart { .. }
-            | Command::SetHostedRigs { .. }
-            | Command::SetStripMix { .. }
-            | Command::SetSend { .. }
-            | Command::SetBusOutput { .. }
-            | Command::SetOutRoute { .. }
-            | Command::SetStripBypass { .. }
-            | Command::RenameNode { .. }
-            | Command::Cc { .. }
-            | Command::PitchBend { .. }
-            | Command::Pressure { .. }
-            | Command::Program { .. }
-            | Command::MatrixCcMap { .. }
-            | Command::SetMacros { .. }
-            | Command::SetMacro { .. }
-            | Command::SetSystemAudio { .. }
-            | Command::SetAudioIn { .. }
-            | Command::SetPlayer { .. }
-            | Command::SetPlayerCfg { .. }
-            | Command::SetPlayerEnable { .. }
-            | Command::SetPlayerMarkers { .. }
-            | Command::PlayerMarker { .. }
-            | Command::TransportPlay
-            | Command::TransportStop
-            | Command::SetNodePlaying { .. }
-            | Command::SetBpm { .. }
-            | Command::NudgeBeats { .. }
-            | Command::SetCountIn { .. }
-            | Command::SetTimeSignature { .. }
-            | Command::LoadLv2Preset { .. }
-            | Command::LoadLv2State { .. }
-            | Command::ProgramChange { .. }
-            | Command::ResetMeter
-            | Command::SetMasterTarget { .. }
-            | Command::RestoreMasterTarget { .. }
-            | Command::SetMasterMute { .. }
-            | Command::DemoPlay { .. }
-            | Command::DemoStop => Keeps,
-        }
-    }
-}
-
 impl CommandBus {
     /// Non-blocking; returns false if the ring is full (command dropped).
     pub fn send(&mut self, cmd: Command) -> bool {
-        crate::crash::note_command(&cmd);
         self.tx.push(cmd).is_ok()
     }
 }
@@ -1878,17 +1759,10 @@ mod tests {
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 7, param: Some(0), target: crate::matrix::CcTarget::Knob, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: None, target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
-            Command::ResetMeter,
-            Command::SetMasterTarget { lufs: Some(-14.0) },
-            Command::SetMasterTarget { lufs: None },
-            Command::RestoreMasterTarget { target: crate::meter::MasterTarget { lufs: Some(-16.0), gain_db: 4.5, before_lufs: Some(-20.5), guard_db: -0.4, last_point: None, limited: false } },
-            Command::RestoreMasterTarget { target: crate::meter::MasterTarget::OFF },
             Command::SetMasterMute { muted: true },
             Command::SetMasterMute { muted: false },
             Command::SetAudioIn { node: 9, device: None, channels: Some(AudioInChannel::MonoR) },
             Command::SetAudioIn { node: 9, device: Some("USB Audio".into()), channels: None },
-            Command::DemoPlay { rig: 1, phrase: crate::demo::PhraseKind::Bass },
-            Command::DemoStop,
             Command::Panic,
         ];
         for cmd in cmds {
@@ -1910,30 +1784,6 @@ mod tests {
         assert!(matches!(c, Command::SetNodeSplit { node: 0, point: None }));
         let c: Command = serde_json::from_str(r#"{"MatrixCcMap":{"source":{"Hardware":1},"dest":1,"cc":74,"param":42}}"#).unwrap();
         assert!(matches!(c, Command::MatrixCcMap { dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, .. }));
-    }
-
-    #[test]
-    fn demo_effect_classifies_routing_vs_non_routing_commands() {
-        use crate::demo::PhraseKind;
-        assert_eq!(Command::DemoPlay { rig: 0, phrase: PhraseKind::Keys }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::DemoStop.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(
-            Command::Connect { id: 1, from: PortRef { node: 0, port: 0 }, to: PortRef { node: 1, port: 0 }, kind: PortKind::Midi }.demo_effect(),
-            DemoEffect::Keeps,
-            "the UI's per-frame Connect mirror must never stop a running demo"
-        );
-        assert_eq!(Command::SetParam { node: 1, param: 0, value: 0.5 }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::SetBpm { bpm: 120.0 }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::AddNode { kind: NodeKind::Dsp(DspKind::Delay), name: name_bytes("DELAY"), rig: 0, wire: false }.demo_effect(), DemoEffect::Keeps);
-        assert_eq!(Command::AddNode { kind: NodeKind::Arp, name: name_bytes("ARP"), rig: 0, wire: true }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::Disconnect(4).demo_effect(), DemoEffect::EndsIfMidiCable(4));
-        assert_eq!(Command::RemoveNode(1).demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::LoadGraph { graph: Graph::default() }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetNodeSplit { node: 0, point: Some(60) }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetKeysScale { node: 0, scale: None }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetZoneOctave { node: 0, zone: 0, octave: 1 }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetRigSource { node: 1, keyboard: false, hardware: true }.demo_effect(), DemoEffect::Ends);
-        assert_eq!(Command::SetRigDevice { node: 1, device: None }.demo_effect(), DemoEffect::Ends);
     }
 
     #[test]

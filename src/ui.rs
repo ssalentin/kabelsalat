@@ -66,13 +66,6 @@ const YELLOW: Color32 = theme::MIDI_BLUE; // MIDI
 const GREEN: Color32 = theme::LIVE_TEAL; // active / playing / sources
 const ORANGE: Color32 = theme::ACCENT; // cable warming
 
-/// How long a demo phrase an agent started plays before it stops by itself:
-/// two passes of the phrase, at least 8 s and at most 20 s. Agents started
-/// demos and never stopped them, so the rig looped on until the user found a
-/// Stop button.
-fn agent_demo_secs(phrase_secs: f32) -> f32 {
-    (2.0 * phrase_secs).clamp(8.0, 20.0)
-}
 const CHASSIS: Color32 = theme::DARK_PANEL;
 const BORDER: Color32 = theme::HAIRLINE_DARK;
 const RING: Color32 = theme::CREAM_DIM;
@@ -187,7 +180,6 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 use crate::theme::{alpha, mix};
 
 mod console;
-mod cue_editor;
 mod levels;
 mod markers_ui;
 mod show_controls;
@@ -1202,7 +1194,6 @@ fn remap_session(
 ) -> crate::session::Session {
     let mut ns = crate::session::Session::new(s.name.clone(), graph);
     ns.rig_names = s.rig_names.clone(); // names follow their rig (#33)
-    ns.master_target = s.master_target; // session-level, no node ids (#12)
     ns.master_mute = s.master_mute;
     ns.rack_locked = s.rack_locked;
     ns.rig_types = s.rig_types.clone(); // marks follow their rig like names (#198)
@@ -2223,42 +2214,6 @@ fn nav_more_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, active: bool) ->
     resp
 }
 
-/// Per-rig demo phrase ▶ / ■ button in the Left Rail (#200), flat at rest
-/// and raised on hover/playing to match the Hurricane palette.
-fn paint_nav_demo_button(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    hovered: bool,
-    playing: bool,
-    enabled: bool,
-) {
-    if ui.is_rect_visible(rect) {
-        let hov = enabled && hovered;
-        let (fill, stroke, fg) = if !enabled {
-            (Color32::TRANSPARENT, None, theme::MUTED)
-        } else if playing {
-            let f = if hov { theme::mix(theme::CHIP_ON, theme::INK, 0.08) } else { theme::CHIP_ON };
-            (f, None, theme::DARK_PANEL)
-        } else if hov {
-            (theme::DARK_PANEL_HI, Some(theme::HAIRLINE), theme::CREAM)
-        } else {
-            (Color32::TRANSPARENT, None, theme::CREAM_MID)
-        };
-        let p = ui.painter();
-        if fill != Color32::TRANSPARENT {
-            p.rect_filled(rect, theme::RADIUS_CONTROL, fill);
-        }
-        if let Some(sc) = stroke {
-            p.rect_stroke(rect, theme::RADIUS_CONTROL, Stroke::new(1.0, sc), egui::StrokeKind::Inside);
-        }
-        let sym = if playing { "■" } else { "▶" };
-        let g = p.layout_no_wrap(sym.into(), theme::medium_font(9.5), fg);
-        p.galley(rect.center() - g.size() * 0.5, g, fg);
-    }
-    if enabled && hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-}
 
 /// Microseconds for Engine Info: a decimal below 10, where it still says something.
 fn fmt_us(us: f64) -> String {
@@ -3417,13 +3372,6 @@ struct VoiceRow {
     patch_name: Option<String>,
 }
 
-/// A dB/LU value with a real minus sign and an explicit plus: "\u{2212}14", "+7.1".
-fn signed_db(v: f32, decimals: usize) -> String {
-    let body = format!("{:.*}", decimals, v.abs());
-    if v < 0.0 && body.trim_matches(|c| c == '0' || c == '.') != "" { format!("\u{2212}{body}") }
-    else if v > 0.0 { format!("+{body}") }
-    else { body }
-}
 
 /// The text with its first letter in upper case (a status line as a message).
 fn sentence_first(s: &str) -> String {
@@ -3454,13 +3402,11 @@ const UI_BRIDGE_TOOLS: &[&str] = &[
     "set_output_route", "get_output_routes",
     "list_channels",
     "get_midi_clock", "set_midi_clock",
-    "get_master_target", "set_master_target",
     "get_keyboard_state", "set_keyboard_mode",
     "set_time_signature",
     "list_instrument_profiles", "set_device_instrument",
-    "play_demo", "stop_demo", "set_show_mode", "set_rack_locked", "panic", "set_plugin_favorite",
+    "set_show_mode", "set_rack_locked", "panic", "set_plugin_favorite",
     "get_setlist", "set_setlist_song", "set_part_sends", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control", "preshow_check", "audio_doctor",
-    "get_cues", "set_cues",
     "save_setlist", "load_setlist", "list_setlists", "set_setlist_folder",
     "set_level", "set_setlist_set", "set_setlist_window",
     "inspect_plugin", "reset_params",
@@ -3476,7 +3422,7 @@ const REMOTE_JOB_GAP: f32 = 3.0;
 /// Tools that only read: they never open an undo step.
 fn tool_is_read_only(name: &str) -> bool {
     name.starts_with("get_") || name.starts_with("list_") || name.starts_with("search_") || name.starts_with("inspect_")
-        || matches!(name, "measure_mix" | "preshow_check" | "audio_doctor" | "undo" | "redo")
+        || matches!(name, "preshow_check" | "audio_doctor" | "undo" | "redo")
 }
 
 /// Tools that change the machine, not the patch: no agent undo snapshot (an
@@ -3496,8 +3442,6 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_audio_backend"
             | "set_midi_clock"
             | "set_device_instrument"
-            | "play_demo"
-            | "stop_demo"
             | "play_note"
             | "flip_rack"
             | "select_rig"
@@ -3753,8 +3697,6 @@ struct DemoApp {
     /// writes there (`AUTOSAVE_NAME` while None).
     open_session: Option<String>,
     autosave: Autosave,
-    /// The watchdog's marker and the note after a crash (#279).
-    recovery: recovery::Recovery,
     /// Device loss and return (#402): notices, Show-mode flags, input retries.
     hotplug: hotplug::Hotplug,
     first_run: firstrun::FirstRun,
@@ -4114,8 +4056,6 @@ struct DemoApp {
     /// Macros and rig morphs (#289, #214), and what the engine has of them.
     macros: Vec<crate::macros::Macro>,
     macros_sent: crate::macros::MacrosSent,
-    /// Show cues (#401): the real app swaps in `cues::global()`.
-    cues: Arc<crate::cues::CueControl>,
     /// `GraphPub::show_steps` last followed.
     show_steps_seen: u64,
     /// `GraphPub::show_presses` last followed.
@@ -4268,12 +4208,6 @@ struct DemoApp {
     nav_row_rects: Vec<(NavRow, Rect)>,
     nav_chevron_rects: Vec<(u32, Rect)>,
     nav_rig_more_rects: Vec<(usize, Rect)>,
-    nav_rig_demo_rects: Vec<(usize, Rect)>,
-    /// Currently running rig demo phrase mirrored from `GraphPub::demo` (#200).
-    demo_playing: Option<crate::engine::DemoPub>,
-    last_demo_rev: u64,
-    /// Top-bar `■ Stop demo` button rect (hit target for tests).
-    top_demo_stop_rect: Rect,
     nav_filter_rects: [Rect; 3],
     rail_tab_rects: [Rect; 2],
     /// Open per-rig `⋯` menu in the Left Rail: `(rig_index, anchor_pos)`.
@@ -4294,18 +4228,8 @@ struct DemoApp {
     /// (`GraphPub::latency`, #76); strips on time have no entry.
     strip_latency: Vec<(u32, u32)>,
     last_latency_rev: u64,
-    /// Last adopted `GraphPub::meter_rev` (engine master-meter publication,
-    /// Bravo 1) — updated every block by `sync_from_engine`.
-    last_meter_rev: u64,
-    /// Mirrored master-bus meter snapshot (read by `measure_mix`, `get_status`).
-    master_meter: crate::meter::MeterSnapshot,
-    /// Mirrored loudness target of the master (#12), published with the meter.
-    master_target: crate::meter::MasterTarget,
     /// Whether Kabelsalat's master mix to Master out is muted.
     master_mute: bool,
-    /// The Mixer's loudness buttons as drawn this frame: 1 LU down, 1 LU up,
-    /// Match (hit targets for tests and `scripts/click.sh`).
-    master_target_rects: [Rect; 3],
     /// Rig awaiting "Delete rig?" confirmation (overview strip × button).
     confirm_delete_rig: Option<usize>,
     /// Rename dialog: (rig, the name being edited). Double-click a rig chip.
@@ -4354,10 +4278,6 @@ struct DemoApp {
     octave: u8,
     held_keys: Vec<(Key, usize)>,
     note_offs: Vec<(std::time::Instant, usize, u8)>,
-    /// When a demo phrase an agent started stops on its own (`play_demo`).
-    /// A demo the user starts (rail ▶, rig menu) has none and loops until
-    /// stopped; an agent's never plays on after it was heard.
-    agent_demo_until: Option<std::time::Instant>,
     /// Hardware notes for the UI (key LEDs, cable pulses). `true` = the MIDI
     /// thread already sent it to the engine (`hw_direct`), so the frame only
     /// animates it.
@@ -4628,7 +4548,6 @@ impl DemoApp {
                 due: AUTOSAVE_SETTLE,
                 saved: None,
             },
-            recovery: Default::default(),
             hotplug: Default::default(),
             first_run: Default::default(),
             session_msg: String::new(),
@@ -4832,7 +4751,6 @@ impl DemoApp {
             show_sent: crate::show::ShowSent::default(),
             macros: Vec::new(),
             macros_sent: crate::macros::MacrosSent::default(),
-            cues: crate::cues::CueControl::new(),
             show_steps_seen: 0,
             show_presses_seen: [0; crate::show::ShowAction::ALL.len()],
             tuner_on: false,
@@ -4909,10 +4827,6 @@ impl DemoApp {
             nav_row_rects: Vec::new(),
             nav_chevron_rects: Vec::new(),
             nav_rig_more_rects: Vec::new(),
-            nav_rig_demo_rects: Vec::new(),
-            demo_playing: None,
-            last_demo_rev: 0,
-            top_demo_stop_rect: Rect::NOTHING,
             nav_filter_rects: [Rect::NOTHING; 3],
             rail_tab_rects: [Rect::NOTHING; 2],
             nav_rig_menu: None,
@@ -4927,11 +4841,7 @@ impl DemoApp {
             last_mix_rev: 0,
             strip_latency: Vec::new(),
             last_latency_rev: 0,
-            last_meter_rev: 0,
-            master_meter: crate::meter::MeterSnapshot::default(),
-            master_target: crate::meter::MasterTarget::OFF,
             master_mute: false,
-            master_target_rects: [Rect::NOTHING; 3],
             confirm_delete_rig: None,
             rename_rig_dialog: None,
             save_rig_dialog: None,
@@ -4957,7 +4867,6 @@ impl DemoApp {
             octave: 4,
             held_keys: Vec::new(),
             note_offs: Vec::new(),
-            agent_demo_until: None,
             hw_queue: Arc::new(Mutex::new(VecDeque::new())),
             hw_cc_queue: Arc::new(Mutex::new(VecDeque::new())),
             hw_program_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -6835,13 +6744,6 @@ impl DemoApp {
                 }
             }
         }
-        // Master meter mirror (Bravo 1): the engine publishes a fresh snapshot
-        // every block.
-        if g.meter_rev != self.last_meter_rev {
-            self.last_meter_rev = g.meter_rev;
-            self.master_meter = g.meter;
-            self.master_target = g.master_target;
-        }
         let mut transport_changed = false;
         if g.transport_rev != self.last_transport_rev {
             self.last_transport_rev = g.transport_rev;
@@ -6875,12 +6777,6 @@ impl DemoApp {
         if g.player_rev != self.last_player_rev {
             self.last_player_rev = g.player_rev;
             self.player = g.player;
-        }
-        // Per-rig demo phrase mirror (#200, rule 33): the button shows ■ only
-        // for what the engine published, and reverts to ▶ when an edit stops it.
-        if g.demo_rev != self.last_demo_rev {
-            self.last_demo_rev = g.demo_rev;
-            self.demo_playing = g.demo;
         }
         self.setlist_window.rig_busy_mask = g.rig_busy_mask;
         self.setlist_window.rig_held_mask = g.rig_held_mask;
@@ -8533,7 +8429,6 @@ impl DemoApp {
             s.set_midi_sources(crate::session::MidiSources { node: row.node, keyboard, hardware, device });
         }
         s.rig_names = (0..self.rig_count()).map(|r| self.rig_name(r)).collect();
-        s.master_target = Some(self.master_target);
         s.master_mute = self.master_mute;
         s.rack_locked = self.rack_locked;
         s.rig_types = self.saved_rig_types();
@@ -8863,11 +8758,6 @@ impl DemoApp {
         self.stage_out.routes = s.out_routes().to_vec();
         self.mixer_knob_drag = None;
         self.send_all_strip_state();
-        // The loudness target the session was saved with (#12). A session
-        // that says nothing (template, older file) leaves it as it is.
-        if let Some(target) = s.master_target {
-            self.restore_master_target(target);
-        }
         self.set_master_mute(s.master_mute);
         self.set_rack_locked(s.rack_locked);
         // A rack's rigs bring their own marks; one that states none follows
@@ -8890,36 +8780,6 @@ impl DemoApp {
         Ok(())
     }
 
-    /// Aim the master at `lufs` integrated loudness (`None` = off), from the
-    /// Mixer or a tool: the engine moves its trim by what its meter says is
-    /// missing. Returns the readout; the mirror is set to what the engine
-    /// will publish (the same `matched` on the same measurement), so the
-    /// answer does not wait for a frame.
-    fn set_master_target(&mut self, lufs: Option<f32>) -> serde_json::Value {
-        use crate::meter::{MasterTarget, MeterSnapshot};
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::SetMasterTarget { lufs });
-        }
-        let measured = self.master_meter.integrated_lufs;
-        self.master_target = match lufs {
-            Some(l) => self.master_target.matched(l, measured.is_finite().then_some(measured)),
-            None => MasterTarget::OFF,
-        };
-        // The engine starts its measurement over: nothing is "after" yet.
-        self.master_meter = MeterSnapshot::default();
-        self.master_target.readout(&self.master_meter)
-    }
-
-    /// Put a saved target back (session load, undo): no measuring.
-    fn restore_master_target(&mut self, target: crate::meter::MasterTarget) {
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::RestoreMasterTarget { target });
-        }
-        if self.master_target != target {
-            self.master_target = target;
-            self.master_meter = crate::meter::MeterSnapshot::default();
-        }
-    }
 
     fn set_master_mute(&mut self, muted: bool) {
         self.master_mute = muted;
@@ -9157,9 +9017,6 @@ impl DemoApp {
         if let Some(pos) = moved {
             self.setlist_edit_song = Some(pos.song);
             self.apply_setlist_part();
-            if let Some(i) = self.setlist.active_index() {
-                self.cues.enter(i);
-            }
             self.sync_setlist_window();
             self.announce_if_unloaded_jump(pos.song, was_ready_before);
         }
@@ -9173,9 +9030,6 @@ impl DemoApp {
             .ok_or_else(|| format!("song {song} part {part} is out of range"))?;
         self.setlist_edit_song = Some(pos.song);
         self.apply_setlist_part();
-        if let Some(i) = self.setlist.active_index() {
-            self.cues.enter(i);
-        }
         self.sync_setlist_window();
         self.announce_if_unloaded_jump(pos.song, was_ready);
         Ok(pos)
@@ -9328,9 +9182,6 @@ impl DemoApp {
                 }
                 part.buses = crate::setlist::part_buses(item, &graph)?;
                 part.scene = crate::setlist::part_scene(item, &graph)?;
-                if let Some(c) = item.get("cues") {
-                    part.cues = crate::setlist::cue_lines_of(c)?;
-                }
                 if item.get("capture_knobs").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let (params, plugin_params, fx) = self.capture_part_state(&part.rigs);
                     part.params = params;
@@ -9465,7 +9316,6 @@ impl DemoApp {
     /// Send the engine what changed of the setlist's show controls, parts
     /// and active part (#261, #437).
     fn publish_show(&mut self) {
-        self.cues.publish(&self.setlist);
         let controls = self.effective_show_controls();
         let Some(bus) = &self.bus else { return };
         let mut b = bus.lock().unwrap_or_else(|e| e.into_inner());
@@ -9798,8 +9648,6 @@ impl DemoApp {
                     "rack_w": self.rack_w, "rack_h": self.rack_h,
                     "overflow": [self.rack_overflow.x, self.rack_overflow.y],
                 },
-                "meter": serde_json::to_value(self.master_meter).unwrap_or(serde_json::json!({})),
-                "master_target": self.master_target.readout(&self.master_meter),
                 "master_mute": self.master_mute,
                 "rack_locked": self.rack_locked,
                 "audio_in": self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::AudioIn)).map(|u| serde_json::json!({
@@ -9825,17 +9673,6 @@ impl DemoApp {
                     Err(e) => e,
                 }
             }
-            "measure_mix" => {
-                if args.get("reset").and_then(|v| v.as_bool()) == Some(true) {
-                    if let Some(bus) = &self.bus {
-                        let _ = bus.lock().unwrap().send(Command::ResetMeter);
-                    }
-                }
-                serde_json::to_value(self.master_meter)
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|e| format!("meter: {e}"))
-            }
-            "get_master_target" => self.master_target.readout(&self.master_meter).to_string(),
             "get_keyboard_state" => self.keyboard_state_json().to_string(),
             "set_keyboard_mode" => match self.apply_keyboard_mode_tool(args) {
                 Ok(out) => {
@@ -9845,24 +9682,6 @@ impl DemoApp {
                 }
                 Err(e) => format!("error: {e}"),
             },
-            "set_master_target" => {
-                let preset = args.get("target").and_then(|v| v.as_str());
-                let number = args.get("lufs").and_then(|v| v.as_f64())
-                    .or_else(|| args.get("target").and_then(|v| v.as_f64()));
-                match crate::meter::parse_target(preset, number) {
-                    Ok(lufs) => {
-                        let out = self.set_master_target(lufs);
-                        let nodes: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                        let label = match lufs {
-                            Some(t) => format!("Master target → {t:.0} LUFS"),
-                            None => "Master target → off".into(),
-                        };
-                        self.agent_activity.record(origin, label, nodes, now);
-                        out.to_string()
-                    }
-                    Err(e) => format!("error: {e}"),
-                }
-            }
             "play_note" => {
                 let note = args.get("note").and_then(|v| v.as_u64()).unwrap_or(60).min(127);
                 let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(10000);
@@ -9878,64 +9697,6 @@ impl DemoApp {
                     self.agent_activity.record(origin, format!("Play note {note}"), vec![k], now);
                 }
                 format!("played note {note} for {ms} ms")
-            }
-            "play_demo" => {
-                let rig = match args.get("rig") {
-                    Some(v) if !v.is_null() => match v.as_u64() {
-                        Some(r) => r as usize,
-                        None => return "error: play_demo: rack must be a 0-based integer".into(),
-                    },
-                    _ => self.active_rig,
-                };
-                let n_rigs = self.rig_count();
-                if rig >= n_rigs {
-                    return format!("error: play_demo: no rack {rig} ({n_rigs} rack(s), 0..{})", n_rigs.saturating_sub(1));
-                }
-                let Some(auto_kind) = self.rig_demo_phrase(rig) else {
-                    return format!("error: play_demo: rack {rig} '{}' has no instrument", self.rig_name(rig));
-                };
-                let kind = match args.get("phrase").and_then(|v| v.as_str()) {
-                    Some(s) if !s.trim().is_empty() => match crate::demo::PhraseKind::parse(s) {
-                        Some(k) => k,
-                        None => return format!("error: play_demo: unknown phrase '{s}' (use keys, bass, lead, pad, organ, drums or wind)"),
-                    },
-                    _ => auto_kind,
-                };
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoPlay { rig: rig as u8, phrase: kind });
-                }
-                let p = crate::demo::phrase(kind);
-                let secs = p.seconds(self.bpm);
-                let stops_after = agent_demo_secs(secs);
-                self.agent_demo_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(stops_after));
-                let nodes: Vec<u32> = self.units.iter()
-                    .filter(|u| (n_rigs <= 1 || u.rig as usize == rig) && !matches!(u.node_kind, UnitKind::Master))
-                    .map(|u| u.node_id)
-                    .collect();
-                let label = format!("Demo {} · {}", self.rig_name(rig), kind.name());
-                self.agent_activity.touch_rig(rig, now);
-                self.agent_activity.record(origin, label, nodes, now);
-                serde_json::json!({
-                    "playing": true,
-                    "rig": rig,
-                    "rig_name": self.rig_name(rig),
-                    "phrase": kind.name(),
-                    "title": p.title,
-                    "beats": p.beats,
-                    "bpm": self.bpm,
-                    "seconds": (secs * 100.0).round() / 100.0,
-                    "stops_after_seconds": stops_after.round(),
-                    "note": "the user hears this now: tell them it is playing; it stops by itself, or call stop_demo as soon as you are done",
-                })
-                .to_string()
-            }
-            "stop_demo" => {
-                self.agent_demo_until = None;
-                if let Some(bus) = &self.bus {
-                    let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
-                }
-                self.agent_activity.record(origin, "Stop demo", vec![], now);
-                serde_json::json!({"playing": false}).to_string()
             }
             "set_show_mode" => match args.get("on").and_then(|v| v.as_bool()) {
                 Some(on) => {
@@ -11363,23 +11124,6 @@ impl DemoApp {
             "set_config" => match self.exec_set_config(args) {
                 Ok(v) => {
                     self.agent_activity.record(origin, "Update config", Vec::new(), now);
-                    v.to_string()
-                }
-                Err(e) => format!("error: {e}"),
-            },
-            "get_cues" => {
-                let mut v = self.setlist.cues_json();
-                v["output"] = self.cues.status_json();
-                v.to_string()
-            }
-            "set_cues" => match self.setlist.set_cues(args) {
-                Ok(cues) => {
-                    if args.get("test").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        self.cues.fire(cues);
-                    }
-                    self.publish_show();
-                    let mut v = self.setlist.cues_json();
-                    v["output"] = self.cues.status_json();
                     v.to_string()
                 }
                 Err(e) => format!("error: {e}"),
@@ -13254,7 +12998,7 @@ impl DemoApp {
                 "unit": unit_name,
                 "format": "builtin",
                 "kind": "master_out",
-                "summary": "Master output bus with volume, warmth/saturation, loudness target, and true-peak limiter.",
+                "summary": "Master output bus with volume, warmth/saturation, and true-peak limiter.",
             }),
             NodeKind::AudioIn { .. } => serde_json::json!({
                 "name": "Audio In",
@@ -16220,20 +15964,6 @@ impl DemoApp {
         painter.layout_no_wrap(t, font, color)
     }
 
-    /// The demo phrase rig `rig` calls for: its type (#198, the mark or its
-    /// instrument's), refined by the loaded patch on a Synth rig. `None`
-    /// when the rig has no instrument (the Guitar rig).
-    fn rig_demo_phrase(&self, rig: usize) -> Option<crate::demo::PhraseKind> {
-        let ti = self.rig_instrument_unit(rig)?;
-        let ty = self.rig_type(rig)?;
-        let u = &self.units[ti];
-        let patch = self.voice_slot_of_node(u.node_id).and_then(|s| self.patch_names.get(s)).cloned().flatten();
-        let plugin = match self.base_graph.node(u.node_id).map(|n| &n.kind) {
-            Some(NodeKind::Clap { plugin_id } | NodeKind::Vst3 { plugin_id }) => self.plugin_display_name(plugin_id.as_str()),
-            _ => None,
-        }.or_else(|| Some(sentence_case(&u.name)));
-        Some(crate::demo::kind_for(ty, patch.as_deref(), plugin.as_deref()))
-    }
 
     /// Unified Left Rail (`Q`): owns the session's structural hierarchy (`Rigs`
     /// tab: rigs with live meters, MIDI/audio input badges, `+ Rig`, per-rig
@@ -16245,7 +15975,6 @@ impl DemoApp {
             self.nav_row_rects.clear();
             self.nav_chevron_rects.clear();
             self.nav_rig_more_rects.clear();
-            self.nav_rig_demo_rects.clear();
             self.nav_filter_rects = [Rect::NOTHING; 3];
             self.rail_tab_rects = [Rect::NOTHING; 2];
             self.nav_rig_menu = None;
@@ -16256,7 +15985,6 @@ impl DemoApp {
         self.nav_row_rects.clear();
         self.nav_chevron_rects.clear();
         self.nav_rig_more_rects.clear();
-        self.nav_rig_demo_rects.clear();
         self.nav_filter_rects = [Rect::NOTHING; 3];
         self.rail_tab_rects = [Rect::NOTHING; 2];
         // When the Left Rail is open, it owns the rig list and "+ Rig" CTA.
@@ -16271,7 +15999,6 @@ impl DemoApp {
         let mut add_rig = false;
         let mut rename_rig: Option<(usize, String)> = None;
         let mut open_rig_menu: Option<(usize, Pos2)> = None;
-        let mut demo_cmd: Option<Command> = None;
         let mut do_save_session = false;
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
@@ -16458,21 +16185,17 @@ impl DemoApp {
                                                     let level = self.rig_levels.get(r_idx).copied().unwrap_or(0.0);
                                                     let agent_t = self.agent_activity.rig_alpha(r_idx, self.ui_time);
                                                     let (src_lbl, is_audio) = self.rig_source_badge(r_idx);
-                                                    let phrase = self.rig_demo_phrase(r_idx);
-                                                    let demo_on = self.demo_playing.is_some_and(|d| d.rig as usize == r_idx);
                                                     let rig_ty = self.rig_type(r_idx);
                                                     let rig_marked = self.rig_mark(r_idx).is_some();
                                                     // Two lines: the name, and under it the rig's type (#198).
                                                     let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, 36.0), egui::Sense::hover());
-                                                    let demo_rect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.center().y - 10.0), egui::vec2(20.0, 20.0));
                                                     let more_rect = Rect::from_min_size(Pos2::new(rect.right() - 22.0, rect.center().y - 10.0), egui::vec2(20.0, 20.0));
-                                                    let body_rect = Rect::from_min_max(Pos2::new(demo_rect.right() + 2.0, rect.top()), Pos2::new(more_rect.left() - 2.0, rect.bottom()));
+                                                    let body_rect = Rect::from_min_max(rect.min, Pos2::new(more_rect.left() - 2.0, rect.bottom()));
                                                     let body_resp = ui.interact(body_rect, egui::Id::unique(("nav_rig", r_idx)), egui::Sense::click());
                                                     let menu_open_here = self.nav_rig_menu.is_some_and(|(mr, _)| mr == r_idx);
-                                                    let demo_resp = ui.interact(demo_rect, egui::Id::unique(("nav_rig_demo", r_idx)), egui::Sense::click());
                                                     let more_resp = ui.interact(more_rect, egui::Id::unique(("nav_rig_more", r_idx)), egui::Sense::click());
                                                     if more_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-                                                    let hov = body_resp.hovered() || more_resp.hovered() || (phrase.is_some() && demo_resp.hovered());
+                                                    let hov = body_resp.hovered() || more_resp.hovered();
                                                     if body_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
 
                                                     if active {
@@ -16509,12 +16232,11 @@ impl DemoApp {
                                                         text_limit = brect.left() - 6.0;
                                                     }
 
-                                                    // Paint ▶/■ and ⋯ on top of any active fill without registering a second click target.
-                                                    paint_nav_demo_button(ui, demo_rect, demo_resp.hovered(), demo_on, phrase.is_some());
+                                                    // Paint ⋯ on top of any active fill without registering a second click target.
                                                     paint_nav_more(ui, more_rect, menu_open_here, more_resp.hovered());
 
                                                     let col = if active { theme::INK } else { theme::INK_2 };
-                                                    let text_x = demo_rect.right() + 6.0;
+                                                    let text_x = rect.left() + 10.0;
                                                     let g = Self::ellipsized(
                                                         ui.painter(),
                                                         &format!("{} · {name}", rig + 1),
@@ -16537,21 +16259,9 @@ impl DemoApp {
 
                                                     self.nav_row_rects.push((row.clone(), rect));
                                                     self.nav_rig_more_rects.push((r_idx, more_rect));
-                                                    self.nav_rig_demo_rects.push((r_idx, demo_rect));
                                                     self.rig_chip_rects.push(rect);
 
-                                                    let demo_tip = if phrase.is_some() {
-                                                        "Play a demo phrase through this rack"
-                                                    } else {
-                                                        "No instrument in this rack to play a demo phrase"
-                                                    };
-                                                    if demo_resp.on_hover_text(demo_tip).clicked() {
-                                                        if demo_on {
-                                                            demo_cmd = Some(Command::DemoStop);
-                                                        } else if let Some(kind) = phrase {
-                                                            demo_cmd = Some(Command::DemoPlay { rig: *rig, phrase: kind });
-                                                        }
-                                                    } else if more_resp.on_hover_text("Rack actions (rename, clone, save preset, replace, delete)").clicked() {
+                                                    if more_resp.on_hover_text("Rack actions (rename, clone, save preset, replace, delete)").clicked() {
                                                         if menu_open_here {
                                                             self.nav_rig_menu = None;
                                                         } else {
@@ -17141,12 +16851,6 @@ impl DemoApp {
                 self.notify_rack_locked();
             } else {
                 self.edit_rigs(None);
-            }
-        }
-        if let Some(cmd) = demo_cmd {
-            self.agent_demo_until = None;
-            if let Some(bus) = &self.bus {
-                let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
             }
         }
         if let Some((r, n)) = rename_rig { self.rename_rig_dialog = Some((r, n)); }
@@ -18879,7 +18583,6 @@ impl DemoApp {
         let mut switch_rig: Option<usize> = None;
         let mut add_rig = false;
         let mut clone_rig: Option<usize> = None;
-        let mut inline_demo: Option<Command> = None;
         let mut open_matrix_rig: Option<usize> = None;
         let n = self.rig_count();
         if !self.nav_open {
@@ -18890,7 +18593,6 @@ impl DemoApp {
         self.session_pill_rect = Rect::NOTHING;
         self.settings_btn_rect = Rect::NOTHING;
         self.rack_lock_btn_rect = Rect::NOTHING;
-        self.top_demo_stop_rect = Rect::NOTHING;
 
         let bar_resp = egui::Panel::top("rig_inputs")
             .resizable(false)
@@ -18922,8 +18624,7 @@ impl DemoApp {
 
                 // Reserve width for transient right-side badges before picking
                 // full wordmark / dock labels so Lock and View never get overlapped.
-                let transient_w = if agent_visible { 136.0 } else { 0.0 }
-                    + if self.demo_playing.is_some() { 102.0 } else { 0.0 };
+                let transient_w = if agent_visible { 136.0 } else { 0.0 };
                 let eff_w = win_w - transient_w;
                 let show_wordmark = eff_w >= 1180.0 || (eff_w >= 1000.0 && self.nav_open);
                 let compact_docks = compact || eff_w < 1080.0;
@@ -18954,13 +18655,7 @@ impl DemoApp {
                 let dock_w = theme::segmented_tray_width(&[kb_w]);
 
                 let agent_w = if agent_visible { theme::chip_button_width(ui, agent_label) + gap } else { 0.0 };
-                let demo_lbl = if narrow { "■" } else if compact_docks { "■ Demo" } else { "■ Stop demo" };
-                let demo_w = if self.demo_playing.is_some() {
-                    theme::chip_button_width(ui, demo_lbl) + gap
-                } else {
-                    0.0
-                };
-                let has_status_chip = self.demo_playing.is_some() || agent_visible;
+                let has_status_chip = agent_visible;
                 let right_sep_w = if narrow {
                     0.0
                 } else if has_status_chip {
@@ -18969,7 +18664,7 @@ impl DemoApp {
                     1.0 + gap
                 };
                 let right_w = 26.0 /* settings */ + gap + dsp.width + gap
-                    + demo_w + agent_w + right_sep_w + dock_w + 8.0;
+                    + agent_w + right_sep_w + dock_w + 8.0;
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), ROW_H),
@@ -19075,16 +18770,6 @@ impl DemoApp {
                                             }
                                             if menu.item_enabled(false, !locked, "Load rack…") {
                                                 self.load_rig_dialog = Some(Some(rig));
-                                            }
-                                            if let Some(kind) = self.rig_demo_phrase(rig) {
-                                                let demo_on = self.demo_playing.is_some_and(|d| d.rig == rig as u8);
-                                                if menu.item(demo_on, if demo_on { "Stop demo phrase" } else { "Play demo phrase" }) {
-                                                    inline_demo = Some(if demo_on {
-                                                        Command::DemoStop
-                                                    } else {
-                                                        Command::DemoPlay { rig: rig as u8, phrase: kind }
-                                                    });
-                                                }
                                             }
                                             if menu.item(false, "MIDI input → Matrix") {
                                                 open_matrix_rig = Some(rig);
@@ -19286,21 +18971,6 @@ impl DemoApp {
 
                             if !narrow && has_status_chip { nav_separator(ui); }
 
-                            if let Some(demo) = self.demo_playing {
-                                let rig_idx = demo.rig as usize;
-                                let tip = format!(
-                                    "Stop demo phrase on Rack {} ({} · {})",
-                                    rig_idx + 1,
-                                    self.rig_name(rig_idx),
-                                    demo.phrase.name()
-                                );
-                                let r = theme::chip_button(ui, demo_lbl, true).on_hover_text(tip);
-                                self.top_demo_stop_rect = r.rect;
-                                if r.clicked() {
-                                    inline_demo = Some(Command::DemoStop);
-                                }
-                            }
-
                             if agent_visible {
                                 let r = theme::chip_button(ui, agent_label, agent_paused).on_hover_text(agent_tip);
                                 if !agent_paused {
@@ -19357,12 +19027,6 @@ impl DemoApp {
                 self.notify_rack_locked();
             } else if let Err(e) = self.clone_rig(r, None) {
                 self.session_msg = format!("Clone rack failed: {e}");
-            }
-        }
-        if let Some(cmd) = inline_demo {
-            self.agent_demo_until = None;
-            if let Some(bus) = &self.bus {
-                let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
             }
         }
         if let Some(r) = open_matrix_rig {
@@ -19481,7 +19145,6 @@ impl DemoApp {
     fn autosave_rebase(&mut self) {
         self.autosave.saved = None;
         self.autosave.due = AUTOSAVE_SETTLE;
-        self.recovery.autosaved = None;
     }
 
     fn autosave_target(&self) -> String {
@@ -19514,7 +19177,6 @@ impl DemoApp {
                     Ok(()) => {
                         self.session_msg = format!("Autosaved '{name}'");
                         self.autosave.saved = Some(s);
-                        self.recovery.autosaved = Some(name);
                     }
                     Err(e) => self.session_msg = format!("Autosave failed: {e}"),
                 }
@@ -20154,7 +19816,6 @@ impl DemoApp {
                             song.notes.clear();
                             *notes_open = None;
                         }
-                        cue_editor::cue_chip(ui, ("song", si), "this song", &song.cues);
                     });
                     if *notes_open == Some(si) {
                         ui.add_space(4.0);
@@ -20175,12 +19836,11 @@ impl DemoApp {
                                                 .font(egui::FontId::monospace(12.0))
                                                 .text_color(theme::CREAM)
                                                 .frame(egui::Frame::NONE)
-                                                .hint_text("Lyrics, cues, or ChordPro: {c: Chorus} [Am]Hello [G]world…"),
+                                                .hint_text("Lyrics or ChordPro: {c: Chorus} [Am]Hello [G]world…"),
                                         );
                                     });
                             });
                     }
-                    cue_editor::cue_body(ui, ("song", si), &mut song.cues);
                     ui.add_space(8.0);
 
                     // Add part row
@@ -20261,7 +19921,6 @@ impl DemoApp {
                                             {
                                                 *capture_knobs_for = Some((si, pi));
                                             }
-                                            cue_editor::cue_chip(ui, ("part", si, pi), "this part", &part.cues);
                                             if knob_count > 0
                                                 && theme::wrapped_chip_button(ui, "Clear knobs", false)
                                                     .on_hover_text("Clear saved knob/bypass overrides on this part")
@@ -20291,7 +19950,6 @@ impl DemoApp {
                                                 }
                                             }
                                         });
-                                        cue_editor::cue_body(ui, ("part", si, pi), &mut part.cues);
                                         ui.add_space(6.0);
                                         Self::stage_hairline(ui);
                                         ui.add_space(6.0);
@@ -23083,7 +22741,7 @@ impl DemoApp {
         Self::settings_row(
             ui,
             "Reopen last session",
-            "Loads the last saved or opened session automatically when kabelsalat starts (unless recovering from a crash).",
+            "Loads the last saved or opened session automatically when kabelsalat starts.",
             |ui| {
                 if theme::chip_button(ui, if reopen_on { "On" } else { "Off" }, reopen_on).clicked() {
                     actions.push(SettingsAction::ToggleReopenLastSession);
@@ -28141,7 +27799,6 @@ impl DemoApp {
             || (self.session_popover_open && self.session_popover_rect.contains(s))
             || (self.nav_rig_menu.is_some() && self.nav_rig_menu_rect.contains(s))
             || (self.tuner_on && self.tuner_rect.contains(s))
-            || self.crash_notice_covers(s)
             || (self.stage_view == StageView::Rack && self.side == Side::Back && self.back_controls_rect.contains(s))
             || (self.stage_view == StageView::Rack && self.rack_file_rect.contains(s))
         {
@@ -29513,79 +29170,6 @@ impl DemoApp {
         if self.show_help { self.draw_help(ui, rect); }
     }
 
-    /// Loudness target of the master (#12): the target menu, one-LU steps,
-    /// "Match" (measure again and correct the trim), and the before/after
-    /// readout. Picking a target moves the trim in front of the limiter by
-    /// what the meter says is missing.
-    fn master_target_ui(&mut self, ui: &mut egui::Ui) {
-        use crate::meter::{TARGET_PRESETS, TARGET_RANGE_LUFS, TRUE_PEAK_CEILING_DB};
-        let t = self.master_target;
-        let lufs_text = |l: f32| format!("{} LUFS", signed_db(l, if l.fract() == 0.0 { 0 } else { 1 }));
-        theme::section_label(ui, "Loudness");
-        let selected = t.lufs.map_or("No target".to_string(), lufs_text);
-        let mut pick: Option<Option<f32>> = None;
-        theme::Dropdown::new("dd_master_target", &selected)
-            .width(144.0)
-            .popup_min_width(240.0)
-            .text_size(11.5)
-            .show_ui(ui, |menu| {
-                if menu.item(t.lufs.is_none(), "No target") { pick = Some(None); }
-                let mut seen: Vec<f32> = Vec::new();
-                for &(_, _, lufs) in TARGET_PRESETS {
-                    if seen.contains(&lufs) { continue; }
-                    seen.push(lufs);
-                    let names: Vec<&str> = TARGET_PRESETS.iter().filter(|p| p.2 == lufs).map(|p| p.1).collect();
-                    if menu.item(t.lufs == Some(lufs), &format!("{} · {}", lufs_text(lufs), names.join(", "))) {
-                        pick = Some(Some(lufs));
-                    }
-                }
-                if let Some(l) = t.lufs.filter(|l| !seen.contains(l)) {
-                    let _ = menu.item(true, &lufs_text(l));
-                }
-            })
-            .on_hover_text("integrated loudness the master is trimmed to, true peak held under \u{2212}1 dBTP");
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.set_min_height(26.0);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let base = t.lufs.unwrap_or(-14.0);
-            let down = theme::chip_button(ui, "\u{2212}", false).on_hover_text("1 LU quieter");
-            if down.clicked() { pick = Some(Some((base - 1.0).max(TARGET_RANGE_LUFS.0))); }
-            let up = theme::chip_button(ui, "+", false).on_hover_text("1 LU louder");
-            if up.clicked() { pick = Some(Some((base + 1.0).min(TARGET_RANGE_LUFS.1))); }
-            let again = ui.add_enabled_ui(t.lufs.is_some(), |ui| theme::chip_button(ui, "Match", false)).inner
-                .on_hover_text("measure what was played since the last change and correct the trim");
-            if again.clicked() { pick = Some(t.lufs); }
-            self.master_target_rects = [down.rect, up.rect, again.rect];
-        });
-        let small = |ui: &mut egui::Ui, text: String, color: Color32| {
-            ui.label(egui::RichText::new(text).size(10.5).color(color));
-        };
-        let m = self.master_meter;
-        match (t.lufs, t.before_lufs) {
-            (None, _) => small(ui, "play, then pick a target".into(), theme::INK_2),
-            (Some(_), None) => small(ui, "nothing measured yet: play, then press Match".into(), theme::INK_2),
-            (Some(_), Some(before)) => {
-                small(ui, format!("before {}", lufs_text((before * 10.0).round() / 10.0)), theme::INK_2);
-                if m.integrated_lufs.is_finite() {
-                    small(ui, format!("now {}", lufs_text((m.integrated_lufs * 10.0).round() / 10.0)), theme::INK);
-                } else {
-                    small(ui, "now: play to measure".into(), theme::INK_2);
-                }
-                if m.true_peak_max_db > -119.0 {
-                    let over = m.true_peak_max_db > TRUE_PEAK_CEILING_DB + 0.05;
-                    small(ui, format!("true peak {} dBTP", signed_db(m.true_peak_max_db, 1)),
-                        if over { theme::CLIP_BRIGHT } else { theme::INK_2 });
-                }
-                let guard = if t.guard_db < -0.05 { format!(" · guard {} dB", signed_db(t.guard_db, 1)) } else { String::new() };
-                small(ui, format!("trim {} dB{guard}", signed_db(t.gain_db, 1)), theme::INK_2);
-            }
-        }
-        if let Some(lufs) = pick {
-            let out = self.set_master_target(lufs);
-            self.session_msg = out.get("status").and_then(|s| s.as_str()).map(sentence_first).unwrap_or_default();
-        }
-    }
 
     /// One source strip (#72–77): name (click renames, drag reorders),
     /// colour dot, collapse chevron, insert slots, the dB fader with peak
@@ -30023,13 +29607,6 @@ impl DemoApp {
                     self.pending_bus_edit = Some(BusEdit::Add);
                 }
             }
-            // Loudness target (#12) sits right below Master out's controls now
-            // that the master fader lives in the Kabelsalat strip.
-            ui.add_space(8.0);
-            let (rule, _) = ui.allocate_exact_size(egui::vec2(144.0, 5.0), egui::Sense::hover());
-            ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, theme::HAIRLINE));
-            ui.add_space(4.0);
-            self.master_target_ui(ui);
         });
     }
 
@@ -35986,18 +35563,6 @@ impl DemoApp {
 
     /// What every frame serves, whatever the screen shows: agents, the
     /// engine's publications, plugins, scans and hardware MIDI.
-    /// Stops a demo phrase an agent started once its time is up.
-    fn expire_agent_demo(&mut self, now: std::time::Instant) {
-        let Some(until) = self.agent_demo_until else { return };
-        if now < until {
-            return;
-        }
-        self.agent_demo_until = None;
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
-        }
-    }
-
     fn frame_feeds(&mut self, ctx: &egui::Context) {
         // Before remote edits: a part they pick this frame
         // wins over a foot-switch step the engine took before it.
@@ -36032,10 +35597,6 @@ impl DemoApp {
 
         // Scheduled note-offs (assistant play_note tool).
         let now = std::time::Instant::now();
-        if self.agent_demo_until.is_some() {
-            self.expire_agent_demo(now);
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
         let mut i = 0;
         while i < self.note_offs.len() {
             if self.note_offs[i].0 <= now {
@@ -36115,8 +35676,6 @@ impl DemoApp {
         // After every view and dialog of the frame, so their setlist edits
         // reach the engine before the next foot-switch press can.
         self.publish_show();
-        self.crash_notice(&ctx);
-        self.track_recovery();
         self.track_hotplug();
         self.track_first_run();
 
@@ -36735,9 +36294,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     // block; the clock thread schedules ticks from it (never per UI frame).
     let clock_pos = crate::clocksend::ClockPos::new();
     engine.set_clock_pos(clock_pos.clone());
-    // Show cues (#401): the parts a foot switch steps to reach the cue thread
-    // through a lock-free ring, never through a UI frame.
-    engine.set_cue_steps(crate::cues::global().engine_ring());
     // System-audio capture: other apps' streams (e.g. YouTube), one reader
     // each, never our own output (#27). Muted by default (gain 0); the
     // audio-out scan thread starts readers once the gain comes up.
@@ -36957,7 +36513,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                         let clock_in = crate::clockin::global();
                         clock_in.set_engine(clock_pos_in, bus.clone());
                         crate::clockin::spawn_clockin_thread(clock_in);
-                        crate::cues::spawn_cue_thread(crate::cues::global());
                         // Control bridge (task-16): MCP/CLI drive THIS app via
                         // the same bus + a live graph mirror. Additive — if the
                         // socket is unavailable the app just runs without it.
@@ -37047,7 +36602,6 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                     app.graph_pub = Some(graph_pub);
                     app.clock = crate::clocksend::global();
                     app.clock_in = crate::clockin::global();
-                    app.cues = crate::cues::global();
                     app.remote = crate::bridge::remote();
                     app.player_ctrl = Some(player_ctrl);
                     app.player_retire_rx = Some(player_retire_rx);
@@ -37079,9 +36633,8 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                 }
             };
             let mut app = app;
-            let recovered = app.start_recovery();
             let demo_args = std::env::args().any(|a| a == "--demo-agent" || a == "--demo-agent-anim");
-            if !recovered && !demo_args {
+            if !demo_args {
                 app.apply_startup_preferences();
             }
             Ok(Box::new(app))
@@ -37511,6 +37064,23 @@ mod matrix_ui_tests {
         // A 2 s count-in swallows a 120 ms pre-roll.
         let a = crate::clocksend::arm_preroll(1_000_000_000, -120_000_000, 2.0, 120.0);
         assert_eq!(a.play_at_ns, 1_000_000_000, "the count-in is the pre-roll");
+    }
+
+    #[test]
+    fn following_a_clock_is_a_tool_never_both_ways_and_named_inputs_resolve() {
+        let mut app = DemoApp::new_with_sink(None);
+        app.clock_in.stats.lock().unwrap().inputs = vec!["Roland SPD:SPD MIDI 1".into(), "Korg:Volca".into()];
+        let tool = |app: &mut DemoApp, name: &str, args: serde_json::Value| -> serde_json::Value {
+            let out = app.exec_tool(name, &args);
+            serde_json::from_str(&out).unwrap_or_else(|_| serde_json::json!({"error": out}))
+        };
+        let v = tool(&mut app, "set_midi_clock", serde_json::json!({"follow": true, "input": "volca"}));
+        assert_eq!((&v["follow"]["follow"], &v["follow"]["input"]), (&serde_json::json!(true), &serde_json::json!("Korg:Volca")), "{v}");
+        let v = tool(&mut app, "set_midi_clock", serde_json::json!({"enabled": true}));
+        assert_eq!(v["enabled"], true, "send can be turned on: it turns following off");
+        let v = tool(&mut app, "set_midi_clock", serde_json::json!({"follow": true}));
+        assert!(v["error"].as_str().unwrap_or("").contains("both"), "{v}");
+        assert!(tool(&mut app, "set_midi_clock", serde_json::json!({"input": "nothing"}))["error"].as_str().unwrap_or("").contains("no MIDI in port"));
     }
 
     #[test]
@@ -39546,42 +39116,6 @@ mod rig_switch_tests {
         assert_eq!(app.stage_view, StageView::Rack, "Esc leaves the mixer");
     }
 
-    #[test]
-    fn the_mixers_loudness_buttons_aim_and_match_the_master() {
-        // #12: − / + step the target by 1 LU, Match corrects the trim from
-        // what was measured since; the readout follows.
-        let (mut app, ctx) = two_rigs();
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        open_mixer(&mut app, &ctx);
-        let click = |app: &mut DemoApp, which: usize| {
-            for _ in 0..2 { frame(app, &ctx, vec![]); }
-            let c = app.master_target_rects[which].center();
-            let b = |pressed| egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            frame(app, &ctx, vec![egui::Event::PointerMoved(c)]);
-            frame(app, &ctx, vec![b(true)]);
-            frame(app, &ctx, vec![b(false)]);
-        };
-        app.master_meter.integrated_lufs = -20.0;
-        click(&mut app, 1); // "+" from no target: −14 + 1
-        assert_eq!((app.master_target.lufs, app.master_target.gain_db, app.master_target.before_lufs), (Some(-13.0), 7.0, Some(-20.0)));
-        // The limiter held 2 LU back: Match makes up for them (at the yield
-        // the first step had, 5 LU for 7 dB), "before" stays.
-        app.master_meter.integrated_lufs = -15.0;
-        click(&mut app, 2);
-        let t = app.master_target;
-        assert!((t.gain_db - 9.8).abs() < 1e-3 && t.lufs == Some(-13.0) && t.before_lufs == Some(-20.0), "{t:?}");
-        app.master_meter.integrated_lufs = -13.0;
-        click(&mut app, 0); // "−": one LU quieter
-        let t = app.master_target;
-        assert!(t.lufs == Some(-14.0) && t.gain_db < 9.8 - 1.0 && t.gain_db > 9.8 - 3.0, "{t:?}");
-        let mut sent = Vec::new();
-        drain.drain(|c| if let Command::SetMasterTarget { lufs } = c { sent.push(lufs) });
-        assert_eq!(sent, vec![Some(-13.0), Some(-13.0), Some(-14.0)], "every click reaches the engine");
-        for r in app.master_target_rects {
-            assert!(r.width() >= 24.0 && r.height() >= 20.0, "a button you can hit: {r:?}");
-        }
-    }
 
     #[test]
     fn mixer_lists_every_source_per_rig() {
@@ -41173,13 +40707,12 @@ mod split_bpm_tests {
     }
 
     #[test]
-    fn top_bar_lock_never_overlaps_dock_with_agent_and_demo_at_1280() {
+    fn top_bar_lock_never_overlaps_dock_with_agent_at_1280() {
         let (mut app, ctx) = demo();
         app.load_multi_rig_demo();
         app.nav_open = false;
         app.set_rack_locked(true);
         app.remote.last_ms.store(crate::bridge::now_ms(), std::sync::atomic::Ordering::Relaxed);
-        app.demo_playing = Some(crate::engine::DemoPub { rig: 0, phrase: crate::demo::PhraseKind::Keys });
 
         let size = Vec2::new(1280.0, 800.0);
         for _ in 0..3 {
@@ -41198,8 +40731,6 @@ mod split_bpm_tests {
             app.dock_group_rect
         );
         assert!(app.agent_chip_rect.is_positive(), "agent chip laid out");
-        assert!(app.top_demo_stop_rect.is_positive(), "Stop demo chip laid out");
-        assert!(app.top_demo_stop_rect.right() <= size.x, "Stop demo fits inside 1280px");
         assert!(app.add_rig_rect.is_positive(), "inline + rack button laid out");
         assert!(
             app.add_rig_rect.right() < app.view_group_rect.left(),
@@ -41992,90 +41523,6 @@ mod split_bpm_tests {
         assert_eq!(app.count_in_beat, 3, "the offline count-in counts the signature's beats");
     }
 
-    #[test]
-    fn the_master_target_tools_aim_read_undo_and_travel_with_the_session() {
-        // Rule 6/23: in MCP, exec_tool and the bridge list.
-        for tool in ["set_master_target", "get_master_target"] {
-            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
-            assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
-        }
-        assert!(tool_is_read_only("get_master_target") && !tool_is_read_only("set_master_target"));
-
-        let mut app = DemoApp::new_with_sink(None);
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        let json = |s: String| -> serde_json::Value { serde_json::from_str(&s).unwrap_or_else(|_| panic!("not JSON: {s}")) };
-        assert!(json(app.exec_tool("get_master_target", &serde_json::json!({})))["target_lufs"].is_null());
-
-        // The mix measured −21.5 LUFS so far; Apple Music wants −16.
-        app.master_meter.integrated_lufs = -21.5;
-        let out = json(app.exec_tool("set_master_target", &serde_json::json!({"target": "apple"})));
-        assert_eq!((out["target_lufs"].as_f64(), out["gain_db"].as_f64(), out["before_lufs"].as_f64()), (Some(-16.0), Some(5.5), Some(-21.5)), "{out}");
-        assert!(out["after_lufs"].is_null(), "nothing is 'after' until sound played: {out}");
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::SetMasterTarget { lufs: Some(l) } if *l == -16.0)), "{cmds:?}");
-        // The engine publishes its new measurement; the readout shows it.
-        app.master_meter.integrated_lufs = -16.2;
-        app.master_meter.true_peak_max_db = -1.4;
-        let read = json(app.exec_tool("get_master_target", &serde_json::json!({})));
-        assert_eq!((read["after_lufs"].as_f64(), read["true_peak_ok"].as_bool()), (Some(-16.2), Some(true)), "{read}");
-        let status = json(app.exec_tool("get_status", &serde_json::json!({})));
-        assert_eq!(status["master_target"]["target_lufs"], -16.0, "get_status carries the readout");
-
-        // A number, and what is no target.
-        let custom = json(app.exec_tool("set_master_target", &serde_json::json!({"lufs": -12})));
-        assert_eq!(custom["target_lufs"], -12.0);
-        assert!(app.exec_tool("set_master_target", &serde_json::json!({"target": "loud"})).starts_with("error:"));
-        assert!(app.exec_tool("set_master_target", &serde_json::json!({"lufs": 4})).starts_with("error:"));
-        assert_eq!(app.master_target.lufs, Some(-12.0), "a refused call changes nothing");
-
-        // The session carries it (rule 65) and a load puts it back without measuring.
-        let held = app.master_target;
-        let saved = app.capture_session("t").unwrap();
-        assert_eq!(saved.master_target, Some(held));
-        // Undo (rule 59, from a non-default value): the next job's change is reverted.
-        app.undo_job = None; // a new request opens a new undo step
-        let _ = app.exec_tool("set_master_target", &serde_json::json!({"target": "off"}));
-        assert_eq!(app.master_target, crate::meter::MasterTarget::OFF);
-        let undone = app.exec_tool("undo", &serde_json::json!({}));
-        assert!(undone.contains("undid"), "{undone}");
-        assert_eq!(app.master_target, held, "undo restored target, trim and 'before'");
-        cmds.clear();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::RestoreMasterTarget { target } if *target == held)), "the engine is told: {cmds:?}");
-        // A session that says nothing (a template) leaves the target alone.
-        app.apply_session(&crate::session::Session::new("plain", Graph::demo_patch())).unwrap();
-        assert_eq!(app.master_target, held);
-        let mut off = crate::session::Session::new("off", Graph::demo_patch());
-        off.master_target = Some(crate::meter::MasterTarget::OFF);
-        app.apply_session(&off).unwrap();
-        assert_eq!(app.master_target, crate::meter::MasterTarget::OFF, "a session saved without a target turns it off");
-    }
-
-    #[test]
-    fn measure_mix_tool_parity_and_reset() {
-        // Rule 6/23 (Bravo 1): `measure_mix` exists in MCP and
-        // in exec_tool, reads the mirrored meter, and reset sends ResetMeter.
-        assert!(include_str!("mcp.rs").contains("#[tool(name = \"measure_mix\""), "MCP missing measure_mix");
-
-        let mut app = DemoApp::new_with_sink(None);
-        assert!(app.bus.is_none());
-        // Read-only by default: no undo step is opened.
-        let r = app.exec_tool("measure_mix", &serde_json::json!({}));
-        let v: serde_json::Value = serde_json::from_str(&r).unwrap();
-        for key in ["momentary_lufs", "short_term_lufs", "integrated_lufs", "true_peak_db", "low_end_corr", "low_end_mono", "band_db"] {
-            assert!(v.get(key).is_some(), "measure_mix missing '{key}': {r}");
-        }
-
-        // With a bus, reset=true sends Command::ResetMeter.
-        let (tx, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(tx)));
-        let _ = app.exec_tool("measure_mix", &serde_json::json!({"reset": true}));
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::ResetMeter)), "reset must send ResetMeter: {cmds:?}");
-    }
 }
 
 #[cfg(test)]
@@ -47339,31 +46786,6 @@ mod mixer_parity_tests {
             "the strip moved to slot 2");
     }
 
-    /// The Mixer's loudness block (#12) without a target and with one:
-    /// `KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat master_target_shots -- --ignored`
-    #[test]
-    #[ignore = "writes PNGs"]
-    fn master_target_shots() {
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (w, h) in [(1280.0, 800.0), (781.0, 950.0), (760.0, 520.0)] {
-            for with_target in [false, true] {
-                // A fresh app per image (rule 148).
-                let mut app = DemoApp::new_with_sink(None);
-                app.stage_view = StageView::Mixer;
-                app.master_meter.integrated_lufs = -21.4;
-                if with_target {
-                    let out = app.exec_tool("set_master_target", &serde_json::json!({ "target": "spotify" }));
-                    assert!(out.contains("\"gain_db\":7.4"), "{out}");
-                    // What the engine publishes once the phrase played again.
-                    app.master_meter.integrated_lufs = -14.2;
-                    app.master_meter.true_peak_max_db = -1.3;
-                }
-                let name = format!("loudness-{}-{w}x{h}.png", if with_target { "target" } else { "none" });
-                super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(name));
-            }
-        }
-    }
 
     /// A populated mixer (inserts, colours, collapse, mute, pan, a master
     /// insert) written as PNGs for the PR's evidence:
@@ -49702,7 +49124,6 @@ mod bench;
 pub use bench::{run as run_ui_bench, run_session_load as run_session_load_bench, run_startup as run_startup_bench};
 mod headless;
 pub use headless::run as run_headless;
-mod recovery;
 #[cfg(test)]
 mod hw_ports_tests;
 #[cfg(test)]
@@ -49936,7 +49357,7 @@ mod window_size_layout_tests {
         assert!(bad.is_empty(), "{} layout defects:\n{}", bad.len(), bad.join("\n"));
     }
 
-    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 48] = [
+    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 47] = [
             ("rack", &|_| {}),
             ("rack back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -49984,12 +49405,6 @@ mod window_size_layout_tests {
             ("twenty-rig setlist", &|a| { while a.rig_count() < 20 { a.edit_rigs(None) } a.stage_view = StageView::Setlist }),
             ("mixer", &|a| a.stage_view = StageView::Mixer),
             ("two-rig mixer", &|a| { a.load_multi_rig_demo(); a.stage_view = StageView::Mixer }),
-            ("mixer with a loudness target", &|a| {
-                a.stage_view = StageView::Mixer;
-                a.master_target = crate::meter::MasterTarget { lufs: Some(-14.0), gain_db: 7.4, before_lufs: Some(-21.4), guard_db: -0.6, last_point: None, limited: false };
-                a.master_meter.integrated_lufs = -14.2;
-                a.master_meter.true_peak_max_db = -1.1;
-            }),
             ("two-rig mixer with late strips", &|a| {
                 a.load_multi_rig_demo();
                 a.stage_view = StageView::Mixer;
@@ -51036,7 +50451,6 @@ mod offline_shots {
             app.load_multi_rig_demo();
             app.set_rack_locked(true);
             app.remote.last_ms.store(crate::bridge::now_ms(), std::sync::atomic::Ordering::Relaxed);
-            app.demo_playing = Some(crate::engine::DemoPub { rig: 0, phrase: crate::demo::PhraseKind::Keys });
             app.test_counters = Some(live_stats(0));
             shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join("rack-locked-agent-1280x800.png"));
         }
@@ -51722,307 +51136,6 @@ mod navigator_tests {
                 super::offline_shots::shot(&mut app, Vec2::new(w, h), &dir.join(format!("{name}-nav-{w}x{h}.png")));
             }
         }
-    }
-
-    #[test]
-    fn rail_rig_demo_button_plays_follows_engine_pub_survives_frames_and_stops() {
-        use crate::demo::PhraseKind;
-        use crate::engine::{DemoPub, GraphEngine, GraphPub};
-
-        fn collect_text(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()))),
-                egui::Shape::Vec(v) => for c in v { collect_text(c, out); },
-                _ => {}
-            }
-        }
-
-        let (mut app, _) = two_rigs_with_inserts(false);
-        // Name Rig B's patch a bass sound so its button picks the Bass phrase.
-        if let Some(slot) = app.patch_names.get_mut(1) {
-            *slot = Some("Basses/Sub Bass 1".into());
-        }
-        let (bus, drain) = crate::control::command_bus();
-        let mut engine = GraphEngine::new(app.base_graph.clone(), drain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(GraphPub {
-            graph: app.base_graph.clone(),
-            ..Default::default()
-        }));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.graph_pub = Some(pub_.clone());
-        app.nav_open = true;
-
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 800.0);
-        let mut buf = vec![0.0f32; 256 * 2];
-
-        let mut shapes = Vec::new();
-        for _ in 0..3 {
-            shapes = run_frame_at(&mut app, &ctx, size, vec![]);
-            engine.render(&mut buf, 2);
-        }
-        assert_eq!(app.nav_rig_demo_rects.len(), 2, "each rack row has a demo button");
-        let demo_b = app.nav_rig_demo_rects[1].1;
-        let sym_in = |shapes: &[egui::epaint::ClippedShape], r: Rect| -> Vec<String> {
-            let mut texts = Vec::new();
-            for cs in shapes {
-                collect_text(&cs.shape, &mut texts);
-            }
-            texts.into_iter().filter(|(_, tr)| r.expand(1.0).contains(tr.center())).map(|(t, _)| t).collect()
-        };
-        assert_eq!(sym_in(&shapes, demo_b), vec!["▶"], "button starts as ▶");
-
-        // 1. Click Rig B's ▶ button: sends DemoPlay { rig: 1, phrase: Bass }.
-        // Before the engine renders, the UI still shows ▶ (rule 33: only the
-        // engine's publication flips it to ■).
-        click_at(&mut app, &ctx, size, demo_b.center());
-        assert_eq!(app.demo_playing, None, "UI waits for engine publication before showing ■");
-
-        // 2. Engine drains DemoPlay and publishes GraphPub::demo; across several
-        // real UI frames (each running publish_patch's duplicate Connect commands),
-        // the demo keeps running and the button shows ■.
-        for _ in 0..6 {
-            engine.render(&mut buf, 2);
-            shapes = run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert_eq!(
-            app.demo_playing,
-            Some(DemoPub { rig: 1, phrase: PhraseKind::Bass }),
-            "demo stayed live across real app frames and published to UI"
-        );
-        assert_eq!(sym_in(&shapes, demo_b), vec!["■"], "published demo flips button to ■");
-        assert_eq!(sym_in(&shapes, app.nav_rig_demo_rects[0].1), vec!["▶"], "Rack A stays ▶");
-
-        // 3. Second click on Rig B's ■ button sends DemoStop; once the engine
-        // publishes, the button flips back to ▶.
-        click_at(&mut app, &ctx, size, demo_b.center());
-        for _ in 0..3 {
-            engine.render(&mut buf, 2);
-            shapes = run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert_eq!(app.demo_playing, None);
-        assert_eq!(sym_in(&shapes, demo_b), vec!["▶"], "stopped demo flips back to ▶");
-
-        // 4. An audio-only rig (Guitar rig) has no instrument: its demo phrase is
-        // None and clicking the disabled button sends no command.
-        app.load_template(Template::GuitarRig);
-        assert_eq!(app.rig_demo_phrase(0), None, "audio-only Guitar rack has no demo phrase");
-        let (bus2, mut drain2) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus2)));
-        for _ in 0..2 {
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        let mut sent = Vec::new();
-        drain2.drain(|c| sent.push(c));
-        sent.clear();
-        let demo_guitar = app.nav_rig_demo_rects[0].1;
-        click_at(&mut app, &ctx, size, demo_guitar.center());
-        drain2.drain(|c| sent.push(c));
-        assert!(
-            !sent.iter().any(|c| matches!(c, Command::DemoPlay { .. } | Command::DemoStop)),
-            "disabled button on an audio-only rack sends no demo command: {sent:?}"
-        );
-    }
-
-    #[test]
-    fn play_demo_and_stop_demo_tools_are_in_all_tables_and_send_commands() {
-        use crate::demo::PhraseKind;
-        let mcp_src = include_str!("mcp.rs");
-        for tool in ["play_demo", "stop_demo"] {
-            assert!(mcp_src.contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
-            assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
-            assert!(!tool_is_read_only(tool) && tool_changes_only_system(tool));
-        }
-
-        let (mut app, _) = two_rigs_with_inserts(false);
-        if let Some(slot) = app.patch_names.get_mut(1) {
-            *slot = Some("Winds/Flute".into());
-        }
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.bpm = 120.0;
-        let undo_before = app.undo_past.len();
-
-        let res: serde_json::Value = serde_json::from_str(
-            &app.exec_tool("play_demo", &serde_json::json!({"rig": 1})),
-        )
-        .unwrap();
-        assert_eq!(res["playing"], serde_json::json!(true));
-        assert_eq!(res["rig"], serde_json::json!(1));
-        assert_eq!(res["phrase"], serde_json::json!("wind"));
-        assert_eq!(res["seconds"], serde_json::json!(8.0));
-        assert_eq!(app.undo_past.len(), undo_before, "play_demo opens no undo snapshot");
-
-        let mut cmds = Vec::new();
-        drain.drain(|c| cmds.push(c));
-        assert!(
-            cmds.iter().any(|c| matches!(c, Command::DemoPlay { rig: 1, phrase: PhraseKind::Wind })),
-            "sent DemoPlay: {cmds:?}"
-        );
-
-        let bad_rig = app.exec_tool("play_demo", &serde_json::json!({"rig": 9}));
-        assert!(bad_rig.starts_with("error:"), "{bad_rig}");
-        let bad_phrase = app.exec_tool("play_demo", &serde_json::json!({"phrase": "bagpipes"}));
-        assert!(bad_phrase.starts_with("error:"), "{bad_phrase}");
-
-        cmds.clear();
-        let stop: serde_json::Value = serde_json::from_str(
-            &app.exec_tool("stop_demo", &serde_json::json!({})),
-        )
-        .unwrap();
-        assert_eq!(stop["playing"], serde_json::json!(false));
-        drain.drain(|c| cmds.push(c));
-        assert!(cmds.iter().any(|c| matches!(c, Command::DemoStop)), "sent DemoStop: {cmds:?}");
-    }
-
-    #[test]
-    #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat rig_demo_shots -- --ignored"]
-    fn rig_demo_shots() {
-        use crate::demo::PhraseKind;
-        use crate::engine::DemoPub;
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Rule 148: build a fresh app per image so the font atlas stays clean.
-        for (name, playing) in [
-            ("rail-demo-stopped", None),
-            ("rail-demo-playing", Some(DemoPub { rig: 0, phrase: PhraseKind::Organ })),
-        ] {
-            let (mut app, _) = two_rigs_with_inserts(true);
-            app.nav_open = true;
-            app.rail_tab = RailTab::Rigs;
-            app.demo_playing = playing;
-            super::offline_shots::shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join(format!("{name}.png")));
-        }
-        // #198: each rig row names its type; a mark says so.
-        for size in [Vec2::new(1280.0, 800.0), Vec2::new(781.0, 950.0)] {
-            let (mut app, _) = two_rigs_with_inserts(true);
-            app.nav_open = true;
-            app.rail_tab = RailTab::Rigs;
-            app.set_rig_mark(1, Some(crate::keyboard::KeyboardType::Drums));
-            super::offline_shots::shot(&mut app, size, &dir.join(format!("rail-rig-types-{}x{}.png", size.x, size.y)));
-        }
-        // #398: on-screen Stop demo chip in top bar with Left Rail closed.
-        for (name, size, dock) in [
-            ("topbar-demo-wide", Vec2::new(1280.0, 800.0), DockView::None),
-            ("topbar-demo-compact", Vec2::new(820.0, 640.0), DockView::None),
-        ] {
-            let (mut app, _) = two_rigs_with_inserts(true);
-            app.nav_open = false;
-            app.dock = dock;
-            app.demo_playing = Some(DemoPub { rig: 0, phrase: PhraseKind::Keys });
-            super::offline_shots::shot(&mut app, size, &dir.join(format!("{name}.png")));
-        }
-    }
-
-    #[test]
-    fn an_agents_demo_stops_by_itself() {
-        let (mut app, _) = two_rigs_with_inserts(false);
-        let (bus, mut drain) = crate::control::command_bus();
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.bpm = 120.0;
-        let stops = |drain: &mut crate::control::CommandDrain| {
-            let mut n = 0;
-            drain.drain(|c| if matches!(c, Command::DemoStop) { n += 1 });
-            n
-        };
-
-        let res: serde_json::Value =
-            serde_json::from_str(&app.exec_tool("play_demo", &serde_json::json!({"rig": 0}))).unwrap();
-        let after = res["stops_after_seconds"].as_f64().expect("result names when it stops");
-        assert!((8.0..=20.0).contains(&after), "{res}");
-        let until = app.agent_demo_until.expect("an agent's demo has a deadline");
-        stops(&mut drain);
-
-        app.expire_agent_demo(until - std::time::Duration::from_millis(1));
-        assert_eq!(stops(&mut drain), 0, "plays until its time is up");
-
-        app.expire_agent_demo(until);
-        assert_eq!(stops(&mut drain), 1, "stops on time");
-        assert_eq!(app.agent_demo_until, None);
-        app.expire_agent_demo(until + std::time::Duration::from_secs(1));
-        assert_eq!(stops(&mut drain), 0, "stops once");
-
-        // stop_demo clears the deadline, and a user's demo has none.
-        let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
-        let _ = app.exec_tool("stop_demo", &serde_json::json!({}));
-        assert_eq!(app.agent_demo_until, None);
-        assert_eq!(agent_demo_secs(1.0), 8.0);
-        assert_eq!(agent_demo_secs(6.0), 12.0);
-        assert_eq!(agent_demo_secs(30.0), 20.0);
-    }
-
-    #[test]
-    fn demo_stop_button_shows_in_top_bar_when_playing_and_stops_demo() {
-        use crate::engine::{GraphEngine, GraphPub};
-
-        let (mut app, _) = two_rigs_with_inserts(false);
-        let (bus, drain) = crate::control::command_bus();
-        let mut engine = GraphEngine::new(app.base_graph.clone(), drain, 48000.0, vec![]);
-        let pub_ = Arc::new(Mutex::new(GraphPub {
-            graph: app.base_graph.clone(),
-            ..Default::default()
-        }));
-        engine.set_graph_pub(pub_.clone());
-        app.bus = Some(Arc::new(Mutex::new(bus)));
-        app.graph_pub = Some(pub_.clone());
-        app.nav_open = false;
-        app.dock = DockView::None;
-
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 800.0);
-        let mut buf = vec![0.0f32; 256 * 2];
-
-        // Idle: stop button is not drawn.
-        for _ in 0..2 {
-            run_frame_at(&mut app, &ctx, size, vec![]);
-            engine.render(&mut buf, 2);
-        }
-        assert_eq!(app.top_demo_stop_rect, Rect::NOTHING);
-
-        // 1. MCP agent triggers play_demo while Left Rail is closed:
-        //    the top-bar "■ Stop demo" button appears and clicking it stops the demo.
-        let res = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
-        assert!(res.contains("\"playing\":true"), "play_demo succeeded: {res}");
-        for _ in 0..4 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert!(app.demo_playing.is_some(), "engine published running demo");
-        assert!(app.top_demo_stop_rect.is_positive(), "top-bar Stop demo button is visible with Left Rail closed");
-        assert!(app.view_group_rect.right() < app.dock_group_rect.left(), "view and dock groups stay separate");
-        assert!(app.dock_group_rect.right() < app.top_demo_stop_rect.left(), "Stop demo sits cleanly to the right of Dock");
-        assert!(app.top_demo_stop_rect.right() <= size.x, "Stop demo stays inside window");
-
-        let top_pos = app.top_demo_stop_rect.center();
-        click_at(&mut app, &ctx, size, top_pos);
-        for _ in 0..3 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert_eq!(app.demo_playing, None, "clicking top-bar Stop demo stops the demo");
-        assert_eq!(app.agent_demo_until, None, "a user's stop clears the agent demo's deadline");
-        assert_eq!(app.top_demo_stop_rect, Rect::NOTHING, "top-bar Stop demo hides once stopped");
-
-        // 2. Compact width (820x640): compact "■ Demo" button stays inside the window without overlapping View/Dock.
-        let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
-        let narrow = Vec2::new(820.0, 640.0);
-        for _ in 0..4 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, narrow, vec![]);
-        }
-        assert!(app.top_demo_stop_rect.is_positive(), "compact Stop demo button visible at 820px");
-        assert!(
-            app.view_group_rect.right() < app.dock_group_rect.left(),
-            "compact view/dock stay separate: view={:?} dock={:?} demo={:?}",
-            app.view_group_rect, app.dock_group_rect, app.top_demo_stop_rect
-        );
-        assert!(
-            app.dock_group_rect.right() < app.top_demo_stop_rect.left(),
-            "compact Stop demo does not overlap dock: view={:?} dock={:?} demo={:?}",
-            app.view_group_rect, app.dock_group_rect, app.top_demo_stop_rect
-        );
-        assert!(app.top_demo_stop_rect.right() <= narrow.x, "compact Stop demo fits within 820px");
     }
 
     #[test]

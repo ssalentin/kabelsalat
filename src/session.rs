@@ -134,10 +134,6 @@ pub struct Session {
     /// audio interface. Kept whatever interface is plugged in; one with
     /// fewer channels plays the assignment where it plays without one.
     out_routes: Vec<crate::control::OutRoute>,
-    /// The master's loudness target with its trim (#12). `None` = this
-    /// session says nothing about it (older files, templates, rig edits
-    /// built from parts): a load then leaves the engine's target alone.
-    pub master_target: Option<crate::meter::MasterTarget>,
     /// Whether Kabelsalat's master mix to Master out is muted.
     pub master_mute: bool,
     /// Whether the rack is locked against editing (patching, unit/rig edits, rack knobs).
@@ -321,7 +317,6 @@ impl Session {
             sends: Vec::new(),
             bus_outs: Vec::new(),
             out_routes: Vec::new(),
-            master_target: None,
             master_mute: false,
             rack_locked: false,
             rig_types: Vec::new(),
@@ -349,7 +344,6 @@ impl Session {
             && self.sends == other.sends
             && self.bus_outs == other.bus_outs
             && self.out_routes == other.out_routes
-            && self.master_target == other.master_target
             && self.master_mute == other.master_mute
             && self.rack_locked == other.rack_locked
             && self.rig_types == other.rig_types
@@ -804,7 +798,6 @@ impl Session {
             sends: self.sends.clone(),
             bus_outs: self.bus_outs.clone(),
             out_routes: self.out_routes.clone(),
-            master_target: self.master_target,
             master_mute: self.master_mute,
             rack_locked: self.rack_locked,
             rig_types: self.rig_types.clone(),
@@ -870,7 +863,6 @@ impl Session {
             sends: manifest.sends,
             bus_outs: manifest.bus_outs,
             out_routes: manifest.out_routes,
-            master_target: manifest.master_target,
             master_mute: manifest.master_mute,
             rack_locked: manifest.rack_locked,
             rig_types,
@@ -1003,9 +995,6 @@ struct SessionFile {
     /// The stage output matrix (#399); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     out_routes: Vec<crate::control::OutRoute>,
-    /// The master's loudness target (#12); older sessions have none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    master_target: Option<crate::meter::MasterTarget>,
     /// Whether Kabelsalat's master mix is muted; older sessions default to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     master_mute: bool,
@@ -2482,30 +2471,6 @@ mod tests {
         let json = std::fs::read_to_string(pkg2.join(SESSION_FILE)).unwrap();
         assert!(!json.contains("time_signature"), "absent when unset: old readers stay happy");
         assert_eq!(Session::load(&pkg2).unwrap().time_sig, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_master_target_round_trips_and_old_sessions_have_none() {
-        use crate::meter::MasterTarget;
-        let dir = std::env::temp_dir().join(format!("ksalat-mastertarget-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let pkg = dir.join("t.ksalat");
-        let mut s = Session::new("t", Graph::demo_patch());
-        let target = MasterTarget { lufs: Some(-14.0), gain_db: 6.5, before_lufs: Some(-20.5), guard_db: -0.3, last_point: None, limited: false };
-        s.master_target = Some(target);
-        s.save(&pkg).unwrap();
-        assert_eq!(Session::load(&pkg).unwrap().master_target, Some(target));
-        // "Off" is a statement too: a load turns a target off again.
-        s.master_target = Some(MasterTarget::OFF);
-        s.save(&pkg).unwrap();
-        assert_eq!(Session::load(&pkg).unwrap().master_target, Some(MasterTarget::OFF));
-        s.master_target = None;
-        let pkg2 = dir.join("plain.ksalat");
-        s.save(&pkg2).unwrap();
-        let json = std::fs::read_to_string(pkg2.join(SESSION_FILE)).unwrap();
-        assert!(!json.contains("master_target"), "absent when unset: old readers stay happy");
-        assert_eq!(Session::load(&pkg2).unwrap().master_target, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -726,7 +726,7 @@ impl DemoApp {
         Self::settings_row(
             ui,
             "Song notes & charts",
-            "Shows each song's cues, lyrics, or ChordPro chart panel in Show mode.",
+            "Shows each song's lyrics or ChordPro chart panel in Show mode.",
             |ui| {
                 if theme::chip_button(ui, if show_notes { "On" } else { "Off" }, show_notes).clicked() {
                     actions.push(SettingsAction::ToggleShowNotes);

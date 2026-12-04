@@ -548,10 +548,6 @@ fn handle_line_with_pub(
                     .and_then(|p| p.lock().ok())
                     .map(|g| g.transport)
                     .unwrap_or_default();
-                let meter = graph_pub
-                    .and_then(|p| p.lock().ok())
-                    .map(|g| serde_json::to_value(g.meter).unwrap_or(serde_json::Value::Null))
-                    .unwrap_or(serde_json::Value::Null);
                 let c = crate::engine_info::EngineCounters::load();
                 json!({"ok": true, "data": {
                     "nodes": g.nodes.len(),
@@ -577,7 +573,6 @@ fn handle_line_with_pub(
                     "midi_latency_ms": c.midi_latency_us as f64 / 1000.0,
                     "rigs": rig_count,
                     "active_rig": active_rig,
-                    "meter": meter,
                 }})
             }
             other => err_reply(format!(

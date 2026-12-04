@@ -26,9 +26,6 @@ mod clocksend;
 mod clockin;
 mod config;
 mod control;
-mod cues;
-mod crash;
-mod demo;
 mod dsp;
 mod engine;
 mod engine_info;
@@ -47,7 +44,6 @@ mod matrix;
 mod mcp;
 mod organ;
 mod instruments;
-mod meter;
 mod out_routes;
 mod midi;
 mod player;
@@ -66,9 +62,8 @@ mod ui;
 mod unsampled_piano;
 mod vital;
 mod vst3;
-mod watchdog;
 
-const MODES: &str = "app [--headless], crash-test, sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, guitar-rig-test, midi-test, host-test, ui-demo, mcp [--attach], send, session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, meter-test, target-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, sound-library-test, many-voices-test, arp-test, demo-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, setlist-window-test, levels-test [--save <dir>], preshow-check <session.ksalat>, send-test, lv2-async-test, organ-test, editor-test [plugin-id...], catalog-install-test [id...]";
+const MODES: &str = "app [--headless], sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, guitar-rig-test, midi-test, host-test, ui-demo, mcp [--attach], send, session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, sound-library-test, many-voices-test, arp-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, setlist-window-test, levels-test [--save <dir>], preshow-check <session.ksalat>, send-test, lv2-async-test, organ-test, editor-test [plugin-id...], catalog-install-test [id...]";
 
 fn main() -> anyhow::Result<()> {
     plugin_window::ensure_x11_egl_platform();
@@ -82,8 +77,13 @@ fn main() -> anyhow::Result<()> {
 fn run() -> anyhow::Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "app".into());
     match mode.as_str() {
-        "app" => watchdog::run_app(std::env::args().any(|a| a == "--headless")),
-        "crash-test" => watchdog::run_test(),
+        "app" => {
+            if std::env::args().any(|a| a == "--headless") {
+                ui::run_headless()
+            } else {
+                ui::run_app()
+            }
+        }
         "audio-test" => audio::run_test(),
         "factory-test" => factory::run_test(),
         "first-run-test" => firstrun::run_test(),
@@ -181,7 +181,6 @@ fn run() -> anyhow::Result<()> {
         "add-node-test" => engine::add_node_test(),
         "many-voices-test" => engine::many_voices_test(),
         "arp-test" => engine::arp_test(),
-        "demo-test" => engine::demo_test(),
         "mono-master-test" => engine::mono_master_test(),
         "multi-rig-test" => engine::multi_rig_test(),
         "rig-mix-test" => engine::rig_mix_test(),
@@ -198,8 +197,6 @@ fn run() -> anyhow::Result<()> {
         "multi-rig-load-test" => engine::multi_rig_load_test(),
         "cc-map-test" => engine::cc_map_test(),
         "main-controls-test" => engine::main_controls_test(),
-        "meter-test" => engine::meter_test(),
-        "target-test" => engine::target_test(),
         "audio-in-test" => audio_in::run_test(),
         "audio-out-test" => audio_out::run_test(),
         "hotplug-test" => audio_recover::run_test(),

@@ -1,14 +1,12 @@
-//! `kabelsalat app --headless`: the app without a window or sound card, for
-//! `kabelsalat crash-test` (#279). It runs the app's frame path on a
-//! headless egui context and an offline engine in real time, under the same
-//! watchdog, crash handlers and recovery as the windowed app. Lines on stdin
-//! drive it; it answers on stdout with lines that start with `headless:`.
+//! `kabelsalat app --headless`: runs the app's frame path on a headless egui
+//! context and an offline engine without opening a window or sound card. Lines
+//! on stdin drive it; it answers on stdout with lines that start with `headless:`.
 //!
-//! - `ready pid=… recovered=0|1 report=<path>|-` and a `state` line, once up
+//! - `ready pid=…` and a `state` line, once up
 //! - `open <session>` / `select <song> <part>` / `autosave` (one autosave
 //!   check now) / `state` → `state session=… song=… part=… bpm=…`
 //! - `play` → transport on, then `sound peak=…` once the master is not silent; `stop`
-//! - `panic` / `segv` → a panic or a segfault on the UI thread; `quit` → exit 0
+//! - `quit` → exit 0
 
 use super::*;
 use std::io::BufRead;
@@ -109,15 +107,6 @@ impl Headless {
                 self.app.master_transport(false);
                 self.listening = false;
             }
-            // Formatted with what a report must not show: the session's name
-            // and the user's folder.
-            "panic" => panic!(
-                "crash-test: a panic on the UI thread in '{}' under {}",
-                self.app.open_session.as_deref().unwrap_or("-"),
-                DemoApp::sessions_dir().display()
-            ),
-            // Non-null, so the debug precondition check does not abort first.
-            "segv" => unsafe { (16 as *mut u8).write_volatile(1) },
             "quit" => return Ok(false),
             other => return Err(format!("unknown command {other:?}")),
         }
@@ -136,12 +125,10 @@ fn say(line: &str) {
 
 pub fn run() -> anyhow::Result<()> {
     let mut h = Headless::new()?;
-    let restored = h.app.start_recovery();
     for _ in 0..8 {
         h.frame();
     }
-    let report = std::env::var(crate::watchdog::CRASH_REPORT).unwrap_or_else(|_| "-".into());
-    say(&format!("ready pid={} recovered={} report={report}", std::process::id(), restored as u8));
+    say(&format!("ready pid={}", std::process::id()));
     say(&h.state());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("headless-stdin".into()).spawn(move || {

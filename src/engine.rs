@@ -26,7 +26,6 @@ use crate::host::ClapVoice;
 use crate::layer::Hands;
 use crate::matrix::{CcMapping, CcTarget, Matrix, MidiMsg, Rule, SourceId};
 use crate::capture::SystemCapture;
-use crate::meter::{MasterMeter, MasterTarget, MeterSnapshot};
 use crate::player::{read_frame, PlayerCfg, PlayerData};
 use crate::transport::{next_bar_beats, CountInConfig, MasterClock, TimeSig, Transport};
 
@@ -1766,13 +1765,8 @@ impl Default for GraphPub {
             transport_rev: 0,
             player: PlayerPub::default(),
             player_rev: 0,
-            meter: MeterSnapshot::default(),
-            meter_rev: 0,
-            master_target: MasterTarget::OFF,
             latency: Vec::new(),
             latency_rev: 0,
-            demo: None,
-            demo_rev: 0,
             lv2_loaded: Vec::new(),
             lv2_loading: Vec::new(),
             lv2_rev: 0,
@@ -1784,13 +1778,6 @@ impl Default for GraphPub {
             rig_held_mask: 0,
         }
     }
-}
-
-/// Which rig's demo phrase is currently looping in the engine (#200).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DemoPub {
-    pub rig: u8,
-    pub phrase: crate::demo::PhraseKind,
 }
 
 /// Published engine transport + count-in state (copied under `try_lock`, zero allocation).
@@ -1965,22 +1952,12 @@ pub struct GraphPub {
     /// File-player state (loop/sync/enable), bumped by `player_rev`.
     pub player: PlayerPub,
     pub player_rev: u64,
-    /// Master-bus loudness/peak/band meter (Bravo 1 "measure loop"), bumped by
-    /// `meter_rev` every render block via a non-blocking `try_lock` (rule 33).
-    pub meter: MeterSnapshot,
-    pub meter_rev: u64,
-    /// The master's loudness target and its trim (#12), published with the
-    /// meter (same `meter_rev`).
-    pub master_target: MasterTarget,
     /// How late each strip sounds in the mix, in frames (#76): sources,
     /// rigs (by their master) and buses; a strip on time has no entry.
     /// What the plugins report plus what delay compensation adds. Bumped
     /// by `latency_rev`.
     pub latency: Vec<(NodeId, u32)>,
     pub latency_rev: u64,
-    /// Which rig's demo phrase is currently playing (#200), bumped by `demo_rev`.
-    pub demo: Option<DemoPub>,
-    pub demo_rev: u64,
 }
 
 fn write_latency(g: &mut GraphPub, late: &[(NodeId, u32)]) {
@@ -2165,8 +2142,6 @@ pub struct GraphEngine {
     /// Master bus limiter (zero latency) in front of the warmth stage: many
     /// voices at once drove `tanh` into hard, buzzing saturation.
     master_lim: MasterLimiter,
-    /// The loudness target the trim and guard in `master_lim` come from.
-    master_target: MasterTarget,
     /// Organ (setBfree) knob values that arrived before the node's LV2
     /// instance was live (it loads on its own thread, rule 46); replayed by
     /// `attach_lv2`. One slot per rig (a session load starts every rig's
@@ -2191,9 +2166,6 @@ pub struct GraphEngine {
     transport_dirty: bool,
     /// MIDI clock send (#85): the song position, published every block.
     clock_pos: Option<Arc<crate::clocksend::ClockPos>>,
-    /// Show cues (#401): the part index the engine stepped to, for the cue
-    /// thread. A lock-free ring; the audio thread does no I/O.
-    cue_steps: Option<rtrb::Producer<u32>>,
     out_peak: Arc<AtomicU32>,
     // Per-edge audio levels (source node's block peak), published per block.
     edge_levels: Arc<EdgeLevels>,
@@ -2413,14 +2385,9 @@ pub struct GraphEngine {
     rig_pre_audio_mask: u64,
     // Preallocated scratch buffer for each rig's post-fader sum (RT-safe).
     rig_buf: Vec<f32>,
-    // Master-bus meter (Bravo 1): fed the final stereo output every block.
-    meter: MasterMeter,
     /// Delay lines that keep parallel paths in phase (`pdc`), replanned on
     /// graph edits.
     pdc: pdc::Pdc,
-    /// Per-rig live demo phrase player (#200); at most one runs at a time.
-    demo: Option<crate::demo::DemoPlayer>,
-    demo_dirty: bool,
 }
 
 impl GraphEngine {
@@ -2511,7 +2478,6 @@ impl GraphEngine {
             master_mute: false,
             master_warm: 0.15,
             master_lim: MasterLimiter::new(sample_rate),
-            master_target: MasterTarget::OFF,
             organ_pending: [None; MAX_RIGS],
             lv2_pending: [None; MAX_RIGS],
             lv2_state_answers: 0,
@@ -2524,7 +2490,6 @@ impl GraphEngine {
             last_count_in_beat: 0,
             transport_dirty: false,
             clock_pos: None,
-            cue_steps: None,
             out_peak: Arc::new(AtomicU32::new(0)),
             edge_levels: Arc::new(EdgeLevels::new()),
             node_timer: crate::engine_info::NodeTimer::new(),
@@ -2611,10 +2576,7 @@ impl GraphEngine {
             rig_cross_in: [0; MAX_RIGS],
             rig_pre_audio_mask: 0,
             rig_buf: vec![0.0; 8192 * 2],
-            meter: MasterMeter::new(sample_rate),
             pdc: pdc::Pdc::default(),
-            demo: None,
-            demo_dirty: false,
         };
         engine.refresh_always_hosted();
         engine.replan_delays(true);
@@ -3642,10 +3604,6 @@ impl GraphEngine {
         }
     }
 
-    pub fn demo_pub(&self) -> Option<DemoPub> {
-        self.demo.as_ref().map(|d| DemoPub { rig: d.rig, phrase: d.kind() })
-    }
-
     /// Rig list from the last `LoadRigs` (empty for single-graph loads).
     #[allow(dead_code)] // public query API for the UI (task-22 integration)
     pub fn rig_meta(&self) -> &[RigMeta] {
@@ -3684,12 +3642,6 @@ impl GraphEngine {
     /// setup, like `set_graph_pub`).
     pub fn set_clock_pos(&mut self, p: Arc<crate::clocksend::ClockPos>) {
         self.clock_pos = Some(p);
-    }
-
-    /// Attach the ring the cue thread reads the parts a foot switch stepped
-    /// to from (main-thread setup).
-    pub fn set_cue_steps(&mut self, p: rtrb::Producer<u32>) {
-        self.cue_steps = Some(p);
     }
 
     pub fn set_graph_pub(&mut self, p: Arc<Mutex<GraphPub>>) {
@@ -3741,7 +3693,6 @@ impl GraphEngine {
     fn publish_graph(&mut self) {
         self.replan_delays(true);
         let tp = self.transport_pub();
-        let dp = self.demo_pub();
         if let Some(p) = &self.graph_pub {
             if let Ok(mut g) = p.lock() {
                 g.rev = g.rev.wrapping_add(1);
@@ -3764,11 +3715,6 @@ impl GraphEngine {
                 g.mix_rev = g.mix_rev.wrapping_add(1);
                 g.transport = tp;
                 g.transport_rev = g.transport_rev.wrapping_add(1);
-                if g.demo != dp {
-                    g.demo = dp;
-                    g.demo_rev = g.demo_rev.wrapping_add(1);
-                }
-                self.demo_dirty = false;
                 write_voices(&mut g, &self.voices);
                 self.voices_dirty = false;
                 g.reserve_lv2(LV2_SLOT_CAP);
@@ -3788,19 +3734,13 @@ impl GraphEngine {
         }
     }
 
-    /// Publish the master meter snapshot (Bravo 1). Called from the render
-    /// path every block: a fixed-size Copy under a NON-blocking `try_lock`
-    /// (never waits on the UI; if busy, the fresh snapshot goes out next
-    /// block — rule 33). Snapshot is computed only when a publication handle
-    /// is attached and the lock succeeds.
-    fn publish_meter(&mut self) {
+    /// Publish per-rig activity masks (`rig_busy_mask`, `rig_held_mask`) under
+    /// a non-blocking `try_lock` every render block (rule 33).
+    fn publish_rig_activity(&mut self) {
         let Some(p) = &self.graph_pub else { return };
         if let Ok(mut g) = p.try_lock() {
-            g.meter = self.meter.snapshot();
-            g.master_target = self.master_target;
             g.rig_busy_mask = self.rig_busy_mask;
             g.rig_held_mask = self.rig_held_mask;
-            g.meter_rev = g.meter_rev.wrapping_add(1);
         }
     }
 
@@ -3912,7 +3852,7 @@ impl GraphEngine {
     }
 
     /// Wake any sleeping rig that received a host/plugin wake request, live zone,
-    /// held key/sustain, demo, LV2 worker response, or upstream feed (#206).
+    /// held key/sustain, LV2 worker response, or upstream feed (#206).
     fn poll_rig_wake_triggers(&mut self) {
         if self.rig_sleeping_mask == 0 {
             return;
@@ -3925,7 +3865,6 @@ impl GraphEngine {
                 || self.rig_notes_down[r] != 0
                 || (self.rig_sustain_mask & (1u64 << r)) != 0
                 || (self.rig_wake_mask & (1u64 << r)) != 0
-                || self.demo.as_ref().is_some_and(|d| d.rig as usize == r)
                 || (self.rig_cross_in[r] & !self.rig_sleeping_mask) != 0;
             if active {
                 self.wake_rig(r);
@@ -4053,12 +3992,6 @@ impl GraphEngine {
                 || self.rig_gain[r].is_ramping()
                 || (self.rig_cross_in[r] & !self.rig_sleeping_mask) != 0
             {
-                active_rigs |= 1u64 << r;
-            }
-        }
-        if let Some(d) = &self.demo {
-            let r = d.rig as usize;
-            if r < MAX_RIGS {
                 active_rigs |= 1u64 << r;
             }
         }
@@ -4194,51 +4127,8 @@ impl GraphEngine {
         self.rig_wake_mask = 0;
     }
 
-    /// The master's loudness target as the engine holds it (self-tests).
-    pub fn master_target(&self) -> MasterTarget {
-        self.master_target
-    }
-
-    /// Take over a loudness target: its trim and guard reach the limiter
-    /// (slewed there, no click) and the meter starts over, so the integrated
-    /// loudness and the peak hold read what this setting does.
-    fn apply_master_target(&mut self, target: MasterTarget) {
-        self.master_target = target;
-        let (pre, post) = target.gains();
-        self.master_lim.set_trim(pre, post);
-        self.meter.reset();
-        self.publish_meter();
-    }
-
-    /// Hold the true peak under the target's ceiling: when the block just
-    /// metered went over, turn the output down by the excess. It acts after
-    /// the over was heard once (no lookahead on the master, rule 49) and
-    /// only ever turns down; a new target starts it again from 0 dB.
-    fn guard_true_peak(&mut self, post_at_block_start: f32) {
-        use crate::meter::{db_amp, GUARD_FLOOR_DB, TRUE_PEAK_CEILING_DB};
-        if self.master_target.lufs.is_none() { return; }
-        let tp = self.meter.block_true_peak() as f32;
-        if tp <= db_amp(TRUE_PEAK_CEILING_DB) { return; }
-        // The guard still slews towards an earlier correction: judge the
-        // peak as it was before any guard gain, by the gain the block began
-        // with (the highest of the block, so this never over-corrects).
-        let unguarded = tp / post_at_block_start.max(1e-3);
-        let need = (db_amp(TRUE_PEAK_CEILING_DB - 0.1) / unguarded).max(db_amp(GUARD_FLOOR_DB));
-        let (pre, post) = self.master_target.gains();
-        if need < post {
-            self.master_target.guard_db = 20.0 * need.log10();
-            self.master_lim.set_trim(pre, need);
-        }
-    }
-
     pub fn level_handle(&self) -> Arc<AtomicU32> {
         self.out_peak.clone()
-    }
-
-    /// The master-bus loudness/peak/band snapshot (Bravo 1), for queries and
-    /// the `meter-test` self-test. Computes on demand from the meter's state.
-    pub fn meter_snapshot(&self) -> MeterSnapshot {
-        self.meter.snapshot()
     }
 
     /// The LV2 nodes whose instance the loader thread has attached, MIDI
@@ -4788,12 +4678,6 @@ impl GraphEngine {
     /// Tick — it drives the real note delivery the same way `render` does.
     #[cfg(test)]
     pub(crate) fn arp_test_step(&mut self) {
-        if let Some(mut player) = self.demo.take() {
-            let rig = player.rig;
-            let beats = player.beats_to_next_event() + 0.25;
-            player.tick(beats, 0.05, &mut |ev| self.demo_event(rig, ev));
-            self.demo = Some(player);
-        }
         let mut arps = std::mem::take(&mut self.arp);
         for a in &mut arps {
             if strip_bypassed(&self.strips, a.node) {
@@ -4822,9 +4706,6 @@ impl GraphEngine {
             Take::Consumed => {}
             Take::Part(zones) => {
                 self.set_rig_zones(zones);
-                if let (Some(tx), Some(part)) = (self.cue_steps.as_mut(), self.show.part()) {
-                    let _ = tx.push(part as u32);
-                }
             }
             Take::Act(ShowAction::Panic) => self.panic(),
             Take::Act(ShowAction::TapTempo) => {
@@ -5774,7 +5655,7 @@ impl GraphEngine {
     /// their note-on because the zone is a pure function of the note.
     /// Allocation-free linear scans, like the rest of the render path.
     fn keys_gate(&self, dest: NodeId, played: u8) -> bool {
-        self.keys_route_in_rig(None, dest, played).is_some()
+        self.keys_route(dest, played).is_some()
     }
 
     /// Does a key played on `source` reach `dest`, whatever its rig's zone
@@ -5793,9 +5674,9 @@ impl GraphEngine {
     /// Note-on and note-off take the same answer — the snap is a pure
     /// function of the note — so a release always meets the pitch its
     /// note-on started (rule 41). Allocation-free.
-    fn keys_route_in_rig(&self, rig: Option<u8>, dest: NodeId, played: u8) -> Option<KeysRoute> {
+    fn keys_route(&self, dest: NodeId, played: u8) -> Option<KeysRoute> {
         self.graph.nodes.iter().find_map(|n| {
-            if !matches!(n.kind, NodeKind::Keys) || rig.is_some_and(|r| n.rig != r) {
+            if !matches!(n.kind, NodeKind::Keys) {
                 return None;
             }
             let port = split_port(n.split, played);
@@ -5812,32 +5693,22 @@ impl GraphEngine {
     }
 
     /// Deliver one note-on (`m.status == 0x90`) or note-off (`m.status == 0x80`)
-    /// to `dest` along the Keys cable that carries `played`. For a live input
-    /// (`source = Some(src)`, `rig = None`), matrix rules and `source_accepted`
-    /// already gated or gate it; for the rig demo (`source = None`,
-    /// `rig = Some(r)`), only `r`'s Keys node and destinations in `r` are fed,
-    /// regardless of `source_accepted`.
+    /// to `dest` along the Keys cable that carries `played`. Matrix rules and
+    /// `source_accepted` already gated or gate it.
     fn deliver_keys_note(
         &mut self,
         dest: NodeId,
         played: u8,
         m: MidiMsg,
         vel: f64,
-        source: Option<SourceId>,
-        rig: Option<u8>,
+        source: SourceId,
     ) {
-        if let Some(r) = rig {
-            if !self.graph.node(dest).is_some_and(|n| n.rig == r) {
-                return;
-            }
-        }
         let on = m.status == 0x90;
-        // The rig's zone (#204) gates live input, never the rig demo: only a
-        // live rig starts a note, only for a played note in its key range
-        // (floated toward the hands) and velocity range (#276), and its
+        // Only a live rig starts a note, only for a played note in its key
+        // range (floated toward the hands) and velocity range (#276), and its
         // transpose comes last, so the note-off finds the same pitch.
         // A note-off is never gated.
-        let zone = if rig.is_none() { zone_of(&self.rig_zones, &self.graph, dest) } else { RigZone::OPEN };
+        let zone = zone_of(&self.rig_zones, &self.graph, dest);
         if on && !zone.starts(played, m.velocity(), &self.zone_hands) {
             return;
         }
@@ -5849,7 +5720,7 @@ impl GraphEngine {
         } else {
             (m, vel)
         };
-        let Some(route) = self.keys_route_in_rig(rig, dest, played) else { return };
+        let Some(route) = self.keys_route(dest, played) else { return };
         let Some(out) = Self::routed_note(&m, &route).and_then(|n| shifted(n, zone.transpose.into())) else { return };
         if self.arp.iter().any(|a| a.node == dest) {
             if on || zone.live {
@@ -5879,7 +5750,7 @@ impl GraphEngine {
         if let Some(j) = self.midi_fx.iter().position(|s| s.node == dest) {
             #[cfg(test)]
             self.note_log.push((dest, out, on));
-            if !on || source.is_none_or(|src| self.fx_accepts(dest, src)) {
+            if !on || self.fx_accepts(dest, source) {
                 self.midi_fx[j].queue(MidiMsg::new(m.status, m.channel, out, m.data[1]));
                 if on || zone.live {
                     self.wake_node(dest);
@@ -5901,7 +5772,7 @@ impl GraphEngine {
         }
         let mut wake = false;
         if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
-            if source.is_none_or(|src| source_accepted(s, src)) {
+            if source_accepted(s, source) {
                 if on {
                     s.note_on(out, vel);
                 } else {
@@ -5923,96 +5794,6 @@ impl GraphEngine {
         if wake {
             self.wake_node(dest);
         }
-    }
-
-    /// Deliver one demo event (#200) to rig `rig` as if played on that rig's
-    /// Keys node: note-ons/offs follow the Keys MIDI cables (split, zone
-    /// octave, scale snap) into arp, MIDI-FX, CLAP voice or LV2 instrument;
-    /// breath sends both CC 2 and channel pressure to the rig's instruments.
-    fn demo_event(&mut self, rig: u8, ev: crate::demo::DemoEvent) {
-        use crate::demo::DemoEvent;
-        self.wake_rig(rig as usize);
-        match ev {
-            DemoEvent::On { note, vel } => {
-                let m = MidiMsg::note_on(0, note, vel);
-                let v = vel as f64 / 127.0;
-                for i in 0..self.graph.nodes.len() {
-                    if self.graph.nodes[i].rig == rig {
-                        let dest = self.graph.nodes[i].id;
-                        self.deliver_keys_note(dest, note, m, v, None, Some(rig));
-                    }
-                }
-            }
-            DemoEvent::Off { note } => {
-                let m = MidiMsg::note_off(0, note, 0);
-                for i in 0..self.graph.nodes.len() {
-                    if self.graph.nodes[i].rig == rig {
-                        let dest = self.graph.nodes[i].id;
-                        self.deliver_keys_note(dest, note, m, 0.0, None, Some(rig));
-                    }
-                }
-            }
-            DemoEvent::Breath(val) => {
-                let (at_wire, at_len) = MidiMsg::channel_aftertouch(0, val).wire();
-                for i in 0..self.graph.nodes.len() {
-                    if self.graph.nodes[i].rig != rig {
-                        continue;
-                    }
-                    let dest = self.graph.nodes[i].id;
-                    if !self.has_midi_cable(dest) {
-                        continue;
-                    }
-                    let is_clap = self.graph.nodes[i].kind.is_hosted_voice();
-                    if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
-                        s.voice.send_cc_rt(0, 2, val);
-                        s.voice.send_midi_rt(at_wire);
-                        #[cfg(test)]
-                        {
-                            self.cc_passthrough_log.push((dest, 2, val));
-                            self.cc_passthrough_log.push((dest, val, 0));
-                        }
-                    } else if is_clap {
-                        #[cfg(test)]
-                        {
-                            self.cc_passthrough_log.push((dest, 2, val));
-                            self.cc_passthrough_log.push((dest, val, 0));
-                        }
-                    } else if let Some(s) = self.lv2.iter_mut().find(|s| s.node == dest) {
-                        if s.plugin.is_instrument() {
-                            s.plugin.control_change(2, val);
-                            let mut wire = at_wire;
-                            wire[0] &= 0xF0;
-                            s.plugin.midi(&wire[..at_len]);
-                            #[cfg(test)]
-                            {
-                                self.cc_passthrough_log.push((dest, 2, val));
-                                self.cc_passthrough_log.push((dest, val, 0));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Stop the running demo phrase, releasing every note it holds through
-    /// the routes that still exist (rule 41).
-    fn stop_demo(&mut self) {
-        let Some(mut player) = self.demo.take() else { return };
-        let rig = player.rig;
-        player.stop(&mut |ev| self.demo_event(rig, ev));
-        self.demo_dirty = true;
-    }
-
-    /// Step the running demo phrase through one audio block (`frames`) on the
-    /// engine's tempo clock (rule 43).
-    fn tick_demo(&mut self, frames: usize) {
-        let Some(mut player) = self.demo.take() else { return };
-        let rig = player.rig;
-        let beats = frames as f64 * Transport::beats_per_frame(self.transport.bpm, self.sample_rate);
-        let secs = frames as f64 / self.sample_rate.max(1.0);
-        player.tick(beats, secs, &mut |ev| self.demo_event(rig, ev));
-        self.demo = Some(player);
     }
 
     /// The note that reaches `dest`: the matrix-transformed note, the zone's
@@ -6234,15 +6015,6 @@ impl GraphEngine {
     fn apply(&mut self, cmd: Command) {
         if matches!(cmd, Command::AddNode { .. } | Command::LoadGraph { .. } | Command::LoadRigs { .. }) {
             self.drain_voice_msgs();
-        }
-        match cmd.demo_effect() {
-            crate::control::DemoEffect::Keeps => {}
-            crate::control::DemoEffect::Ends => self.stop_demo(),
-            crate::control::DemoEffect::EndsIfMidiCable(id) => {
-                if self.graph.edges.iter().any(|e| e.id == id && e.kind == PortKind::Midi) {
-                    self.stop_demo();
-                }
-            }
         }
         match cmd {
             Command::AddNode { kind, name, rig, wire } => {
@@ -6708,7 +6480,7 @@ impl GraphEngine {
                             heard |= 1 << rig;
                         }
                     }
-                    self.deliver_keys_note(dest, note, m, velocity as f64, Some(source), None);
+                    self.deliver_keys_note(dest, note, m, velocity as f64, source);
                 }
                 // The edges of every rig the key reaches move, whichever rig
                 // took it; a keyboard no rig of an edge hears moves nothing.
@@ -6736,7 +6508,7 @@ impl GraphEngine {
                     if let Some(rig) = self.graph.node(dest).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
                         self.rig_notes_down[rig] &= !bit;
                     }
-                    self.deliver_keys_note(dest, note, m, 0.0, Some(source), None);
+                    self.deliver_keys_note(dest, note, m, 0.0, source);
                 }
             }
             Command::SetRigSource { node, keyboard, hardware } => {
@@ -7363,34 +7135,6 @@ impl GraphEngine {
                     self.transport_dirty = true;
                 }
             }
-            Command::ResetMeter => {
-                self.meter.reset();
-                self.publish_meter();
-            }
-            Command::SetMasterTarget { lufs: None } => {
-                if self.master_target != MasterTarget::OFF {
-                    self.apply_master_target(MasterTarget::OFF);
-                }
-            }
-            Command::SetMasterTarget { lufs: Some(lufs) } => {
-                let measured = self.meter.integrated_lufs();
-                let measured = measured.is_finite().then_some(measured as f32);
-                self.apply_master_target(self.master_target.matched(lufs, measured));
-            }
-            Command::RestoreMasterTarget { target } => {
-                if self.master_target != target {
-                    self.apply_master_target(target);
-                }
-            }
-            Command::DemoPlay { rig, phrase } => {
-                self.stop_demo();
-                self.wake_rig(rig as usize);
-                self.demo = Some(crate::demo::DemoPlayer::new(rig, phrase));
-                self.demo_dirty = true;
-            }
-            Command::DemoStop => {
-                self.stop_demo();
-            }
             Command::Panic => {
                 self.rig_notes_down = [0u128; MAX_RIGS];
                 self.rig_sustain_mask = 0;
@@ -7576,12 +7320,9 @@ impl GraphEngine {
             self.publish_latency();
         }
         // MIDI-FX units run before the instruments render, so the notes they
-        // emit sound in the same block the events arrived in. The rig demo
-        // ticks right before them so its notes and breath sound on the block
-        // it starts in, including through a MIDI-FX strip or arp.
+        // emit sound in the same block the events arrived in.
         let fx_frames = data.len() / ch;
         self.clock_frames += fx_frames as u64;
-        self.tick_demo(fx_frames);
         self.pump_midi_fx(fx_frames);
         // Attach freshly-opened input captures (UI opened a device for a node):
         // a (node, ring consumer) pair, swapped in place of any stale consumer.
@@ -7854,10 +7595,9 @@ impl GraphEngine {
                 }
             }
         }
-        if self.transport_dirty || self.player_dirty || self.demo_dirty {
+        if self.transport_dirty || self.player_dirty {
             let tp = self.transport_pub();
             let pp = self.player_pub();
-            let dp = self.demo_pub();
             match &self.graph_pub {
                 Some(p) => if let Ok(mut g) = p.try_lock() {
                     if self.transport_dirty {
@@ -7870,16 +7610,10 @@ impl GraphEngine {
                         g.player_rev = g.player_rev.wrapping_add(1);
                         self.player_dirty = false;
                     }
-                    if self.demo_dirty {
-                        g.demo = dp;
-                        g.demo_rev = g.demo_rev.wrapping_add(1);
-                        self.demo_dirty = false;
-                    }
                 },
                 None => {
                     self.transport_dirty = false;
                     self.player_dirty = false;
-                    self.demo_dirty = false;
                 }
             }
         }
@@ -8232,7 +7966,6 @@ impl GraphEngine {
             let drive = 1.0 + self.master_warm * 3.0;
             let vol = if self.master_mute { 0.0 } else { self.master_vol };
             let lim = &mut self.master_lim;
-            let post_at_block_start = lim.post;
             for (i, frame) in data.chunks_mut(ch).enumerate() {
                 let (l, r) = lim.process(acc[i * 2], acc[i * 2 + 1], drive, vol);
                 peak = peak.max(l.abs()).max(r.abs());
@@ -8244,10 +7977,6 @@ impl GraphEngine {
                     *s = 0.0;
                 }
             }
-            // Meter tap: loudness/true-peak/bands (Bravo 1) on the same final
-            // output the user hears.
-            self.meter.process(data, ch);
-            self.guard_true_peak(post_at_block_start);
             hw_ready = true;
             // The extra outputs: each mix, bounded like the master's last
             // stage (rule 62), into its ring. A ring nobody drains (its sink
@@ -8261,10 +7990,6 @@ impl GraphEngine {
                     }
                 }
             }
-        } else {
-            // No master wired: the output is silent. Keep the loudness windows
-            // honest (they must decay, not hold stale energy).
-            self.meter.process_silence(frames);
         }
         // The stage output matrix (#399), last: the taps above heard the
         // master on the first two channels, wherever it plays.
@@ -8320,7 +8045,7 @@ impl GraphEngine {
         self.bus_acc = bus_acc;
         self.out_mix = outs_v;
         self.update_rig_sleep_and_busy(frames, n2);
-        self.publish_meter();
+        self.publish_rig_activity();
         self.out_peak.store(peak.to_bits(), Ordering::Relaxed);
         self.publish_edge_levels(n2, sys);
     }
@@ -8380,14 +8105,6 @@ struct MasterLimiter {
     dc_pole: f32,
     /// `makeup(DRIVE_REF)`, constant.
     makeup_ref: f32,
-    /// Loudness-target trim in front of the limiter and true-peak guard
-    /// after the knee (#12): the gain in use and the one it slews to. Both
-    /// are exactly 1.0 without a target, which leaves every sample as it was.
-    pre: f32,
-    pre_to: f32,
-    post: f32,
-    post_to: f32,
-    trim_slew: f32,
 }
 
 impl MasterLimiter {
@@ -8434,35 +8151,7 @@ impl MasterLimiter {
             dc: [(0.0, 0.0); 2],
             dc_pole: 1.0 - (std::f64::consts::TAU * Self::DC_CUTOFF_HZ / sample_rate) as f32,
             makeup_ref: Self::makeup(Self::DRIVE_REF),
-            pre: 1.0, pre_to: 1.0, post: 1.0, post_to: 1.0,
-            trim_slew: 1.0 - coef(Self::TRIM_SLEW_SECS),
         }
-    }
-
-    /// Time constant of a trim change: long enough not to click, short
-    /// enough that the guard catches the next peak.
-    const TRIM_SLEW_SECS: f64 = 0.005;
-
-    /// Aim the trim (before the limiter) and the guard (after the knee).
-    fn set_trim(&mut self, pre: f32, post: f32) {
-        self.pre_to = pre;
-        self.post_to = post;
-    }
-
-    /// Start with the trim already in place (an offline rebuild of the chain).
-    #[cfg(test)]
-    fn snap_trim(&mut self, pre: f32, post: f32) {
-        self.set_trim(pre, post);
-        self.pre = pre;
-        self.post = post;
-    }
-
-    /// One slew step; lands exactly on `to`, so a settled trim costs nothing
-    /// and a trim of 1.0 is the identity.
-    #[inline]
-    fn slew(cur: f32, to: f32, k: f32) -> f32 {
-        let next = cur + (to - cur) * k;
-        if (next - to).abs() < 1e-5 { to } else { next }
     }
 
     /// Corner of the master's DC blocker: far below any note (the lowest
@@ -8482,21 +8171,16 @@ impl MasterLimiter {
         y
     }
 
-    /// The whole master chain for one stereo frame: DC blocker → target trim
-    /// → limiter → `tanh(drive)` warmth → loudness match → volume → knee →
-    /// true-peak guard. The trim sits before the limiter (rule 49): a target
-    /// that asks for more level is limited, never clipped. WARM colours, it does not
-    /// turn up: below the ceiling `tanh` is almost linear, so a make-up that
-    /// only pins the full-scale peak (`makeup(drive)`) left quiet playing
-    /// +7.7 dB louder at WARM 100 % than at 0 %. The output is held at the
-    /// RMS the default-WARM chain would have for the same input; at the
-    /// default WARM that is exactly `makeup(DRIVE_REF)`. Allocation-free.
+    /// The whole master chain for one stereo frame: DC blocker → limiter →
+    /// `tanh(drive)` warmth → loudness match → volume → knee. WARM colours,
+    /// it does not turn up: below the ceiling `tanh` is almost linear, so a
+    /// make-up that only pins the full-scale peak (`makeup(drive)`) left
+    /// quiet playing +7.7 dB louder at WARM 100 % than at 0 %. The output is
+    /// held at the RMS the default-WARM chain would have for the same input;
+    /// at the default WARM that is exactly `makeup(DRIVE_REF)`. Allocation-free.
     #[inline]
     fn process(&mut self, l: f32, r: f32, drive: f32, vol: f32) -> (f32, f32) {
         let (l, r) = (self.block_dc(0, l), self.block_dc(1, r));
-        if self.pre != self.pre_to { self.pre = Self::slew(self.pre, self.pre_to, self.trim_slew); }
-        if self.post != self.post_to { self.post = Self::slew(self.post, self.post_to, self.trim_slew); }
-        let (l, r) = (l * self.pre, r * self.pre);
         let g = self.gain_for(l, r);
         let (l, r) = (l * g, r * g);
         let (yl, yr) = ((l * drive).tanh(), (r * drive).tanh());
@@ -8514,7 +8198,7 @@ impl MasterLimiter {
         // note's first samples; the floor only keeps silence finite.
         let auto = ((self.ms_ref + 1e-12) / (self.ms_cur + 1e-12)).sqrt();
         let k = auto * vol;
-        (Self::knee(yl * k) * self.post, Self::knee(yr * k) * self.post)
+        (Self::knee(yl * k), Self::knee(yr * k))
     }
 
     fn gain_for(&mut self, l: f32, r: f32) -> f32 {
@@ -8606,136 +8290,6 @@ pub(crate) mod gain_ramp;
 pub mod levels_test;
 #[cfg(test)]
 mod macros_test;
-
-#[cfg(test)]
-mod master_target_tests {
-    use super::{GraphEngine, GraphPub, MasterLimiter};
-    use crate::control::{command_bus, name_bytes, Command, DspKind, Graph, NodeKind, PortKind, PortRef};
-    use crate::meter::MasterTarget;
-
-    fn sine(i: usize, amp: f32) -> f32 {
-        (i as f32 * std::f32::consts::TAU * 440.0 / 48000.0).sin() * amp
-    }
-
-    #[test]
-    fn the_trim_sits_before_the_limiter_and_comes_in_without_a_step() {
-        let (mut plain, mut trimmed) = (MasterLimiter::new(48000.0), MasterLimiter::new(48000.0));
-        trimmed.set_trim(2.0, 1.0);
-        let (mut sum_plain, mut sum_trim) = (0.0f64, 0.0f64);
-        for i in 0..48000 {
-            let x = sine(i, 0.05);
-            let (a, _) = plain.process(x, x, MasterLimiter::DRIVE_REF, 1.0);
-            let (b, _) = trimmed.process(x, x, MasterLimiter::DRIVE_REF, 1.0);
-            if i < 4 { assert!((a - b).abs() < 1e-3, "the trim slews in, no step at sample {i}: {a} vs {b}"); }
-            if i >= 24000 {
-                sum_plain += (a * a) as f64;
-                sum_trim += (b * b) as f64;
-            }
-        }
-        let gain_db = 10.0 * (sum_trim / sum_plain).log10();
-        assert!((gain_db - 6.02).abs() < 0.2, "a x2 trim on a quiet signal is +6 dB: {gain_db}");
-        // A trim that asks for more than the ceiling is limited, never clipped.
-        let mut hot = MasterLimiter::new(48000.0);
-        hot.snap_trim(8.0, 1.0);
-        let peak = (0..48000).map(|i| hot.process(sine(i, 0.6), sine(i, 0.6), MasterLimiter::DRIVE_REF, 1.0).0.abs()).fold(0.0f32, f32::max);
-        assert!(peak <= MasterLimiter::OUT_PEAK + 1e-6, "the chain's ceiling holds under a +18 dB trim: {peak}");
-        // The guard is plain gain after the knee.
-        let mut guarded = MasterLimiter::new(48000.0);
-        guarded.snap_trim(8.0, 0.5);
-        let peak_g = (0..48000).map(|i| guarded.process(sine(i, 0.6), sine(i, 0.6), MasterLimiter::DRIVE_REF, 1.0).0.abs()).fold(0.0f32, f32::max);
-        assert!((peak_g - peak * 0.5).abs() < 1e-4, "{peak_g} vs {peak}");
-    }
-
-    /// A metronome into the master: a steady, repeatable source.
-    fn click_engine() -> (GraphEngine, crate::control::CommandBus, std::sync::Arc<std::sync::Mutex<GraphPub>>) {
-        let mut g = Graph::default();
-        let metro = g.add_node(NodeKind::Dsp(DspKind::Metronome), name_bytes("CLICK"));
-        let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-        g.connect_with_id(1, PortRef { node: metro, port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio);
-        let (mut bus, drain) = command_bus();
-        let mut engine = GraphEngine::new(g, drain, 48000.0, vec![]);
-        let graph_pub = std::sync::Arc::new(std::sync::Mutex::new(GraphPub::default()));
-        engine.set_graph_pub(graph_pub.clone());
-        bus.send(Command::SetBpm { bpm: 240.0 });
-        bus.send(Command::SetNodePlaying { node: metro, playing: true });
-        (engine, bus, graph_pub)
-    }
-
-    fn play(engine: &mut GraphEngine, secs: f64) {
-        let mut buf = vec![0.0f32; 256 * 2];
-        for _ in 0..(secs * 48000.0 / 256.0) as usize { engine.render(&mut buf, 2); }
-    }
-
-    #[test]
-    fn a_target_moves_the_measured_loudness_to_it_and_off_puts_it_back() {
-        let (mut engine, mut bus, graph_pub) = click_engine();
-        play(&mut engine, 4.0);
-        let before = engine.meter.integrated_lufs() as f32;
-        assert!(before.is_finite(), "the clicks are measured: {before}");
-        let target = before + 3.0;
-        bus.send(Command::SetMasterTarget { lufs: Some(target) });
-        play(&mut engine, 0.1);
-        let t = engine.master_target();
-        assert_eq!(t.lufs, Some(target));
-        assert!((t.gain_db - 3.0).abs() < 1e-3 && (t.before_lufs.unwrap() - before).abs() < 1e-3, "{t:?}");
-        assert_eq!(graph_pub.lock().unwrap().master_target, t, "published for every frontend (rule 33)");
-        play(&mut engine, 4.0);
-        let after = engine.meter.integrated_lufs() as f32;
-        assert!((after - target).abs() < 0.5, "after {after} LUFS, target {target} (before {before})");
-        // The same state again is no change: the measurement goes on.
-        bus.send(Command::RestoreMasterTarget { target: t });
-        play(&mut engine, 0.1);
-        assert!(engine.meter.integrated_lufs().is_finite(), "restoring what is already set must not reset the meter");
-        // Off: the chain is as it was.
-        bus.send(Command::SetMasterTarget { lufs: None });
-        play(&mut engine, 4.0);
-        assert_eq!(engine.master_target(), MasterTarget::OFF);
-        let off = engine.meter.integrated_lufs() as f32;
-        assert!((off - before).abs() < 0.3, "off {off} LUFS, before {before}");
-        // A saved target comes back as it was, without measuring.
-        let saved = MasterTarget { lufs: Some(-20.0), gain_db: -4.0, before_lufs: Some(-16.0), guard_db: -0.5, last_point: None, limited: false };
-        bus.send(Command::RestoreMasterTarget { target: saved });
-        play(&mut engine, 4.0);
-        assert_eq!(engine.master_target(), saved);
-        let restored = engine.meter.integrated_lufs() as f32;
-        assert!((restored - (before - 4.5)).abs() < 0.3, "trim and guard are both in the sound: {restored} vs {before}");
-    }
-
-    #[test]
-    fn a_target_without_any_sound_is_stored_and_changes_nothing() {
-        let (mut engine, mut bus, _pub) = click_engine();
-        bus.send(Command::SetMasterTarget { lufs: Some(-14.0) });
-        play(&mut engine, 0.05);
-        let t = engine.master_target();
-        assert_eq!((t.lufs, t.gain_db, t.before_lufs), (Some(-14.0), 0.0, None));
-    }
-
-    #[test]
-    fn the_guard_turns_the_output_down_by_a_true_peak_over() {
-        let (mut engine, mut bus, _pub) = click_engine();
-        // fs/4 at 45 degrees: sample peak 0.85, true peak 1.2 (+1.6 dBTP).
-        let over: Vec<f32> = (0..512).flat_map(|i| {
-            let s = 1.2 * (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4).sin();
-            [s, s]
-        }).collect();
-        // Without a target the chain is untouched.
-        engine.meter.process(&over, 2);
-        engine.guard_true_peak(1.0);
-        assert_eq!(engine.master_target().guard_db, 0.0);
-        bus.send(Command::RestoreMasterTarget { target: MasterTarget { lufs: Some(-14.0), gain_db: 0.0, before_lufs: Some(-14.0), guard_db: 0.0, last_point: None, limited: false } });
-        play(&mut engine, 0.05);
-        engine.meter.process(&over, 2);
-        engine.guard_true_peak(1.0);
-        let g = engine.master_target().guard_db;
-        assert!((g + 2.7).abs() < 0.3, "+1.6 dBTP is brought to -1.1 dBTP: guard {g} dB");
-        // The same over through the guard already in place asks for no more.
-        let guarded: Vec<f32> = over.iter().map(|s| s * crate::meter::db_amp(g)).collect();
-        engine.meter.process(&guarded, 2); // the louder block leaves the detector's history
-        engine.meter.process(&guarded, 2);
-        engine.guard_true_peak(crate::meter::db_amp(g));
-        assert!((engine.master_target().guard_db - g).abs() < 1e-6, "a held peak does not ratchet further");
-    }
-}
 
 #[cfg(test)]
 mod master_limiter_tests {
@@ -11150,14 +10704,13 @@ mod tests {
     }
 
     #[test]
-    fn panic_releases_every_rig_and_stops_the_arp_and_the_demo() {
+    fn panic_releases_every_rig_and_stops_the_arp() {
         let (mut e, mut bus) = split_engine(None, false);
         let arp = add_arp(&mut e, &mut bus);
         play(&mut e, &mut bus, on(60));
         play(&mut e, &mut bus, on(64));
         e.arp_test_step();
         assert!(!e.arp_sounding(arp).is_empty(), "the arp plays the held keys");
-        play(&mut e, &mut bus, Command::DemoPlay { rig: 0, phrase: crate::demo::PhraseKind::Keys });
         let graph_before = format!("{:?}", e.graph());
         let log = play(&mut e, &mut bus, Command::Panic);
         let instruments: Vec<u32> = e.graph().nodes.iter()
@@ -11169,7 +10722,6 @@ mod tests {
             assert!(log.contains(&(*inst, 255, false)), "instrument {inst} got all notes off: {log:?}");
         }
         assert!(e.arp_held(arp).is_empty() && e.arp_sounding(arp).is_empty(), "the arp lets go");
-        assert!(e.demo.is_none(), "the demo phrase stops");
         e.note_log.clear();
         e.arp_test_step();
         assert!(!e.note_log.iter().any(|x| x.2), "nothing plays after a panic: {:?}", e.note_log);
@@ -13055,249 +12607,6 @@ pub fn arp_test() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `kabelsalat demo-test` (issue #200): offline engine, two rigs with real
-/// Surge XT voices. Verifies:
-/// (a) `DemoPlay` on rig 0 makes rig 0's bus audible and rig 1's bus silent,
-///     and the reverse on rig 1;
-/// (b) note onsets land where the phrase says at the transport BPM, within one
-///     block, over two loop passes, and after `SetBpm` mid-phrase the spacing
-///     follows;
-/// (c) after `DemoStop`, and after a `LoadGraph` mid-note, the master is
-///     silent once the tails are flushed (rule 133);
-/// (d) every `PhraseKind` plays and stops without a stuck note.
-pub fn demo_test() -> anyhow::Result<()> {
-    use crate::control::{
-        command_bus, merge_rigs, standard_rig_graph, Command, Graph, NodeKind,
-        PortKind, Rig, SURGE_PLUGIN_ID,
-    };
-    use crate::demo::{phrase, PhraseKind};
-    use crate::host::ClapVoice;
-    const SR: f64 = 48000.0;
-    const BLOCK: usize = 256;
-
-    let rigs = vec![
-        Rig::new("Rig A", standard_rig_graph(true), None),
-        Rig::new("Rig B", standard_rig_graph(true), None),
-    ];
-    let merged = merge_rigs(&rigs);
-    let edge_of_rig = |g: &Graph, rig: u8| -> u32 {
-        g.edges
-            .iter()
-            .find(|e| {
-                e.kind == PortKind::Audio
-                    && g.node(e.from.node).is_some_and(|n| n.rig == rig && matches!(n.kind, NodeKind::Clap { .. }))
-            })
-            .expect("rig audio edge")
-            .id
-    };
-    let edge_a = edge_of_rig(&merged, 0);
-    let edge_b = edge_of_rig(&merged, 1);
-
-    let (va, _ma) = ClapVoice::new_plugin(SR, SURGE_PLUGIN_ID)?;
-    let (vb, _mb) = ClapVoice::new_plugin(SR, SURGE_PLUGIN_ID)?;
-    let claps: Vec<NodeId> = merged
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Clap { .. }))
-        .map(|n| n.id)
-        .collect();
-    anyhow::ensure!(claps.len() == 2, "expected 2 Clap nodes, got {claps:?}");
-
-    let (mut bus, drain) = command_bus();
-    let mut engine = GraphEngine::new(merged.clone(), drain, SR, vec![(claps[0], va), (claps[1], vb)]);
-    let graph_pub = Arc::new(Mutex::new(GraphPub { graph: merged.clone(), ..Default::default() }));
-    engine.set_graph_pub(graph_pub.clone());
-    let levels = engine.edge_levels_handle();
-    let mut buf = vec![0.0f32; BLOCK * 2];
-
-    // (a) Rig isolation: demo on rig 0 sounds only on rig 0; demo on rig 1 only on rig 1.
-    bus.send(Command::SetBpm { bpm: 120.0 });
-    bus.send(Command::DemoPlay { rig: 0, phrase: PhraseKind::Bass });
-    let (mut peak_a0, mut peak_b0) = (0.0f32, 0.0f32);
-    for _ in 0..40 {
-        engine.render(&mut buf, 2);
-        peak_a0 = peak_a0.max(levels.load(edge_a));
-        peak_b0 = peak_b0.max(levels.load(edge_b));
-    }
-    anyhow::ensure!(
-        peak_a0 > 1e-3 && peak_b0 < 1e-6,
-        "demo on rig 0 must sound only on rig 0: rig 0 bus peak {peak_a0:.4}, rig 1 bus peak {peak_b0:.6}"
-    );
-    anyhow::ensure!(
-        graph_pub.lock().unwrap().demo == Some(DemoPub { rig: 0, phrase: PhraseKind::Bass }),
-        "GraphPub did not publish rig 0's demo"
-    );
-
-    // Switching straight to rig 1 stops rig 0's notes and plays rig 1.
-    bus.send(Command::DemoPlay { rig: 1, phrase: PhraseKind::Lead });
-    // Flush rig 0's release tail before measuring rig 0 silence.
-    for _ in 0..50 {
-        engine.render(&mut buf, 2);
-    }
-    let (mut peak_a1, mut peak_b1) = (0.0f32, 0.0f32);
-    for _ in 0..40 {
-        engine.render(&mut buf, 2);
-        peak_a1 = peak_a1.max(levels.load(edge_a));
-        peak_b1 = peak_b1.max(levels.load(edge_b));
-    }
-    anyhow::ensure!(
-        peak_b1 > 1e-3 && peak_a1 < 1e-5,
-        "demo on rig 1 must sound only on rig 1: rig 0 bus peak {peak_a1:.6}, rig 1 bus peak {peak_b1:.4}"
-    );
-    println!(
-        "  (a) rig isolation: rig 0 demo → bus A {peak_a0:.4}, bus B {peak_b0:.6}; rig 1 demo → bus A {peak_a1:.6}, bus B {peak_b1:.4}"
-    );
-
-    // (b) Timing over 2 loop passes at 120 BPM, then SetBpm mid-phrase to 240 BPM.
-    bus.send(Command::DemoStop);
-    for _ in 0..50 {
-        engine.render(&mut buf, 2);
-    }
-    let bpm1 = 120.0f64;
-    let p = phrase(PhraseKind::Lead);
-    let block_beats_1 = BLOCK as f64 * Transport::beats_per_frame(bpm1, SR);
-    let two_pass_blocks = (2.0 * p.beats as f64 / block_beats_1).ceil() as usize;
-    bus.send(Command::SetBpm { bpm: bpm1 as f32 });
-    bus.send(Command::DemoPlay { rig: 0, phrase: PhraseKind::Lead });
-    let mut onsets: Vec<(usize, u8, i64)> = Vec::new();
-    let mut prev: Vec<(u8, i64)> = Vec::new();
-    for b in 0..two_pass_blocks {
-        engine.render(&mut buf, 2);
-        let cur: Vec<(u8, i64)> = engine
-            .demo
-            .as_ref()
-            .map(|d| d.sounding().iter().map(|&(n, off)| (n, (off * 1000.0).round() as i64)).collect())
-            .unwrap_or_default();
-        for &item in &cur {
-            if !prev.contains(&item) {
-                onsets.push((b, item.0, item.1));
-            }
-        }
-        prev = cur;
-    }
-    let want: Vec<(f64, u8)> = (0..3)
-        .flat_map(|k| p.notes.iter().map(move |n| (k as f64 * p.beats as f64 + n.beat as f64, n.note)))
-        .collect();
-    anyhow::ensure!(
-        onsets.len() >= 2 * p.notes.len(),
-        "expected at least {} onsets over 2 passes, got {}",
-        2 * p.notes.len(),
-        onsets.len()
-    );
-    for (i, &(b, got_note, _)) in onsets.iter().take(2 * p.notes.len()).enumerate() {
-        let (want_beat, want_note) = want[i];
-        let got_beat = b as f64 * block_beats_1;
-        anyhow::ensure!(
-            got_note == want_note && (got_beat - want_beat).abs() <= block_beats_1 + 1e-9,
-            "onset {i}: got note {got_note} at beat {got_beat:.4}, wanted {want_note} at {want_beat:.4}"
-        );
-    }
-
-    // Mid-phrase tempo change: double BPM to 240 and verify next onsets follow 240 BPM spacing.
-    let bpm2 = 240.0f64;
-    let block_beats_2 = BLOCK as f64 * Transport::beats_per_frame(bpm2, SR);
-    bus.send(Command::SetBpm { bpm: bpm2 as f32 });
-    let pass_blocks_2 = (p.beats as f64 / block_beats_2).ceil() as usize;
-    let mut onsets_fast: Vec<usize> = Vec::new();
-    for b in 0..pass_blocks_2 {
-        engine.render(&mut buf, 2);
-        let cur: Vec<(u8, i64)> = engine
-            .demo
-            .as_ref()
-            .map(|d| d.sounding().iter().map(|&(n, off)| (n, (off * 1000.0).round() as i64)).collect())
-            .unwrap_or_default();
-        for &item in &cur {
-            if !prev.contains(&item) {
-                onsets_fast.push(b);
-            }
-        }
-        prev = cur;
-    }
-    anyhow::ensure!(
-        onsets_fast.len() >= p.notes.len(),
-        "at 240 BPM one pass must fire {} onsets, got {}",
-        p.notes.len(),
-        onsets_fast.len()
-    );
-    println!(
-        "  (b) timing: {} onsets over 2 passes @ 120 BPM (within 1 block = {:.2} ms), then {} onsets in 1 pass after SetBpm → 240 BPM",
-        2 * p.notes.len(),
-        BLOCK as f64 / SR * 1000.0,
-        onsets_fast.len()
-    );
-
-    // (c) Silence after DemoStop and after LoadGraph mid-note (rule 133).
-    bus.send(Command::DemoStop);
-    for _ in 0..60 {
-        engine.render(&mut buf, 2);
-    }
-    let mut after_stop_peak = 0.0f32;
-    for _ in 0..10 {
-        engine.render(&mut buf, 2);
-        after_stop_peak = after_stop_peak.max(buf.iter().fold(0.0f32, |m, x| m.max(x.abs())));
-    }
-    anyhow::ensure!(
-        after_stop_peak < 1e-4,
-        "master not silent after DemoStop + tail flush: peak {after_stop_peak:.6}"
-    );
-
-    bus.send(Command::DemoPlay { rig: 0, phrase: PhraseKind::Pad });
-    let mut mid_note_peak = 0.0f32;
-    for _ in 0..20 {
-        engine.render(&mut buf, 2);
-        mid_note_peak = mid_note_peak.max(buf.iter().fold(0.0f32, |m, x| m.max(x.abs())));
-    }
-    anyhow::ensure!(mid_note_peak > 1e-3, "Pad demo did not sound before LoadGraph");
-    bus.send(Command::LoadGraph { graph: merged.clone() });
-    for _ in 0..60 {
-        engine.render(&mut buf, 2);
-    }
-    let mut after_load_peak = 0.0f32;
-    for _ in 0..10 {
-        engine.render(&mut buf, 2);
-        after_load_peak = after_load_peak.max(buf.iter().fold(0.0f32, |m, x| m.max(x.abs())));
-    }
-    anyhow::ensure!(
-        after_load_peak < 1e-4 && engine.demo_pub().is_none(),
-        "master not silent after LoadGraph mid-note: peak {after_load_peak:.6}, demo {:?}",
-        engine.demo_pub()
-    );
-    println!(
-        "  (c) release & flush: after DemoStop peak {after_stop_peak:.6}, after LoadGraph mid-note peak {after_load_peak:.6}"
-    );
-
-    // (d) Every PhraseKind plays audibly and stops without a stuck note.
-    bus.send(Command::SetBpm { bpm: 240.0 });
-    for kind in PhraseKind::ALL {
-        let ph = phrase(kind);
-        let blocks = (ph.beats as f64 / block_beats_2).ceil() as usize + 4;
-        bus.send(Command::DemoPlay { rig: 0, phrase: kind });
-        let mut play_peak = 0.0f32;
-        for _ in 0..blocks {
-            engine.render(&mut buf, 2);
-            play_peak = play_peak.max(buf.iter().fold(0.0f32, |m, x| m.max(x.abs())));
-        }
-        anyhow::ensure!(play_peak > 1e-3, "{kind:?} demo phrase was silent (peak {play_peak})");
-        bus.send(Command::DemoStop);
-        for _ in 0..60 {
-            engine.render(&mut buf, 2);
-        }
-        let mut tail_peak = 0.0f32;
-        for _ in 0..8 {
-            engine.render(&mut buf, 2);
-            tail_peak = tail_peak.max(buf.iter().fold(0.0f32, |m, x| m.max(x.abs())));
-        }
-        anyhow::ensure!(
-            tail_peak < 1e-4,
-            "{kind:?} left a stuck note after DemoStop: peak {tail_peak:.6}"
-        );
-    }
-    let names: Vec<&str> = PhraseKind::ALL.iter().map(|k| k.name()).collect();
-    println!("  (d) all 7 phrases ({}) played and released cleanly", names.join(", "));
-    println!("demo-test: OK");
-    Ok(())
-}
-
 /// Real-plugin CC-mapping self-test: maps CC 74 on Hardware(0) to Surge XT's
 /// Filter 1 Cutoff, sends CC 0 and CC 127, and verifies both parameter readback
 /// and rendered audio difference.
@@ -13601,216 +12910,6 @@ fn lv2_main_controls_check(name: &str, uri: &str) -> anyhow::Result<()> {
     let moved = engine.lv2_control_value(inst, c.id as usize).unwrap_or(f32::NAN);
     println!("main-controls-test: {name}: moved '{}' (control {}): start {start:.4} -> knob at {:.0}% {moved:.4}", c.name, c.id, norm * 100.0);
     anyhow::ensure!((moved as f64 - c.plain(norm)).abs() < (c.max - c.min) * 1e-3, "SetParam did not move '{}': wanted {}, plugin port reads {moved}", c.name, c.plain(norm));
-    Ok(())
-}
-
-/// `kabelsalat target-test`: the master's loudness target on REAL audio (#12).
-/// A Surge voice plays the same phrase before and after each target; the
-/// integrated loudness must land on the target and the true peak must stay
-/// under −1 dBTP, through the engine's own commands and meter.
-pub fn target_test() -> anyhow::Result<()> {
-    use crate::control::{command_bus, name_bytes, Command, Graph, NodeKind, PortKind, PortRef};
-    use crate::host::ClapVoice;
-    use crate::matrix::SourceId;
-    use crate::meter::{TARGET_PRESETS, TRUE_PEAK_CEILING_DB};
-
-    const SR: f64 = 48000.0;
-    const BLOCK: usize = 256;
-    const PHRASE_SECS: f64 = 8.0;
-
-    let (voice, _main) = ClapVoice::new(SR)?;
-    let mut g = Graph::default();
-    g.reserve(8, 8);
-    let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-    let synth = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new("org.surge-synth-team.surge-xt") }, name_bytes("SYNTH"));
-    let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-    g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: synth, port: 0 }, PortKind::Midi);
-    g.connect_with_id(2, PortRef { node: synth, port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio);
-    let (mut bus, drain) = command_bus();
-    let mut engine = GraphEngine::new(g, drain, SR, vec![(synth, voice)]);
-    let mut buf = vec![0.0f32; BLOCK * 2];
-    engine.render(&mut buf, 2); // Surge applies its init patch on the audio thread
-
-    // One phrase: four chords, 1.6 s held and 0.4 s apart, loud and soft.
-    let chords: [(&[u8], f32); 4] = [(&[48, 60, 64, 67], 0.9), (&[53, 60, 65, 69], 0.6), (&[55, 59, 62, 67], 0.9), (&[45, 60, 64, 69], 0.5)];
-    let mut phrase = |engine: &mut GraphEngine, bus: &mut crate::control::CommandBus| {
-        let blocks = |secs: f64| (secs * SR / BLOCK as f64) as usize;
-        let per_chord = PHRASE_SECS / chords.len() as f64;
-        for (notes, velocity) in chords {
-            for &note in notes { bus.send(Command::NoteOn { note, velocity, source: SourceId::Keys, channel: 0 }); }
-            for _ in 0..blocks(per_chord * 0.8) { engine.render(&mut buf, 2); }
-            for &note in notes { bus.send(Command::NoteOff { note, source: SourceId::Keys, channel: 0 }); }
-            for _ in 0..blocks(per_chord * 0.2) { engine.render(&mut buf, 2); }
-        }
-    };
-
-    phrase(&mut engine, &mut bus);
-    let untouched = engine.meter_snapshot();
-    anyhow::ensure!(untouched.integrated_lufs.is_finite(), "the phrase must be measured");
-    println!(
-        "target-test: no target: {:.2} LUFS integrated, true peak {:.2} dBTP",
-        untouched.integrated_lufs, untouched.true_peak_max_db
-    );
-
-    let mut targets: Vec<(String, f32)> = Vec::new();
-    for &(name, _, lufs) in TARGET_PRESETS {
-        if !targets.iter().any(|t| t.1 == lufs) { targets.push((name.to_string(), lufs)); }
-    }
-    targets.push(("number".into(), -23.0));
-    let mut failed = Vec::new();
-    // Aim, play, read; "Match" again until it is on target or the limiter
-    // has no more to give. Then a fresh measurement of the same phrase,
-    // with the guard settled: what a listener gets from now on.
-    type Phrase<'a> = &'a mut dyn FnMut(&mut GraphEngine, &mut crate::control::CommandBus);
-    let mut aim = |phrase: Phrase, engine: &mut GraphEngine, bus: &mut crate::control::CommandBus, name: &str, lufs: f32| {
-        let mut tries = 0;
-        let (after, target) = loop {
-            tries += 1;
-            bus.send(Command::SetMasterTarget { lufs: Some(lufs) });
-            phrase(engine, bus);
-            let after = engine.meter_snapshot();
-            let t = engine.master_target();
-            let capped = t.at_limit() && after.integrated_lufs < lufs;
-            if (after.integrated_lufs - lufs).abs() <= 0.5 || tries == 6 || capped { break (after, t); }
-        };
-        bus.send(Command::ResetMeter);
-        phrase(engine, bus);
-        let settled = engine.meter_snapshot();
-        // The same phrase reads up to 0.4 LU apart from one play to the next
-        // (Surge's oscillators run free), so the replay gets that much more.
-        let on_target = (after.integrated_lufs - lufs).abs() <= 0.5 && (settled.integrated_lufs - lufs).abs() <= 0.9;
-        let peak_ok = settled.true_peak_max_db <= TRUE_PEAK_CEILING_DB + 0.05;
-        println!(
-            "target-test: {name:<12} {lufs:>6.1} LUFS: before {:.2} -> after {:.2} LUFS (settled {:.2}), trim {:+.2} dB, guard {:+.2} dB, true peak {:.2} dBTP, {tries} match(es){}{}",
-            target.before_lufs.unwrap_or(f32::NAN), after.integrated_lufs, settled.integrated_lufs,
-            target.gain_db, engine.master_target().guard_db, settled.true_peak_max_db,
-            if on_target { "" } else if target.at_limit() { " — the limiter's ceiling, and the readout says so" } else { " — OFF TARGET" },
-            if peak_ok { "" } else { " — TRUE PEAK OVER" },
-        );
-        if !peak_ok { failed.push(format!("{name}: true peak {:.2} dBTP", settled.true_peak_max_db)); }
-        if !on_target && !target.at_limit() { failed.push(format!("{name}: {:.2} LUFS for {lufs}", settled.integrated_lufs)); }
-        if !on_target && target.at_limit() && !target.readout(&settled)["status"].as_str().is_some_and(|s| s.contains("VOLUME")) {
-            failed.push(format!("{name}: an unreachable target must say so: {}", target.readout(&settled)));
-        }
-        (on_target, target)
-    };
-    for (name, lufs) in targets {
-        let (on_target, target) = aim(&mut phrase, &mut engine, &mut bus, &name, lufs);
-        anyhow::ensure!(
-            (target.before_lufs.unwrap_or(f32::NAN) - untouched.integrated_lufs).abs() < 0.5,
-            "'before' must stay the untrimmed mix: {:?} vs {}", target.before_lufs, untouched.integrated_lufs
-        );
-        if !on_target {
-            // What the readout tells the player to do: master VOLUME up.
-            bus.send(Command::SetParam { node: master, param: P_VOL, value: 1.0 });
-            let (reached, _) = aim(&mut phrase, &mut engine, &mut bus, &format!("{name} @100%"), lufs);
-            anyhow::ensure!(reached, "{name}: {lufs} LUFS must be in reach with the master VOLUME at 100 %");
-            bus.send(Command::SetParam { node: master, param: P_VOL, value: 0.75 });
-            bus.send(Command::SetMasterTarget { lufs: None });
-            phrase(&mut engine, &mut bus);
-        }
-    }
-    anyhow::ensure!(failed.is_empty(), "targets missed: {failed:?}");
-
-    // Off: the mix is as loud as before any target.
-    bus.send(Command::SetMasterTarget { lufs: None });
-    phrase(&mut engine, &mut bus);
-    let off = engine.meter_snapshot();
-    anyhow::ensure!(
-        (off.integrated_lufs - untouched.integrated_lufs).abs() < 0.5,
-        "off must restore the untouched loudness: {} vs {}", off.integrated_lufs, untouched.integrated_lufs
-    );
-    println!("target-test: off: {:.2} LUFS (untouched {:.2})", off.integrated_lufs, untouched.integrated_lufs);
-    println!("target-test: OK");
-    Ok(())
-}
-
-/// `kabelsalat meter-test`: render REAL audio through `GraphEngine::render`
-/// (a Surge voice playing notes, as the existing engine self-tests do) and
-/// check the meter reads sane loudness/bands/true-peak against the signal,
-/// plus the reset path. Modeled on `record-test` (rule 37: temp only).
-pub fn meter_test() -> anyhow::Result<()> {
-    use crate::control::{command_bus, name_bytes, Command, Graph, NodeKind, PortKind, PortRef};
-    use crate::host::ClapVoice;
-    use crate::matrix::SourceId;
-
-    const SR: f64 = 48000.0;
-    const BLOCK: usize = 256;
-
-    let (voice, _main) = ClapVoice::new(SR)?;
-    let mut g = Graph::default();
-    g.reserve(8, 8);
-    let keys = g.add_node(NodeKind::Keys, name_bytes("KEYS"));
-    let synth = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new("org.surge-synth-team.surge-xt") }, name_bytes("SYNTH"));
-    let master = g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
-    g.connect_with_id(1, PortRef { node: keys, port: 0 }, PortRef { node: synth, port: 0 }, PortKind::Midi);
-    g.connect_with_id(2, PortRef { node: synth, port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio);
-    let (mut bus, drain) = command_bus();
-    let mut engine = GraphEngine::new(g, drain, SR, vec![(synth, voice)]);
-
-    // Attach a publication handle so the render path exercises `publish_meter`.
-    let graph_pub = std::sync::Arc::new(std::sync::Mutex::new(GraphPub {
-        rev: 0, graph: crate::control::Graph::default(), rules: Vec::new(), ..Default::default()
-    }));
-    engine.set_graph_pub(graph_pub.clone());
-
-    let mut buf = vec![0.0f32; BLOCK * 2];
-    engine.render(&mut buf, 2); // Surge applies its init patch on the audio thread
-
-    // 1. Held chord for ~1.5 s: the meter (momentary, short-term) must read
-    //    above the silent floor, and bands 2/3 (> 500 Hz) should carry energy.
-    for &n in &[60u8, 64, 67] {
-        bus.send(Command::NoteOn { note: n, velocity: 0.9, source: SourceId::Keys, channel: 0 });
-    }
-    for _ in 0..(1.5 * SR / BLOCK as f64) as usize {
-        engine.render(&mut buf, 2);
-    }
-    let snap = engine.meter_snapshot();
-    anyhow::ensure!(
-        snap.momentary_lufs > -60.0 && snap.short_term_lufs > -60.0,
-        "a held chord must read above silence: momentary {}, short-term {}",
-        snap.momentary_lufs, snap.short_term_lufs
-    );
-    anyhow::ensure!(
-        snap.band_db[2] > snap.band_db[0].max(snap.band_db[1]) - 10.0 || snap.band_db[3] > snap.band_db[0],
-        "a synth chord should have HF energy: bands {:?}",
-        snap.band_db
-    );
-
-    // 2. True peak must be finite (the limiter caps the sum, so ≥ -1 dBFS-ish).
-    anyhow::ensure!(
-        snap.true_peak_db.is_finite() && snap.true_peak_db > -60.0,
-        "true peak {} should be a real in-range reading", snap.true_peak_db
-    );
-
-    // 3. Integrated loudness accumulates once above the absolute gate.
-    anyhow::ensure!(
-        snap.integrated_lufs.is_finite() && snap.integrated_lufs > -60.0,
-        "integrated loudness should have gated data: {}", snap.integrated_lufs
-    );
-
-    // 4. Reset clears the integration (then silence leaves it NaN).
-    for &n in &[60u8, 64, 67] {
-        bus.send(Command::NoteOff { note: n, source: SourceId::Keys, channel: 0 });
-    }
-    for _ in 0..8 { engine.render(&mut buf, 2); }
-    bus.send(Command::ResetMeter);
-    engine.render(&mut buf, 2);
-    let after_reset = engine.meter_snapshot();
-    anyhow::ensure!(
-        after_reset.integrated_lufs.is_nan(),
-        "reset must clear the integration gate: {}", after_reset.integrated_lufs
-    );
-    anyhow::ensure!(
-        graph_pub.lock().unwrap().meter_rev > 0,
-        "the meter must publish through GraphPub"
-    );
-
-    println!(
-        "meter-test: OK — chord momentary {:.2} LUFS / short-term {:.2} / integrated {:.2}, true peak {:.2} dBTP, bands {:?}, low-end corr {:.2}",
-        snap.momentary_lufs, snap.short_term_lufs, snap.integrated_lufs,
-        snap.true_peak_db, snap.band_db, snap.low_end_corr
-    );
     Ok(())
 }
 
@@ -14529,149 +13628,6 @@ mod send_tests {
         fx_rig_m.retire(v0.into_voice());
         fx_bus_m.retire(v1.into_voice());
         fx_mst_m.retire(v2.into_voice());
-    }
-
-    #[test]
-    fn a_rig_demo_plays_through_a_rig_that_is_not_in_the_song() {
-        use crate::control::{command_bus, merge_rigs, standard_rig_graph, Command, NodeKind, Rig, RigZone};
-        use crate::demo::PhraseKind;
-        let rigs = vec![Rig::new("Rig A", standard_rig_graph(true), None), Rig::new("Rig B", standard_rig_graph(true), None)];
-        let merged = merge_rigs(&rigs);
-        let sa = merged.nodes.iter().find(|n| n.rig == 0 && matches!(n.kind, NodeKind::Clap { .. })).unwrap().id;
-        let (mut bus, drain) = command_bus();
-        let mut engine = GraphEngine::new(merged, drain, 48000.0, vec![]);
-        bus.send(Command::LoadRigs { rigs, active: 0 });
-        // Rig A is out of the song, with a transpose: live keys do not reach it.
-        let mut zones = [RigZone::OPEN; MAX_RIGS];
-        zones[0] = RigZone { live: false, transpose: 5, ..RigZone::OPEN };
-        bus.send(Command::SetRigZones { zones });
-        let mut buf = vec![0.0f32; 256 * 2];
-        engine.render(&mut buf, 2);
-        engine.note_log.clear();
-        bus.send(Command::NoteOn { note: 60, velocity: 0.8, source: crate::matrix::SourceId::Keys, channel: 0 });
-        engine.render(&mut buf, 2);
-        assert!(engine.note_log.iter().all(|&(d, _, _)| d != sa), "live keys skip a rig out of the song: {:?}", engine.note_log);
-        engine.note_log.clear();
-        // The demo of that rig plays it anyway, untransposed (bass phrase starts on 40).
-        bus.send(Command::DemoPlay { rig: 0, phrase: PhraseKind::Bass });
-        engine.render(&mut buf, 2);
-        assert!(engine.note_log.iter().any(|&(d, n, on)| d == sa && n == 40 && on), "the demo plays past the zone: {:?}", engine.note_log);
-    }
-
-    #[test]
-    fn demo_phrase_plays_only_its_rig_ignores_source_switch_and_publishes() {
-        use crate::control::{
-            command_bus, merge_rigs, standard_rig_graph, Command, DspKind, NodeKind, PortKind,
-            Rig,
-        };
-        use crate::demo::PhraseKind;
-
-        let rigs = vec![
-            Rig::new("Rig A", standard_rig_graph(true), None),
-            Rig::new("Rig B", standard_rig_graph(true), Some(2)),
-        ];
-        let merged = merge_rigs(&rigs);
-        let claps: Vec<u32> = merged
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.kind, NodeKind::Clap { .. }))
-            .map(|n| n.id)
-            .collect();
-        let (sa, sb) = (claps[0], claps[1]);
-        let (mut bus, drain) = command_bus();
-        let mut engine = GraphEngine::new(merged.clone(), drain, 48000.0, vec![]);
-        let pubd = std::sync::Arc::new(std::sync::Mutex::new(GraphPub::default()));
-        engine.set_graph_pub(pubd.clone());
-        bus.send(Command::LoadRigs { rigs, active: 0 });
-        // Turn keyboard source off on Surge A: the demo still plays through Rig A.
-        bus.send(Command::SetRigSource { node: sa, keyboard: false, hardware: false });
-        let mut buf = vec![0.0f32; 256 * 2];
-        engine.render(&mut buf, 2);
-        engine.note_log.clear();
-
-        bus.send(Command::DemoPlay { rig: 0, phrase: PhraseKind::Bass });
-        engine.render(&mut buf, 2);
-        assert_eq!(
-            pubd.lock().unwrap().demo,
-            Some(super::DemoPub { rig: 0, phrase: PhraseKind::Bass }),
-            "running demo is published in GraphPub"
-        );
-        assert!(
-            engine.note_log.iter().any(|&(d, n, on)| d == sa && n == 40 && on),
-            "demo note 40 reached rig 0's synth even with keyboard source off: {:?}",
-            engine.note_log
-        );
-        assert!(
-            engine.note_log.iter().all(|&(d, _, _)| d != sb),
-            "rig 1 never hears rig 0's demo: {:?}",
-            engine.note_log
-        );
-
-        // Duplicate Connects (the UI's per-frame publish_patch) and adding an
-        // audio effect keep the demo running.
-        for e in &merged.edges {
-            bus.send(Command::Connect { id: e.id, from: e.from, to: e.to, kind: e.kind });
-        }
-        bus.send(Command::AddNode {
-            kind: NodeKind::Dsp(DspKind::Delay),
-            name: crate::control::name_bytes("DELAY"),
-            rig: 0,
-            wire: false,
-        });
-        engine.render(&mut buf, 2);
-        assert_eq!(
-            pubd.lock().unwrap().demo,
-            Some(super::DemoPub { rig: 0, phrase: PhraseKind::Bass }),
-            "duplicate Connect and audio effect AddNode keep the demo running"
-        );
-
-        // Unplugging a MIDI cable stops the demo and releases its held note first.
-        let midi_edge = merged.edges.iter().find(|e| e.kind == PortKind::Midi && e.to.node == sa).unwrap().id;
-        engine.note_log.clear();
-        bus.send(Command::Disconnect(midi_edge));
-        engine.render(&mut buf, 2);
-        assert_eq!(pubd.lock().unwrap().demo, None, "MIDI Disconnect stops the demo");
-        assert!(
-            engine.note_log.iter().any(|&(d, n, on)| d == sa && (n == 40 || n == 255) && !on),
-            "held demo note was released before the MIDI cable vanished: {:?}",
-            engine.note_log
-        );
-    }
-
-    #[test]
-    fn wind_demo_phrase_sends_cc2_and_channel_pressure_breath_and_zeros_on_stop() {
-        use crate::control::{command_bus, standard_rig_graph, Command, NodeKind};
-        use crate::demo::PhraseKind;
-
-        let g = standard_rig_graph(true);
-        let surge = g.nodes.iter().find(|n| matches!(n.kind, NodeKind::Clap { .. })).unwrap().id;
-        let (mut bus, drain) = command_bus();
-        let mut engine = GraphEngine::new(g, drain, 48000.0, vec![]);
-        let mut buf = vec![0.0f32; 256 * 2];
-        bus.send(Command::DemoPlay { rig: 0, phrase: PhraseKind::Wind });
-        for _ in 0..12 {
-            engine.render(&mut buf, 2);
-        }
-        // Breath emits both CC 2 `(dest, 2, val)` and channel aftertouch `(dest, val, 0)`.
-        assert!(
-            engine.cc_passthrough_log.iter().any(|&(d, a, b)| d == surge && a == 2 && b > 0),
-            "wind demo sent CC 2 > 0: {:?}",
-            engine.cc_passthrough_log
-        );
-        assert!(
-            engine.cc_passthrough_log.iter().any(|&(d, a, b)| d == surge && a > 0 && b == 0),
-            "wind demo sent channel pressure > 0: {:?}",
-            engine.cc_passthrough_log
-        );
-        engine.cc_passthrough_log.clear();
-        bus.send(Command::DemoStop);
-        engine.render(&mut buf, 2);
-        assert!(
-            engine.cc_passthrough_log.contains(&(surge, 2, 0))
-                && engine.cc_passthrough_log.contains(&(surge, 0, 0)),
-            "DemoStop resets both CC 2 and channel pressure to 0: {:?}",
-            engine.cc_passthrough_log
-        );
     }
 
     #[test]

@@ -382,9 +382,6 @@ fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Se
     if let Some(gp) = &st.graph_pub {
         if let Ok(g) = gp.lock() {
             s.master_mute = g.master_mute;
-            if g.master_target != crate::meter::MasterTarget::OFF {
-                s.master_target = Some(g.master_target);
-            }
             if g.transport.time_sig != crate::transport::TimeSig::FOUR_FOUR {
                 s.time_sig = Some(g.transport.time_sig);
             }
@@ -448,9 +445,6 @@ fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Res
     let _ = send_cmd(st, Command::SetMasterMute { muted: s.master_mute });
     if let Some(sig) = s.time_sig {
         let _ = send_cmd(st, Command::SetTimeSignature { num: sig.num, den: sig.den });
-    }
-    if let Some(target) = s.master_target {
-        let _ = send_cmd(st, Command::RestoreMasterTarget { target });
     }
     for strip in s.strips() {
         let _ = send_cmd(st, Command::SetStripMix {
@@ -915,9 +909,6 @@ fn apply_setlist_song_headless(st: &mut State, args: &SetSetlistSongArgs) -> Res
             let name = p.name.trim();
             if name.is_empty() { return Err("part name cannot be empty".into()); }
             let mut part = Part::new(name, Vec::new());
-            if let Some(c) = &p.cues {
-                part.cues = crate::cues::parse_lines(c.iter().map(String::as_str))?;
-            }
             for &b in p.buses.iter().flatten() {
                 if !graph.is_bus(b) {
                     return Err(format!("node {b} is not an aux bus (get_sends lists them)"));
@@ -1328,15 +1319,6 @@ struct SetTimeSignatureArgs {
     denominator: u8,
 }
 
-/// Arguments for `play_demo`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct PlayDemoArgs {
-    /// 0-based rig index (0 = first rig / "rig 1", 1 = second rig / "rig 2"; omit for the active rig).
-    rig: Option<u8>,
-    /// Optional phrase kind override: "keys", "bass", "lead", "pad", "organ", "drums", or "wind". Omit to choose from the rig's sound.
-    phrase: Option<String>,
-}
-
 /// One rig entry inside a `set_setlist_song` part.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 struct SetlistPartRigArg {
@@ -1380,8 +1362,6 @@ struct SetlistPartArg {
     fx: Option<Vec<SetlistPartFxArg>>,
     /// Aux bus node ids that take signal in this part while at song level.
     buses: Option<Vec<NodeId>>,
-    /// Cue lines sent when the setlist enters this part (see `set_cues`).
-    cues: Option<Vec<String>>,
     /// Snapshot the current knob values and effect bypasses of those rigs into this part.
     capture_knobs: Option<bool>,
     /// The part's send scene (#415): {sends: [{rig | node, bus, level}], fx: [{node, bypass}], params: [{node, param, value}]}.
@@ -1545,21 +1525,6 @@ struct SetSetlistFolderArgs {
     path: Option<String>,
 }
 
-/// Arguments for `set_cues`.
-#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
-struct SetCuesArgs {
-    /// 0-based song index.
-    song: usize,
-    /// 0-based part index; omit to set the song's own cues.
-    part: Option<usize>,
-    /// Cue lines: "pc 1 5", "cc 1 20 127", "note 1 C3 [velocity]" (each may
-    /// end in "@<part of a MIDI out port>"), "osc host:port /address [args]".
-    /// An empty array clears.
-    cues: Option<Vec<String>>,
-    /// Also send the cues now (needs the running app).
-    test: Option<bool>,
-}
-
 /// Arguments for `set_show_control`.
 #[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
 struct SetShowControlArgs {
@@ -1701,16 +1666,6 @@ struct SetMidiClockArgs {
     input: Option<String>,
 }
 
-/// Arguments for `set_master_target`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SetMasterTargetArgs {
-    /// A named target: spotify, youtube or tidal (-14 LUFS), apple (-16),
-    /// club (-8), or off (no target).
-    target: Option<String>,
-    /// Target integrated loudness in LUFS (-36 to -6), instead of `target`.
-    lufs: Option<f64>,
-}
-
 /// Arguments for `set_keyboard_mode`.
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SetKeyboardModeArgs {
@@ -1730,13 +1685,6 @@ struct SetKeyboardModeArgs {
     y_touch: Option<bool>,
     /// Synth horizontal drag behavior: "gliss" or "slide".
     synth_drag: Option<String>,
-}
-
-/// Arguments for `measure_mix`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct MeasureMixArgs {
-    /// Restart the integrated-loudness gate from now (default false).
-    reset: Option<bool>,
 }
 
 /// Arguments for `set_rig_device`.
@@ -2798,18 +2746,6 @@ impl McpServer {
             None => (st.playing, false, 0, st.count_in_enabled, st.count_in_bars, 96.0),
         };
         let time_sig = tp.map_or(crate::transport::TimeSig::FOUR_FOUR, |t| t.time_sig);
-        let meter = st
-            .graph_pub
-            .as_ref()
-            .and_then(|p| p.lock().ok())
-            .map(|g| serde_json::to_value(g.meter).unwrap_or_else(|_| json!(null)))
-            .unwrap_or_else(|| json!(null));
-        let master_target = st
-            .graph_pub
-            .as_ref()
-            .and_then(|p| p.lock().ok())
-            .map(|g| g.master_target.readout(&g.meter))
-            .unwrap_or_else(|| json!(null));
         let master_mute = st
             .graph_pub
             .as_ref()
@@ -2836,8 +2772,6 @@ impl McpServer {
             "midi_latency_ms": counters.midi_latency_us as f64 / 1000.0,
             "rigs": rig_count,
             "active_rig": active_rig,
-            "meter": meter,
-            "master_target": master_target,
             "master_mute": master_mute,
         }))
     }
@@ -2870,73 +2804,6 @@ impl McpServer {
         crate::engine_info::reset_counter_peaks();
         if let Some(t) = &st.node_times { t.reset_peaks(); }
         ok_json(json!("reset: worst render time, late blocks, xruns and each unit's maximum start again from now"))
-    }
-
-    /// Master-bus loudness/true-peak/band meter (Bravo 1 "measure loop").
-    #[tool(name = "measure_mix", description = "Read the master-bus loudness/profile meter: momentary (400 ms) and short-term (3 s) LUFS, gated integrated LUFS since the last reset, true peak (dBTP), low-end (< 120 Hz) phase correlation with a mono-compat flag, and a 4-band energy summary (< 120, 120-500, 500-4000, > 4000 Hz) in dB. Read-only; pass reset=true to restart the integrated-loudness gate.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn measure_mix(&self, Parameters(args): Parameters<MeasureMixArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if args.reset == Some(true) {
-            if let Err(e) = send_cmd(&mut st, Command::ResetMeter) {
-                return tool_err(e);
-            }
-        }
-        if matches!(st.backend, Backend::Remote) {
-            let reply = match bridge::request(&json!({"op": "query", "name": "get_status"})) {
-                Ok(r) => r,
-                Err(e) => return tool_err(format!("{e:#}")),
-            };
-            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-                return tool_err(reply.get("error").and_then(Value::as_str).unwrap_or("bridge query failed"));
-            }
-            let data = reply.get("data").cloned().unwrap_or(Value::Null);
-            return ok_json(data.get("meter").cloned().unwrap_or(Value::Null));
-        }
-        let meter = st
-            .graph_pub
-            .as_ref()
-            .and_then(|p| p.lock().ok())
-            .map(|g| serde_json::to_value(g.meter).unwrap_or_else(|_| json!(null)))
-            .unwrap_or_else(|| json!(null));
-        ok_json(meter)
-    }
-
-    /// Loudness target of the master (#12).
-    #[tool(name = "set_master_target", description = "Master the mix to a loudness: give target (spotify, youtube or tidal = -14 LUFS, apple = -16, club = -8, off = no target) or lufs (a number, -36 to -6). The engine trims the level in front of the master limiter by the difference to the integrated loudness measured so far, and holds the true peak under -1 dBTP. Sound must have played first; the result gives the loudness before and the trim. Let sound play, read the loudness after with get_master_target, and call set_master_target again with the same target to correct what is still off. Setting a target restarts measure_mix's integrated loudness.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_master_target(&self, Parameters(args): Parameters<SetMasterTargetArgs>) -> Result<CallToolResult, McpError> {
-        let lufs = match crate::meter::parse_target(args.target.as_deref(), args.lufs) {
-            Ok(l) => l,
-            Err(e) => return tool_err(e),
-        };
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            return Self::ui_bridge_tool("set_master_target", json!({"target": args.target, "lufs": args.lufs}));
-        }
-        // What the engine will hold: the same `matched` on the same reading.
-        let Some((target, meter)) = st.graph_pub.as_ref().and_then(|p| p.lock().ok()).map(|g| (g.master_target, g.meter)) else {
-            return tool_err("no engine");
-        };
-        if let Err(e) = send_cmd(&mut st, Command::SetMasterTarget { lufs }) {
-            return tool_err(e);
-        }
-        let next = match lufs {
-            Some(l) => target.matched(l, meter.integrated_lufs.is_finite().then_some(meter.integrated_lufs)),
-            None => crate::meter::MasterTarget::OFF,
-        };
-        ok_json(next.readout(&crate::meter::MeterSnapshot::default()))
-    }
-
-    #[tool(name = "get_master_target", description = "Read the master's loudness target and its before/after readout: target_lufs, gain_db (the trim in front of the limiter), before_lufs (the mix without the trim), after_lufs (integrated loudness measured since the trim was set; null until sound played), true_peak_dbtp with true_peak_ok (ceiling -1 dBTP), guard_db and a status line.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn get_master_target(&self) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            return Self::ui_bridge_tool("get_master_target", json!({}));
-        }
-        let readout = st.graph_pub.as_ref().and_then(|p| p.lock().ok()).map(|g| g.master_target.readout(&g.meter));
-        match readout {
-            Some(r) => ok_json(r),
-            None => tool_err("no engine"),
-        }
     }
 
     #[tool(name = "get_keyboard_state", description = "Read the virtual software keyboard dock state: open, expanded (fullscreen mode), the active rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums), whether it is marked or follows its instrument (auto, marked), the detected type, rigs (every rig's index, name, type, detected type and marked), target instrument, octave, sustain, swell, dual_manual, scale_fold, y_touch and synth_drag.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
@@ -5702,78 +5569,6 @@ impl McpServer {
         ok_json(sig.to_json())
     }
 
-    /// Play a live demo note phrase through a rig.
-    #[tool(name = "play_demo", description = "Play a short live note phrase through one rig in a loop on the engine's clock at the current tempo (Command::DemoPlay; never recorded audio; stop with stop_demo). rig is the 0-based rig index (0 = first rig / 'rig 1', 1 = 'rig 2'; omit for the active rig). Optional phrase overrides the automatic choice: keys | bass | lead | pad | organ | drums | wind (the wind phrase also sends CC 2 and channel pressure breath). The user hears it immediately: play it only when they asked to hear something (or to feed measure_mix / set_master_target), and stop it once done (in the attached app it also stops by itself after the stops_after_seconds its result names).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn play_demo(&self, Parameters(args): Parameters<PlayDemoArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            let mut a = json!({});
-            if let Some(r) = args.rig { a["rig"] = json!(r); }
-            if let Some(p) = &args.phrase { a["phrase"] = json!(p); }
-            drop(st);
-            return Self::ui_bridge_tool("play_demo", a);
-        }
-        let (rigs, active) = st.rigs.lock().map(|s| (s.rigs.clone(), s.active)).unwrap_or_default();
-        let n_rigs = rigs.len().max(st.graph.nodes.iter().map(|n| n.rig as usize + 1).max().unwrap_or(1));
-        let rig = args.rig.map(|r| r as usize).unwrap_or_else(|| active.min(n_rigs.saturating_sub(1)));
-        if rig >= n_rigs {
-            return tool_err(format!("no rig {rig} ({n_rigs} rig(s), 0..{})", n_rigs.saturating_sub(1)));
-        }
-        let rig_name = rigs.get(rig).map(|m| m.name.clone())
-            .unwrap_or_else(|| format!("Rig {}", control::rig_letter(rig)));
-        let inst = st.graph.nodes.iter().find(|n| {
-            n.rig as usize == rig && (n.kind.is_hosted_voice()
-                || crate::organ::is_organ(&n.kind)
-                || matches!(&n.kind, NodeKind::Lv2 { uri } if crate::lv2::discover().iter().any(|p| p.uri == uri.as_str() && p.is_instrument)))
-        });
-        let Some(inst) = inst else {
-            return tool_err(format!("rig {rig} '{rig_name}' has no instrument"));
-        };
-        let kind = match args.phrase.as_deref() {
-            Some(s) if !s.trim().is_empty() => match crate::demo::PhraseKind::parse(s) {
-                Some(k) => k,
-                None => return tool_err(format!("unknown phrase '{s}' (use keys, bass, lead, pad, organ, drums or wind)")),
-            },
-            _ => {
-                let pname = name_str(&inst.name);
-                // The rig's type (#198): its mark, else its instrument's.
-                let ty = st.rig_types.get(rig).copied().flatten()
-                    .unwrap_or_else(|| crate::keyboard::classify_instrument(&inst.kind, None, Some(pname), &[]));
-                crate::demo::kind_for(ty, None, Some(pname))
-            }
-        };
-        let bpm = st.graph_pub.as_ref().and_then(|p| p.lock().ok()).map_or(96.0, |g| g.transport.bpm);
-        if let Err(e) = send_cmd(&mut st, Command::DemoPlay { rig: rig as u8, phrase: kind }) {
-            return tool_err(e);
-        }
-        let p = crate::demo::phrase(kind);
-        let secs = p.seconds(bpm);
-        ok_json(json!({
-            "playing": true,
-            "rig": rig,
-            "rig_name": rig_name,
-            "phrase": kind.name(),
-            "title": p.title,
-            "beats": p.beats,
-            "bpm": bpm,
-            "seconds": (secs * 100.0).round() / 100.0,
-        }))
-    }
-
-    /// Stop the running rig demo phrase.
-    #[tool(name = "stop_demo", description = "Stop the running rig demo phrase (Command::DemoStop) and release any notes it holds.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn stop_demo(&self) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("stop_demo", json!({}));
-        }
-        if let Err(e) = send_cmd(&mut st, Command::DemoStop) {
-            return tool_err(e);
-        }
-        ok_json(json!({"playing": false}))
-    }
-
     /// Open or leave Show mode, the locked stage screen (#210).
     #[tool(name = "set_show_mode", description = "Open (on=true) or leave (on=false) Show mode in the running app: the locked full-window stage screen with the current song and part in large type, the next song, tempo, the master meter, one meter per live rig, a clock and a Panic button. While it is open no click or key edits the patch, the mix or the setlist; ←/→ and PageUp/PageDown step parts (Shift for songs), ↑/↓ scrolls song notes, Space toggles click/transport, Shift+T taps tempo, Ctrl+T toggles the tuner (short Esc closes it), foot switches still work, and the user leaves by holding Esc for a second and letting go. Returns what the screen shows.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_show_mode(&self, Parameters(args): Parameters<SetShowModeArgs>) -> Result<CallToolResult, McpError> {
@@ -5827,7 +5622,7 @@ impl McpServer {
     }
 
     /// All notes off on every rig (#210).
-    #[tool(name = "panic", description = "All notes off on every rig (Command::Panic): every instrument, arp and MIDI effect releases its notes and pedals, and a demo phrase stops. Routing, the mix and the setlist stay as they are. Use it when notes hang.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "panic", description = "All notes off on every rig (Command::Panic): every instrument, arp and MIDI effect releases its notes and pedals. Routing, the mix and the setlist stay as they are. Use it when notes hang.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn panic(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6027,31 +5822,6 @@ impl McpServer {
             return Self::ui_bridge_tool("add_song_from_session", serde_json::to_value(&args).unwrap_or_else(|_| json!({})));
         }
         tool_err("add_song_from_session requires the running app (connect with --attach)")
-    }
-
-    /// Show cues of songs and parts (#401).
-    #[tool(name = "get_cues", description = "Read the show cues: the messages (MIDI program change / CC / note, OSC) each song and each part sends when the setlist enters it, as lines like \"pc 1 5\", plus what was sent so far and whether MIDI output is available (the running app).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn get_cues(&self) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("get_cues", json!({}));
-        }
-        ok_json(st.setlist.cues_json())
-    }
-
-    #[tool(name = "set_cues", description = "Replace the cues of a song (song = 0-based index) or of one of its parts (also part): cues is an array of lines, [] clears. Lines: \"pc <channel 1-16> <program 0-127>\", \"cc <channel> <controller> <value>\", \"note <channel> <note or name like C3> [velocity]\" (each may end in \"@<part of a MIDI out port name>\"; default every MIDI out port and the virtual port 'kabelsalat: Show Cues'), \"osc <host>:<port> </address> [args]\". Entering a song sends its cues, then its part's; a part of the same song sends only its own. Loading or editing sends nothing. test: true also sends them now (running app).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    fn set_cues(&self, Parameters(args): Parameters<SetCuesArgs>) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().unwrap();
-        let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
-        if matches!(st.backend, Backend::Remote) {
-            drop(st);
-            return Self::ui_bridge_tool("set_cues", v);
-        }
-        match st.setlist.set_cues(&v) {
-            Ok(_) => ok_json(st.setlist.cues_json()),
-            Err(e) => tool_err(e),
-        }
     }
 
     /// Every show action and its control (#277, #437).
@@ -6742,7 +6512,7 @@ user asked for a deep sub-bass, because lower keys plus low-pitched bass presets
 - **Scales & arpeggiators:** `set_scale` snaps out-of-scale notes; add `kind=\"arp\"` into a rig \
 and configure with `set_arp` (up/down/up-down/chord/random, tempo-synced rate, octaves, gate, swing).
 
-## Mixing, sends, stage outputs & loudness
+## Mixing, sends & stage outputs
 - **Inserts & strips:** `add_insert`/`remove_insert` manage linear effect chains (omit `source` \
 for a Master insert before the limiter). `set_strip_mix` sets pan/mute/solo per source strip; \
 `set_rig_mix` sets rack vol/pan/mute/solo; `set_node_bypass` bypasses any FX/instrument/arp/MIDI-FX.
@@ -6752,10 +6522,6 @@ Never wire a cable directly into a bus node (it has no input port).
 - **Dedicated & multi-channel stage outputs:** `set_bus_output` routes a rig/aux bus to a separate \
 PipeWire sink (`list_audio_outputs`). `set_output_route` routes `master`, `click`, `player`, `rig`, \
 or `bus` to numbered channels (e.g. `output=3` for 3-4, `mono=true` for 3 alone) on a multi-channel interface.
-- **Metering & loudness:** `measure_mix` reads momentary/short-term/integrated LUFS, true peak \
-(dBTP), low-end (< 120 Hz) phase correlation & mono compatibility, and 4-band energy. \
-`set_master_target` (`spotify`/`youtube`/`tidal` = -14 LUFS, `apple` = -16, `club` = -8, or custom \
-LUFS) trims pre-limiter level while holding true peak under -1 dBTP (verify with `get_master_target`).
 
 ## Setlists, Show mode & live safety
 - `get_setlist` / `set_setlist_song` / `select_setlist_part` switch songs and parts without cutting \
@@ -6766,9 +6532,8 @@ song scope; `set_setlist_window` bounds RAM on large gigs.
 - `get_show_controls` / `set_show_control` bind pedals/CCs/notes/program changes to show actions; \
 `set_show_mode` opens the locked stage screen; `set_rack_locked` prevents accidental rack edits; \
 `preshow_check` and `audio_doctor` diagnose readiness, PipeWire quantum, RT priority, and xruns.
-- **Sound & safety:** `play_note`, `note_on`, and `play_demo` produce immediate sound on the user's \
-speakers — only trigger them when the user asked to hear something (or to feed metering), and stop \
-demos with `stop_demo` when done. Destructive actions (`delete_rig`, `install_instrument`) require \
+- **Sound & safety:** `play_note` and `note_on` produce immediate sound on the user's \
+speakers — only trigger them when the user asked to hear something. Destructive actions (`delete_rig`, `install_instrument`) require \
 `confirm: true` — always ask the user before passing `confirm: true`.";
 
 /// Unwrap a tool's `CallToolResult` text payload into a `serde_json::Value` for MCP resources.
@@ -6820,9 +6585,9 @@ impl McpServer {
                 )
                 .with_mime_type("application/json"),
             Resource::new("kabelsalat://mixer", "mixer")
-                .with_title("Mixer & Master Metering")
+                .with_title("Mixer & Sends")
                 .with_description(
-                    "Live mixer snapshot: master loudness/true-peak/band meter, master loudness target, aux buses & sends, dedicated bus outputs, and stage output routes.",
+                    "Live mixer snapshot: aux buses & sends, dedicated bus outputs, and stage output routes.",
                 )
                 .with_mime_type("application/json"),
         ]
@@ -6836,14 +6601,10 @@ impl McpServer {
             "kabelsalat://rigs" => extract_tool_json(self.get_rigs())?,
             "kabelsalat://setlist" => extract_tool_json(self.get_setlist())?,
             "kabelsalat://mixer" => {
-                let meter = extract_tool_json(self.measure_mix(Parameters(MeasureMixArgs { reset: None })))?;
-                let master_target = extract_tool_json(self.get_master_target())?;
                 let sends = extract_tool_json(self.get_sends(Parameters(GetSendsArgs {})))?;
                 let bus_outputs = extract_tool_json(self.get_bus_outputs(Parameters(GetBusOutputsArgs {})))?;
                 let output_routes = extract_tool_json(self.get_output_routes(Parameters(GetOutputRoutesArgs {})))?;
                 json!({
-                    "meter": meter,
-                    "master_target": master_target,
                     "sends": sends,
                     "bus_outputs": bus_outputs,
                     "output_routes": output_routes,
@@ -6900,12 +6661,12 @@ impl McpServer {
             .with_title("Set Up Keyboard Split"),
             Prompt::new(
                 "mix-check",
-                Some("Audit loudness, true peak, low-end mono compatibility, and master loudness target"),
+                Some("Audit mix balance, aux sends, dedicated bus outputs, and stage output routes"),
                 Some(vec![PromptArgument::new("target")
-                    .with_description("Optional loudness target: spotify (-14), apple (-16), youtube (-14), club (-8), or a LUFS number")
+                    .with_description("Optional focus area (e.g. balance, aux sends, low-end separation, or stage outputs)")
                     .with_required(false)]),
             )
-            .with_title("Mix & Loudness Check"),
+            .with_title("Mix & Routing Check"),
             Prompt::new(
                 "setup-setlist",
                 Some("Build a live setlist with songs, parts, splits/layers, send scenes, and show controls"),
@@ -6975,19 +6736,18 @@ impl McpServer {
             }
             "mix-check" => {
                 let target_line = match arg("target") {
-                    Some(t) => format!("Target loudness: {t}.\n"),
-                    None => "Check balance and loudness against standard streaming/live targets (e.g. -14 LUFS, true peak < -1 dBTP).\n".into(),
+                    Some(t) => format!("Focus area: {t}.\n"),
+                    None => "Audit rig/strip levels, aux sends, EQ separation, and stage output routing.\n".into(),
                 };
                 let text = format!(
-                    "Perform a mix and loudness check on the current kabelsalat session.\n{target_line}\n\
+                    "Perform a mix and routing check on the current kabelsalat session.\n{target_line}\n\
                      Workflow:\n\
-                     1. Read `kabelsalat://mixer` (or call `measure_mix`, `get_master_target`, `get_sends`) and `list_channels`.\n\
-                     2. Inspect momentary/short-term/integrated LUFS, true peak (dBTP vs -1 dBTP ceiling), low-end (< 120 Hz) phase correlation / mono compatibility, and 4-band energy.\n\
-                     3. If no sound has played yet and the user approves, run a short `play_demo` (then `stop_demo`) to gather a real measurement.\n\
-                     4. Recommend or apply targeted fixes (`set_rig_mix`, `set_strip_mix`, `eq3` via `set_param`, or `set_master_target`), then re-check `get_master_target`."
+                     1. Read `kabelsalat://mixer` (or call `get_sends`, `get_bus_outputs`, `get_output_routes`) and `list_channels`.\n\
+                     2. Inspect rig/strip gain, pan, mute/solo states, pre/post send levels, and insert chains (e.g. `eq3` balance across overlapping rigs).\n\
+                     3. Recommend or apply targeted fixes (`set_rig_mix`, `set_strip_mix`, `set_send`, or `eq3` via `set_param`), then re-check `kabelsalat://mixer`."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-                    .with_description("Audit master loudness, true peak, and low-end mono compatibility"))
+                    .with_description("Audit mix balance, aux sends, and stage output routes"))
             }
             "setup-setlist" => {
                 let songs_line = match arg("songs") {
@@ -7428,34 +7188,6 @@ mod tests {
         bridge::XRUNS.store(5, Ordering::Relaxed);
         tool_json(&server.reset_engine_peaks());
         assert_eq!(tool_json(&server.get_engine_info())["xruns"], 0, "a reset zeroes the xrun count");
-    }
-
-    #[test]
-    fn headless_set_master_target_reaches_the_engine_and_reads_back() {
-        let (server, mut engine) = local_server();
-        let mut buf = vec![0.0f32; 256 * 2];
-        let mut render = |engine: &mut GraphEngine| for _ in 0..4 { engine.render(&mut buf, 2) };
-        render(&mut engine);
-        assert!(tool_json(&server.get_master_target())["target_lufs"].is_null());
-        // Nothing sounds in the demo patch: the target is stored, the answer says why nothing moved.
-        let set = tool_json(&server.set_master_target(Parameters(SetMasterTargetArgs { target: Some("apple".into()), lufs: None })));
-        assert_eq!(set["target_lufs"], -16.0);
-        assert!(set["status"].as_str().unwrap().contains("no sound was measured"), "{set}");
-        render(&mut engine);
-        assert_eq!(engine.master_target().lufs, Some(-16.0), "the engine holds it");
-        let read = tool_json(&server.get_master_target());
-        assert_eq!((read["target_lufs"].as_f64(), read["gain_db"].as_f64()), (Some(-16.0), Some(0.0)), "{read}");
-        assert_eq!(tool_json(&server.get_status())["master_target"]["target_lufs"], -16.0);
-        // A number, off, and what is refused.
-        tool_json(&server.set_master_target(Parameters(SetMasterTargetArgs { target: None, lufs: Some(-11.5) })));
-        render(&mut engine);
-        assert_eq!(engine.master_target().lufs, Some(-11.5));
-        tool_json(&server.set_master_target(Parameters(SetMasterTargetArgs { target: Some("off".into()), lufs: None })));
-        render(&mut engine);
-        assert_eq!(engine.master_target(), crate::meter::MasterTarget::OFF);
-        let bad = server.set_master_target(Parameters(SetMasterTargetArgs { target: Some("loud".into()), lufs: None }));
-        let bad = serde_json::to_value(bad.as_ref().unwrap()).unwrap();
-        assert_eq!(bad["isError"], true, "{bad}");
     }
 
     /// Local-backend server with a real (voice-less) engine the test drains
@@ -8156,7 +7888,6 @@ mod tests {
                     rigs: Some(vec![SetlistPartRigArg { rig: 0, key_lo: Some(36), key_hi: Some(84), transpose: Some(0), level: Some(0.9), pan: Some(-0.25), vel_lo: None, vel_hi: None, vel_curve: None, float: None }]),
                     fx: None,
                     buses: None,
-                    cues: None,
                     capture_knobs: None, scene: None,
                 },
                 SetlistPartArg {
@@ -8167,7 +7898,6 @@ mod tests {
                     }]),
                     fx: None,
                     buses: None,
-                    cues: None,
                     capture_knobs: None, scene: None,
                 },
             ]),
@@ -8229,7 +7959,6 @@ mod tests {
                 rigs: Some(vec![SetlistPartRigArg { rig: 0, key_lo: None, key_hi: None, transpose: None, level: None, pan: None, vel_lo: None, vel_hi: None, vel_curve: Some("loud".into()), float: None }]),
                 fx: None,
                 buses: None,
-                cues: None,
                 capture_knobs: None, scene: None,
             }]),
             move_to: None, remove: None,
@@ -8376,33 +8105,6 @@ mod tests {
         engine.render(&mut buf, 2);
         let listed = tool_json(&server.get_bus_outputs(Parameters(GetBusOutputsArgs {})));
         assert!(listed["buses"].as_array().unwrap().iter().any(|b| b["rig"] == json!(0) && b["output"].is_null()), "{listed}");
-    }
-
-    #[test]
-    fn play_demo_and_stop_demo_drive_engine_headless() {
-        let (server, mut engine) = local_server();
-        let mut buf = vec![0.0f32; 256 * 2];
-        let _ = server.set_bpm(Parameters(SetBpmArgs { bpm: 120.0 }));
-        engine.render(&mut buf, 2);
-
-        let started = tool_json(&server.play_demo(Parameters(PlayDemoArgs { rig: Some(0), phrase: Some("bass".into()) })));
-        assert_eq!(started["playing"], json!(true));
-        assert_eq!(started["rig"], json!(0));
-        assert_eq!(started["phrase"], json!("bass"));
-        assert_eq!(started["beats"], json!(16.0));
-        assert_eq!(started["seconds"], json!(8.0));
-        engine.render(&mut buf, 2);
-        assert_eq!(engine.demo_pub(), Some(crate::engine::DemoPub { rig: 0, phrase: crate::demo::PhraseKind::Bass }));
-
-        let bad_rig = server.play_demo(Parameters(PlayDemoArgs { rig: Some(5), phrase: None }));
-        assert_eq!(bad_rig.unwrap().is_error, Some(true));
-        let bad_phrase = server.play_demo(Parameters(PlayDemoArgs { rig: Some(0), phrase: Some("kazoo".into()) }));
-        assert_eq!(bad_phrase.unwrap().is_error, Some(true));
-
-        let stopped = tool_json(&server.stop_demo());
-        assert_eq!(stopped["playing"], json!(false));
-        engine.render(&mut buf, 2);
-        assert_eq!(engine.demo_pub(), None);
     }
 
     #[test]
@@ -8586,7 +8288,7 @@ mod tests {
                         transpose: None, level: None, pan: None,
                         vel_lo: None, vel_hi: None, vel_curve: None, float: None,
                     }]),
-                    fx: None, buses: None, cues: None, capture_knobs: None, scene: None,
+                    fx: None, buses: None, capture_knobs: None, scene: None,
                 },
             ]),
             move_to: None,
@@ -8729,7 +8431,6 @@ mod tests {
             "low_octave: 1",
             "Dexed",
             "set_send",
-            "set_master_target",
             "confirm: true",
         ] {
             assert!(
@@ -8738,8 +8439,13 @@ mod tests {
             );
         }
         assert!(
-            !instructions.contains("listen(") && !instructions.contains("listening model"),
-            "instructions should not reference removed listen tool"
+            !instructions.contains("listen(")
+                && !instructions.contains("listening model")
+                && !instructions.contains("set_master_target")
+                && !instructions.contains("measure_mix")
+                && !instructions.contains("play_demo")
+                && !instructions.contains("stop_demo"),
+            "instructions should not reference removed tools"
         );
     }
 
@@ -8747,10 +8453,13 @@ mod tests {
     fn all_tools_have_annotations_and_listen_is_removed() {
         let (server, _engine) = local_server();
         let tools = server.tool_router.list_all();
-        assert!(tools.len() >= 150, "expected >= 150 tools, got {}", tools.len());
+        assert!(tools.len() >= 120, "expected >= 120 tools, got {}", tools.len());
         assert!(
-            !tools.iter().any(|t| t.name.as_ref() == "listen"),
-            "listen tool must be removed"
+            !tools.iter().any(|t| matches!(
+                t.name.as_ref(),
+                "listen" | "get_cues" | "set_cues" | "get_master_target" | "set_master_target" | "measure_mix" | "play_demo" | "stop_demo"
+            )),
+            "removed tools must not be registered"
         );
         for t in &tools {
             assert!(
@@ -8768,7 +8477,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
         };
-        for ro in ["get_graph", "get_status", "get_matrix", "list_sessions", "preshow_check", "audio_doctor", "measure_mix"] {
+        for ro in ["get_graph", "get_status", "get_matrix", "list_sessions", "preshow_check", "audio_doctor"] {
             let a = by_name(ro);
             assert_eq!(a.read_only_hint, Some(true), "{ro} should be read_only");
             assert_eq!(a.destructive_hint, Some(false), "{ro} should not be destructive");
@@ -8821,6 +8530,7 @@ mod tests {
                 "kabelsalat://status" => {
                     assert!(parsed.get("sample_rate").is_some(), "{parsed}");
                     assert!(parsed.get("nodes").is_some(), "{parsed}");
+                    assert!(parsed.get("meter").is_none() && parsed.get("master_target").is_none(), "{parsed}");
                 }
                 "kabelsalat://graph" => {
                     assert!(parsed["nodes"].is_array(), "{parsed}");
@@ -8835,9 +8545,10 @@ mod tests {
                     assert!(parsed.get("show_controls").is_some(), "{parsed}");
                 }
                 "kabelsalat://mixer" => {
-                    for k in ["meter", "master_target", "sends", "bus_outputs", "output_routes"] {
+                    for k in ["sends", "bus_outputs", "output_routes"] {
                         assert!(parsed.get(k).is_some(), "mixer resource missing {k}: {parsed}");
                     }
+                    assert!(parsed.get("meter").is_none() && parsed.get("master_target").is_none(), "{parsed}");
                 }
                 _ => unreachable!(),
             }

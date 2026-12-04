@@ -232,11 +232,9 @@ pub fn run(s: &Session, installed: &Installed, buffer_frames: u32, sample_rate: 
     rigs.sort_unstable();
     rigs.dedup();
     for &rig in &rigs {
-        let first = graph.nodes.iter().find(|n| n.rig == rig && is_instrument(n, &graph, installed)).expect("a rack with an instrument");
-        let ty = s.rig_types.get(rig as usize).copied().flatten().unwrap_or_else(|| crate::keyboard::classify_instrument(&first.kind, None, None, &[]));
         rack.send(Command::SetRigMix { rig, vol: None, pan: None, mute: None, solo: Some(true) });
         rack.settle(SETTLE);
-        rack.send(Command::DemoPlay { rig, phrase: crate::demo::kind_for(ty, None, None) });
+        rack.send_all(CHORD.map(|note| Command::NoteOn { note, velocity: 0.8, source: SourceId::Keys, channel: 0 }));
         let mut peak = 0.0f32;
         for _ in 0..rack.blocks_in(LISTEN) {
             peak = peak.max(rack.block().0);
@@ -251,7 +249,7 @@ pub fn run(s: &Session, installed: &Installed, buffer_frames: u32, sample_rate: 
             peak = peak.max(rack.block().0);
             std::thread::sleep(block_time);
         }
-        rack.send(Command::DemoStop);
+        rack.send_all(CHORD.map(|note| Command::NoteOff { note, source: SourceId::Keys, channel: 0 }));
         probe.rigs.push((rig, peak));
     }
     if let Some(&last) = rigs.last() {

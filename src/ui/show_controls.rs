@@ -928,7 +928,7 @@ impl DemoApp {
             }
         });
         Self::settings_gap(ui);
-        let cfg_display = crate::plugin_dirs::display(&crate::assistant::config_path());
+        let cfg_display = crate::plugin_dirs::display(&crate::config::config_path());
         Self::settings_row(
             ui,
             "Config file",
@@ -1562,14 +1562,11 @@ mod tests {
 
     #[test]
     fn the_show_control_tools_are_in_every_table_and_cover_program_devices() {
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
         for name in ["get_show_controls", "set_show_control", "get_config", "set_config"] {
-            assert!(names.contains(&name), "assistant tools miss {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS miss {name}");
             assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP misses {name}");
         }
-        assert!(!names.contains(&"set_setlist_footswitch"), "one tool for every action");
+        assert!(!UI_BRIDGE_TOOLS.contains(&"set_setlist_footswitch"), "one tool for every action");
         let mut app = DemoApp::new_with_sink(None);
         let v: serde_json::Value = serde_json::from_str(&app.exec_tool("set_show_control", &serde_json::json!({"action": "record", "note": 40, "device": 0}))).unwrap();
         assert_eq!(v["actions"].as_array().unwrap().iter().find(|r| r["action"] == "record").unwrap()["control"]["note"], 40, "{v}");

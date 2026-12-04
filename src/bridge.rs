@@ -88,7 +88,8 @@ pub(crate) fn refused_while_paused(req: &Value) -> bool {
     let reads = tool.starts_with("get_")
         || tool.starts_with("list_")
         || tool.starts_with("search_")
-        || matches!(tool, "preshow_check" | "audio_doctor");
+        || tool.starts_with("inspect_")
+        || matches!(tool, "preshow_check" | "audio_doctor" | "record_status" | "soundcheck_status");
     op == Some("cmd") || (op == Some("ui") && !reads)
 }
 
@@ -213,6 +214,30 @@ pub fn socket_path() -> PathBuf {
     }
     let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
     PathBuf::from(home).join(".cache").join("kabelsalat.sock")
+}
+
+/// Pretty-printed MCP client configuration JSON (`mcpServers` entry) for
+/// Claude Desktop, Cursor, and other JSON-configured MCP clients.
+pub fn mcp_client_config_json(bin: &str) -> String {
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "kabelsalat": {
+                "command": bin,
+                "args": ["mcp", "--attach"],
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
+/// Ready-to-run Claude Code CLI command to register kabelsalat's attached MCP server.
+pub fn mcp_claude_add_command(bin: &str) -> String {
+    if bin.chars().any(char::is_whitespace) {
+        let escaped = bin.replace('\'', "'\\''");
+        format!("claude mcp add kabelsalat -- '{escaped}' mcp --attach")
+    } else {
+        format!("claude mcp add kabelsalat -- {bin} mcp --attach")
+    }
 }
 
 /// Start the bridge thread for the running app. `bus` is the UI's shared
@@ -451,9 +476,6 @@ fn handle_line_with_pub(
                 Err(e) => err_reply(e),
             }
         }
-        // The audio judge records the master and waits for the listening
-        // model: seconds, on this connection's thread, never the UI's.
-        Some("listen") => json!({"ok": true, "data": crate::listen::listen(req.get("args").unwrap_or(&json!({})))}),
         Some("query") => match req.get("name").and_then(Value::as_str) {
             Some("get_graph") => {
                 // The engine's publication is authoritative; the UI's copy
@@ -744,11 +766,20 @@ mod tests {
     }
 
     #[test]
-    fn listen_is_answered_on_the_bridge_thread() {
-        let (bus, _drain, graph, level, rigs) = fixtures();
-        let reply = handle_line(r#"{"op":"listen","args":{"attributes":"warm"}}"#, &bus, &graph, &level, 48000.0, &rigs);
-        assert_eq!(reply["ok"], json!(true));
-        assert!(reply["data"].as_str().unwrap().starts_with("listen: no listening model"), "{reply}");
+    fn mcp_config_helpers_format_valid_snippets() {
+        let json_str = mcp_client_config_json("kabelsalat");
+        let parsed: Value = serde_json::from_str(&json_str).expect("valid JSON");
+        assert_eq!(parsed["mcpServers"]["kabelsalat"]["command"], json!("kabelsalat"));
+        assert_eq!(parsed["mcpServers"]["kabelsalat"]["args"], json!(["mcp", "--attach"]));
+
+        assert_eq!(
+            mcp_claude_add_command("kabelsalat"),
+            "claude mcp add kabelsalat -- kabelsalat mcp --attach"
+        );
+        assert_eq!(
+            mcp_claude_add_command("/opt/my apps/kabelsalat"),
+            "claude mcp add kabelsalat -- '/opt/my apps/kabelsalat' mcp --attach"
+        );
     }
 
     #[test]
@@ -758,6 +789,7 @@ mod tests {
             "not json at all",
             "{}",
             r#"{"op":"frobnicate"}"#,
+            r#"{"op":"listen","args":{"attributes":"warm"}}"#,
             r#"{"op":"cmd"}"#,
             r#"{"op":"cmd","cmd":{"NoSuchVariant":{}}}"#,
             r#"{"op":"query","name":"nope"}"#,

@@ -496,19 +496,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Rules 6, 23, 66: the three tools are in the assistant's table, served
+    /// Rules 6, 23, 66: the three tools are in MCP, served
     /// over the UI bridge, and do what the page does.
     #[test]
     fn the_folder_tools_are_offered_served_and_rescan() {
-        let names: Vec<String> = crate::assistant::tools()
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
-            .collect();
         for tool in plugin_dirs::EDIT_TOOLS.into_iter().chain([plugin_dirs::LIST_TOOL]) {
-            assert!(names.iter().any(|n| n == tool), "assistant tools miss {tool}");
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS misses {tool}");
+            assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{tool}\"")), "MCP misses {tool}");
         }
         assert!(tool_is_read_only(plugin_dirs::LIST_TOOL));
         for tool in plugin_dirs::EDIT_TOOLS {

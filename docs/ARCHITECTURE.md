@@ -21,8 +21,8 @@ agents are in [AGENTS.md](../AGENTS.md).
   `Auto` tries PipeWire → JACK → ALSA; persisted in `config.json` (`audio_backend`),
   overridable via `KABELSALAT_AUDIO_BACKEND`, switchable live in Settings → Audio
   and via `set_audio_backend`.
-- `control.rs` — the typed control plane: `Command` (one API for UI, assistant,
-  CLI and MCP), `Graph`/`Node`/`Edge` (nodes carry their `rig`), `Rig`,
+- `control.rs` — the typed control plane: `Command` (one API for UI, CLI and
+  MCP), `Graph`/`Node`/`Edge` (nodes carry their `rig`), `Rig`,
   `RigSnapshot`, `RigZone` (`Command::SetRigZones`), `merge_rigs`/`split_rigs`,
   the lock-free `command_bus()` (rtrb).
 - `setlist.rs` — gig setlist model (#204): `Setlist`, `Song` (optional BPM and
@@ -182,8 +182,8 @@ agents are in [AGENTS.md](../AGENTS.md).
   effect, MIDI FX, utility; `PluginSubtype`: Synths, Organs, Delay & Reverb,
   Dynamics, Analyzers, …). LV2 plugins are sorted by the scan's instrument /
   MIDI flags (rule 72) and then their lv2core class, CLAP by features, and VST3
-  by `sub_categories` and name. The Plugins stage, the Mixer's insert picker,
-  the in-app assistant and MCP `list_plugins` all filter this one list
+  by `sub_categories` and name. The Plugins stage, the Mixer's insert picker
+  and MCP `list_plugins` all filter this one list
   (`PluginListFilter`), so they never disagree about a plugin. CLAP and VST3
   instruments/audio effects/utilities can be hosted (as rack units, strip
   inserts, aux bus inserts and master inserts); CLAP note effects are listed
@@ -204,8 +204,7 @@ agents are in [AGENTS.md](../AGENTS.md).
   value, LV2 preset, programme change), and `load` sends each along its own
   path. `Libraries` scans on a thread of its own and keeps the results;
   `search` / `find` are the one search for every library, and the
-  `list_sounds` / `load_sound` tools of the app, MCP and the Jev plan all
-  answer from here.
+  `list_sounds` / `load_sound` tools of the app and MCP all answer from here.
 - `main_controls.rs` — the few parameters a plugin's designer marked as most
   important: one `MainControls` list per plugin, the rule that finds it
   (`resolve`), knob labels, and name lookup for agents and CC bindings.
@@ -297,25 +296,24 @@ agents are in [AGENTS.md](../AGENTS.md).
   true-peak excess over −1 dBTP (after the fact: the master has no
   lookahead). Trim and guard are exactly 1.0 without a target. The state is
   published as `GraphPub.master_target` and saved with the session.
-- `listen.rs` — the audio judge behind the agent's `listen` tool (#35): an
-  armed master tap (pushes only while a listen records), the clip sent as mono
-  16 kHz WAV with the meter's numbers to an audio-capable OpenRouter model
-  (`agent_listen_model`, default Gemini 3.8 Flash, `reasoning: low`), which
-  answers in text (0-10 per attribute plus what it heard). The acting model
-  and Jev read that text, never the audio (rule 82). `listen-test` checks the
-  model ranks known reference clips (real Surge patches) the right way round.
 - `ui.rs` / `theme.rs` — eframe/egui app: rack with physics cables and flip,
   rigs strip, mixer, matrix, sessions, plugin browser, native plugin editors,
-  bottom dock (keyboard or assistant); `theme.rs` is the single palette source
+  on-screen keyboard dock, `Settings → MCP`, and the bridge tool dispatcher
+  (`UI_BRIDGE_TOOLS` / `exec_tool_with_origin`) serving `mcp --attach` with
+  live rack highlights, top-bar MCP status/pause and single-step `Ctrl+Z` undo
+  bursts; `theme.rs` is the single palette source
   (design spec: [design-reference-analysis.md](design-reference-analysis.md)).
 - `bridge.rs` — unix socket `$XDG_RUNTIME_DIR/kabelsalat.sock` between the
-  running app and `kabelsalat mcp --attach` / `kabelsalat send`.
-- `mcp.rs` / `assistant.rs` — MCP server (headless or attached) and the
-  built-in assistant; both expose the same tools (AGENTS.md rule 6). The
-  assistant's worker asks a decisions model first (`SHORTCUTS`: one row per
-  request it settles, each a plan of tool calls) and hands the rest to a chat
-  model. `llm.rs` is the one client and the route per role (decide, act).
-  The agent takes text only: there is no image input.
+  running app and `kabelsalat mcp --attach` / `kabelsalat send`, plus client
+  config snippet helpers for `Settings → MCP`.
+- `mcp.rs` — first-class MCP server (`rmcp`, headless `kabelsalat mcp` or live
+  `kabelsalat mcp --attach`) exposing the control plane 1:1 with rich server
+  `instructions`, read-only/destructive/idempotent `ToolAnnotations`, live JSON
+  resources (`kabelsalat://status`, `kabelsalat://graph`, `kabelsalat://rigs`,
+  `kabelsalat://setlist`, `kabelsalat://mixer`) and musician starter prompts
+  (`build-rig`, `setup-keyboard-split`, `mix-check`, `setup-setlist`,
+  `troubleshoot-audio`). External agents talk to kabelsalat over MCP; there is
+  no built-in LLM client or audio-judge module.
 - `session.rs` — sessions (multi-rig), templates.
 - `crash.rs` — crash reports (#279): a fatal signal or a panic writes
   `crash-<local time>-<pid>.txt` into `~/.local/state/kabelsalat/crashes`
@@ -340,6 +338,15 @@ agents are in [AGENTS.md](../AGENTS.md).
   SIGSEGV, a panic and a segfault.
 
 ## 0. Decision log
+
+- **2026-12-04** — **MCP-only external agent control (supersedes built-in
+  assistant & `listen`).** Removed the in-app chat dock, OpenRouter LLM client
+  (`assistant.rs`, `llm.rs`) and external-model audio judge (`listen.rs`).
+  External AI agents (Claude Code, Claude Desktop, Cursor, …) drive kabelsalat
+  directly through `mcp.rs` (`kabelsalat mcp --attach` over `bridge.rs` or
+  headless `kabelsalat mcp`) with full `ServerInfo::instructions`, tool
+  annotations, live MCP resources, starter prompts, `Settings → MCP` setup
+  snippets and pause control, live rack highlights and grouped `Ctrl+Z` undo.
 
 - **2026-11-18** — **MIDI strips (AUM parity, #86).** A MIDI effect is a graph
   node (`NodeKind::MidiFx`: a built-in transposer, or an LV2 plugin that has a

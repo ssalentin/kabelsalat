@@ -407,11 +407,9 @@ mod tests {
 
     #[test]
     fn the_level_tools_are_in_every_table() {
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
         for name in ["set_level", "set_setlist_set"] {
-            assert!(names.contains(&name), "assistant tools miss {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS miss {name}");
+            assert!(include_str!("../mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP misses {name}");
             assert!(!tool_is_read_only(name));
         }
     }

@@ -142,7 +142,7 @@ machine's load. This holds for every agent and subagent.
   modules and every test a rule names for that area (e.g. `held_notes`,
   rule 41). Plus everything CI cannot do and this machine can: CLI
   self-tests with real plugins, the plugin tests that return early on CI
-  (`docs/PACKAGING.md`), `agent-eval`, and, where the machine has them,
+  (`docs/PACKAGING.md`), and, where the machine has them,
   audio and MIDI hardware and screenshots of the real app. What it cannot
   do becomes the PR's bench test (next section).
 - **CI gates merges (`ci`) and releases (`test (x86_64)`, `test (aarch64)`):**
@@ -177,8 +177,8 @@ and never passed off as tested.**
   | `display` | the real app in a desktop session | `editor-test`, `scripts/shot.sh` + vision review, `wtype` key injection, plugin editor windows |
 
   A headless machine still runs everything else: unit tests, the offline
-  engine, self-tests with the plugins it has, `offline_shots` images
-  (rule 148), `listen-test`.
+  engine, self-tests with the plugins it has, and `offline_shots` images
+  (rule 148).
 - **Every PR body has a `## Bench test` section** (it is in the PR
   template). Write `none: <reason>` when nothing is left, including when
   this machine has the hardware and you ran the test (its output goes under
@@ -271,27 +271,18 @@ and never passed off as tested.**
   `sound-library-test [id=query...]`, `organ-test`, `vital-test <patch.vital> [out.wav]`,
   `analysis-test [--save <dir>]` (spectra, master crackle, noise routing and
   delay compensation through the engine without plugins; Surge adds a note),
-  `listen-test [--model <id>] [--runs N] [--audio-only] [--reasoning <effort|default>] [--rate <Hz|native>]`
-  (calls the listening model; prints rankings and latency),
   `catalog-install-test [id...]` (downloads distro packages without
   installing them, runs release and source routes in a scratch home, then
   loads and plays every card; a card with no route for this CPU plays the
   bundle you put in `~/.clap`/`~/.lv2` by hand; wind cards are also blown
   with CC2; default: every card that is not a source build)
   (`./target/debug/kabelsalat <name>`).
-- **Agent changes:** `kabelsalat agent-eval [--model <id>] [--runs N]
-  [--task <name>] [--no-jev]` runs the in-app agent over 26 scripted requests
-  (headless app, offline engine, real Surge voices, plus YANES and setBfree
-  for `yanes_bass` / `organ_jazz` / `organ_no_pad`; it calls the configured
-  model APIs and costs a few cents; `listen_bright` also calls the listening
-  model) and `kabelsalat jev-test` shows Jev's
-  decisions. A new shortcut row
-  needs an eval task and a `JEV_SAMPLES` line. Surge logs to stdout: filter
-  with
-  `| grep -E '^(  [a-z]|\||agent-eval)'`. Unit tests of the loop run on
-  `llm::fake::FakeTransport` (rule 37).
-- **Agents:** `kabelsalat mcp` (headless) or `kabelsalat mcp --attach` (drive
-  the running app); one-shot: `kabelsalat send '<json>'`.
+- **Agents / MCP:** `kabelsalat mcp` (headless) or `kabelsalat mcp --attach`
+  (drive the running app over `$XDG_RUNTIME_DIR/kabelsalat.sock`); one-shot:
+  `kabelsalat send '<json>'`. Check MCP changes with
+  `cargo test --bin kabelsalat mcp::` and `cargo test --bin kabelsalat bridge::`,
+  and keep `src/mcp.rs` tools/annotations/resources/prompts in parity with
+  `UI_BRIDGE_TOOLS` / `exec_tool_with_origin` in `src/ui.rs` (rule 6).
 - **Screenshots of the real app:** launch, wait until the compositor shows
   your pid as the active window, fullscreen it (rule 55; commands: local
   setup file), inject keys with `wtype -k F4` (rule 24), then
@@ -334,10 +325,11 @@ Learned so far (2026-11-15, UI polish pass):
    or it reshuffles when another rig grows.
 5. **No decoration over function:** watermarks/ambient marks must never
    overlap panels or controls (the bottom-right "spider" was removed).
-6. **Agent parity:** every tool named in a prompt or tool description must
-   exist in BOTH `assistant::tools()` and `exec_tool` (and MCP). The assistant
-   could not wire racks because `get_graph` was referenced but missing — an
-   agent that cannot inspect the graph cannot act on it.
+6. **Agent parity:** every tool named in MCP instructions or prompts must
+   exist in `src/mcp.rs` AND (when UI-backed) `UI_BRIDGE_TOOLS` /
+   `exec_tool_with_origin` in `src/ui.rs`. An agent could not wire racks when
+   `get_graph` was referenced but missing — an agent that cannot inspect the
+   graph cannot act on it.
 7. **Boxed text needs breathing room:** chips/mini-buttons get explicit
    padding (≥ 8px horizontal, ≥ 4px vertical) and a min size larger than the
    galley; never let text touch a box boundary.
@@ -394,9 +386,9 @@ Learned so far (2026-11-15, UI polish pass):
     MIN_UNIT_H/MIN_MID_W and an oversized rack pans (wheel) inside a clip —
     hits outside the clip are Background.
 23. **The agent operates globally:** every rig action the UI offers (add,
-    delete, select, mix, add_node into rig N) is an agent tool in
-    `assistant::tools()` + `exec_tool` + MCP; destructive ones need
-    `confirm=true` after asking the user.
+    delete, select, mix, add_node into rig N) is an MCP tool in `src/mcp.rs` +
+    `UI_BRIDGE_TOOLS` / `exec_tool_with_origin`; destructive ones carry
+    destructive tool annotations and/or `confirm=true`.
 24. **Live-app automation is focus-guarded:** the user may be using the
     desktop — send `wtype` keys or `scripts/click.sh` clicks and take `grim` evidence only after
     checking `hyprctl activewindow` is kabelsalat (scripts must abort

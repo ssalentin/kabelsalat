@@ -34,8 +34,16 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
-use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt};
+use rmcp::model::{
+    CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+    JsonObject, ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt,
+    PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{
+    tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -94,6 +102,8 @@ struct State {
     record_sync: bool,
     /// Single-rig preset directory (isolated in unit tests).
     rig_presets_dir: std::path::PathBuf,
+    /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
+    sessions_dir: std::path::PathBuf,
     /// Default folder for standalone saved setlists (isolated in unit tests).
     setlists_dir_default: std::path::PathBuf,
     /// Custom user-configured setlists folder (`None` uses `setlists_dir_default`).
@@ -232,6 +242,79 @@ struct FxChainArgs {
     rig: Option<usize>,
     /// The strip's source node id (see get_graph); default: the rig's first strip with a linear chain.
     source: Option<u32>,
+}
+
+/// Default folder for saved session packages (`~/kabelsalat-sessions`).
+fn default_sessions_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+        .join("kabelsalat-sessions")
+}
+
+/// List saved `.ksalat` session names inside `dir` (sorted alphabetically).
+fn list_saved_sessions_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension().is_some_and(|x| x == "ksalat") {
+                        p.file_stem().map(|s| s.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Arguments for `set_matrix_cell`.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SetMatrixCellArgs {
+    /// Instrument node id (see get_graph / get_matrix).
+    node: NodeId,
+    /// Source row: "keys" (computer keyboard), "hw_all", or "hw:<device index>".
+    source: String,
+    /// Route (true) or unroute (false).
+    on: bool,
+}
+
+/// Arguments for `select_rig`.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SelectRigArgs {
+    /// 0-based rig (rack) index (see get_rigs).
+    rig: usize,
+    /// Optional: true = only the shown rig plays (others sleep); false = all rigs play.
+    only: Option<bool>,
+}
+
+/// Arguments for `save_session` and `load_session`.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SessionNameArgs {
+    /// Saved session name (no slashes; stored as `<name>.ksalat`).
+    name: String,
+}
+
+/// Arguments for `set_octave`.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SetOctaveArgs {
+    /// Computer-keyboard base octave (1..=7).
+    octave: u8,
+}
+
+/// Arguments for `play_note`.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PlayNoteArgs {
+    /// MIDI note number (0..=127, e.g. 60 = C4).
+    note: u8,
+    /// Duration in milliseconds before automatic note-off (default 500, clamped 20..=8000).
+    ms: Option<u64>,
+    /// Velocity 0.0..=1.0 (default 0.8; used in headless mode).
+    velocity: Option<f32>,
+    /// Optional source ("keys" default, or "hw:<device>").
+    source: Option<String>,
 }
 
 /// Arguments for `load_rig`.
@@ -582,7 +665,7 @@ fn headless_show_controls(st: &State) -> Value {
 
 fn headless_config_json(st: &State) -> Value {
     json!({
-        "config_path": crate::plugin_dirs::display(&crate::assistant::config_path()),
+        "config_path": crate::plugin_dirs::display(&crate::config::config_path()),
         "show_mode": st.show_mode_cfg.to_json(),
         "show_controls": headless_show_controls(st),
         "session": {
@@ -609,9 +692,9 @@ fn headless_config_json(st: &State) -> Value {
             "midi_through": crate::config::midi_through(),
         },
         "audio": {
-            "backend": crate::assistant::load_audio_backend().as_str(),
-            "output": crate::assistant::load_config_str("audio_output"),
-            "buffer_frames": crate::assistant::load_buffer_frames(),
+            "backend": crate::config::load_audio_backend().as_str(),
+            "output": crate::config::load_config_str("audio_output"),
+            "buffer_frames": crate::config::load_buffer_frames(),
         },
     })
 }
@@ -718,10 +801,10 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
                 .as_f64()
                 .filter(|n| n.is_finite())
                 .ok_or("cable_opacity must be between 0.3 and 1.0")? as f32;
-            if !(crate::assistant::MIN_CABLE_OPACITY..=crate::assistant::MAX_CABLE_OPACITY).contains(&x) {
+            if !(crate::config::MIN_CABLE_OPACITY..=crate::config::MAX_CABLE_OPACITY).contains(&x) {
                 return Err("cable_opacity must be between 0.3 and 1.0".into());
             }
-            Some(crate::assistant::clamp_cable_opacity(x))
+            Some(crate::config::clamp_cable_opacity(x))
         }
     };
     let cable_tension = match obj.get("cable_tension") {
@@ -731,10 +814,10 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
                 .as_f64()
                 .filter(|n| n.is_finite())
                 .ok_or("cable_tension must be between 0.0 and 1.0")? as f32;
-            if !(crate::assistant::MIN_CABLE_TENSION..=crate::assistant::MAX_CABLE_TENSION).contains(&x) {
+            if !(crate::config::MIN_CABLE_TENSION..=crate::config::MAX_CABLE_TENSION).contains(&x) {
                 return Err("cable_tension must be between 0.0 and 1.0".into());
             }
-            Some(crate::assistant::clamp_cable_tension(x))
+            Some(crate::config::clamp_cable_tension(x))
         }
     };
     let cpu_overlay = obj.get("cpu_overlay").map(|v| parse_bool("cpu_overlay", v)).transpose()?;
@@ -786,7 +869,7 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     }
     if let Some(on) = autosave {
         st.autosave = on;
-        let _ = crate::assistant::save_session_autosave(on);
+        let _ = crate::config::save_session_autosave(on);
         changed.push("autosave");
     }
     if let Some(on) = reopen_last {
@@ -804,7 +887,7 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     }
     if let Some(on) = reduce_motion {
         st.reduce_motion = on;
-        let _ = crate::assistant::save_reduce_motion(on);
+        let _ = crate::config::save_reduce_motion(on);
         changed.push("reduce_motion");
     }
     if let Some(scale) = ui_scale {
@@ -814,17 +897,17 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     }
     if let Some(op) = cable_opacity {
         st.cable_opacity = op;
-        let _ = crate::assistant::save_cable_opacity(op);
+        let _ = crate::config::save_cable_opacity(op);
         changed.push("cable_opacity");
     }
     if let Some(ten) = cable_tension {
         st.cable_tension = ten;
-        let _ = crate::assistant::save_cable_tension(ten);
+        let _ = crate::config::save_cable_tension(ten);
         changed.push("cable_tension");
     }
     if let Some(on) = cpu_overlay {
         st.cpu_overlay = on;
-        let _ = crate::assistant::save_config_value("ui_cpu_overlay", Value::Bool(on));
+        let _ = crate::config::save_config_value("ui_cpu_overlay", Value::Bool(on));
         changed.push("cpu_overlay");
     }
     if let Some(on) = system_ime {
@@ -1755,17 +1838,6 @@ struct SetKeyboardModeArgs {
 struct MeasureMixArgs {
     /// Restart the integrated-loudness gate from now (default false).
     reset: Option<bool>,
-}
-
-/// Arguments for `listen`.
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ListenArgs {
-    /// Words the sound should match, each scored 0-10 (e.g. ["8-bit", "heroic"]).
-    attributes: Option<Vec<String>>,
-    /// Seconds of the master to record, 0.5-8 (default 4).
-    seconds: Option<f32>,
-    /// Anything else to ask about the sound.
-    question: Option<String>,
 }
 
 /// Arguments for `set_rig_device`.
@@ -2786,7 +2858,7 @@ impl McpServer {
 #[tool_router]
 impl McpServer {
     /// The current patch: all nodes and cables.
-    #[tool(name = "get_graph", description = "Query the full patch graph: nodes (id, name, kind, transport, playing) and edges/cables (id, from/to port, midi|audio). transport=true marks nodes with their own Play/Stop (metronome); playing is their current state.")]
+    #[tool(name = "get_graph", description = "Query the full patch graph: nodes (id, name, kind, transport, playing) and edges/cables (id, from/to port, midi|audio). transport=true marks nodes with their own Play/Stop (metronome); playing is their current state.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_graph(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = refresh_remote(&mut st) {
@@ -2796,7 +2868,7 @@ impl McpServer {
     }
 
     /// Engine status snapshot.
-    #[tool(name = "get_status", description = "Query engine status: node/edge counts, sample rate, whether live audio output is running, current output peak level (0..1) and transport state.")]
+    #[tool(name = "get_status", description = "Query engine status: node/edge counts, sample rate, whether live audio output is running, current output peak level (0..1) and transport state.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_status(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -2873,7 +2945,7 @@ impl McpServer {
     }
 
     /// The engine's load and audio session (the app's Engine Info panel).
-    #[tool(name = "get_engine_info", description = "The engine's load and audio session (the app's DSP readout and Engine Info panel): dsp_percent (average render time as a share of one buffer; above 70 is high, above 90 dropouts are likely), render_avg_us, render_max_us, late_blocks (buffers that took over 80 % of their time), xruns, sample_rate, buffer_frames, buffer_ms (the output latency the buffer adds), inputs (channels of the Audio In units), outputs, midi_input_latency_ms (null until a hardware MIDI event was measured), audio_live, and nodes: every instrument and effect with avg_us, max_us and percent of the buffer, most expensive first. The sound card's own latency and the audio-input latency are not measured and not included. Read-only.")]
+    #[tool(name = "get_engine_info", description = "The engine's load and audio session (the app's DSP readout and Engine Info panel): dsp_percent (average render time as a share of one buffer; above 70 is high, above 90 dropouts are likely), render_avg_us, render_max_us, late_blocks (buffers that took over 80 % of their time), xruns, sample_rate, buffer_frames, buffer_ms (the output latency the buffer adds), inputs (channels of the Audio In units), outputs, midi_input_latency_ms (null until a hardware MIDI event was measured), audio_live, and nodes: every instrument and effect with avg_us, max_us and percent of the buffer, most expensive first. The sound card's own latency and the audio-input latency are not measured and not included. Read-only.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_engine_info(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -2891,7 +2963,7 @@ impl McpServer {
         ok_json(serde_json::to_value(stats).unwrap_or(Value::Null))
     }
 
-    #[tool(name = "reset_engine_peaks", description = "Start the engine's peak counters again from now: render_max_us, late_blocks, xruns and every unit's max_us (the Engine Info panel's Reset peaks button). Averages are not touched.")]
+    #[tool(name = "reset_engine_peaks", description = "Start the engine's peak counters again from now: render_max_us, late_blocks, xruns and every unit's max_us (the Engine Info panel's Reset peaks button). Averages are not touched.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn reset_engine_peaks(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -2902,29 +2974,8 @@ impl McpServer {
         ok_json(json!("reset: worst render time, late blocks, xruns and each unit's maximum start again from now"))
     }
 
-    /// The audio judge (#35): record the master and ask a listening model.
-    #[tool(name = "listen", description = "Hear the master: record the next `seconds` of the master output and ask a listening model (audio-capable, OpenRouter) to score it 0-10 on each attribute and say what it heard; the answer adds the app's loudness/peak/band measurements. Only sound that plays during the recording is heard: send note_on first and note_off after. Takes about seconds + 3 s.")]
-    fn listen(&self, Parameters(args): Parameters<ListenArgs>) -> Result<CallToolResult, McpError> {
-        let args = json!({ "attributes": args.attributes, "seconds": args.seconds, "question": args.question });
-        let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
-        if !remote {
-            // Off the async runtime: the HTTP client blocks and owns a runtime
-            // of its own, which may not be dropped inside this one.
-            return match std::thread::spawn(move || crate::listen::listen(&args)).join() {
-                Ok(text) => ok_json(json!(text)),
-                Err(_) => tool_err("listen: the listening thread panicked"),
-            };
-        }
-        let wait = Duration::from_secs_f32(crate::listen::MAX_SECS + 60.0);
-        match bridge::request_within(&json!({"op": "listen", "args": args}), wait) {
-            Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => ok_json(reply.get("data").cloned().unwrap_or(Value::Null)),
-            Ok(reply) => tool_err(reply.get("error").and_then(Value::as_str).unwrap_or("listen failed").to_string()),
-            Err(e) => tool_err(format!("listen needs the running app (attach): {e:#}")),
-        }
-    }
-
     /// Master-bus loudness/true-peak/band meter (Bravo 1 "measure loop").
-    #[tool(name = "measure_mix", description = "Read the master-bus loudness/profile meter: momentary (400 ms) and short-term (3 s) LUFS, gated integrated LUFS since the last reset, true peak (dBTP), low-end (< 120 Hz) phase correlation with a mono-compat flag, and a 4-band energy summary (< 120, 120-500, 500-4000, > 4000 Hz) in dB. Read-only; pass reset=true to restart the integrated-loudness gate.")]
+    #[tool(name = "measure_mix", description = "Read the master-bus loudness/profile meter: momentary (400 ms) and short-term (3 s) LUFS, gated integrated LUFS since the last reset, true peak (dBTP), low-end (< 120 Hz) phase correlation with a mono-compat flag, and a 4-band energy summary (< 120, 120-500, 500-4000, > 4000 Hz) in dB. Read-only; pass reset=true to restart the integrated-loudness gate.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn measure_mix(&self, Parameters(args): Parameters<MeasureMixArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if args.reset == Some(true) {
@@ -2953,7 +3004,7 @@ impl McpServer {
     }
 
     /// Loudness target of the master (#12).
-    #[tool(name = "set_master_target", description = "Master the mix to a loudness: give target (spotify, youtube or tidal = -14 LUFS, apple = -16, club = -8, off = no target) or lufs (a number, -36 to -6). The engine trims the level in front of the master limiter by the difference to the integrated loudness measured so far, and holds the true peak under -1 dBTP. Sound must have played first; the result gives the loudness before and the trim. Let sound play, read the loudness after with get_master_target, and call set_master_target again with the same target to correct what is still off. Setting a target restarts measure_mix's integrated loudness.")]
+    #[tool(name = "set_master_target", description = "Master the mix to a loudness: give target (spotify, youtube or tidal = -14 LUFS, apple = -16, club = -8, off = no target) or lufs (a number, -36 to -6). The engine trims the level in front of the master limiter by the difference to the integrated loudness measured so far, and holds the true peak under -1 dBTP. Sound must have played first; the result gives the loudness before and the trim. Let sound play, read the loudness after with get_master_target, and call set_master_target again with the same target to correct what is still off. Setting a target restarts measure_mix's integrated loudness.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_master_target(&self, Parameters(args): Parameters<SetMasterTargetArgs>) -> Result<CallToolResult, McpError> {
         let lufs = match crate::meter::parse_target(args.target.as_deref(), args.lufs) {
             Ok(l) => l,
@@ -2977,7 +3028,7 @@ impl McpServer {
         ok_json(next.readout(&crate::meter::MeterSnapshot::default()))
     }
 
-    #[tool(name = "get_master_target", description = "Read the master's loudness target and its before/after readout: target_lufs, gain_db (the trim in front of the limiter), before_lufs (the mix without the trim), after_lufs (integrated loudness measured since the trim was set; null until sound played), true_peak_dbtp with true_peak_ok (ceiling -1 dBTP), guard_db and a status line.")]
+    #[tool(name = "get_master_target", description = "Read the master's loudness target and its before/after readout: target_lufs, gain_db (the trim in front of the limiter), before_lufs (the mix without the trim), after_lufs (integrated loudness measured since the trim was set; null until sound played), true_peak_dbtp with true_peak_ok (ceiling -1 dBTP), guard_db and a status line.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_master_target(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -2990,7 +3041,7 @@ impl McpServer {
         }
     }
 
-    #[tool(name = "get_keyboard_state", description = "Read the virtual software keyboard dock state: open, expanded (fullscreen mode), the active rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums), whether it is marked or follows its instrument (auto, marked), the detected type, rigs (every rig's index, name, type, detected type and marked), target instrument, octave, sustain, swell, dual_manual, scale_fold, y_touch and synth_drag.")]
+    #[tool(name = "get_keyboard_state", description = "Read the virtual software keyboard dock state: open, expanded (fullscreen mode), the active rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums), whether it is marked or follows its instrument (auto, marked), the detected type, rigs (every rig's index, name, type, detected type and marked), target instrument, octave, sustain, swell, dual_manual, scale_fold, y_touch and synth_drag.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_keyboard_state(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -2999,7 +3050,7 @@ impl McpServer {
         ok_json(headless_keyboard_state(&st))
     }
 
-    #[tool(name = "set_keyboard_mode", description = "Configure the virtual software keyboard dock: open/close it, toggle expanded/fullscreen performance view, mark a rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums) or return it to auto (follow its instrument), or toggle surface options (dual_manual, scale_fold, y_touch, synth_drag: gliss|slide). rig is 0-based (rig 0 = the first rig, Rig A) and defaults to the active rig; the keyboard plays the active rig's type.")]
+    #[tool(name = "set_keyboard_mode", description = "Configure the virtual software keyboard dock: open/close it, toggle expanded/fullscreen performance view, mark a rig's instrument type (mode: piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums) or return it to auto (follow its instrument), or toggle surface options (dual_manual, scale_fold, y_touch, synth_drag: gliss|slide). rig is 0-based (rig 0 = the first rig, Rig A) and defaults to the active rig; the keyboard plays the active rig's type.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_keyboard_mode(&self, Parameters(args): Parameters<SetKeyboardModeArgs>) -> Result<CallToolResult, McpError> {
         let parsed_mode = match args.mode.as_deref() {
             Some(s) => match crate::keyboard::KeyboardMode::parse(s) {
@@ -3041,7 +3092,7 @@ impl McpServer {
     }
 
     /// Add a node to the patch.
-    #[tool(name = "add_node", description = "Add a node (Command::AddNode). kind: keys|clap|vst3|dsp|lv2|midi_fx|audio_in|system_audio|master_out; midi_fx = a MIDI-effect unit in the rig's MIDI chain (AUM MIDI strips: arpeggiator, chord tool, transposer): give uri (an LV2 MIDI plugin from list_midi_fx) or neither for the built-in transposer (semis); it is inserted between the rig's Keys and its instruments; dsp nodes need 'dsp' (gain|pan|eq3|filter|limiter|saturation|delay|reverb|metronome|crossfade|split); crossfade = A/B switch and crossfader with two audio inputs (connect to_port 0 = IN A, to_port 1 = IN B; knobs MIX 0 = A .. 1 = B and MODE 0 equal power | 0.5 linear | 1 A/B switch); split = splitter with two audio outputs that sum back to its input (connect from_port 0 = low/mid/left, from_port 1 = high/side/right; knobs MODE 0 low/high bands | 0.5 mid/side | 1 left/right and FREQ, the crossover 60 Hz..8 kHz); lv2 nodes need 'uri'; clap nodes take an optional plugin_id (default Surge XT); vst3 nodes need 'cid' (32-char hex TUID from list_plugins); audio_in nodes take optional device (PipeWire source name from list_audio_devices; omit = default input) and channels (in_1|in_2|stereo). Added dsp/lv2 nodes sound immediately (processors are built); wire them with connect. An instrument (clap, vst3 instrument, or an lv2 plugin that declares lv2:InstrumentPlugin) is wired like a standard rig's synth: the rig's Keys -> it (MIDI) and it -> the rig's Master L and R; 'cables' lists those cable ids. In the running app (mcp --attach) every clap/vst3 node gets its own voice, however many there are; headless mcp hosts two Surge XT voices and returns silent_clap_nodes when the new node has none.")]
+    #[tool(name = "add_node", description = "Add a node (Command::AddNode). kind: keys|clap|vst3|dsp|lv2|midi_fx|audio_in|system_audio|master_out; midi_fx = a MIDI-effect unit in the rig's MIDI chain (AUM MIDI strips: arpeggiator, chord tool, transposer): give uri (an LV2 MIDI plugin from list_midi_fx) or neither for the built-in transposer (semis); it is inserted between the rig's Keys and its instruments; dsp nodes need 'dsp' (gain|pan|eq3|filter|limiter|saturation|delay|reverb|metronome|crossfade|split); crossfade = A/B switch and crossfader with two audio inputs (connect to_port 0 = IN A, to_port 1 = IN B; knobs MIX 0 = A .. 1 = B and MODE 0 equal power | 0.5 linear | 1 A/B switch); split = splitter with two audio outputs that sum back to its input (connect from_port 0 = low/mid/left, from_port 1 = high/side/right; knobs MODE 0 low/high bands | 0.5 mid/side | 1 left/right and FREQ, the crossover 60 Hz..8 kHz); lv2 nodes need 'uri'; clap nodes take an optional plugin_id (default Surge XT); vst3 nodes need 'cid' (32-char hex TUID from list_plugins); audio_in nodes take optional device (PipeWire source name from list_audio_devices; omit = default input) and channels (in_1|in_2|stereo). Added dsp/lv2 nodes sound immediately (processors are built); wire them with connect. An instrument (clap, vst3 instrument, or an lv2 plugin that declares lv2:InstrumentPlugin) is wired like a standard rig's synth: the rig's Keys -> it (MIDI) and it -> the rig's Master L and R; 'cables' lists those cable ids. In the running app (mcp --attach) every clap/vst3 node gets its own voice, however many there are; headless mcp hosts two Surge XT voices and returns silent_clap_nodes when the new node has none.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn add_node(&self, Parameters(args): Parameters<AddNodeArgs>) -> Result<CallToolResult, McpError> {
         let kind = match parse_node_kind(&args) {
             Ok(k) => k,
@@ -3128,7 +3179,7 @@ impl McpServer {
     }
 
     /// Remove a node and its cables.
-    #[tool(name = "remove_node", description = "Remove a node by id (Command::RemoveNode); all cables touching it are removed too.")]
+    #[tool(name = "remove_node", description = "Remove a node by id (Command::RemoveNode); all cables touching it are removed too.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn remove_node(&self, Parameters(args): Parameters<RemoveNodeArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = refresh_remote(&mut st) {
@@ -3145,7 +3196,7 @@ impl McpServer {
     }
 
     /// Connect two ports with a cable.
-    #[tool(name = "connect", description = "Connect two ports (Command::Connect). Rejects self-connections, duplicate ids and duplicate endpoints. kind defaults to audio; ports default to 0 (a crossfade unit's IN B is to_port 1, a split unit's second output is from_port 1); id is auto-assigned when omitted. Returns the cable id.")]
+    #[tool(name = "connect", description = "Connect two ports (Command::Connect). Rejects self-connections, duplicate ids and duplicate endpoints. kind defaults to audio; ports default to 0 (a crossfade unit's IN B is to_port 1, a split unit's second output is from_port 1); id is auto-assigned when omitted. Returns the cable id.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn connect(&self, Parameters(args): Parameters<ConnectArgs>) -> Result<CallToolResult, McpError> {
         let kind = match parse_port_kind(args.kind.as_deref()) {
             Ok(k) => k,
@@ -3172,7 +3223,7 @@ impl McpServer {
     }
 
     /// Unplug a cable.
-    #[tool(name = "disconnect", description = "Unplug a cable by edge id (Command::Disconnect). Unknown ids are a no-op.")]
+    #[tool(name = "disconnect", description = "Unplug a cable by edge id (Command::Disconnect). Unknown ids are a no-op.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn disconnect(&self, Parameters(args): Parameters<DisconnectArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = send_cmd(&mut st, Command::Disconnect(args.edge)) {
@@ -3183,7 +3234,7 @@ impl McpServer {
     }
 
     /// Directly edit an internal synth/FX parameter or rack knob.
-    #[tool(name = "set_param", description = "Directly edit a node's internal parameter or rack knob live (CLAP synths/FX like Starbreath or Surge XT, LV2 plugins, setBfree organ, built-in DSP, Master, Arp, Audio In, or MIDI FX). Identify by param (id) or name (+ optional module for CLAP), using musical text (e.g. '300 ms', '1.2 kHz', '+4 dB', 'Ping-Pong', 'FAST', '6/8'), native value (min..max from list_params), or normalized (0..1). On CLAP nodes, target defaults to 'plugin' (requires --attach); pass target='knob' or name='LEVEL' for the rack LEVEL knob.")]
+    #[tool(name = "set_param", description = "Directly edit a node's internal parameter or rack knob live (CLAP synths/FX like Starbreath or Surge XT, LV2 plugins, setBfree organ, built-in DSP, Master, Arp, Audio In, or MIDI FX). Identify by param (id) or name (+ optional module for CLAP), using musical text (e.g. '300 ms', '1.2 kHz', '+4 dB', 'Ping-Pong', 'FAST', '6/8'), native value (min..max from list_params), or normalized (0..1). On CLAP nodes, target defaults to 'plugin' (requires --attach); pass target='knob' or name='LEVEL' for the rack LEVEL knob.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_param(&self, Parameters(args): Parameters<SetParamArgs>) -> Result<CallToolResult, McpError> {
         let remote = {
             let st = self.state.lock().unwrap();
@@ -3394,7 +3445,7 @@ impl McpServer {
     }
 
     /// Per-rig input selection.
-    #[tool(name = "set_rig_source", description = "Select which source classes feed an instrument node (Command::SetRigSource): keyboard (the computer keyboard — on-screen keys and laptop typing are ONE source) and hardware (MIDI devices). Omitted flags default to true. The MIDI cable still gates routing; this filters by source on top.")]
+    #[tool(name = "set_rig_source", description = "Select which source classes feed an instrument node (Command::SetRigSource): keyboard (the computer keyboard — on-screen keys and laptop typing are ONE source) and hardware (MIDI devices). Omitted flags default to true. The MIDI cable still gates routing; this filters by source on top.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_rig_source(&self, Parameters(args): Parameters<SetRigSourceArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = refresh_remote(&mut st) {
@@ -3411,7 +3462,7 @@ impl McpServer {
     }
 
     /// Split one Keys node into LOW/HIGH outputs.
-    #[tool(name = "set_split", description = "Split a Keys node's keyboard (Command::SetNodeSplit) — a property of the Keys node, not a global setting. point is a MIDI note 0..=127: played notes below it leave on the Keys node's port 0 (LOW), notes at/above on port 1 (HIGH). point null/omitted with no octaves = unsplit (one MIDI OUT, port 0; HIGH-port cables are removed, octaves reset). low_octave/high_octave (-3..=3) shift what a zone plays by whole octaves (Command::SetZoneOctave); octaves alone keep the current split (or split at C4). node defaults to the first Keys node. Routing is plain wiring: connect LOW (from_port 0) and HIGH (from_port 1) to rigs with connect. Held notes are released. Examples: {point: 60} splits at C4; then connect {from_node: 0, from_port: 1, to_node: 4, kind: midi}; {low_octave: 1} lifts a bass on the low zone an octave.")]
+    #[tool(name = "set_split", description = "Split a Keys node's keyboard (Command::SetNodeSplit) — a property of the Keys node, not a global setting. point is a MIDI note 0..=127: played notes below it leave on the Keys node's port 0 (LOW), notes at/above on port 1 (HIGH). point null/omitted with no octaves = unsplit (one MIDI OUT, port 0; HIGH-port cables are removed, octaves reset). low_octave/high_octave (-3..=3) shift what a zone plays by whole octaves (Command::SetZoneOctave); octaves alone keep the current split (or split at C4). node defaults to the first Keys node. Routing is plain wiring: connect LOW (from_port 0) and HIGH (from_port 1) to rigs with connect. Held notes are released. Examples: {point: 60} splits at C4; then connect {from_node: 0, from_port: 1, to_node: 4, kind: midi}; {low_octave: 1} lifts a bass on the low zone an octave.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_split(&self, Parameters(args): Parameters<SetSplitArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Some(p) = args.point {
@@ -3460,7 +3511,7 @@ impl McpServer {
     }
 
     /// Scale snap on a Keys node (issue #90).
-    #[tool(name = "set_scale", description = "Make a Keys node's keyboard play only one scale (Command::SetKeysScale) — a property of the Keys node like set_split: out-of-scale keys snap to the nearest in-scale note (ties go down), so every key sounds 'right'. key: C, C#, … B (default C); scale: major, minor, dorian, mixolydian, harmonic minor, maj penta, min penta, blues (default major); off:true switches snapping off. node defaults to the first Keys node. Held notes are released. Example: {key:'A', scale:'min penta'} for an A minor pentatonic keyboard.")]
+    #[tool(name = "set_scale", description = "Make a Keys node's keyboard play only one scale (Command::SetKeysScale) — a property of the Keys node like set_split: out-of-scale keys snap to the nearest in-scale note (ties go down), so every key sounds 'right'. key: C, C#, … B (default C); scale: major, minor, dorian, mixolydian, harmonic minor, maj penta, min penta, blues (default major); off:true switches snapping off. node defaults to the first Keys node. Held notes are released. Example: {key:'A', scale:'min penta'} for an A minor pentatonic keyboard.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_scale(&self, Parameters(args): Parameters<SetScaleArgs>) -> Result<CallToolResult, McpError> {
         let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
         if remote {
@@ -3510,7 +3561,7 @@ impl McpServer {
     }
 
     /// The arp unit's settings by name (issue #90).
-    #[tool(name = "set_arp", description = "Set an Arp unit's settings by name (its rack knobs, Command::SetParam). Add the unit first with add_node {kind:'arp'} — it is inserted between the rig's Keys and its synth(s), so held keys become an arpeggio. mode: up | down | up-down | chord | random ('chord' = one held key sounds a whole chord, shape from chord); rate: 1/4 | 1/8 | 1/8T | 1/16 | 1/16T | 1/32 (synced to the song clock/tempo); octaves 1..4; gate 0.05..1 (how much of each step a note sounds); swing 0..1; chord: maj | min | sus2 | sus4 | 7 | maj7 | min7 | power. Give any subset. Changing the pattern releases what is sounding. Example: {node:7, mode:'up-down', rate:'1/16', octaves:2, gate:0.6}.")]
+    #[tool(name = "set_arp", description = "Set an Arp unit's settings by name (its rack knobs, Command::SetParam). Add the unit first with add_node {kind:'arp'} — it is inserted between the rig's Keys and its synth(s), so held keys become an arpeggio. mode: up | down | up-down | chord | random ('chord' = one held key sounds a whole chord, shape from chord); rate: 1/4 | 1/8 | 1/8T | 1/16 | 1/16T | 1/32 (synced to the song clock/tempo); octaves 1..4; gate 0.05..1 (how much of each step a note sounds); swing 0..1; chord: maj | min | sus2 | sus4 | 7 | maj7 | min7 | power. Give any subset. Changing the pattern releases what is sounding. Example: {node:7, mode:'up-down', rate:'1/16', octaves:2, gate:0.6}.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_arp(&self, Parameters(args): Parameters<SetArpArgs>) -> Result<CallToolResult, McpError> {
         let body = json!({
             "node": args.node, "mode": args.mode, "rate": args.rate, "octaves": args.octaves,
@@ -3551,7 +3602,7 @@ impl McpServer {
     }
 
     /// Mix system audio into the master.
-    #[tool(name = "set_system_audio", description = "Mix system-audio capture (e.g. YouTube) into the master (Command::SetSystemAudio). gain 0..1, 0 mutes. In the GUI app this captures the other apps that are playing (list_app_streams), never kabelsalat's own output; headless mode has no capture source so it only stores the gain.")]
+    #[tool(name = "set_system_audio", description = "Mix system-audio capture (e.g. YouTube) into the master (Command::SetSystemAudio). gain 0..1, 0 mutes. In the GUI app this captures the other apps that are playing (list_app_streams), never kabelsalat's own output; headless mode has no capture source so it only stores the gain.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_system_audio(&self, Parameters(args): Parameters<SetSystemAudioArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let gain = args.gain.clamp(0.0, 1.0);
@@ -3562,7 +3613,7 @@ impl McpServer {
     }
 
     /// Configure an Audio In node (device, channels, gain, monitor).
-    #[tool(name = "set_audio_in", description = "Configure a live Audio In rack unit (Command::SetAudioIn + SetParam) — a mic/guitar/interface patched into the graph like a source. node is the AudioIn node id; device is a PipeWire source name from list_audio_devices (null/empty = default input); channels is 'in_1' (left/mic), 'in_2' (right/Hi-Z), or 'stereo'; gain 0..1 sets the input gain; monitor true adds the input (post-gain) straight to the master for low-latency monitoring. Omitted fields keep their value.")]
+    #[tool(name = "set_audio_in", description = "Configure a live Audio In rack unit (Command::SetAudioIn + SetParam) — a mic/guitar/interface patched into the graph like a source. node is the AudioIn node id; device is a PipeWire source name from list_audio_devices (null/empty = default input); channels is 'in_1' (left/mic), 'in_2' (right/Hi-Z), or 'stereo'; gain 0..1 sets the input gain; monitor true adds the input (post-gain) straight to the master for low-latency monitoring. Omitted fields keep their value.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_audio_in(&self, Parameters(args): Parameters<SetAudioInArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = refresh_remote(&mut st) {
@@ -3619,12 +3670,12 @@ impl McpServer {
         ok_json(summary)
     }
 
-    #[tool(name = "get_midi_clock", description = "Read the MIDI Clock Send (kabelsalat as the master MIDI beat clock, 24 per beat, plus Start/Stop): enabled, offset_ms, latency_mode (none|output|input), song_position, every MIDI out port (live/wired) and the virtual port apps can subscribe to. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "get_midi_clock", description = "Read the MIDI Clock Send (kabelsalat as the master MIDI beat clock, 24 per beat, plus Start/Stop): enabled, offset_ms, latency_mode (none|output|input), song_position, every MIDI out port (live/wired) and the virtual port apps can subscribe to. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_midi_clock(&self) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("get_midi_clock", json!({}))
     }
 
-    #[tool(name = "set_midi_clock", description = "Configure the MIDI Clock Send: enabled; offset_ms (negative = earlier, a pre-roll is added at play); latency_mode none (align to the audio output) | output (include the sound device's output latency, for gear mixed externally) | input (align to the audio input, for gear fed back into kabelsalat); song_position (SPP + Continue when resuming); output + output_enabled (wire the clock to one MIDI out port, by part of its name from get_midi_clock). Starts with the next transport start. follow (bool) + input (a MIDI in port, part of a name from get_midi_clock follow.inputs; \"\" clears): follow an external MIDI clock instead (tempo, Start/Continue/Stop, song position); sending and following are never both on. Needs the running app.")]
+    #[tool(name = "set_midi_clock", description = "Configure the MIDI Clock Send: enabled; offset_ms (negative = earlier, a pre-roll is added at play); latency_mode none (align to the audio output) | output (include the sound device's output latency, for gear mixed externally) | input (align to the audio input, for gear fed back into kabelsalat); song_position (SPP + Continue when resuming); output + output_enabled (wire the clock to one MIDI out port, by part of its name from get_midi_clock). Starts with the next transport start. follow (bool) + input (a MIDI in port, part of a name from get_midi_clock follow.inputs; \"\" clears): follow an external MIDI clock instead (tempo, Start/Continue/Stop, song position); sending and following are never both on. Needs the running app.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_midi_clock(&self, Parameters(args): Parameters<SetMidiClockArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("set_midi_clock", json!({
             "enabled": args.enabled, "offset_ms": args.offset_ms, "latency_mode": args.latency_mode,
@@ -3633,38 +3684,38 @@ impl McpServer {
         }))
     }
 
-    #[tool(name = "list_audio_outputs", description = "List the audio outputs kabelsalat can play to (PipeWire sinks or ALSA PCMs), the active audio backend (PipeWire, JACK, or ALSA), the current output and the user's choice. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "list_audio_outputs", description = "List the audio outputs kabelsalat can play to (PipeWire sinks or ALSA PCMs), the active audio backend (PipeWire, JACK, or ALSA), the current output and the user's choice. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_audio_outputs(&self) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("list_audio_outputs", json!({}))
     }
 
-    #[tool(name = "set_audio_output", description = "Choose the sound card kabelsalat plays to (name from list_audio_outputs; omit/empty = system default). Remembered across restarts. Needs the running app.")]
+    #[tool(name = "set_audio_output", description = "Choose the sound card kabelsalat plays to (name from list_audio_outputs; omit/empty = system default). Remembered across restarts. Needs the running app.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_audio_output(&self, Parameters(args): Parameters<SetAudioOutputArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("set_audio_output", json!({"output": args.output}))
     }
 
-    #[tool(name = "set_audio_backend", description = "Switch kabelsalat's audio output backend live: 'auto', 'pipewire' (native PipeWire node), 'jack' (JACK / pipewire-jack), or 'alsa'. Remembered across restarts. Needs the running app.")]
+    #[tool(name = "set_audio_backend", description = "Switch kabelsalat's audio output backend live: 'auto', 'pipewire' (native PipeWire node), 'jack' (JACK / pipewire-jack), or 'alsa'. Remembered across restarts. Needs the running app.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_audio_backend(&self, Parameters(args): Parameters<SetAudioBackendArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("set_audio_backend", json!({"backend": args.backend}))
     }
 
-    #[tool(name = "set_buffer_size", description = "Change the audio output buffer size in frames (64, 128, 256, 512, 1024, or 2048). Smaller reduces latency; larger gives more headroom against dropouts (xruns). Reopens the audio stream live and is remembered across restarts. Needs the running app.")]
+    #[tool(name = "set_buffer_size", description = "Change the audio output buffer size in frames (64, 128, 256, 512, 1024, or 2048). Smaller reduces latency; larger gives more headroom against dropouts (xruns). Reopens the audio stream live and is remembered across restarts. Needs the running app.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_buffer_size(&self, Parameters(args): Parameters<SetBufferSizeArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("set_buffer_size", json!({"frames": args.frames}))
     }
 
-    #[tool(name = "list_app_streams", description = "List other apps playing audio right now (YouTube, Spotify, …): index, app, title, volume, muted — the mixer's System audio strips. Needs the running app.")]
+    #[tool(name = "list_app_streams", description = "List other apps playing audio right now (YouTube, Spotify, …): index, app, title, volume, muted — the mixer's System audio strips. Needs the running app.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_app_streams(&self) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("list_app_streams", json!({}))
     }
 
-    #[tool(name = "set_app_stream", description = "Set another app's playback volume (0..1.5, 1.0 = 100 %) and/or mute, by index from list_app_streams. Needs the running app.")]
+    #[tool(name = "set_app_stream", description = "Set another app's playback volume (0..1.5, 1.0 = 100 %) and/or mute, by index from list_app_streams. Needs the running app.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_app_stream(&self, Parameters(args): Parameters<SetAppStreamArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("set_app_stream", json!({"index": args.index, "volume": args.volume, "muted": args.muted}))
     }
 
     /// List live audio input devices.
-    #[tool(name = "list_audio_devices", description = "List live audio input devices (microphones, guitars, interfaces) available to Audio In units: the PipeWire source name (use as set_audio_in device), a readable label, channel count and which is the default.")]
+    #[tool(name = "list_audio_devices", description = "List live audio input devices (microphones, guitars, interfaces) available to Audio In units: the PipeWire source name (use as set_audio_in device), a readable label, channel count and which is the default.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_audio_devices(&self) -> Result<CallToolResult, McpError> {
         let devs = crate::audio_in::list_input_devices();
         ok_json(json!({"devices": devs.iter().map(|d| serde_json::json!({
@@ -3673,7 +3724,7 @@ impl McpServer {
     }
 
     /// Change the file player's mix gain and/or its AUM FilePlayer options.
-    #[tool(name = "set_player", description = "Change the backing-track file player: mix gain 0..1 (0 mutes) and/or the AUM FilePlayer options loop (seamless restart), sync (playback follows the transport tempo as varispeed from the file's original BPM; play starts at the next bar while the transport rolls), beats (Number of Beats: loop length, so an aligned loop never drifts), offset (Beat Offset, +/-), bpm (original BPM). Give at least one. Start a file with play_file (needs the running app).")]
+    #[tool(name = "set_player", description = "Change the backing-track file player: mix gain 0..1 (0 mutes) and/or the AUM FilePlayer options loop (seamless restart), sync (playback follows the transport tempo as varispeed from the file's original BPM; play starts at the next bar while the transport rolls), beats (Number of Beats: loop length, so an aligned loop never drifts), offset (Beat Offset, +/-), bpm (original BPM). Give at least one. Start a file with play_file (needs the running app).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_player(&self, Parameters(args): Parameters<SetPlayerArgs>) -> Result<CallToolResult, McpError> {
         if args.gain.is_none() && args.loop_on.is_none() && args.sync.is_none() && args.beats.is_none() && args.offset.is_none() && args.bpm.is_none() {
             return tool_err("set_player needs gain and/or loop, sync, beats, offset, bpm");
@@ -3704,7 +3755,7 @@ impl McpServer {
 
     /// Start a backing track in the running app (the path crosses the UI
     /// bridge; the fixed-size command bus cannot carry it).
-    #[tool(name = "play_file", description = "Play a backing-track audio file (WAV: 16/24-bit PCM or 32-bit float, e.g. a kabelsalat recording) mixed into the master. path is an absolute file path; gain 0..1 (default 0.8). Optional AUM FilePlayer options: loop, sync (follow the transport tempo; starts at the next bar while it rolls), beats (loop length in beats), offset (beats, +/-), bpm (original tempo). Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "play_file", description = "Play a backing-track audio file (WAV: 16/24-bit PCM or 32-bit float, e.g. a kabelsalat recording) mixed into the master. path is an absolute file path; gain 0..1 (default 0.8). Optional AUM FilePlayer options: loop, sync (follow the transport tempo; starts at the next bar while it rolls), beats (loop length in beats), offset (beats, +/-), bpm (original tempo). Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn play_file(&self, Parameters(args): Parameters<PlayFileArgs>) -> Result<CallToolResult, McpError> {
         let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
         if !remote {
@@ -3721,7 +3772,7 @@ impl McpServer {
     }
 
     /// Markers of a song's backing track.
-    #[tool(name = "backing_markers", description = "Markers of a song's backing track: named points (read from the WAV's cue points when the track first loads, or added here) that bound sections. action: list (default), add (name, at seconds or the playhead, optional part), remove, rename, move (index, at), set_part (index, part: the song's part, 0-based, the sound switches to when playback reaches the marker; null clears it), jump (index), next, prev, loop_section (on: optional, toggles), stop_at_section. song is a 0-based setlist index (default: the active song). index is 0-based in file order. A jump of a synced track lands on the next bar line. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "backing_markers", description = "Markers of a song's backing track: named points (read from the WAV's cue points when the track first loads, or added here) that bound sections. action: list (default), add (name, at seconds or the playhead, optional part), remove, rename, move (index, at), set_part (index, part: the song's part, 0-based, the sound switches to when playback reaches the marker; null clears it), jump (index), next, prev, loop_section (on: optional, toggles), stop_at_section. song is a 0-based setlist index (default: the active song). index is 0-based in file order. A jump of a synced track lands on the next bar line. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn backing_markers(&self, Parameters(args): Parameters<BackingMarkersArgs>) -> Result<CallToolResult, McpError> {
         let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
         if !remote {
@@ -3731,7 +3782,7 @@ impl McpServer {
     }
 
     /// Stop the backing track.
-    #[tool(name = "stop_file", description = "Stop the backing-track file player (the file and its settings stay; play_file restarts it).")]
+    #[tool(name = "stop_file", description = "Stop the backing-track file player (the file and its settings stay; play_file restarts it).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn stop_file(&self) -> Result<CallToolResult, McpError> {
         let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
         if remote {
@@ -3745,7 +3796,7 @@ impl McpServer {
     }
 
     /// Select which hardware device feeds a rig.
-    #[tool(name = "set_rig_device", description = "Select which hardware MIDI device feeds a rig (Command::SetRigDevice) — AUM's 'different keyboard per rig'. node 1=Surge A, 4=Surge B. device is a device index; omit (null) for any device.")]
+    #[tool(name = "set_rig_device", description = "Select which hardware MIDI device feeds a rig (Command::SetRigDevice) — AUM's 'different keyboard per rig'. node 1=Surge A, 4=Surge B. device is a device index; omit (null) for any device.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_rig_device(&self, Parameters(args): Parameters<SetRigDeviceArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if st.graph.node(args.node).is_none() {
@@ -3758,7 +3809,7 @@ impl McpServer {
     }
 
     /// List instrument profiles and what each device has.
-    #[tool(name = "list_instrument_profiles", description = "List the instrument profiles (what every controller of a hardware instrument means, e.g. the Nord Electro 2: drawbars, rotary, percussion, drive) with the rack nodes each would drive and which CC lands on which parameter, and the hardware MIDI devices with the profile each has now. Attached: the app's ports (chosen_by: pick = set by hand or by an agent, port name = recognised from the port's name). Headless: no MIDI ports are open, so devices lists the indices a profile was set for.")]
+    #[tool(name = "list_instrument_profiles", description = "List the instrument profiles (what every controller of a hardware instrument means, e.g. the Nord Electro 2: drawbars, rotary, percussion, drive) with the rack nodes each would drive and which CC lands on which parameter, and the hardware MIDI devices with the profile each has now. Attached: the app's ports (chosen_by: pick = set by hand or by an agent, port name = recognised from the port's name). Headless: no MIDI ports are open, so devices lists the indices a profile was set for.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_instrument_profiles(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -3782,7 +3833,7 @@ impl McpServer {
     }
 
     /// Pick the instrument profile of a hardware device.
-    #[tool(name = "set_device_instrument", description = "Say which hardware instrument is on a MIDI port: device is the hardware device index (the N of source 'hw:N'), profile a profile id or name from list_instrument_profiles, or 'none' for no profile. The profile's controllers then drive the rack (all drawbars, rotary, percussion and drive of an organ the device plays) without a MIDI learn per knob; 'none' takes back exactly what the profile bound. Attached: the app remembers the choice for that port across sessions and keeps the bindings in step with the rack. Headless: the choice lasts for this server and the bindings are brought in step with the rack on each call of this tool or list_instrument_profiles.")]
+    #[tool(name = "set_device_instrument", description = "Say which hardware instrument is on a MIDI port: device is the hardware device index (the N of source 'hw:N'), profile a profile id or name from list_instrument_profiles, or 'none' for no profile. The profile's controllers then drive the rack (all drawbars, rotary, percussion and drive of an organ the device plays) without a MIDI learn per knob; 'none' takes back exactly what the profile bound. Attached: the app remembers the choice for that port across sessions and keeps the bindings in step with the rack. Headless: the choice lasts for this server and the bindings are brought in step with the rack on each call of this tool or list_instrument_profiles.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_device_instrument(&self, Parameters(args): Parameters<SetDeviceInstrumentArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -3879,7 +3930,7 @@ impl McpServer {
     }
 
     /// Edit one matrix rule live (the hot-wire matrix's per-cell shaping).
-    #[tool(name = "set_matrix_rule", description = "Edit ONE MIDI routing rule live (Command::MatrixRule): source ('keys' = the computer keyboard, on-screen + laptop; 'hw:<device index>') → instrument node. Optional channel filter (0..15, omit = omni), transpose (-24..24 semitones), key_lo/key_hi (inclusive played-note split zone), vel_lo/vel_hi (velocity layer), enabled (mute). The engine releases held notes on the destination when the rule changes. Example: {node:1, source:'keys', key_lo:0, key_hi:59, transpose:-12} = bass zone an octave down.")]
+    #[tool(name = "set_matrix_rule", description = "Edit ONE MIDI routing rule live (Command::MatrixRule): source ('keys' = the computer keyboard, on-screen + laptop; 'hw:<device index>') → instrument node. Optional channel filter (0..15, omit = omni), transpose (-24..24 semitones), key_lo/key_hi (inclusive played-note split zone), vel_lo/vel_hi (velocity layer), enabled (mute). The engine releases held notes on the destination when the rule changes. Example: {node:1, source:'keys', key_lo:0, key_hi:59, transpose:-12} = bass zone an octave down.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_matrix_rule(&self, Parameters(args): Parameters<SetMatrixRuleArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if st.graph.node(args.node).is_none() {
@@ -3941,7 +3992,7 @@ impl McpServer {
     }
 
     /// Bind or unbind one CC on a matrix rule.
-    #[tool(name = "set_cc_map", description = "Bind ONE MIDI CC (0..=127) on source ('keys' | 'hw:<device index>') → dest node to a parameter id or rack unit knob (target='plugin'|'knob', or knob='LEVEL', or knob=<a main control's name from list_params>), or to a MIXER control with mix='vol'|'pan'|'mute'|'solo': on a rig's Master out node that is the rig bus (fader, pan, mute, solo), on a source node the source strip's pan, mute or solo (a source's fader is knob='LEVEL'; mute and solo are on in the upper half of the controller's travel). Optional min/max (0..1) limit how far the controller moves the parameter: its whole travel spans min..max (a pedal on organ drive that must stay below 60 %: max=0.6). Omit param/knob to unbind that CC.")]
+    #[tool(name = "set_cc_map", description = "Bind ONE MIDI CC (0..=127) on source ('keys' | 'hw:<device index>') → dest node to a parameter id or rack unit knob (target='plugin'|'knob', or knob='LEVEL', or knob=<a main control's name from list_params>), or to a MIXER control with mix='vol'|'pan'|'mute'|'solo': on a rig's Master out node that is the rig bus (fader, pan, mute, solo), on a source node the source strip's pan, mute or solo (a source's fader is knob='LEVEL'; mute and solo are on in the upper half of the controller's travel). Optional min/max (0..1) limit how far the controller moves the parameter: its whole travel spans min..max (a pedal on organ drive that must stay below 60 %: max=0.6). Omit param/knob to unbind that CC.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_cc_map(&self, Parameters(args): Parameters<SetCcMapArgs>) -> Result<CallToolResult, McpError> {
         if args.cc > 127 {
             return tool_err("cc must be 0..=127");
@@ -4052,7 +4103,7 @@ impl McpServer {
     }
 
     /// Clear one or all CC bindings on a matrix rule.
-    #[tool(name = "clear_cc_map", description = "Clear one CC binding (when cc is provided) or all CC bindings (when cc is omitted, optionally filtered by target='plugin'|'knob'|'mix', knob='LEVEL' or mix='mute') on source → node.")]
+    #[tool(name = "clear_cc_map", description = "Clear one CC binding (when cc is provided) or all CC bindings (when cc is omitted, optionally filtered by target='plugin'|'knob'|'mix', knob='LEVEL' or mix='mute') on source → node.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn clear_cc_map(&self, Parameters(args): Parameters<ClearCcMapArgs>) -> Result<CallToolResult, McpError> {
         if let Some(cc) = args.cc {
             if cc > 127 {
@@ -4134,7 +4185,7 @@ impl McpServer {
     }
 
     /// List active CC bindings.
-    #[tool(name = "list_cc_maps", description = "List active MIDI CC → parameter/knob bindings (plus armed MIDI-learn state when attached to the GUI app).")]
+    #[tool(name = "list_cc_maps", description = "List active MIDI CC → parameter/knob bindings (plus armed MIDI-learn state when attached to the GUI app).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_cc_maps(&self, Parameters(args): Parameters<ListCcMapsArgs>) -> Result<CallToolResult, McpError> {
         let remote = {
             let st = self.state.lock().unwrap();
@@ -4171,7 +4222,7 @@ impl McpServer {
     }
 
     /// List bindable/editable parameter ids, names, values, ranges and options for a node.
-    #[tool(name = "list_params", description = "Inspect a node's parameters for set_param / set_cc_map / learn_cc with values, musical text, defaults, min..max ranges, units, and stepped options. main_controls comes first. Supports filtering by query, module (CLAP), only_modified, include_options, and limit. CLAP plugin params require --attach to the running GUI app.")]
+    #[tool(name = "list_params", description = "Inspect a node's parameters for set_param / set_cc_map / learn_cc with values, musical text, defaults, min..max ranges, units, and stepped options. main_controls comes first. Supports filtering by query, module (CLAP), only_modified, include_options, and limit. CLAP plugin params require --attach to the running GUI app.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_params(&self, Parameters(args): Parameters<ListParamsArgs>) -> Result<CallToolResult, McpError> {
         let remote = {
             let st = self.state.lock().unwrap();
@@ -4348,7 +4399,7 @@ impl McpServer {
     }
 
     /// Deep technical and musical inspection of any plugin (built-in DSP, CLAP, LV2, catalog, or live node).
-    #[tool(name = "inspect_plugin", description = "Inspect any plugin's architecture, musical role, modules, and parameter specifications (ranges, defaults, units, scale points). Pass `query` (plugin name/id/URI/DSP kind) or `node` (live rack node id).")]
+    #[tool(name = "inspect_plugin", description = "Inspect any plugin's architecture, musical role, modules, and parameter specifications (ranges, defaults, units, scale points). Pass `query` (plugin name/id/URI/DSP kind) or `node` (live rack node id).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn inspect_plugin(&self, Parameters(args): Parameters<InspectPluginArgs>) -> Result<CallToolResult, McpError> {
         let remote = {
             let st = self.state.lock().unwrap();
@@ -4455,7 +4506,7 @@ impl McpServer {
     }
 
     /// Reset all or filtered parameters of a node back to defaults.
-    #[tool(name = "reset_params", description = "Reset all or matching (`module`/`query`) parameters of a node back to their defaults.")]
+    #[tool(name = "reset_params", description = "Reset all or matching (`module`/`query`) parameters of a node back to their defaults.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn reset_params(&self, Parameters(args): Parameters<ResetParamsArgs>) -> Result<CallToolResult, McpError> {
         let remote = {
             let st = self.state.lock().unwrap();
@@ -4528,7 +4579,7 @@ impl McpServer {
     }
 
     /// Arm MIDI-learn in the running GUI app.
-    #[tool(name = "learn_cc", description = "Arm MIDI-learn in the running GUI app for (source, node, param/target, knob, or mix='vol'|'pan'|'mute'|'solo' for a mixer control) so the next incoming hardware CC binds to it. Pass cancel=true to disarm. Needs --attach.")]
+    #[tool(name = "learn_cc", description = "Arm MIDI-learn in the running GUI app for (source, node, param/target, knob, or mix='vol'|'pan'|'mute'|'solo' for a mixer control) so the next incoming hardware CC binds to it. Pass cancel=true to disarm. Needs --attach.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn learn_cc(&self, Parameters(args): Parameters<LearnCcArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool(
             "learn_cc",
@@ -4545,28 +4596,28 @@ impl McpServer {
     }
 
     /// Macros and rig morphs (#289, #214): served by the running app.
-    #[tool(name = "list_macros", description = "List macros and rig morphs: each is one named control with any number of targets (parameter, rack knob or mixer control), each with min, max, curve and invert. Needs --attach.")]
+    #[tool(name = "list_macros", description = "List macros and rig morphs: each is one named control with any number of targets (parameter, rack knob or mixer control), each with min, max, curve and invert. Needs --attach.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_macros(&self) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("list_macros", json!({}))
     }
 
-    #[tool(name = "set_macro", description = "Create or edit a macro (node + name to create, macro = id or name to edit); one target per call: target_node + param/knob/mix, min, max (0..1), curve (linear|slow|fast|smooth|switch), invert, remove_target; value (0..1) moves the macro. Bind a controller with set_cc_map target='macro'. Needs --attach.")]
+    #[tool(name = "set_macro", description = "Create or edit a macro (node + name to create, macro = id or name to edit); one target per call: target_node + param/knob/mix, min, max (0..1), curve (linear|slow|fast|smooth|switch), invert, remove_target; value (0..1) moves the macro. Bind a controller with set_cc_map target='macro'. Needs --attach.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_macro(&self, Parameters(args): Parameters<MacroToolArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("set_macro", args.0)
     }
 
-    #[tool(name = "delete_macro", description = "Delete a macro (id or name) and its controller bindings. Needs --attach.")]
+    #[tool(name = "delete_macro", description = "Delete a macro (id or name) and its controller bindings. Needs --attach.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn delete_macro(&self, Parameters(args): Parameters<MacroToolArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("delete_macro", args.0)
     }
 
-    #[tool(name = "set_morph", description = "Scene morph of one rig (0-based): store='a'|'b' stores the rig's knobs as state A or B; value 0..1 fades A to B (stepped knobs switch at the middle). Needs --attach.")]
+    #[tool(name = "set_morph", description = "Scene morph of one rig (0-based): store='a'|'b' stores the rig's knobs as state A or B; value 0..1 fades A to B (stepped knobs switch at the middle). Needs --attach.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_morph(&self, Parameters(args): Parameters<MacroToolArgs>) -> Result<CallToolResult, McpError> {
         Self::ui_bridge_tool("set_morph", args.0)
     }
 
     /// Per-rig mixer (the overview strip's vol/pan/mute/solo).
-    #[tool(name = "set_rig_mix", description = "Per-rig mixer (Command::SetRigMix): rig index (0-based, see get_rigs), vol 0..1, pan -1..1, mute, solo. Omitted fields keep their value. Solo is exclusive: soloing a rig un-solos every other rig and mutes them. Applied at the rig's master when summing to the output; resets on graph loads.")]
+    #[tool(name = "set_rig_mix", description = "Per-rig mixer (Command::SetRigMix): rig index (0-based, see get_rigs), vol 0..1, pan -1..1, mute, solo. Omitted fields keep their value. Solo is exclusive: soloing a rig un-solos every other rig and mutes them. Applied at the rig's master when summing to the output; resets on graph loads.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_rig_mix(&self, Parameters(args): Parameters<SetRigMixArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = send_cmd(&mut st, Command::SetRigMix { rig: args.rig, vol: args.vol, pan: args.pan, mute: args.mute, solo: args.solo }) {
@@ -4576,7 +4627,7 @@ impl McpServer {
     }
 
     /// Load several independent rigs at once.
-    #[tool(name = "load_rigs", description = "Load multiple independent rigs (Command::LoadRigs): each rig is a full rack graph with its own MasterOut, bound to a hardware MIDI device (midi_device null = the keyboard + all devices). Graphs use the patch shape: nodes [{id, kind, name?}] and edges [{id, from:{node,port}, to:{node,port}, kind:'midi'|'audio'}]; kinds are 'Keys', 'MasterOut', 'SystemAudio', {Clap:{plugin_id}}, {Dsp:'delay'|'reverb'|...}, {Lv2:{uri}}; names/plugin ids may be plain strings. In the running app (mcp --attach) every Clap node gets its own voice, however many there are; headless mcp hosts two Surge XT voices, bound to the first Surge nodes in node-id order, and names the rest in silent_clap_nodes. Returns {loaded, active, nodes, edges}. Query the result with get_rigs.")]
+    #[tool(name = "load_rigs", description = "Load multiple independent rigs (Command::LoadRigs): each rig is a full rack graph with its own MasterOut, bound to a hardware MIDI device (midi_device null = the keyboard + all devices). Graphs use the patch shape: nodes [{id, kind, name?}] and edges [{id, from:{node,port}, to:{node,port}, kind:'midi'|'audio'}]; kinds are 'Keys', 'MasterOut', 'SystemAudio', {Clap:{plugin_id}}, {Dsp:'delay'|'reverb'|...}, {Lv2:{uri}}; names/plugin ids may be plain strings. In the running app (mcp --attach) every Clap node gets its own voice, however many there are; headless mcp hosts two Surge XT voices, bound to the first Surge nodes in node-id order, and names the rest in silent_clap_nodes. Returns {loaded, active, nodes, edges}. Query the result with get_rigs.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn load_rigs(&self, Parameters(args): Parameters<LoadRigsArgs>) -> Result<CallToolResult, McpError> {
         let active = args.active.unwrap_or(0);
         let mut rigs = Vec::with_capacity(args.rigs.len());
@@ -4626,7 +4677,7 @@ impl McpServer {
     }
 
     /// Add a standard rig to the running setup.
-    #[tool(name = "undo", description = "Undo the last agent job in the running app (needs kabelsalat mcp --attach): one step per in-app assistant request or per burst of attached calls served by the app (add_rig, load_sound, set_cc_map, ...). Restores graph, cables, knobs, synth sounds, matrix, rigs and mixer.")]
+    #[tool(name = "undo", description = "Undo the last agent job in the running app (needs kabelsalat mcp --attach): one step per burst of attached MCP calls served by the app (add_rig, load_sound, set_cc_map, ...). Restores graph, cables, knobs, synth sounds, matrix, rigs and mixer.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn undo(&self) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("undo", json!({}));
@@ -4634,7 +4685,7 @@ impl McpServer {
         tool_err("undo needs the running app (kabelsalat mcp --attach)")
     }
 
-    #[tool(name = "redo", description = "Redo the agent job that undo reverted (needs kabelsalat mcp --attach).")]
+    #[tool(name = "redo", description = "Redo the agent job that undo reverted (needs kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn redo(&self) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("redo", json!({}));
@@ -4642,7 +4693,7 @@ impl McpServer {
         tool_err("redo needs the running app (kabelsalat mcp --attach)")
     }
 
-    #[tool(name = "add_rig", description = "Add a new rig (an independent rack with its own Master): Keys -> Surge -> Master (or Keys -> <plugin_id|cid> -> Master for any installed CLAP/VST3 instrument from list_plugins; needs the running app), wired and playable (headless mcp hosts two Surge XT voices: a rig past them is returned in silent_clap_nodes). Existing rigs keep their graphs and device bindings (knob/synth state is kept by the in-app agent path only). A single-graph patch becomes rig 0. Returns {rigs, active} like get_rigs.")]
+    #[tool(name = "add_rig", description = "Add a new rig (an independent rack with its own Master): Keys -> Surge -> Master (or Keys -> <plugin_id|cid> -> Master for any installed CLAP/VST3 instrument from list_plugins; needs the running app), wired and playable (headless mcp hosts two Surge XT voices: a rig past them is returned in silent_clap_nodes). Existing rigs keep their graphs and device bindings (knob/synth state is kept by the in-app agent path only). A single-graph patch becomes rig 0. Returns {rigs, active} like get_rigs.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn add_rig(&self, Parameters(args): Parameters<AddRigArgs>) -> Result<CallToolResult, McpError> {
         let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
         if remote {
@@ -4661,7 +4712,7 @@ impl McpServer {
     }
 
     /// Clone an existing rig into a new independent rig.
-    #[tool(name = "clone_rig", description = "Clone an existing rig (rack) into a new independent rig, copying its units, cables, knobs, plugin states, matrix routes, mixer strips, sends, MIDI device binding and rig mix (knob/plugin state copy needs the running app via --attach). rig defaults to the active rig. Returns {rigs, active}.")]
+    #[tool(name = "clone_rig", description = "Clone an existing rig (rack) into a new independent rig, copying its units, cables, knobs, plugin states, matrix routes, mixer strips, sends, MIDI device binding and rig mix (knob/plugin state copy needs the running app via --attach). rig defaults to the active rig. Returns {rigs, active}.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn clone_rig(&self, Parameters(args): Parameters<CloneRigArgs>) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             let mut a = json!({});
@@ -4724,7 +4775,7 @@ impl McpServer {
     }
 
     /// Rename one rig.
-    #[tool(name = "rename_rig", description = "Rename rig `rig` (index from get_rigs), e.g. 'Bass'. Up to 24 characters; kept in saved sessions.")]
+    #[tool(name = "rename_rig", description = "Rename rig `rig` (index from get_rigs), e.g. 'Bass'. Up to 24 characters; kept in saved sessions.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn rename_rig(&self, Parameters(args): Parameters<RenameRigArgs>) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("rename_rig", json!({"rig": args.rig, "name": args.name}));
@@ -4739,7 +4790,7 @@ impl McpServer {
     }
 
     /// Per-source strip mix (#73).
-    #[tool(name = "set_strip_mix", description = "Per-SOURCE mixer (#73): pan -1..1, mute, solo on one instrument/audio-in/generator node, applied at the node's own output (its FX chain and the rig bus follow). Solo scope is WITHIN the node's rig: a soloed source mutes only the other sources of that rig. Omitted fields keep their value. Applied by the engine at the node's output; resets on graph loads. In the running app (mcp --attach) the Mixer view shows it live.")]
+    #[tool(name = "set_strip_mix", description = "Per-SOURCE mixer (#73): pan -1..1, mute, solo on one instrument/audio-in/generator node, applied at the node's own output (its FX chain and the rig bus follow). Solo scope is WITHIN the node's rig: a soloed source mutes only the other sources of that rig. Omitted fields keep their value. Applied by the engine at the node's output; resets on graph loads. In the running app (mcp --attach) the Mixer view shows it live.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_strip_mix(&self, Parameters(args): Parameters<SetStripMixArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4758,7 +4809,7 @@ impl McpServer {
     }
 
     /// Add an aux bus (issue #5).
-    #[tool(name = "add_bus", description = "Add an aux bus (send/return, issue #5): a mixer channel that rigs and sources SEND into (set_send) instead of being cabled to it. Its inserts (the effects cabled from its OUT) run on the sum of what was sent, and what reaches a master from there returns to the mix past the rig faders. Its fader is its LEVEL knob (param 0, linear gain); pan/mute/solo are set_strip_mix on its node. The bus is wired to its rig's Master L and R. Returns the bus's node id.")]
+    #[tool(name = "add_bus", description = "Add an aux bus (send/return, issue #5): a mixer channel that rigs and sources SEND into (set_send) instead of being cabled to it. Its inserts (the effects cabled from its OUT) run on the sum of what was sent, and what reaches a master from there returns to the mix past the rig faders. Its fader is its LEVEL knob (param 0, linear gain); pan/mute/solo are set_strip_mix on its node. The bus is wired to its rig's Master L and R. Returns the bus's node id.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn add_bus(&self, Parameters(args): Parameters<AddBusArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4789,7 +4840,7 @@ impl McpServer {
     }
 
     /// Set one send into an aux bus (issue #5).
-    #[tool(name = "set_send", description = "Set one send into an aux bus (issue #5): how much of a whole rig (rig = 0-based index, tapped at its rig bus) OR of one source (node = its node id) goes to `bus` (an aux bus's node id from add_bus / get_sends). level 0..1 is a linear gain (1 = 0 dB, 0.5 = -6 dB, 0 = off). pre=true taps before the source's fader, so the send keeps its level when the fader moves; pre=false (default) follows the fader. A muted or soloed-out source sends nothing. Omitted fields keep their value. A bus or one of its inserts cannot send into a bus. Resets on graph loads (the running app re-sends what its session holds).")]
+    #[tool(name = "set_send", description = "Set one send into an aux bus (issue #5): how much of a whole rig (rig = 0-based index, tapped at its rig bus) OR of one source (node = its node id) goes to `bus` (an aux bus's node id from add_bus / get_sends). level 0..1 is a linear gain (1 = 0 dB, 0.5 = -6 dB, 0 = off). pre=true taps before the source's fader, so the send keeps its level when the fader moves; pre=false (default) follows the fader. A muted or soloed-out source sends nothing. Omitted fields keep their value. A bus or one of its inserts cannot send into a bus. Resets on graph loads (the running app re-sends what its session holds).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_send(&self, Parameters(args): Parameters<SetSendArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4823,7 +4874,7 @@ impl McpServer {
     }
 
     /// List aux buses and sends (issue #5).
-    #[tool(name = "get_sends", description = "List the aux buses (node id, name, rig) and every send into them (from a rig or a node, level as linear gain, pre/post fader), as the engine holds them. In the running app (mcp --attach) each bus also shows its level, pan, mute, solo, inserts and meter.")]
+    #[tool(name = "get_sends", description = "List the aux buses (node id, name, rig) and every send into them (from a rig or a node, level as linear gain, pre/post fader), as the engine holds them. In the running app (mcp --attach) each bus also shows its level, pan, mute, solo, inserts and meter.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_sends(&self, Parameters(_args): Parameters<GetSendsArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4845,7 +4896,7 @@ impl McpServer {
     }
 
     /// Route a rig bus or aux bus to its own output (#147).
-    #[tool(name = "set_bus_output", description = "Play one rig bus (rig = 0-based index) OR one aux bus (bus = its node id) to a sound card of its own instead of the master's (#147): the click or a monitor mix only on the headphones while the main mix goes to the PA. output: a PipeWire sink name (list_audio_outputs in the running app; `pactl list short sinks`); omit or empty = back into the master. A bus on its own output is no longer in the master mix; its fader, pan, mute and inserts still act on it. At most 4 different outputs besides the master's. While the device is not there the bus is silent, never on another output. Resets on graph loads (the running app saves it with the session and re-sends it).")]
+    #[tool(name = "set_bus_output", description = "Play one rig bus (rig = 0-based index) OR one aux bus (bus = its node id) to a sound card of its own instead of the master's (#147): the click or a monitor mix only on the headphones while the main mix goes to the PA. output: a PipeWire sink name (list_audio_outputs in the running app; `pactl list short sinks`); omit or empty = back into the master. A bus on its own output is no longer in the master mix; its fader, pan, mute and inserts still act on it. At most 4 different outputs besides the master's. While the device is not there the bus is silent, never on another output. Resets on graph loads (the running app saves it with the session and re-sends it).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_bus_output(&self, Parameters(args): Parameters<SetBusOutputArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4880,7 +4931,7 @@ impl McpServer {
     }
 
     /// List the outputs of rig buses and aux buses (#147).
-    #[tool(name = "get_bus_outputs", description = "List every rig bus and aux bus with the output it plays to (null = the master's), as the engine holds it. In the running app (mcp --attach) each entry also has the output's label and whether the device is there now.")]
+    #[tool(name = "get_bus_outputs", description = "List every rig bus and aux bus with the output it plays to (null = the master's), as the engine holds it. In the running app (mcp --attach) each entry also has the output's label and whether the device is there now.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_bus_outputs(&self, Parameters(_args): Parameters<GetBusOutputsArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4900,7 +4951,7 @@ impl McpServer {
     }
 
     /// Place a source on output channels of the audio interface (#399).
-    #[tool(name = "set_output_route", description = "Stage output matrix (#399): play one source on its own output channels of the audio interface, e.g. the click on outputs 3-4 for the in-ear monitors while the master plays on 1-2 for the PA. Name ONE source: source = master, click (every metronome and the count-in) or player (the backing track), OR rig (0-based index, that rig's bus), OR bus (an aux bus's node id). output = the first output channel, 1-based: 3 = outputs 3-4, or output 3 alone with mono=true; omit or null = no assignment (the master on 1-2; click, player and buses in the master mix). A click, player or bus on outputs of its own has left the master mix and passes no master limiter. level_db (default 0, at most 6) and pan (-1..1) set its level there. While the stream has fewer channels (a 2-channel output; the headless engine always renders 2) the assignment is kept and the source plays where it would without one. Resets on graph loads (the running app saves it with the session and re-sends it).")]
+    #[tool(name = "set_output_route", description = "Stage output matrix (#399): play one source on its own output channels of the audio interface, e.g. the click on outputs 3-4 for the in-ear monitors while the master plays on 1-2 for the PA. Name ONE source: source = master, click (every metronome and the count-in) or player (the backing track), OR rig (0-based index, that rig's bus), OR bus (an aux bus's node id). output = the first output channel, 1-based: 3 = outputs 3-4, or output 3 alone with mono=true; omit or null = no assignment (the master on 1-2; click, player and buses in the master mix). A click, player or bus on outputs of its own has left the master mix and passes no master limiter. level_db (default 0, at most 6) and pan (-1..1) set its level there. While the stream has fewer channels (a 2-channel output; the headless engine always renders 2) the assignment is kept and the source plays where it would without one. Resets on graph loads (the running app saves it with the session and re-sends it).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_output_route(&self, Parameters(args): Parameters<SetOutputRouteArgs>) -> Result<CallToolResult, McpError> {
         let raw = json!({"source": args.source, "rig": args.rig, "bus": args.bus, "output": args.output, "mono": args.mono, "level_db": args.level_db, "pan": args.pan});
         // Absent fields stay absent for the shared argument reader.
@@ -4938,7 +4989,7 @@ impl McpServer {
     }
 
     /// List the stage output matrix (#399).
-    #[tool(name = "get_output_routes", description = "List the stage output matrix (#399), as the engine holds it: how many output channels the open stream has, and for master, click, player, every rig bus and every aux bus the outputs it is assigned to (null = none) and where it plays right now.")]
+    #[tool(name = "get_output_routes", description = "List the stage output matrix (#399), as the engine holds it: how many output channels the open stream has, and for master, click, player, every rig bus and every aux bus the outputs it is assigned to (null = none) and where it plays right now.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_output_routes(&self, Parameters(_args): Parameters<GetOutputRoutesArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4959,7 +5010,7 @@ impl McpServer {
     }
 
     /// Remove an aux bus (issue #5).
-    #[tool(name = "remove_bus", description = "Remove an aux bus and every send into it (issue #5). In the running app (mcp --attach) its inserts go with it and undo brings it back; headless, remove its insert nodes with remove_node.")]
+    #[tool(name = "remove_bus", description = "Remove an aux bus and every send into it (issue #5). In the running app (mcp --attach) its inserts go with it and undo brings it back; headless, remove its insert nodes with remove_node.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn remove_bus(&self, Parameters(args): Parameters<RemoveBusArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4977,7 +5028,7 @@ impl McpServer {
     }
 
     /// Bypass one rack unit (#74, #305).
-    #[tool(name = "set_node_bypass", description = "Bypass or enable one rack unit (#74, #305): a bypassed audio effect passes its input through unchanged (preserving PDC latency), a bypassed MIDI-FX/arp passes MIDI through unmodified, and a bypassed instrument is muted with held notes released (its knobs are kept). True = bypass, false = enable. Resets on graph loads.")]
+    #[tool(name = "set_node_bypass", description = "Bypass or enable one rack unit (#74, #305): a bypassed audio effect passes its input through unchanged (preserving PDC latency), a bypassed MIDI-FX/arp passes MIDI through unmodified, and a bypassed instrument is muted with held notes released (its knobs are kept). True = bypass, false = enable. Resets on graph loads.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_node_bypass(&self, Parameters(args): Parameters<SetNodeBypassArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -4995,7 +5046,7 @@ impl McpServer {
     }
 
     /// Duplicate one rack unit (#305).
-    #[tool(name = "duplicate_node", description = "Duplicate one rack unit (#305): copies its node kind, knob/parameter values, and hosted plugin state (CLAP/LV2) into its rig (or optional target 0-based rig index). Duplicated instruments are wired into the rig; effects/MIDI-FX/arps are added ready to patch without disturbing existing cables. One undo step in the app. Cannot duplicate Keys or Master out.")]
+    #[tool(name = "duplicate_node", description = "Duplicate one rack unit (#305): copies its node kind, knob/parameter values, and hosted plugin state (CLAP/LV2) into its rig (or optional target 0-based rig index). Duplicated instruments are wired into the rig; effects/MIDI-FX/arps are added ready to patch without disturbing existing cables. One undo step in the app. Cannot duplicate Keys or Master out.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn duplicate_node(&self, Parameters(args): Parameters<DuplicateNodeArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5066,7 +5117,7 @@ impl McpServer {
     }
 
     /// Initialize (reset) a unit's parameters to defaults (#305).
-    #[tool(name = "reset_node_params", description = "Initialize (reset) a rack unit's parameters and knobs back to their default values (#305). One undo step in the running app.")]
+    #[tool(name = "reset_node_params", description = "Initialize (reset) a rack unit's parameters and knobs back to their default values (#305). One undo step in the running app.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn reset_node_params(&self, Parameters(args): Parameters<ResetNodeParamsArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5108,7 +5159,7 @@ impl McpServer {
     }
 
     /// Randomize a unit's parameters within sensible musical bounds (#305).
-    #[tool(name = "randomize_node_params", description = "Randomize a rack unit's parameters within sensible musical bounds (#305). Leaves safety-critical controls like Master VOLUME and AudioIn MON untouched. One undo step in the running app.")]
+    #[tool(name = "randomize_node_params", description = "Randomize a rack unit's parameters within sensible musical bounds (#305). Leaves safety-critical controls like Master VOLUME and AudioIn MON untouched. One undo step in the running app.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn randomize_node_params(&self, Parameters(args): Parameters<RandomizeNodeParamsArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5174,7 +5225,7 @@ impl McpServer {
     }
 
     /// Add an insert to a strip's chain (#74).
-    #[tool(name = "add_insert", description = "Add an effect at the end of a strip's insert chain (#74) — the chain IS the rack cables, so the rack re-wires with it and the sound changes. kind=dsp with dsp= (gain, pan, eq3, filter, limiter, saturation, delay, reverb), kind=lv2 with uri= (an installed LV2 effect, see list_plugins), kind=clap with plugin_id= (an installed CLAP audio effect, see list_plugins), or kind=vst3 with cid= (an installed VST3 audio effect, see list_plugins). source = the strip's source node id; omit source for a MASTER insert (runs on the whole mix before the fixed limiter). Only works on a strip with a linear chain. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "add_insert", description = "Add an effect at the end of a strip's insert chain (#74) — the chain IS the rack cables, so the rack re-wires with it and the sound changes. kind=dsp with dsp= (gain, pan, eq3, filter, limiter, saturation, delay, reverb), kind=lv2 with uri= (an installed LV2 effect, see list_plugins), kind=clap with plugin_id= (an installed CLAP audio effect, see list_plugins), or kind=vst3 with cid= (an installed VST3 audio effect, see list_plugins). source = the strip's source node id; omit source for a MASTER insert (runs on the whole mix before the fixed limiter). Only works on a strip with a linear chain. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn add_insert(&self, Parameters(args): Parameters<AddInsertArgs>) -> Result<CallToolResult, McpError> {
         let mut a = json!({"kind": args.kind});
         if let Some(s) = args.source { a["source"] = json!(s); }
@@ -5190,7 +5241,7 @@ impl McpServer {
     }
 
     /// Remove an insert from a strip's chain (#74).
-    #[tool(name = "remove_insert", description = "Remove one effect from a strip's insert chain (#74); the chain closes up (source -> next). fx = the effect's node id; source = its strip's source node id, omitted for a master insert. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "remove_insert", description = "Remove one effect from a strip's insert chain (#74); the chain closes up (source -> next). fx = the effect's node id; source = its strip's source node id, omitted for a master insert. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn remove_insert(&self, Parameters(args): Parameters<RemoveInsertArgs>) -> Result<CallToolResult, McpError> {
         let mut a = json!({"fx": args.fx});
         if let Some(s) = args.source { a["source"] = json!(s); }
@@ -5201,7 +5252,7 @@ impl McpServer {
     }
 
     /// Rename one strip (#77).
-    #[tool(name = "rename_strip", description = "Rename one strip (#77): the name is the node's name, so the rack face, the mixer and saved sessions all show it. Up to 24 characters. In headless mcp the engine's graph is renamed (get_graph shows it).")]
+    #[tool(name = "rename_strip", description = "Rename one strip (#77): the name is the node's name, so the rack face, the mixer and saved sessions all show it. Up to 24 characters. In headless mcp the engine's graph is renamed (get_graph shows it).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn rename_strip(&self, Parameters(args): Parameters<RenameStripArgs>) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("rename_strip", json!({"node": args.node, "name": args.name}));
@@ -5222,7 +5273,7 @@ impl McpServer {
     }
 
     /// Set a strip's colour (#77).
-    #[tool(name = "set_strip_color", description = "Give a mixer strip a colour (#77): 0xRRGGBB, a palette name (teal, amber, rose, sand, violet, cyan) or none to clear. Saved with the session. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "set_strip_color", description = "Give a mixer strip a colour (#77): 0xRRGGBB, a palette name (teal, amber, rose, sand, violet, cyan) or none to clear. Saved with the session. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_strip_color(&self, Parameters(args): Parameters<SetStripColorArgs>) -> Result<CallToolResult, McpError> {
         if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return tool_err("set_strip_color needs the running app (kabelsalat mcp --attach): the colour is session state the app owns");
@@ -5231,7 +5282,7 @@ impl McpServer {
     }
 
     /// Move a strip in the display order (#77).
-    #[tool(name = "move_strip", description = "Move one source strip to slot `to` (1-based) within its rig's display order in the mixer (#77). Display only — the sound is unchanged. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "move_strip", description = "Move one source strip to slot `to` (1-based) within its rig's display order in the mixer (#77). Display only — the sound is unchanged. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn move_strip(&self, Parameters(args): Parameters<MoveStripArgs>) -> Result<CallToolResult, McpError> {
         if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return tool_err("move_strip needs the running app (kabelsalat mcp --attach): the order is session state the app owns");
@@ -5240,7 +5291,7 @@ impl McpServer {
     }
 
     /// Collapse a strip (#77).
-    #[tool(name = "collapse_strip", description = "Collapse a mixer strip to its mini form (#77): meter, M/S and the expand chip. Pass collapsed=false to expand. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "collapse_strip", description = "Collapse a mixer strip to its mini form (#77): meter, M/S and the expand chip. Pass collapsed=false to expand. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn collapse_strip(&self, Parameters(args): Parameters<CollapseStripArgs>) -> Result<CallToolResult, McpError> {
         if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return tool_err("collapse_strip needs the running app (kabelsalat mcp --attach): the collapse flag is session state the app owns");
@@ -5249,7 +5300,7 @@ impl McpServer {
     }
 
     /// Query quick knobs on mixer strips (#107).
-    #[tool(name = "get_strip_knobs", description = "List each mixer strip slot's quick knob (#107): node id, unit name, rig, active quick knob label, parameter name, current value (0..1), custom flag, and available choices. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "get_strip_knobs", description = "List each mixer strip slot's quick knob (#107): node id, unit name, rig, active quick knob label, parameter name, current value (0..1), custom flag, and available choices. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_strip_knobs(&self, Parameters(args): Parameters<GetStripKnobsArgs>) -> Result<CallToolResult, McpError> {
         if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return tool_err("get_strip_knobs needs the running app (kabelsalat mcp --attach): quick knob assignments are session state the app owns");
@@ -5260,7 +5311,7 @@ impl McpServer {
     }
 
     /// Assign a mixer strip slot's quick knob (#107).
-    #[tool(name = "set_strip_knob", description = "Assign which knob a source or insert slot's quick knob controls in the mixer (#107). Pass knob by label or parameter name/id, or empty string \"\" to reset to default. Saved with the session. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "set_strip_knob", description = "Assign which knob a source or insert slot's quick knob controls in the mixer (#107). Pass knob by label or parameter name/id, or empty string \"\" to reset to default. Saved with the session. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_strip_knob(&self, Parameters(args): Parameters<SetStripKnobArgs>) -> Result<CallToolResult, McpError> {
         if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return tool_err("set_strip_knob needs the running app (kabelsalat mcp --attach): quick knob assignments are session state the app owns");
@@ -5269,7 +5320,7 @@ impl McpServer {
     }
 
     /// Delete one rig.
-    #[tool(name = "delete_rig", description = "Delete rig `rig` (index from get_rigs) with everything in it. DESTRUCTIVE: requires confirm=true; the last rig cannot be deleted. Returns {rigs, active}.")]
+    #[tool(name = "delete_rig", description = "Delete rig `rig` (index from get_rigs) with everything in it. DESTRUCTIVE: requires confirm=true; the last rig cannot be deleted. Returns {rigs, active}.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn delete_rig(&self, Parameters(args): Parameters<DeleteRigArgs>) -> Result<CallToolResult, McpError> {
         if !args.confirm {
             return tool_err("not deleted: pass confirm=true (ask the user first)");
@@ -5283,7 +5334,7 @@ impl McpServer {
     }
 
     /// Save one rig as a named rig preset.
-    #[tool(name = "save_rig", description = "Save one rig (units, cables, knobs, plugin states, matrix routes, mix, name) as a named rig preset in ~/kabelsalat-rig-presets, independent of whole sessions. rig defaults to the active rig.")]
+    #[tool(name = "save_rig", description = "Save one rig (units, cables, knobs, plugin states, matrix routes, mix, name) as a named rig preset in ~/kabelsalat-rig-presets, independent of whole sessions. rig defaults to the active rig.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn save_rig(&self, Parameters(args): Parameters<SaveRigArgs>) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             let mut a = json!({"name": args.name});
@@ -5319,7 +5370,7 @@ impl McpServer {
     }
 
     /// Load a saved rig preset (as a new rig or replacing an existing rig).
-    #[tool(name = "load_rig", description = "Load a saved rig preset by name, restoring units, cables, knobs, plugin states, matrix routes, mix and rig name. Omit rig to add as a new rig, or pass rig=<index> to replace an existing rig.")]
+    #[tool(name = "load_rig", description = "Load a saved rig preset by name, restoring units, cables, knobs, plugin states, matrix routes, mix and rig name. Omit rig to add as a new rig, or pass rig=<index> to replace an existing rig.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn load_rig(&self, Parameters(args): Parameters<LoadRigArgs>) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             let mut a = json!({"name": args.name});
@@ -5382,7 +5433,7 @@ impl McpServer {
     }
 
     /// Load a starter template, replacing the patch.
-    #[tool(name = "load_template", description = "Load a starter template, replacing the current patch (Command::LoadGraph + its default knob values). name: cathedral_organ (Aeolus pipe organ, full stops, cathedral reverb) | jazz_organ (setBfree tonewheel 88 8000 000, percussion, slow Leslie) | rock_organ (setBfree through the Guitarix amp + cabinet) | ambient_pad (Surge → delay → reverb) | synth_lead (Surge → slap delay → reverb) | guitar_rig (Audio In → Scream → Delay → Reverb → Amp → Cabinet → Master: a live guitar/mic input with a tuner on the Audio In unit's face) | stage_sends (a singer's or guitarist's stage rig from built-in units: Audio In → Tone → Limiter → Master at show level, Hall and Echo aux buses, and a song whose Verse, Chorus and Solo each recall a send scene) | demo | multi_rig (the two demo patches exist in the running app only). The result lists any catalog plugins the template needs that are not installed (install them with install_instrument).")]
+    #[tool(name = "load_template", description = "Load a starter template, replacing the current patch (Command::LoadGraph + its default knob values). name: cathedral_organ (Aeolus pipe organ, full stops, cathedral reverb) | jazz_organ (setBfree tonewheel 88 8000 000, percussion, slow Leslie) | rock_organ (setBfree through the Guitarix amp + cabinet) | ambient_pad (Surge → delay → reverb) | synth_lead (Surge → slap delay → reverb) | guitar_rig (Audio In → Scream → Delay → Reverb → Amp → Cabinet → Master: a live guitar/mic input with a tuner on the Audio In unit's face) | stage_sends (a singer's or guitarist's stage rig from built-in units: Audio In → Tone → Limiter → Master at show level, Hall and Echo aux buses, and a song whose Verse, Chorus and Solo each recall a send scene) | demo | multi_rig (the two demo patches exist in the running app only). The result lists any catalog plugins the template needs that are not installed (install them with install_instrument).", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn load_template(&self, Parameters(args): Parameters<LoadTemplateArgs>) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("load_template", json!({"name": args.name}));
@@ -5434,19 +5485,19 @@ impl McpServer {
     }
 
     /// Save a strip's insert chain as a named FX chain (#429).
-    #[tool(name = "save_fx_chain", description = "Save a strip's insert chain (its effect units, their knob values, plugin states and the cables between them) as a named FX chain in ~/kabelsalat-fx-chains, to insert into any rig with insert_fx_chain. rig: default the rig in view; source: the strip's source node id (default: the rig's first strip with effects). Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "save_fx_chain", description = "Save a strip's insert chain (its effect units, their knob values, plugin states and the cables between them) as a named FX chain in ~/kabelsalat-fx-chains, to insert into any rig with insert_fx_chain. rig: default the rig in view; source: the strip's source node id (default: the rig's first strip with effects). Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn save_fx_chain(&self, Parameters(args): Parameters<FxChainArgs>) -> Result<CallToolResult, McpError> {
         Self::fx_chain_bridge("save_fx_chain", &args, &self.state)
     }
 
     /// Insert a saved FX chain into a rig (#429).
-    #[tool(name = "insert_fx_chain", description = "Insert a saved FX chain (see list_fx_chains) into a rig: its units, knob values and plugin states come back and the chain is wired into the strip where a single effect would go (before the rig bus). rig: default the rig in view; source: the strip's source node id (default: the rig's first strip with a linear chain). Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "insert_fx_chain", description = "Insert a saved FX chain (see list_fx_chains) into a rig: its units, knob values and plugin states come back and the chain is wired into the strip where a single effect would go (before the rig bus). rig: default the rig in view; source: the strip's source node id (default: the rig's first strip with a linear chain). Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn insert_fx_chain(&self, Parameters(args): Parameters<FxChainArgs>) -> Result<CallToolResult, McpError> {
         Self::fx_chain_bridge("insert_fx_chain", &args, &self.state)
     }
 
     /// List saved FX chains (#429).
-    #[tool(name = "list_fx_chains", description = "List the saved FX chains (name and the effects in signal order) in ~/kabelsalat-fx-chains. Needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "list_fx_chains", description = "List the saved FX chains (name and the effects in signal order) in ~/kabelsalat-fx-chains. Needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_fx_chains(&self) -> Result<CallToolResult, McpError> {
         if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return tool_err("list_fx_chains needs the running app (kabelsalat mcp --attach)");
@@ -5455,7 +5506,7 @@ impl McpServer {
     }
 
     /// List saved single-rig presets.
-    #[tool(name = "list_rig_presets", description = "List saved single-rig preset names in ~/kabelsalat-rig-presets.")]
+    #[tool(name = "list_rig_presets", description = "List saved single-rig preset names in ~/kabelsalat-rig-presets.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_rig_presets(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5466,7 +5517,7 @@ impl McpServer {
     }
 
     /// Search the sound library of a rig's instrument.
-    #[tool(name = "list_sounds", description = "Search the sound library of ONE instrument: Surge patches, Dexed DX7 cartridge voices, Aeolus organ registrations, Unsampled Piano CPU/room profiles (Full, Balanced, Light, Dry, Light Dry), an LV2 instrument's presets and MIDI programmes (setBfree's organ registrations, Vitalium's presets), or a plugin's own preset list (YANES). rig: whose instrument (default: the rig in view); node: the instrument's node id when a rig holds several different ones. Returns up to 25 sounds plus the instrument and the library they are from. A CLAP plugin's own preset list needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "list_sounds", description = "Search the sound library of ONE instrument: Surge patches, Dexed DX7 cartridge voices, Aeolus organ registrations, Unsampled Piano CPU/room profiles (Full, Balanced, Light, Dry, Light Dry), an LV2 instrument's presets and MIDI programmes (setBfree's organ registrations, Vitalium's presets), or a plugin's own preset list (YANES). rig: whose instrument (default: the rig in view); node: the instrument's node id when a rig holds several different ones. Returns up to 25 sounds plus the instrument and the library they are from. A CLAP plugin's own preset list needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_sounds(&self, Parameters(args): Parameters<ListSoundsArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5482,7 +5533,7 @@ impl McpServer {
     }
 
     /// Load a sound into a rig's instrument.
-    #[tool(name = "load_sound", description = "Load a sound into a rig's instrument from that instrument's own library (see list_sounds): a Surge patch, a Dexed voice, an Aeolus registration, an Unsampled Piano CPU/room profile (e.g. 'light dry', 'light', 'balanced', 'dry', 'full'), an LV2 preset or MIDI programme, a plugin preset. query: words or an entry of list_sounds; rig: index (default: the rig in view); node: the instrument's node id when a rig holds several different ones. CLAP instruments (Surge, Dexed, Unsampled Piano, YANES) need the running app (kabelsalat mcp --attach): their plugins live on its UI thread.")]
+    #[tool(name = "load_sound", description = "Load a sound into a rig's instrument from that instrument's own library (see list_sounds): a Surge patch, a Dexed voice, an Aeolus registration, an Unsampled Piano CPU/room profile (e.g. 'light dry', 'light', 'balanced', 'dry', 'full'), an LV2 preset or MIDI programme, a plugin preset. query: words or an entry of list_sounds; rig: index (default: the rig in view); node: the instrument's node id when a rig holds several different ones. CLAP instruments (Surge, Dexed, Unsampled Piano, YANES) need the running app (kabelsalat mcp --attach): their plugins live on its UI thread.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn load_sound(&self, Parameters(args): Parameters<LoadSoundArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5503,7 +5554,7 @@ impl McpServer {
         }
     }
 
-    #[tool(name = "get_rigs", description = "Query the multi-rig state: {rigs:[{name, midi_device, type, type_marked}], active}. type is the rig's instrument type (piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums; null for a rig without an instrument), type_marked whether the player or set_keyboard_mode marked it. Empty rigs means single-graph mode (a plain graph load clears it). midi_device null = any source; a number = only that hardware MIDI device.")]
+    #[tool(name = "get_rigs", description = "Query the multi-rig state: {rigs:[{name, midi_device, type, type_marked}], active}. type is the rig's instrument type (piano | electric_piano | jazz_organ | pipe_organ | synth | bass | wind | drums; null for a rig without an instrument), type_marked whether the player or set_keyboard_mode marked it. Empty rigs means single-graph mode (a plain graph load clears it). midi_device null = any source; a number = only that hardware MIDI device.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_rigs(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5538,7 +5589,7 @@ impl McpServer {
     }
 
     /// The Navigator's rows (#108).
-    #[tool(name = "list_channels", description = "List what the Navigator shows (#108): every rig, its source channels (strip name and colour) and each channel's plugin chain (instrument, then inserts, with kind CLAP / LV2 / built-in). filter: channels | plugins | all (default all). Needs the running app (kabelsalat mcp --attach); headless, use get_rigs and get_graph.")]
+    #[tool(name = "list_channels", description = "List what the Navigator shows (#108): every rig, its source channels (strip name and colour) and each channel's plugin chain (instrument, then inserts, with kind CLAP / LV2 / built-in). filter: channels | plugins | all (default all). Needs the running app (kabelsalat mcp --attach); headless, use get_rigs and get_graph.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_channels(&self, Parameters(args): Parameters<ListChannelsArgs>) -> Result<CallToolResult, McpError> {
         if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return tool_err("list_channels needs the running app (kabelsalat mcp --attach): strip names, colours and order are session state the app owns; headless, use get_rigs and get_graph");
@@ -5547,7 +5598,7 @@ impl McpServer {
     }
 
     /// List built-in units and installed CLAP, VST3, and LV2 plugins, organized by type.
-    #[tool(name = "list_plugins", description = "List built-in units and installed CLAP/VST3/LV2 plugins organized by type (instrument, effect, midi_fx, utility) and subcategory (delay_reverb, eq_filter, dynamics, drive_amp, modulation, pitch_spatial, analyzer, synth, organ, sampler, …). Optional filters: type, category, format, query, limit, and shelf (favorites = the plugins the user starred, recent = the ones added last, newest first).")]
+    #[tool(name = "list_plugins", description = "List built-in units and installed CLAP/VST3/LV2 plugins organized by type (instrument, effect, midi_fx, utility) and subcategory (delay_reverb, eq_filter, dynamics, drive_amp, modulation, pitch_spatial, analyzer, synth, organ, sampler, …). Optional filters: type, category, format, query, limit, and shelf (favorites = the plugins the user starred, recent = the ones added last, newest first).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_plugins(&self, Parameters(args): Parameters<ListPluginsArgs>) -> Result<CallToolResult, McpError> {
         let filter_args = json!({
             "type": args.plugin_type,
@@ -5569,7 +5620,7 @@ impl McpServer {
     }
 
     /// List the MIDI-effect units a rig can host.
-    #[tool(name = "list_midi_fx", description = "List the MIDI-effect units add_node(kind=midi_fx) can host (AUM MIDI strips: arpeggiators, chord tools, transposers, MIDI filters): the built-in transposer, installed LV2 MIDI plugins (uri). Installed CLAP note effects are listed too but cannot be hosted yet.")]
+    #[tool(name = "list_midi_fx", description = "List the MIDI-effect units add_node(kind=midi_fx) can host (AUM MIDI strips: arpeggiators, chord tools, transposers, MIDI filters): the built-in transposer, installed LV2 MIDI plugins (uri). Installed CLAP note effects are listed too but cannot be hosted yet.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_midi_fx(&self) -> Result<CallToolResult, McpError> {
         let lv2: Vec<_> = crate::lv2::discover()
             .into_iter()
@@ -5589,7 +5640,7 @@ impl McpServer {
     }
 
     /// Where plugins are searched (#414).
-    #[tool(name = "list_plugin_folders", description = "List where plugins are searched, per format (clap, vst3, lv2): the user's custom folders (Settings → Plugins; each with whether it exists), the folders named by CLAP_PATH / VST3_PATH / LV2_PATH, and the standard folders. Attached mode adds 'scanning': true while the app's background rescan runs.")]
+    #[tool(name = "list_plugin_folders", description = "List where plugins are searched, per format (clap, vst3, lv2): the user's custom folders (Settings → Plugins; each with whether it exists), the folders named by CLAP_PATH / VST3_PATH / LV2_PATH, and the standard folders. Attached mode adds 'scanning': true while the app's background rescan runs.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_plugin_folders(&self) -> Result<CallToolResult, McpError> {
         if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
             return Self::ui_bridge_tool("list_plugin_folders", json!({}));
@@ -5598,19 +5649,19 @@ impl McpServer {
     }
 
     /// Add a custom plugin search folder (#414).
-    #[tool(name = "add_plugin_folder", description = "Add a custom plugin search folder for one format (clap, vst3 or lv2; the same list as Settings → Plugins). It is remembered in kabelsalat's config file. Attached mode rescans the app's plugins in the background (call list_plugins a few seconds later); headless, the next list_plugins searches it.")]
+    #[tool(name = "add_plugin_folder", description = "Add a custom plugin search folder for one format (clap, vst3 or lv2; the same list as Settings → Plugins). It is remembered in kabelsalat's config file. Attached mode rescans the app's plugins in the background (call list_plugins a few seconds later); headless, the next list_plugins searches it.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn add_plugin_folder(&self, Parameters(args): Parameters<PluginFolderArgs>) -> Result<CallToolResult, McpError> {
         self.edit_plugin_folders("add_plugin_folder", args)
     }
 
     /// Remove a custom plugin search folder (#414).
-    #[tool(name = "remove_plugin_folder", description = "Take a custom plugin search folder (from list_plugin_folders) off the list of one format. Nothing on disk is deleted. Standard folders and the *_PATH environment variables cannot be removed. Attached mode rescans the app's plugins in the background.")]
+    #[tool(name = "remove_plugin_folder", description = "Take a custom plugin search folder (from list_plugin_folders) off the list of one format. Nothing on disk is deleted. Standard folders and the *_PATH environment variables cannot be removed. Attached mode rescans the app's plugins in the background.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn remove_plugin_folder(&self, Parameters(args): Parameters<PluginFolderArgs>) -> Result<CallToolResult, McpError> {
         self.edit_plugin_folders("remove_plugin_folder", args)
     }
 
     /// List the built-in instrument catalog with installed/running state.
-    #[tool(name = "list_instruments", description = "List the built-in instrument catalog: id, name, format (CLAP/LV2), description, about text, licence, homepage, source code URL, install route (distro package, build from source, or prebuilt GitHub release) and whether each is installed. Attached mode reports the live app's installed/running state; headless mode uses on-disk bundle detection.")]
+    #[tool(name = "list_instruments", description = "List the built-in instrument catalog: id, name, format (CLAP/LV2), description, about text, licence, homepage, source code URL, install route (distro package, build from source, or prebuilt GitHub release) and whether each is installed. Attached mode reports the live app's installed/running state; headless mode uses on-disk bundle detection.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_instruments(&self) -> Result<CallToolResult, McpError> {
         let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
         if remote {
@@ -5631,7 +5682,7 @@ impl McpServer {
 
     /// Install a catalog instrument (destructive: requires confirm, and the
     /// running app which owns the install worker + log + rescan).
-    #[tool(name = "install_instrument", description = "Install a catalog instrument (from list_instruments): a distro package via sudo pacman, a build from GitHub source, or a checksum-verified prebuilt GitHub release, into ~/.clap / ~/.lv2. DESTRUCTIVE: requires confirm=true after asking the user. Runs in the background in the GUI app (live log + plugin rescan), so it needs the running app (kabelsalat mcp --attach).")]
+    #[tool(name = "install_instrument", description = "Install a catalog instrument (from list_instruments): a distro package via sudo pacman, a build from GitHub source, or a checksum-verified prebuilt GitHub release, into ~/.clap / ~/.lv2. DESTRUCTIVE: requires confirm=true after asking the user. Runs in the background in the GUI app (live log + plugin rescan), so it needs the running app (kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true))]
     fn install_instrument(&self, Parameters(args): Parameters<InstallInstrumentArgs>) -> Result<CallToolResult, McpError> {
         if !args.confirm {
             return tool_err("not installed: pass confirm=true (ask the user first — installing changes the system)");
@@ -5644,7 +5695,7 @@ impl McpServer {
     }
 
     /// Press a key.
-    #[tool(name = "note_on", description = "Send a note-on (Command::NoteOn) to every instrument wired from the keys node that accepts the source. note 0..=127, velocity 0..1 (default 0.8), source default 'keys'.")]
+    #[tool(name = "note_on", description = "Send a note-on (Command::NoteOn) to every instrument wired from the keys node that accepts the source. note 0..=127, velocity 0..1 (default 0.8), source default 'keys'.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn note_on(&self, Parameters(args): Parameters<NoteOnArgs>) -> Result<CallToolResult, McpError> {
         if args.note > 127 {
             return tool_err("note must be 0..=127");
@@ -5662,7 +5713,7 @@ impl McpServer {
     }
 
     /// Release a key.
-    #[tool(name = "note_off", description = "Send a note-off (Command::NoteOff). note 0..=127, source default 'keys' (same syntax as note_on).")]
+    #[tool(name = "note_off", description = "Send a note-off (Command::NoteOff). note 0..=127, source default 'keys' (same syntax as note_on).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn note_off(&self, Parameters(args): Parameters<NoteOffArgs>) -> Result<CallToolResult, McpError> {
         if args.note > 127 {
             return tool_err("note must be 0..=127");
@@ -5679,7 +5730,7 @@ impl McpServer {
     }
 
     /// Start the transport.
-    #[tool(name = "transport_play", description = "Master transport play (Command::TransportPlay): starts EVERY transport-capable node (all metronomes) and runs the song clock hosted CLAP plugins follow, from beat 0 (after the count-in bar if count-in is enabled). Use set_node_playing to start/stop one instrument.")]
+    #[tool(name = "transport_play", description = "Master transport play (Command::TransportPlay): starts EVERY transport-capable node (all metronomes) and runs the song clock hosted CLAP plugins follow, from beat 0 (after the count-in bar if count-in is enabled). Use set_node_playing to start/stop one instrument.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn transport_play(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = send_cmd(&mut st, Command::TransportPlay) {
@@ -5696,7 +5747,7 @@ impl McpServer {
     }
 
     /// Stop the transport.
-    #[tool(name = "transport_stop", description = "Master transport stop (Command::TransportStop): stops EVERY transport-capable node (cancelling any active count-in) and halts the song clock CLAP plugins follow.")]
+    #[tool(name = "transport_stop", description = "Master transport stop (Command::TransportStop): stops EVERY transport-capable node (cancelling any active count-in) and halts the song clock CLAP plugins follow.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn transport_stop(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = send_cmd(&mut st, Command::TransportStop) {
@@ -5708,7 +5759,7 @@ impl McpServer {
     }
 
     /// Per-instrument transport: start/stop one node.
-    #[tool(name = "set_node_playing", description = "Start or stop ONE transport-capable rack instrument (Command::SetNodePlaying) — e.g. a metronome — independently of the master transport. Only nodes with transport=true in get_graph accept it. Returns {node, playing}.")]
+    #[tool(name = "set_node_playing", description = "Start or stop ONE transport-capable rack instrument (Command::SetNodePlaying) — e.g. a metronome — independently of the master transport. Only nodes with transport=true in get_graph accept it. Returns {node, playing}.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_node_playing(&self, Parameters(args): Parameters<SetNodePlayingArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = refresh_remote(&mut st) {
@@ -5729,7 +5780,7 @@ impl McpServer {
     }
 
     /// Set the metronome tempo.
-    #[tool(name = "set_bpm", description = "Set the tempo in BPM (Command::SetBpm), 20..300: the metronome and the tempo-synced features of hosted CLAP plugins follow it. Start the metronome with transport_play.")]
+    #[tool(name = "set_bpm", description = "Set the tempo in BPM (Command::SetBpm), 20..300: the metronome and the tempo-synced features of hosted CLAP plugins follow it. Start the metronome with transport_play.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_bpm(&self, Parameters(args): Parameters<SetBpmArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let bpm = args.bpm.clamp(20.0, 300.0);
@@ -5740,7 +5791,7 @@ impl McpServer {
     }
 
     /// Set the time signature.
-    #[tool(name = "set_time_signature", description = "Set the time signature (Command::SetTimeSignature): numerator = beats per bar (1..=12), denominator = the note value of one beat (2, 4, 8 or 16), e.g. 3 and 4 for a waltz, 6 and 8 for 6/8. The metronome accents the first beat of each bar and clicks once per beat (eighths in x/8); the count-in lasts whole bars of it; bar-quantized starts (recording start/stop, a synced file player) wait for its bar line; hosted plugins are told. It is saved with the session. Tempo stays in quarter notes per minute. get_status reads it back as time_signature.")]
+    #[tool(name = "set_time_signature", description = "Set the time signature (Command::SetTimeSignature): numerator = beats per bar (1..=12), denominator = the note value of one beat (2, 4, 8 or 16), e.g. 3 and 4 for a waltz, 6 and 8 for 6/8. The metronome accents the first beat of each bar and clicks once per beat (eighths in x/8); the count-in lasts whole bars of it; bar-quantized starts (recording start/stop, a synced file player) wait for its bar line; hosted plugins are told. It is saved with the session. Tempo stays in quarter notes per minute. get_status reads it back as time_signature.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_time_signature(&self, Parameters(args): Parameters<SetTimeSignatureArgs>) -> Result<CallToolResult, McpError> {
         let sig = match crate::transport::TimeSig::checked(args.numerator as u64, args.denominator as u64) {
             Ok(sig) => sig,
@@ -5754,7 +5805,7 @@ impl McpServer {
     }
 
     /// Play a live demo note phrase through a rig.
-    #[tool(name = "play_demo", description = "Play a short live note phrase through one rig in a loop on the engine's clock at the current tempo (Command::DemoPlay; never recorded audio; stop with stop_demo). rig is the 0-based rig index (0 = first rig / 'rig 1', 1 = 'rig 2'; omit for the active rig). Optional phrase overrides the automatic choice: keys | bass | lead | pad | organ | drums | wind (the wind phrase also sends CC 2 and channel pressure breath). Gives listen a full phrase to judge. The user hears it: play it only when they asked to hear something or for a listen their request needs, and stop it once done (in the attached app it also stops by itself after the stops_after_seconds its result names).")]
+    #[tool(name = "play_demo", description = "Play a short live note phrase through one rig in a loop on the engine's clock at the current tempo (Command::DemoPlay; never recorded audio; stop with stop_demo). rig is the 0-based rig index (0 = first rig / 'rig 1', 1 = 'rig 2'; omit for the active rig). Optional phrase overrides the automatic choice: keys | bass | lead | pad | organ | drums | wind (the wind phrase also sends CC 2 and channel pressure breath). The user hears it immediately: play it only when they asked to hear something (or to feed measure_mix / set_master_target), and stop it once done (in the attached app it also stops by itself after the stops_after_seconds its result names).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn play_demo(&self, Parameters(args): Parameters<PlayDemoArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5812,7 +5863,7 @@ impl McpServer {
     }
 
     /// Stop the running rig demo phrase.
-    #[tool(name = "stop_demo", description = "Stop the running rig demo phrase (Command::DemoStop) and release any notes it holds.")]
+    #[tool(name = "stop_demo", description = "Stop the running rig demo phrase (Command::DemoStop) and release any notes it holds.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn stop_demo(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5826,7 +5877,7 @@ impl McpServer {
     }
 
     /// Open or leave Show mode, the locked stage screen (#210).
-    #[tool(name = "set_show_mode", description = "Open (on=true) or leave (on=false) Show mode in the running app: the locked full-window stage screen with the current song and part in large type, the next song, tempo, the master meter, one meter per live rig, a clock and a Panic button. While it is open no click or key edits the patch, the mix or the setlist; ←/→ and PageUp/PageDown step parts (Shift for songs), ↑/↓ scrolls song notes, Space toggles click/transport, Shift+T taps tempo, Ctrl+T toggles the tuner (short Esc closes it), foot switches still work, and the user leaves by holding Esc for a second and letting go. Returns what the screen shows.")]
+    #[tool(name = "set_show_mode", description = "Open (on=true) or leave (on=false) Show mode in the running app: the locked full-window stage screen with the current song and part in large type, the next song, tempo, the master meter, one meter per live rig, a clock and a Panic button. While it is open no click or key edits the patch, the mix or the setlist; ←/→ and PageUp/PageDown step parts (Shift for songs), ↑/↓ scrolls song notes, Space toggles click/transport, Shift+T taps tempo, Ctrl+T toggles the tuner (short Esc closes it), foot switches still work, and the user leaves by holding Esc for a second and letting go. Returns what the screen shows.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_show_mode(&self, Parameters(args): Parameters<SetShowModeArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5837,7 +5888,7 @@ impl McpServer {
     }
 
     /// Lock or unlock the rack for editing.
-    #[tool(name = "set_rack_locked", description = "Lock (locked=true) or unlock (locked=false) the rack for editing in the running app. While locked, playing, transport, rig switching, flipping front/back to inspect cables and read-only views keep working, while patching, unplugging, reordering, adding/deleting units or rigs and rack knob/control edits are blocked. Saved with the session.")]
+    #[tool(name = "set_rack_locked", description = "Lock (locked=true) or unlock (locked=false) the rack for editing in the running app. While locked, playing, transport, rig switching, flipping front/back to inspect cables and read-only views keep working, while patching, unplugging, reordering, adding/deleting units or rigs and rack knob/control edits are blocked. Saved with the session.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_rack_locked(&self, Parameters(args): Parameters<SetRackLockedArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5848,7 +5899,7 @@ impl McpServer {
     }
 
     /// Star or unstar a plugin (#307).
-    #[tool(name = "set_plugin_favorite", description = "Star (favorite=true) or unstar (favorite=false) an installed plugin or built-in unit, as the star on its card in the Plugins view does. plugin = its id, cid or uri from list_plugins (e.g. builtin.delay), or its exact name. Favorites are kept in the config file, head the app's quick-add picker (Enter on the rack) and are what list_plugins shelf=favorites lists. Changes no patch. Returns {plugin, name, favorite, favorites}.")]
+    #[tool(name = "set_plugin_favorite", description = "Star (favorite=true) or unstar (favorite=false) an installed plugin or built-in unit, as the star on its card in the Plugins view does. plugin = its id, cid or uri from list_plugins (e.g. builtin.delay), or its exact name. Favorites are kept in the config file, head the app's quick-add picker (Enter on the rack) and are what list_plugins shelf=favorites lists. Changes no patch. Returns {plugin, name, favorite, favorites}.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_plugin_favorite(&self, Parameters(args): Parameters<SetPluginFavoriteArgs>) -> Result<CallToolResult, McpError> {
         let remote = matches!(self.state.lock().unwrap().backend, Backend::Remote);
         if remote {
@@ -5878,7 +5929,7 @@ impl McpServer {
     }
 
     /// All notes off on every rig (#210).
-    #[tool(name = "panic", description = "All notes off on every rig (Command::Panic): every instrument, arp and MIDI effect releases its notes and pedals, and a demo phrase stops. Routing, the mix and the setlist stay as they are. Use it when notes hang.")]
+    #[tool(name = "panic", description = "All notes off on every rig (Command::Panic): every instrument, arp and MIDI effect releases its notes and pedals, and a demo phrase stops. Routing, the mix and the setlist stay as they are. Use it when notes hang.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn panic(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5892,7 +5943,7 @@ impl McpServer {
     }
 
     /// Read the session's setlist (#204).
-    #[tool(name = "get_setlist", description = "Read the session's setlist: every song (index, name, set, optional bpm and time_signature, parts with their live rigs, key ranges, transpose, level, pan, velocity layer (vel_lo, vel_hi, vel_curve), floating split (float), effect-chain bypasses (fx), buses and stored knob counts), the active song/part (null = all rigs open), the show controls (as get_show_controls), the sets, the level (show, set or song) of every rig, aux bus and CC binding, and instances (how many instrument instances the show really hosts and which rigs are shared vs separate presets).")]
+    #[tool(name = "get_setlist", description = "Read the session's setlist: every song (index, name, set, optional bpm and time_signature, parts with their live rigs, key ranges, transpose, level, pan, velocity layer (vel_lo, vel_hi, vel_curve), floating split (float), effect-chain bypasses (fx), buses and stored knob counts), the active song/part (null = all rigs open), the show controls (as get_show_controls), the sets, the level (show, set or song) of every rig, aux bus and CC binding, and instances (how many instrument instances the show really hosts and which rigs are shared vs separate presets).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_setlist(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5903,7 +5954,7 @@ impl McpServer {
     }
 
     /// Add, update, reorder, or remove a song in the setlist (#204).
-    #[tool(name = "set_setlist_song", description = "Add, update, reorder or remove a song in the setlist. Omit song to append a new song (name required); pass song (0-based index) to update it, move_to to reorder it, or remove=true to delete it. Optional bpm (20..300, null clears) and time_signature ({numerator, denominator}, null clears). Optional backing: absolute path of a WAV backing track the file player starts when the song is selected (null clears). Optional parts array: each part has name, rigs ([{rig, key_lo?, key_hi?, transpose?, level?, pan?, vel_lo?, vel_hi?, vel_curve?, float?}]), optional fx ([{node, bypass}]), optional buses (aux bus node ids that take signal in the part), optional scene (the part's send scene, see set_part_sends) and optional capture_knobs. vel_lo/vel_hi make a velocity layer (a soft pad under a hard-struck piano: pad vel_hi 90, piano vel_lo 60), vel_curve is linear | soft | hard, float (0..12 keys) lets the key range's edges follow the hand that plays across them (a floating split).")]
+    #[tool(name = "set_setlist_song", description = "Add, update, reorder or remove a song in the setlist. Omit song to append a new song (name required); pass song (0-based index) to update it, move_to to reorder it, or remove=true to delete it. Optional bpm (20..300, null clears) and time_signature ({numerator, denominator}, null clears). Optional backing: absolute path of a WAV backing track the file player starts when the song is selected (null clears). Optional parts array: each part has name, rigs ([{rig, key_lo?, key_hi?, transpose?, level?, pan?, vel_lo?, vel_hi?, vel_curve?, float?}]), optional fx ([{node, bypass}]), optional buses (aux bus node ids that take signal in the part), optional scene (the part's send scene, see set_part_sends) and optional capture_knobs. vel_lo/vel_hi make a velocity layer (a soft pad under a hard-struck piano: pad vel_hi 90, piano vel_lo 60), vel_curve is linear | soft | hard, float (0..12 keys) lets the key range's edges follow the hand that plays across them (a floating split).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn set_setlist_song(&self, Parameters(args): Parameters<SetSetlistSongArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5928,7 +5979,7 @@ impl McpServer {
 
     /// The pre-show check (#278): the same table the app's Check show panel
     /// and `kabelsalat preshow-check` run, on the check thread.
-    #[tool(name = "preshow_check", description = "Check everything that could go wrong before the first song, and change nothing: every MIDI device the show binds is plugged in, the chosen audio output and the Audio In devices are connected, every plugin is installed and loads, every rig makes sound when played (an offline probe plays each rig's demo phrase in an engine of its own), every song's backing-track file is there, disk space for recording, buffer size and render headroom, battery and power. Takes a few seconds. Returns summary and checks: [{id, title, status: ok | warning | problem, text}], where text says what to do. Without session it checks the show loaded now; session = a saved session's package path (or, attached to the app, its name from list_sessions).")]
+    #[tool(name = "preshow_check", description = "Check everything that could go wrong before the first song, and change nothing: every MIDI device the show binds is plugged in, the chosen audio output and the Audio In devices are connected, every plugin is installed and loads, every rig makes sound when played (an offline probe plays each rig's demo phrase in an engine of its own), every song's backing-track file is there, disk space for recording, buffer size and render headroom, battery and power. Takes a few seconds. Returns summary and checks: [{id, title, status: ok | warning | problem, text}], where text says what to do. Without session it checks the show loaded now; session = a saved session's package path (or, attached to the app, its name from list_sessions).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn preshow_check(&self, Parameters(args): Parameters<PreshowCheckArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -5963,14 +6014,14 @@ impl McpServer {
 
     /// Audio Doctor (#211): read-only Linux audio diagnostic (PipeWire quantum/rate,
     /// realtime priority, CPU governor, USB audio autosuspend, buffer/xruns).
-    #[tool(name = "audio_doctor", description = "Run the read-only Audio Doctor diagnostic on Linux audio health: checks PipeWire quantum and sample rate vs kabelsalat's configured buffer, realtime audio priority (rtkit / RLIMIT_RTPRIO / live audio thread), CPU governor / power profile, USB audio autosuspend, and current buffer load / xrun causes. Changes nothing; returns summary, checks, and raw facts.")]
+    #[tool(name = "audio_doctor", description = "Run the read-only Audio Doctor diagnostic on Linux audio health: checks PipeWire quantum and sample rate vs kabelsalat's configured buffer, realtime audio priority (rtkit / RLIMIT_RTPRIO / live audio thread), CPU governor / power profile, USB audio autosuspend, and current buffer load / xrun causes. Changes nothing; returns summary, checks, and raw facts.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn audio_doctor(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
             drop(st);
             return Self::ui_bridge_tool_within("audio_doctor", json!({}), std::time::Duration::from_secs(20));
         }
-        let choice = crate::assistant::load_audio_backend();
+        let choice = crate::config::load_audio_backend();
         let c = crate::engine_info::EngineCounters::load();
         let cfg_frames = crate::bridge::configured_buffer_frames();
         let stats = crate::engine_info::EngineStats::build(c, st.node_times.as_deref(), 0, |node| {
@@ -5991,7 +6042,7 @@ impl McpServer {
     }
 
     /// A part's send scene (#415).
-    #[tool(name = "set_part_sends", description = "Give one setlist part a send scene (#415): what a switch to the part sets on the send effects, for a singer or guitarist whose input rig stays at show level (a dry verse, a hall on the chorus, a delay on the solo). sends = [{rig (0-based index, the whole rig) OR node (one source's node id), bus (an aux bus's node id from add_bus / get_sends), level 0..1}]; fx = [{node, bypass}] for effects in the buses' chains; params = [{node, param, value}] for knobs of a bus or of its chain. capture=true stores what the mixer shows now (then sends/fx/params go on top); clear=true removes the scene. song and part (0-based) name the part; leave both out for the active part. The engine ramps each send level over 5 ms and the bus keeps running, so nothing clicks and the reverb or delay tail of the last part rings on. A scene is a full picture: a send that another part's scene names and this one does not is closed on a switch; a part without a scene leaves the sends alone. get_setlist shows each part's scene.")]
+    #[tool(name = "set_part_sends", description = "Give one setlist part a send scene (#415): what a switch to the part sets on the send effects, for a singer or guitarist whose input rig stays at show level (a dry verse, a hall on the chorus, a delay on the solo). sends = [{rig (0-based index, the whole rig) OR node (one source's node id), bus (an aux bus's node id from add_bus / get_sends), level 0..1}]; fx = [{node, bypass}] for effects in the buses' chains; params = [{node, param, value}] for knobs of a bus or of its chain. capture=true stores what the mixer shows now (then sends/fx/params go on top); clear=true removes the scene. song and part (0-based) name the part; leave both out for the active part. The engine ramps each send level over 5 ms and the bus keeps running, so nothing clicks and the reverb or delay tail of the last part rings on. A scene is a full picture: a send that another part's scene names and this one does not is closed on a switch; a part without a scene leaves the sends alone. get_setlist shows each part's scene.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_part_sends(&self, Parameters(args): Parameters<SetPartSendsArgs>) -> Result<CallToolResult, McpError> {
         let args = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
         let mut st = self.state.lock().unwrap();
@@ -6016,7 +6067,7 @@ impl McpServer {
     }
 
     /// Select or step the active setlist song/part without a gap (#204).
-    #[tool(name = "select_setlist_part", description = "Switch the active setlist song/part without changing routing: held notes on outgoing rigs keep sounding until released and effect tails ring out, while new notes play only the new part's rigs. Pass action ('next_part' | 'prev_part' | 'next_song' | 'prev_song' | 'clear') OR song (0-based index) with optional part (default 0).")]
+    #[tool(name = "select_setlist_part", description = "Switch the active setlist song/part without changing routing: held notes on outgoing rigs keep sounding until released and effect tails ring out, while new notes play only the new part's rigs. Pass action ('next_part' | 'prev_part' | 'next_song' | 'prev_song' | 'clear') OR song (0-based index) with optional part (default 0).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn select_setlist_part(&self, Parameters(args): Parameters<SelectSetlistPartArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6070,7 +6121,7 @@ impl McpServer {
     }
 
     /// Import a saved session's rigs into the current gig as a new setlist song (#204, #275).
-    #[tool(name = "add_song_from_session", description = "Import a saved session as a new song in the setlist. By default (share=true), any rig whose instrument plugin(s) and saved preset/state match an already-hosted rig shares that one instance (merging extra effects with per-part bypasses) instead of loading a duplicate; a different preset or share=false hosts a separate instance. session = saved session name from list_sessions; optional name overrides the song title.")]
+    #[tool(name = "add_song_from_session", description = "Import a saved session as a new song in the setlist. By default (share=true), any rig whose instrument plugin(s) and saved preset/state match an already-hosted rig shares that one instance (merging extra effects with per-part bypasses) instead of loading a duplicate; a different preset or share=false hosts a separate instance. session = saved session name from list_sessions; optional name overrides the song title.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn add_song_from_session(&self, Parameters(args): Parameters<AddSongFromSessionArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6081,7 +6132,7 @@ impl McpServer {
     }
 
     /// Show cues of songs and parts (#401).
-    #[tool(name = "get_cues", description = "Read the show cues: the messages (MIDI program change / CC / note, OSC) each song and each part sends when the setlist enters it, as lines like \"pc 1 5\", plus what was sent so far and whether MIDI output is available (the running app).")]
+    #[tool(name = "get_cues", description = "Read the show cues: the messages (MIDI program change / CC / note, OSC) each song and each part sends when the setlist enters it, as lines like \"pc 1 5\", plus what was sent so far and whether MIDI output is available (the running app).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_cues(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6091,7 +6142,7 @@ impl McpServer {
         ok_json(st.setlist.cues_json())
     }
 
-    #[tool(name = "set_cues", description = "Replace the cues of a song (song = 0-based index) or of one of its parts (also part): cues is an array of lines, [] clears. Lines: \"pc <channel 1-16> <program 0-127>\", \"cc <channel> <controller> <value>\", \"note <channel> <note or name like C3> [velocity]\" (each may end in \"@<part of a MIDI out port name>\"; default every MIDI out port and the virtual port 'kabelsalat: Show Cues'), \"osc <host>:<port> </address> [args]\". Entering a song sends its cues, then its part's; a part of the same song sends only its own. Loading or editing sends nothing. test: true also sends them now (running app).")]
+    #[tool(name = "set_cues", description = "Replace the cues of a song (song = 0-based index) or of one of its parts (also part): cues is an array of lines, [] clears. Lines: \"pc <channel 1-16> <program 0-127>\", \"cc <channel> <controller> <value>\", \"note <channel> <note or name like C3> [velocity]\" (each may end in \"@<part of a MIDI out port name>\"; default every MIDI out port and the virtual port 'kabelsalat: Show Cues'), \"osc <host>:<port> </address> [args]\". Entering a song sends its cues, then its part's; a part of the same song sends only its own. Loading or editing sends nothing. test: true also sends them now (running app).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_cues(&self, Parameters(args): Parameters<SetCuesArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
@@ -6106,7 +6157,7 @@ impl McpServer {
     }
 
     /// Every show action and its control (#277, #437).
-    #[tool(name = "get_show_controls", description = "List the show actions a pedal, key or button can trigger (next_song, prev_song, next_part, prev_part, panic, tap_tempo, tuner, master_mute, backing_track, record, next_marker, prev_marker, loop_section, stop_at_section, show_mode), the control configured for each (CC, note or program change, optional channel, device index and port name, connected state, and scope global|session), and every hardware or saved device with whether its program change N picks song N+1 (song_of_program).")]
+    #[tool(name = "get_show_controls", description = "List the show actions a pedal, key or button can trigger (next_song, prev_song, next_part, prev_part, panic, tap_tempo, tuner, master_mute, backing_track, record, next_marker, prev_marker, loop_section, stop_at_section, show_mode), the control configured for each (CC, note or program change, optional channel, device index and port name, connected state, and scope global|session), and every hardware or saved device with whether its program change N picks song N+1 (song_of_program).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_show_controls(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6117,7 +6168,7 @@ impl McpServer {
     }
 
     /// Bind or clear one show action's control, or choose a program-change device (#277, #208, #437).
-    #[tool(name = "set_show_control", description = "Bind a hardware control to a show action, clear it, or choose whether a device's program change picks the song. action: next_song | prev_song | next_part | prev_part | panic | tap_tempo | tuner | master_mute | backing_track | record | next_marker | prev_marker | loop_section | stop_at_section | show_mode | song_of_program. Give one of cc (0..127, acts when it rises to 64 or above), note (0..127 or a name like \"C2\", acts on its note-on) or program (0..127), optionally channel (0..15; omitted = any channel), and device (hardware device index from get_show_controls) or device_port (stable port name; omitted = any device); or clear: true. By default scope='global' saves permanently in ~/.config/kabelsalat/config.json by MIDI port name; pass scope='session' to store only on the current session. song_of_program takes device or device_port and on (default true).")]
+    #[tool(name = "set_show_control", description = "Bind a hardware control to a show action, clear it, or choose whether a device's program change picks the song. action: next_song | prev_song | next_part | prev_part | panic | tap_tempo | tuner | master_mute | backing_track | record | next_marker | prev_marker | loop_section | stop_at_section | show_mode | song_of_program. Give one of cc (0..127, acts when it rises to 64 or above), note (0..127 or a name like \"C2\", acts on its note-on) or program (0..127), optionally channel (0..15; omitted = any channel), and device (hardware device index from get_show_controls) or device_port (stable port name; omitted = any device); or clear: true. By default scope='global' saves permanently in ~/.config/kabelsalat/config.json by MIDI port name; pass scope='session' to store only on the current session. song_of_program takes device or device_port and on (default true).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_show_control(&self, Parameters(args): Parameters<SetShowControlArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
@@ -6198,7 +6249,7 @@ impl McpServer {
     }
 
     /// Read permanent configuration in `~/.config/kabelsalat/config.json` (#437).
-    #[tool(name = "get_config", description = "Read kabelsalat's permanent configuration (~/.config/kabelsalat/config.json) and live settings: Show mode prefs (leave_hold_secs, clock_24h, show_notes, show_rig_meters, start_in_show_mode), MIDI Show controls, session prefs (autosave, reopen_last_session, last_session, count_in, record_sync, retro_minutes), display prefs (reduce_motion, ui_scale, cable_opacity, cable_tension, cpu_overlay, system_ime), plugins (sandbox), midi (midi_through), and audio prefs.")]
+    #[tool(name = "get_config", description = "Read kabelsalat's permanent configuration (~/.config/kabelsalat/config.json) and live settings: Show mode prefs (leave_hold_secs, clock_24h, show_notes, show_rig_meters, start_in_show_mode), MIDI Show controls, session prefs (autosave, reopen_last_session, last_session, count_in, record_sync, retro_minutes), display prefs (reduce_motion, ui_scale, cable_opacity, cable_tension, cpu_overlay, system_ime), plugins (sandbox), midi (midi_through), and audio prefs.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn get_config(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6209,7 +6260,7 @@ impl McpServer {
     }
 
     /// Update permanent configuration in `~/.config/kabelsalat/config.json` (#437).
-    #[tool(name = "set_config", description = "Update one or more permanent configuration options in ~/.config/kabelsalat/config.json and apply them immediately: show_leave_hold_secs (0.25..=5.0), show_clock_24h, show_notes, show_rig_meters, start_in_show_mode (or nested show_mode object), autosave, reopen_last_session, record_sync, retro_minutes (0|1|2|5|10), reduce_motion, ui_scale (1.0..=3.0 or null for Auto), cable_opacity (0.3..=1.0), cable_tension (0.0..=1.0), cpu_overlay, system_ime, plugin_sandbox, midi_through.")]
+    #[tool(name = "set_config", description = "Update one or more permanent configuration options in ~/.config/kabelsalat/config.json and apply them immediately: show_leave_hold_secs (0.25..=5.0), show_clock_24h, show_notes, show_rig_meters, start_in_show_mode (or nested show_mode object), autosave, reopen_last_session, record_sync, retro_minutes (0|1|2|5|10), reduce_motion, ui_scale (1.0..=3.0 or null for Auto), cable_opacity (0.3..=1.0), cable_tension (0.0..=1.0), cpu_overlay, system_ime, plugin_sandbox, midi_through.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_config(&self, Parameters(args): Parameters<SetConfigArgs>) -> Result<CallToolResult, McpError> {
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
         let mut st = self.state.lock().unwrap();
@@ -6224,7 +6275,7 @@ impl McpServer {
     }
 
     /// Choose the level of one rig, aux bus or CC binding (#273).
-    #[tool(name = "set_level", description = "Choose where one rig, aux bus or CC binding lives in the show. level 'show' = every song, never touched by a song or part switch (a vocal mic, a master reverb, a volume pedal); 'set' = through the songs of one set (set = its name or 0-based index); 'song' = only where the setlist's parts use it (a part's rigs and buses; a binding works while its node's rig plays). Give rig (0-based), OR bus (aux bus node id), OR a binding's node and cc (with source 'keys' | 'hw:<device>', default keys). Without a choice a rig or bus a part uses is at song level and any other at show level; a binding follows its rig, a mixer binding is at show level.")]
+    #[tool(name = "set_level", description = "Choose where one rig, aux bus or CC binding lives in the show. level 'show' = every song, never touched by a song or part switch (a vocal mic, a master reverb, a volume pedal); 'set' = through the songs of one set (set = its name or 0-based index); 'song' = only where the setlist's parts use it (a part's rigs and buses; a binding works while its node's rig plays). Give rig (0-based), OR bus (aux bus node id), OR a binding's node and cc (with source 'keys' | 'hw:<device>', default keys). Without a choice a rig or bus a part uses is at song level and any other at show level; a binding follows its rig, a mixer binding is at show level.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_level(&self, Parameters(args): Parameters<SetLevelArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
@@ -6252,7 +6303,7 @@ impl McpServer {
     }
 
     /// Make, fill, skip, move or remove a set of songs (#273).
-    #[tool(name = "set_setlist_set", description = "Make or change a set: a named group of consecutive songs that moves or is skipped as a whole. Omit set to make a new one (name required); pass set (its name or 0-based index) to change it. songs: the 0-based song indices that make up the set, e.g. '0,1,2' (others leave it; the set's songs are kept together). skip=true makes next/prev stepping jump over its songs. move 'up' | 'down' moves the whole set past its neighbour. remove=true removes the set (its songs stay). name renames it.")]
+    #[tool(name = "set_setlist_set", description = "Make or change a set: a named group of consecutive songs that moves or is skipped as a whole. Omit set to make a new one (name required); pass set (its name or 0-based index) to change it. songs: the 0-based song indices that make up the set, e.g. '0,1,2' (others leave it; the set's songs are kept together). skip=true makes next/prev stepping jump over its songs. move 'up' | 'down' moves the whole set past its neighbour. remove=true removes the set (its songs stay). name renames it.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_setlist_set(&self, Parameters(args): Parameters<SetSetlistSetArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
@@ -6279,7 +6330,7 @@ impl McpServer {
     }
 
     /// Configure the per-setlist song load window (#207).
-    #[tool(name = "set_setlist_window", description = "Configure the per-setlist song load window for long gigs on limited RAM: pass load_ahead (1..=8) to keep only the current song and the next load_ahead playable songs hosted in memory while loading upcoming songs in the background without blocking audio, or null / 0 to disable windowing and keep every rig hosted.")]
+    #[tool(name = "set_setlist_window", description = "Configure the per-setlist song load window for long gigs on limited RAM: pass load_ahead (1..=8) to keep only the current song and the next load_ahead playable songs hosted in memory while loading upcoming songs in the background without blocking audio, or null / 0 to disable windowing and keep every rig hosted.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_setlist_window(&self, Parameters(args): Parameters<SetSetlistWindowArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let v = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
@@ -6301,7 +6352,7 @@ impl McpServer {
     }
 
     /// Save the current setlist and its loaded rigs/mix as a standalone `.ksalat-setlist` package.
-    #[tool(name = "save_setlist", description = "Save the current setlist (songs, parts, sets, levels, show controls) together with its loaded rigs, plugin state blobs, knobs, mix and MIDI routes as a named `.ksalat-setlist` package in the configured setlists folder (default ~/kabelsalat-setlists).")]
+    #[tool(name = "save_setlist", description = "Save the current setlist (songs, parts, sets, levels, show controls) together with its loaded rigs, plugin state blobs, knobs, mix and MIDI routes as a named `.ksalat-setlist` package in the configured setlists folder (default ~/kabelsalat-setlists).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn save_setlist(&self, Parameters(args): Parameters<SaveSetlistArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6332,7 +6383,7 @@ impl McpServer {
     }
 
     /// Load a saved setlist package from the configured setlists folder.
-    #[tool(name = "load_setlist", description = "Load a saved `.ksalat-setlist` package by name from the configured setlists folder, restoring all rigs, sounds, mix, MIDI routes, songs, parts, sets, levels and show controls.")]
+    #[tool(name = "load_setlist", description = "Load a saved `.ksalat-setlist` package by name from the configured setlists folder, restoring all rigs, sounds, mix, MIDI routes, songs, parts, sets, levels and show controls.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn load_setlist(&self, Parameters(args): Parameters<LoadSetlistArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6362,7 +6413,7 @@ impl McpServer {
     }
 
     /// List saved setlist packages in the configured setlists folder.
-    #[tool(name = "list_setlists", description = "List saved setlist names (`.ksalat-setlist`) in the configured setlists folder and return the folder path.")]
+    #[tool(name = "list_setlists", description = "List saved setlist names (`.ksalat-setlist`) in the configured setlists folder and return the folder path.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_setlists(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6376,7 +6427,7 @@ impl McpServer {
     }
 
     /// Configure the folder where saved setlists are stored and listed.
-    #[tool(name = "set_setlist_folder", description = "Set the folder where saved setlists (`.ksalat-setlist`) are stored and listed, or pass path=null to reset to the default ~/kabelsalat-setlists.")]
+    #[tool(name = "set_setlist_folder", description = "Set the folder where saved setlists (`.ksalat-setlist`) are stored and listed, or pass path=null to reset to the default ~/kabelsalat-setlists.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_setlist_folder(&self, Parameters(args): Parameters<SetSetlistFolderArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6412,7 +6463,7 @@ impl McpServer {
     }
 
     /// Configure master transport count-in.
-    #[tool(name = "set_count_in", description = "Configure master transport count-in (Command::SetCountIn): plays N bars (1..=4, default 1) of metronome clicks before the song clock starts at beat 0. Pass enabled (bool) and/or bars (0 disables, 1..=4 enables).")]
+    #[tool(name = "set_count_in", description = "Configure master transport count-in (Command::SetCountIn): plays N bars (1..=4, default 1) of metronome clicks before the song clock starts at beat 0. Pass enabled (bool) and/or bars (0 disables, 1..=4 enables).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_count_in(&self, Parameters(args): Parameters<SetCountInArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6441,12 +6492,12 @@ impl McpServer {
         }
         st.count_in_enabled = enabled;
         st.count_in_bars = bars;
-        let _ = crate::assistant::save_count_in(enabled, bars);
+        let _ = crate::config::save_count_in(enabled, bars);
         ok_json(json!({"enabled": enabled, "bars": bars}))
     }
 
     /// Start recording armed targets (master mix and/or armed rig stems).
-    #[tool(name = "record_start", description = "Start recording armed targets (master mix and/or armed rig stems) to a new timestamped take folder under ~/Music/kabelsalat/ (Command::RecordStart). Bar-quantized when the transport rolls. Idempotent.")]
+    #[tool(name = "record_start", description = "Start recording armed targets (master mix and/or armed rig stems) to a new timestamped take folder under ~/Music/kabelsalat/ (Command::RecordStart). Bar-quantized when the transport rolls. Idempotent.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn record_start(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Local(_)) && !st.record.is_live() {
@@ -6463,7 +6514,7 @@ impl McpServer {
     }
 
     /// Stop recording.
-    #[tool(name = "record_stop", description = "Stop recording (Command::RecordStop): the writer drains the rings and finalizes all WAV headers. Bar-quantized when the transport rolls (a second stop stops immediately). Idempotent.")]
+    #[tool(name = "record_stop", description = "Stop recording (Command::RecordStop): the writer drains the rings and finalizes all WAV headers. Bar-quantized when the transport rolls (a second stop stops immediately). Idempotent.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn record_stop(&self) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if let Err(e) = send_cmd(&mut st, Command::RecordStop) {
@@ -6473,7 +6524,7 @@ impl McpServer {
     }
 
     /// Save the last minutes retrospective recording kept as a new take.
-    #[tool(name = "record_save_last", description = "Save what was just played, after the fact: retrospective recording keeps the last minutes of the master mix and of every armed rig's stem in memory, and this writes them as a new take folder under ~/Music/kabelsalat/, like a recording that had been running. seconds: how far back (default: everything kept, up to the length set in Settings → Audio). Returns the take folder once it is written.")]
+    #[tool(name = "record_save_last", description = "Save what was just played, after the fact: retrospective recording keeps the last minutes of the master mix and of every armed rig's stem in memory, and this writes them as a new take folder under ~/Music/kabelsalat/, like a recording that had been running. seconds: how far back (default: everything kept, up to the length set in Settings → Audio). Returns the take folder once it is written.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn record_save_last(&self, Parameters(args): Parameters<RecordSaveLastArgs>) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         let remote = matches!(st.backend, Backend::Remote);
@@ -6544,42 +6595,42 @@ impl McpServer {
         }
     }
 
-    #[tool(name = "list_takes", description = "List recorded gig takes under ~/Music/kabelsalat, newest first: folder, seconds, stems, raw inputs, song/part markers and MIDI events of each.")]
+    #[tool(name = "list_takes", description = "List recorded gig takes under ~/Music/kabelsalat, newest first: folder, seconds, stems, raw inputs, song/part markers and MIDI events of each.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn list_takes(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
         self.take_tool("list_takes", args, |a| Self::ui_bridge_tool("list_takes", a))
     }
 
-    #[tool(name = "soundcheck_start", description = "Virtual Soundcheck: play a recorded take through the live rack. Every Audio In hears its recorded raw input instead of the stage, the recorded MIDI plays the instruments and the recorded song/part switches step the setlist; knob, fader and preset changes are heard at once. take (default newest), marker (start at its section) or seconds, loop=true loops the section (or the whole take).")]
+    #[tool(name = "soundcheck_start", description = "Virtual Soundcheck: play a recorded take through the live rack. Every Audio In hears its recorded raw input instead of the stage, the recorded MIDI plays the instruments and the recorded song/part switches step the setlist; knob, fader and preset changes are heard at once. take (default newest), marker (start at its section) or seconds, loop=true loops the section (or the whole take).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn soundcheck_start(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
         self.take_tool("soundcheck_start", args, |a| Self::ui_bridge_tool("soundcheck_start", a))
     }
 
-    #[tool(name = "soundcheck_seek", description = "Jump the Virtual Soundcheck take to a song/part marker (0-based) or to seconds.")]
+    #[tool(name = "soundcheck_seek", description = "Jump the Virtual Soundcheck take to a song/part marker (0-based) or to seconds.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn soundcheck_seek(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
         self.take_tool("soundcheck_seek", args, |a| Self::ui_bridge_tool("soundcheck_seek", a))
     }
 
-    #[tool(name = "soundcheck_loop", description = "Loop a marker's section (marker) or a range (start_seconds, end_seconds) of the Virtual Soundcheck take; off=true plays on.")]
+    #[tool(name = "soundcheck_loop", description = "Loop a marker's section (marker) or a range (start_seconds, end_seconds) of the Virtual Soundcheck take; off=true plays on.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn soundcheck_loop(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
         self.take_tool("soundcheck_loop", args, |a| Self::ui_bridge_tool("soundcheck_loop", a))
     }
 
-    #[tool(name = "soundcheck_stop", description = "End Virtual Soundcheck: the inputs hear the stage again.")]
+    #[tool(name = "soundcheck_stop", description = "End Virtual Soundcheck: the inputs hear the stage again.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn soundcheck_stop(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
         self.take_tool("soundcheck_stop", args, |a| Self::ui_bridge_tool("soundcheck_stop", a))
     }
 
-    #[tool(name = "soundcheck_status", description = "Virtual Soundcheck state: take, position, current marker, markers with times, loop, inputs, underruns; also last_export of export_take.")]
+    #[tool(name = "soundcheck_status", description = "Virtual Soundcheck state: take, position, current marker, markers with times, loop, inputs, underruns; also last_export of export_take.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn soundcheck_status(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
         self.take_tool("soundcheck_status", args, |a| Self::ui_bridge_tool("soundcheck_status", a))
     }
 
-    #[tool(name = "export_take", description = "Export a take after the gig: the full show mixdown (mixdown, default true), rig stems (stems: all, none or 0-based rigs like \"0,2\") and raw inputs (inputs), of the whole take, a marker's section or a seconds range, as 24-bit (default), 16-bit or float32 WAV into <take>/export. Runs in the background; soundcheck_status shows last_export.")]
+    #[tool(name = "export_take", description = "Export a take after the gig: the full show mixdown (mixdown, default true), rig stems (stems: all, none or 0-based rigs like \"0,2\") and raw inputs (inputs), of the whole take, a marker's section or a seconds range, as 24-bit (default), 16-bit or float32 WAV into <take>/export. Runs in the background; soundcheck_status shows last_export.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     fn export_take(&self, Parameters(args): Parameters<TakeArgs>) -> Result<CallToolResult, McpError> {
         self.take_tool("export_take", args, |a| Self::ui_bridge_tool("export_take", a))
     }
 
-    #[tool(name = "record_status", description = "Get recording status: recording (bool), pending (bool), path, folder, seconds, dropped_frames, finalized, stems, armed_master, armed_rigs, retro (retrospective recording: length_seconds, kept_seconds, saving, last_folder).")]
+    #[tool(name = "record_status", description = "Get recording status: recording (bool), pending (bool), path, folder, seconds, dropped_frames, finalized, stems, armed_master, armed_rigs, retro (retrospective recording: length_seconds, kept_seconds, saving, last_folder).", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn record_status(&self) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
@@ -6596,7 +6647,7 @@ impl McpServer {
     }
 
     /// Arm or disarm a recording target (master mix or a rig's post-fader stem).
-    #[tool(name = "set_record_arm", description = "Arm or disarm a recording target (Command::SetRecordArm): target='master' (or omit target and rig) for the master mix, or rig=<0-based index> for a rig's post-fader stem. Armed targets record simultaneously into the same take folder.")]
+    #[tool(name = "set_record_arm", description = "Arm or disarm a recording target (Command::SetRecordArm): target='master' (or omit target and rig) for the master mix, or rig=<0-based index> for a rig's post-fader stem. Armed targets record simultaneously into the same take folder.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_record_arm(&self, Parameters(args): Parameters<SetRecordArmArgs>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         let armed = args.armed.unwrap_or(true);
@@ -6625,7 +6676,7 @@ impl McpServer {
     }
 
     /// Toggle sync-to-transport recording.
-    #[tool(name = "set_record_sync", description = "Toggle 'sync to transport' (Command::SetRecordSync): while on, master transport play starts a recording and stop stops it. The take begins at song beat 0 (after any count-in). Remembered in config.json.")]
+    #[tool(name = "set_record_sync", description = "Toggle 'sync to transport' (Command::SetRecordSync): while on, master transport play starts a recording and stop stops it. The take begins at song beat 0 (after any count-in). Remembered in config.json.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn set_record_sync(&self, Parameters(args): Parameters<RecordSyncArgs>) -> Result<CallToolResult, McpError> {
         let on = args.on;
         let mut st = self.state.lock().unwrap();
@@ -6640,30 +6691,689 @@ impl McpServer {
         let _ = crate::config::save_record_sync(on);
         ok_json(json!({"record_sync": on}))
     }
+
+    /// Read the hot-wire MIDI matrix (sources x instrument sinks, MIDI cables, hardware devices, splits, and rules).
+    #[tool(name = "get_matrix", description = "Read the hot-wire MIDI matrix: sources (keys = the computer keyboard, on-screen + laptop; hw_all; hw:<device index>) x instrument sinks, with per-cell routing state, MIDI cable gate, hardware device list, split state, and per-cell rules/CC maps.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn get_matrix(&self) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool("get_matrix", json!({}));
+        }
+        let sinks: Vec<Value> = st
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Clap { .. } | NodeKind::Vst3 { .. } | NodeKind::Lv2 { .. }))
+            .map(|n| {
+                let gate = st
+                    .graph
+                    .edges
+                    .iter()
+                    .any(|e| e.kind == PortKind::Midi && e.to.node == n.id);
+                let kind = match n.kind {
+                    NodeKind::Clap { .. } => "clap",
+                    NodeKind::Vst3 { .. } => "vst3",
+                    NodeKind::Lv2 { .. } => "lv2",
+                    _ => "other",
+                };
+                json!({
+                    "node": n.id,
+                    "name": name_str(&n.name),
+                    "rig": n.rig,
+                    "kind": kind,
+                    "midi_cable": gate,
+                    "keys": gate,
+                    "hw_all": gate,
+                })
+            })
+            .collect();
+        let cc_maps: Vec<Value> = st
+            .cc_maps
+            .iter()
+            .map(|((src, node), maps)| {
+                json!({
+                    "source": format!("{src:?}"),
+                    "node": node,
+                    "cc_map": maps.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str()})).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        ok_json(json!({
+            "sources": ["keys", "hw_all", "hw:<device index>"],
+            "keys": "the computer keyboard: on-screen clicks and laptop typing are one source",
+            "hw_devices": [],
+            "sinks": sinks,
+            "cc_maps": cc_maps,
+        }))
+    }
+
+    /// Hot-wire one MIDI matrix cell live.
+    #[tool(name = "set_matrix_cell", description = "Hot-wire one MIDI matrix cell live: route a source to an instrument rig (or unroute). Turning on also plugs the MIDI cable if missing. source: keys (the computer keyboard) | hw_all | hw:<device index>. Hardware rows are a radio group per rig (one device, all, or off).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn set_matrix_cell(&self, Parameters(args): Parameters<SetMatrixCellArgs>) -> Result<CallToolResult, McpError> {
+        let mut st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool(
+                "set_matrix_cell",
+                json!({"node": args.node, "source": args.source, "on": args.on}),
+            );
+        }
+        if st.graph.node(args.node).is_none() {
+            return tool_err(format!("node {} does not exist", args.node));
+        }
+        match args.source.as_str() {
+            "keys" | "keyboard" | "laptop" => {
+                if let Err(e) = send_cmd(
+                    &mut st,
+                    Command::SetRigSource {
+                        node: args.node,
+                        keyboard: args.on,
+                        hardware: true,
+                    },
+                ) {
+                    return tool_err(e);
+                }
+            }
+            "hw_all" => {
+                if let Err(e) = send_cmd(
+                    &mut st,
+                    Command::SetRigSource {
+                        node: args.node,
+                        keyboard: true,
+                        hardware: args.on,
+                    },
+                ) {
+                    return tool_err(e);
+                }
+                if args.on {
+                    if let Err(e) = send_cmd(
+                        &mut st,
+                        Command::SetRigDevice { node: args.node, device: None },
+                    ) {
+                        return tool_err(e);
+                    }
+                }
+            }
+            s if s.starts_with("hw:") => {
+                let Ok(dev) = s[3..].parse::<u32>() else {
+                    return tool_err(format!("bad source '{}'", args.source));
+                };
+                if let Err(e) = send_cmd(
+                    &mut st,
+                    Command::SetRigSource {
+                        node: args.node,
+                        keyboard: true,
+                        hardware: args.on,
+                    },
+                ) {
+                    return tool_err(e);
+                }
+                let device = if args.on { Some(dev) } else { None };
+                if let Err(e) = send_cmd(
+                    &mut st,
+                    Command::SetRigDevice { node: args.node, device },
+                ) {
+                    return tool_err(e);
+                }
+            }
+            _ => return tool_err(format!("unknown source '{}' (keys|hw_all|hw:<d>)", args.source)),
+        }
+        ok_json(json!({"node": args.node, "source": args.source, "on": args.on}))
+    }
+
+    /// Select which rig (rack) is in view, optionally enabling "only the shown rig plays".
+    #[tool(name = "select_rig", description = "Show a rig (rack) in the main view. By default every rig keeps sounding; only=true turns on 'only the shown rig plays' (the other rigs take no notes, ring out and sleep, also after later switches), only=false turns it off again.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn select_rig(&self, Parameters(args): Parameters<SelectRigArgs>) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            let mut body = json!({"rig": args.rig});
+            if let Some(only) = args.only {
+                body["only"] = json!(only);
+            }
+            return Self::ui_bridge_tool("select_rig", body);
+        }
+        let meta = match rig_meta(&st) {
+            Ok(m) => m,
+            Err(e) => return tool_err(e),
+        };
+        let count = meta.len().max(1);
+        if args.rig >= count {
+            return tool_err(format!("no rack {}: there are {count}", args.rig));
+        }
+        if let Ok(mut snap) = st.rigs.lock() {
+            snap.active = args.rig;
+        }
+        let name = meta
+            .get(args.rig)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| format!("Rig {}", control::rig_letter(args.rig)));
+        ok_json(json!({"rig": args.rig, "name": name, "only": args.only.unwrap_or(false)}))
+    }
+
+    /// List saved session packages in ~/kabelsalat-sessions.
+    #[tool(name = "list_sessions", description = "List saved session names (.ksalat packages) in ~/kabelsalat-sessions.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn list_sessions(&self) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool("list_sessions", json!({}));
+        }
+        let sessions = list_saved_sessions_in(&st.sessions_dir);
+        ok_json(json!({
+            "folder": crate::plugin_dirs::display(&st.sessions_dir),
+            "sessions": sessions,
+        }))
+    }
+
+    /// Save the current patch, knobs, rigs, mix, and setlist as a named session package (.ksalat).
+    #[tool(name = "save_session", description = "Save the current patch, knob values, plugin states, mix, and setlist as a named session package (.ksalat) in ~/kabelsalat-sessions.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn save_session(&self, Parameters(args): Parameters<SessionNameArgs>) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool("save_session", json!({"name": args.name}));
+        }
+        let trimmed = args.name.trim().to_string();
+        if trimmed.is_empty() {
+            return tool_err("save_session needs a non-empty name");
+        }
+        let sess = match capture_headless_session(&st, &trimmed) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let path = match crate::session::Session::package_path(&st.sessions_dir, &trimmed) {
+            Ok(p) => p,
+            Err(e) => return tool_err(format!("{e:#}")),
+        };
+        if let Err(e) = sess.save(&path) {
+            return tool_err(format!("save_session failed: {e:#}"));
+        }
+        ok_json(json!({
+            "saved": trimmed,
+            "path": path.to_string_lossy(),
+        }))
+    }
+
+    /// Load a saved session package by name, restoring rigs, knobs, plugin state, mix, and setlist.
+    #[tool(name = "load_session", description = "Load a saved session by name from ~/kabelsalat-sessions, restoring the patch graph, rigs, knob values, plugin state, mix, and setlist. Replaces the current session.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    fn load_session(&self, Parameters(args): Parameters<SessionNameArgs>) -> Result<CallToolResult, McpError> {
+        let mut st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool("load_session", json!({"name": args.name}));
+        }
+        let path = match crate::session::Session::package_path(&st.sessions_dir, &args.name) {
+            Ok(p) => p,
+            Err(e) => return tool_err(format!("{e:#}")),
+        };
+        let sess = match crate::session::Session::load(&path) {
+            Ok(s) => s,
+            Err(e) => return tool_err(format!("load_session failed: {e:#}")),
+        };
+        let loaded_name = sess.name.clone();
+        let rigs = match apply_headless_session(&mut st, sess) {
+            Ok(n) => n,
+            Err(e) => return tool_err(e),
+        };
+        ok_json(json!({
+            "loaded": loaded_name,
+            "rigs": rigs,
+        }))
+    }
+
+    /// Flip the rack view between front (perform) and back (patch cables) in the running app.
+    #[tool(name = "flip_rack", description = "Flip the rack between front (perform) and back (patch cables) in the running GUI app (needs kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    fn flip_rack(&self) -> Result<CallToolResult, McpError> {
+        if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+            return Self::ui_bridge_tool("flip_rack", json!({}));
+        }
+        tool_err("flip_rack needs the running app (kabelsalat mcp --attach)")
+    }
+
+    /// Set the computer-keyboard base octave in the running app.
+    #[tool(name = "set_octave", description = "Set the computer-keyboard (laptop typing) base octave (1..=7) in the running GUI app (needs kabelsalat mcp --attach).", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn set_octave(&self, Parameters(args): Parameters<SetOctaveArgs>) -> Result<CallToolResult, McpError> {
+        let oct = args.octave.clamp(1, 7);
+        if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+            return Self::ui_bridge_tool("set_octave", json!({"octave": oct}));
+        }
+        tool_err("set_octave needs the running app (kabelsalat mcp --attach)")
+    }
+
+    /// Play a timed note (automatic note-off after `ms` milliseconds).
+    #[tool(name = "play_note", description = "Play a single timed MIDI note (note 0..=127, duration ms default 500) with automatic note-off. Sound reaches the user's speakers immediately — play only when asked.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    fn play_note(&self, Parameters(args): Parameters<PlayNoteArgs>) -> Result<CallToolResult, McpError> {
+        if args.note > 127 {
+            return tool_err("note must be 0..=127");
+        }
+        let ms = args.ms.unwrap_or(500).clamp(20, 8000);
+        if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+            return Self::ui_bridge_tool("play_note", json!({"note": args.note, "ms": ms}));
+        }
+        let source = match parse_source(args.source.as_deref()) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+        let velocity = args.velocity.unwrap_or(0.8).clamp(0.0, 1.0);
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Err(e) = send_cmd(&mut st, Command::NoteOn { note: args.note, velocity, source, channel: 0 }) {
+                return tool_err(e);
+            }
+        }
+        let state = self.state.clone();
+        let note = args.note;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            if let Ok(mut st) = state.lock() {
+                let _ = send_cmd(&mut st, Command::NoteOff { note, source, channel: 0 });
+            }
+        });
+        ok_json(json!({"note": args.note, "ms": ms, "velocity": velocity, "source": format!("{source:?}")}))
+    }
 }
 
-#[tool_handler(
-    router = self.tool_router,
-    name = "kabelsalat",
-    instructions = "Control plane for the kabelsalat live audio/MIDI graph — headless engine, \
-or attached to the RUNNING GUI app (--attach) so you control what the user sees. \
-Mutating tools issue control-plane commands; get_graph/get_status read the live patch. \
-Demo patch nodes: 0=KEYS, 1=SURGE A, 2=DELAY A, 3=MASTER OUT, 4=SURGE B, 5=DELAY B. \
-Play notes with note_on/note_off; wire cables with connect/disconnect. \
-Load several independent rigs (each its own rack + MIDI device) with load_rigs; query them with get_rigs."
-)]
+/// Comprehensive domain guide delivered to external MCP clients in `ServerInfo::instructions`.
+const MCP_INSTRUCTIONS: &str = "\
+You are connected to kabelsalat, a live audio/MIDI rack and modular routing application for Linux \
+(AUM-style routing with a Reason-style front/back rack flip, written in Rust). \
+In `--attach` mode you drive the RUNNING GUI app live — touched units highlight in the rack, \
+the user can pause external agents in one click, and `Ctrl+Z` (or the `undo` tool) reverts a \
+burst of edits in a single step. In headless mode (`kabelsalat mcp`) you drive a standalone \
+GraphEngine instance with the same tools and semantics.
+
+## Core concepts & terminology
+- **Racks (rigs):** The user and GUI call each independent channel/rack a \"rack\" (Rack A, rack 1, \
+the organ rack), while tool arguments use 0-based `rig` indices (`rig=0` = Rack A / rack 1, \
+`rig=1` = Rack B / rack 2). Always refer to them as \"racks\" when speaking to the user. Every \
+rack sounds at once unless `select_rig(..., only=true)` or a setlist part gates them.
+- **Graph & cables:** Nodes are Keys, CLAP/VST3/LV2 instruments (Surge XT, Unsampled Piano, \
+Dexed, setBfree, Aeolus, Odin 2, Vitalium, YANES, …), built-in DSP units (delay, reverb, eq3, \
+filter, limiter, saturation, gain, pan, metronome, crossfade, split), CLAP/VST3/LV2 effects, \
+Audio In (live mic/guitar/interface with tuner), system audio capture, file player, aux buses, \
+and Master. Wire only nodes within the same rig. Call `get_graph` (or read `kabelsalat://graph`) \
+before wiring so you have authoritative node and cable IDs.
+- **Live MCP Resources:** Read current state directly via `kabelsalat://status`, \
+`kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://setlist`, and `kabelsalat://mixer`.
+- **Workflow Prompts:** Available via MCP prompts: `build-rig`, `setup-keyboard-split`, \
+`mix-check`, `setup-setlist`, and `troubleshoot-audio`.
+
+## Inspecting & shaping plugins
+- Call `list_params` (or `inspect_plugin` before adding an unfamiliar plugin) instead of guessing \
+parameter names. Pass `only_modified=true` to audit changes from defaults, `module=...` to slice \
+large CLAP synths (e.g. Surge XT Scene A/B Oscillators, Filters, AEG/FEG, LFOs, FX), and \
+`include_options=true` for stepped choices.
+- `set_param` works on CLAP/VST3 synths & FX, LV2 plugins, setBfree tonewheel organ, built-in DSP, \
+Audio In, and Master — by param id OR name (+ optional module), accepting musical text \
+(e.g. \"300 ms\", \"1.2 kHz\", \"+4 dB\", \"Ping-Pong\", \"Highpass\", \"FAST\", \"6/8\"), \
+native values, or normalized 0..1. Batch independent `set_param` calls together.
+- **Built-in DSP native controls:** Delay (`time` 50..2000 ms, `feedback` 0..95%, `mix`, \
+`pingpong` Stereo/Ping-Pong, `damping` 20 kHz..500 Hz), Reverb (`size`, `damping`, `mix`, `width`), \
+Eq3 (`low`/`mid`/`high` ±18 dB, frequencies, `mid_q`), Filter (`cutoff`, `resonance`, `mode` \
+Lowpass/Highpass/DJ Combo), Limiter (`ceiling`, `drive`, `release`), Saturation (`drive`, `mix`, `output`).
+- **setBfree organ:** 9 upper drawbars (`16'`..`1'`, positions 0..8), `Leslie` (STOP/SLOW/FAST), \
+`Percussion` (OFF/ON/SOFT), `Drive`, and `Reverb` — all addressable by name/footage in `set_param`.
+
+## Instruments vs. sound libraries
+- When the user asks for a specific instrument plugin (e.g. Unsampled Piano, Dexed, Odin 2, \
+setBfree, Aeolus, Vitalium, YANES), NEVER substitute a Surge patch. Check \
+`list_plugins(type=\"instrument\")` for its `plugin_id` (CLAP), `cid` (VST3), or `uri` (LV2), \
+or `list_instruments` if not installed (offer `install_instrument` with user confirmation).
+- Each instrument has its own sound library browsed with `list_sounds` and loaded with `load_sound`:
+  - **Dexed:** its factory default `'Say Again.'` is an octave-bouncing echo FX patch — whenever \
+adding a Dexed rack, ALWAYS load a playable DX7 voice (e.g. `'rhodes'`, `'e.piano'`, `'brass'`).
+  - **Unsampled Piano:** profiles (`Full`, `Balanced`, `Light`, `Dry`, `Light Dry`) trade CPU/room.
+  - **Surge XT:** ~3000 patches; a fresh Surge loads its init patch.
+  - **setBfree / Aeolus / Vitalium / YANES:** each uses its own organ registrations or preset library.
+
+## MIDI routing, splits, layers & arps
+- Use `get_matrix`, `set_matrix_cell` (`keys`, `hw_all`, `hw:<index>`), `set_matrix_rule` \
+(channel filter, transpose, key range, velocity layer, mute), `set_rig_source`, `set_rig_device`, \
+and `set_device_instrument` (prefer a hardware instrument profile from `list_instrument_profiles` \
+over individual `set_cc_map` calls when a profile matches).
+- **Splits (`set_split`):** splits a Keys node into two MIDI outputs — port 0 = LOW (below split), \
+port 1 = HIGH (at/above split). Wire each output to its target instrument with `connect` \
+(`from_port: 0` / `1`). When putting a bass sound on the LOW zone, set `low_octave: 1` unless the \
+user asked for a deep sub-bass, because lower keys plus low-pitched bass presets otherwise sit too deep.
+- **Scales & arpeggiators:** `set_scale` snaps out-of-scale notes; add `kind=\"arp\"` into a rig \
+and configure with `set_arp` (up/down/up-down/chord/random, tempo-synced rate, octaves, gate, swing).
+
+## Mixing, sends, stage outputs & loudness
+- **Inserts & strips:** `add_insert`/`remove_insert` manage linear effect chains (omit `source` \
+for a Master insert before the limiter). `set_strip_mix` sets pan/mute/solo per source strip; \
+`set_rig_mix` sets rack vol/pan/mute/solo; `set_node_bypass` bypasses any FX/instrument/arp/MIDI-FX.
+- **Aux sends:** create a shared reverb/delay bus with `add_bus`, place a 100%-wet effect on it \
+via `add_insert(source=<bus_id>)`, and feed it via `set_send(rig=...|node=..., bus=..., level=..., pre=...)`. \
+Never wire a cable directly into a bus node (it has no input port).
+- **Dedicated & multi-channel stage outputs:** `set_bus_output` routes a rig/aux bus to a separate \
+PipeWire sink (`list_audio_outputs`). `set_output_route` routes `master`, `click`, `player`, `rig`, \
+or `bus` to numbered channels (e.g. `output=3` for 3-4, `mono=true` for 3 alone) on a multi-channel interface.
+- **Metering & loudness:** `measure_mix` reads momentary/short-term/integrated LUFS, true peak \
+(dBTP), low-end (< 120 Hz) phase correlation & mono compatibility, and 4-band energy. \
+`set_master_target` (`spotify`/`youtube`/`tidal` = -14 LUFS, `apple` = -16, `club` = -8, or custom \
+LUFS) trims pre-limiter level while holding true peak under -1 dBTP (verify with `get_master_target`).
+
+## Setlists, Show mode & live safety
+- `get_setlist` / `set_setlist_song` / `select_setlist_part` switch songs and parts without cutting \
+held notes or effect tails (supporting per-part key splits, floating splits, velocity layers, FX \
+bypasses, and `set_part_sends` send scenes for dry/wet transitions). `add_song_from_session` shares \
+identical instrument instances across songs; `set_level` assigns rigs/buses/CCs to show, set, or \
+song scope; `set_setlist_window` bounds RAM on large gigs.
+- `get_show_controls` / `set_show_control` bind pedals/CCs/notes/program changes to show actions; \
+`set_show_mode` opens the locked stage screen; `set_rack_locked` prevents accidental rack edits; \
+`preshow_check` and `audio_doctor` diagnose readiness, PipeWire quantum, RT priority, and xruns.
+- **Sound & safety:** `play_note`, `note_on`, and `play_demo` produce immediate sound on the user's \
+speakers — only trigger them when the user asked to hear something (or to feed metering), and stop \
+demos with `stop_demo` when done. Destructive actions (`delete_rig`, `install_instrument`) require \
+`confirm: true` — always ask the user before passing `confirm: true`.";
+
+/// Unwrap a tool's `CallToolResult` text payload into a `serde_json::Value` for MCP resources.
+fn extract_tool_json(res: Result<CallToolResult, McpError>) -> Result<Value, McpError> {
+    let r = res?;
+    let text = r
+        .content
+        .first()
+        .and_then(|c| match c {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    if r.is_error == Some(true) {
+        return Err(McpError::internal_error(
+            if text.is_empty() { "tool query failed".to_string() } else { text.to_string() },
+            None,
+        ));
+    }
+    Ok(serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string())))
+}
+
+impl McpServer {
+    /// Advertised read-only MCP resources exposing live kabelsalat state.
+    fn resource_defs() -> Vec<Resource> {
+        vec![
+            Resource::new("kabelsalat://status", "status")
+                .with_title("Engine & Transport Status")
+                .with_description(
+                    "Live engine status: node/edge counts, sample rate, live audio state, output peak, transport/BPM/count-in/time signature, buffer latency, xruns, and rig summary.",
+                )
+                .with_mime_type("application/json"),
+            Resource::new("kabelsalat://graph", "graph")
+                .with_title("Patch Graph")
+                .with_description(
+                    "Full live patch graph: nodes (id, name, kind, rig, transport/playing) and cables/edges (id, from/to port, midi|audio).",
+                )
+                .with_mime_type("application/json"),
+            Resource::new("kabelsalat://rigs", "rigs")
+                .with_title("Racks (Rigs)")
+                .with_description(
+                    "All loaded racks/rigs with indices, names, MIDI device bindings, and active rack index.",
+                )
+                .with_mime_type("application/json"),
+            Resource::new("kabelsalat://setlist", "setlist")
+                .with_title("Live Setlist")
+                .with_description(
+                    "Current setlist: songs, parts, splits/layers, send scenes, active song/part, sets, levels, hosted instances, and show controls.",
+                )
+                .with_mime_type("application/json"),
+            Resource::new("kabelsalat://mixer", "mixer")
+                .with_title("Mixer & Master Metering")
+                .with_description(
+                    "Live mixer snapshot: master loudness/true-peak/band meter, master loudness target, aux buses & sends, dedicated bus outputs, and stage output routes.",
+                )
+                .with_mime_type("application/json"),
+        ]
+    }
+
+    /// Read one live MCP resource URI as pretty-printed JSON.
+    fn read_resource_uri(&self, uri: &str) -> Result<ReadResourceResult, McpError> {
+        let val = match uri {
+            "kabelsalat://status" => extract_tool_json(self.get_status())?,
+            "kabelsalat://graph" => extract_tool_json(self.get_graph())?,
+            "kabelsalat://rigs" => extract_tool_json(self.get_rigs())?,
+            "kabelsalat://setlist" => extract_tool_json(self.get_setlist())?,
+            "kabelsalat://mixer" => {
+                let meter = extract_tool_json(self.measure_mix(Parameters(MeasureMixArgs { reset: None })))?;
+                let master_target = extract_tool_json(self.get_master_target())?;
+                let sends = extract_tool_json(self.get_sends(Parameters(GetSendsArgs {})))?;
+                let bus_outputs = extract_tool_json(self.get_bus_outputs(Parameters(GetBusOutputsArgs {})))?;
+                let output_routes = extract_tool_json(self.get_output_routes(Parameters(GetOutputRoutesArgs {})))?;
+                json!({
+                    "meter": meter,
+                    "master_target": master_target,
+                    "sends": sends,
+                    "bus_outputs": bus_outputs,
+                    "output_routes": output_routes,
+                })
+            }
+            _ => {
+                return Err(McpError::resource_not_found(
+                    format!("unknown kabelsalat resource URI '{uri}'"),
+                    None,
+                ));
+            }
+        };
+        let text = serde_json::to_string_pretty(&val)
+            .map_err(|e| McpError::internal_error(format!("serializing resource: {e}"), None))?;
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(text, uri).with_mime_type("application/json"),
+        ]))
+    }
+
+    /// Advertised domain workflow prompts for external MCP clients.
+    fn prompt_defs() -> Vec<Prompt> {
+        vec![
+            Prompt::new(
+                "build-rig",
+                Some("Build a new playable instrument and effect rack (rig) in kabelsalat"),
+                Some(vec![
+                    PromptArgument::new("instrument")
+                        .with_description("Desired instrument or sound character (e.g. 'warm Rhodes', 'jazz organ', 'Unsampled Piano')")
+                        .with_required(false),
+                    PromptArgument::new("effects")
+                        .with_description("Optional effects chain (e.g. 'tape delay and hall reverb')")
+                        .with_required(false),
+                    PromptArgument::new("name")
+                        .with_description("Optional rack name (e.g. 'Keys', 'Lead')")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Build a Rack / Rig"),
+            Prompt::new(
+                "setup-keyboard-split",
+                Some("Configure a two-zone keyboard split or velocity layer across racks"),
+                Some(vec![
+                    PromptArgument::new("low_sound")
+                        .with_description("Lower / left-hand zone instrument or sound (e.g. 'upright bass')")
+                        .with_required(false),
+                    PromptArgument::new("high_sound")
+                        .with_description("Upper / right-hand zone instrument or sound (e.g. 'electric piano')")
+                        .with_required(false),
+                    PromptArgument::new("split_note")
+                        .with_description("Split point note name or MIDI number (default 'C3' / 48)")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Set Up Keyboard Split"),
+            Prompt::new(
+                "mix-check",
+                Some("Audit loudness, true peak, low-end mono compatibility, and master loudness target"),
+                Some(vec![PromptArgument::new("target")
+                    .with_description("Optional loudness target: spotify (-14), apple (-16), youtube (-14), club (-8), or a LUFS number")
+                    .with_required(false)]),
+            )
+            .with_title("Mix & Loudness Check"),
+            Prompt::new(
+                "setup-setlist",
+                Some("Build a live setlist with songs, parts, splits/layers, send scenes, and show controls"),
+                Some(vec![PromptArgument::new("songs")
+                    .with_description("Song list or part structure (e.g. 'Song 1: Verse/Chorus/Solo; Song 2: Intro/Main')")
+                    .with_required(false)]),
+            )
+            .with_title("Set Up Live Setlist"),
+            Prompt::new(
+                "troubleshoot-audio",
+                Some("Diagnose audio crackles, xruns, high latency, silent units, or CPU hotspots"),
+                Some(vec![PromptArgument::new("symptom")
+                    .with_description("What is going wrong (e.g. 'crackling audio', 'no sound on rack 2', 'high latency')")
+                    .with_required(false)]),
+            )
+            .with_title("Troubleshoot Audio & MIDI"),
+        ]
+    }
+
+    /// Materialize one prompt by name and optional arguments.
+    fn build_prompt(name: &str, args: Option<&JsonObject>) -> Result<GetPromptResult, McpError> {
+        let arg = |key: &str| -> Option<&str> {
+            args.and_then(|m| m.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        match name {
+            "build-rig" => {
+                let instrument = arg("instrument").unwrap_or("a playable instrument suited to the current session");
+                let effects = arg("effects");
+                let rig_name = arg("name");
+                let mut text = format!(
+                    "Build a new playable rack (rig) in kabelsalat for: {instrument}.\n"
+                );
+                if let Some(n) = rig_name {
+                    text.push_str(&format!("Name the rack '{n}'.\n"));
+                }
+                if let Some(fx) = effects {
+                    text.push_str(&format!("Insert and dial this effects chain: {fx}.\n"));
+                }
+                text.push_str(
+                    "\nWorkflow:\n\
+                     1. Read `kabelsalat://rigs` (or call `get_rigs`) and `list_plugins(type=\"instrument\")` to see installed plugins.\n\
+                     2. If a specific plugin is requested and installed, use its `plugin_id`/`cid`/`uri` — never substitute Surge.\n\
+                     3. Create the rack with `add_rig` (and `rename_rig` if needed), then load a fitting sound with `load_sound` (for Dexed, never leave the factory default 'Say Again.').\n\
+                     4. Add any requested effects with `add_insert`, inspect their controls with `list_params`, and sculpt them with `set_param` using musical units.\n\
+                     5. Verify wiring via `get_graph` and report the exact rack and unit names.",
+                );
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Build a new playable instrument and effect rack"))
+            }
+            "setup-keyboard-split" => {
+                let low = arg("low_sound").unwrap_or("bass");
+                let high = arg("high_sound").unwrap_or("electric piano");
+                let split = arg("split_note").unwrap_or("C3 (MIDI 48)");
+                let text = format!(
+                    "Configure a keyboard split in kabelsalat at {split}: lower zone = {low}, upper zone = {high}.\n\n\
+                     Workflow:\n\
+                     1. Inspect `kabelsalat://rigs`, `kabelsalat://graph`, and `get_matrix`.\n\
+                     2. Ensure both instrument racks/units exist and have appropriate sounds loaded (`add_rig`, `load_sound`).\n\
+                     3. Either split the Keys node with `set_split` (port 0 = LOW below split, port 1 = HIGH at/above; wire via `connect` from_port 0/1; set `low_octave: 1` when putting a bass sound on the LOW zone unless deep sub-bass was asked) OR configure per-rig zones via `set_matrix_rule` / `set_setlist_song` (if floating splits or velocity layers are needed).\n\
+                     4. Confirm the resulting routing via `get_matrix` and summarize the split point, zones, and octave shifts."
+                );
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Configure a two-zone keyboard split or velocity layer"))
+            }
+            "mix-check" => {
+                let target_line = match arg("target") {
+                    Some(t) => format!("Target loudness: {t}.\n"),
+                    None => "Check balance and loudness against standard streaming/live targets (e.g. -14 LUFS, true peak < -1 dBTP).\n".into(),
+                };
+                let text = format!(
+                    "Perform a mix and loudness check on the current kabelsalat session.\n{target_line}\n\
+                     Workflow:\n\
+                     1. Read `kabelsalat://mixer` (or call `measure_mix`, `get_master_target`, `get_sends`) and `list_channels`.\n\
+                     2. Inspect momentary/short-term/integrated LUFS, true peak (dBTP vs -1 dBTP ceiling), low-end (< 120 Hz) phase correlation / mono compatibility, and 4-band energy.\n\
+                     3. If no sound has played yet and the user approves, run a short `play_demo` (then `stop_demo`) to gather a real measurement.\n\
+                     4. Recommend or apply targeted fixes (`set_rig_mix`, `set_strip_mix`, `eq3` via `set_param`, or `set_master_target`), then re-check `get_master_target`."
+                );
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Audit master loudness, true peak, and low-end mono compatibility"))
+            }
+            "setup-setlist" => {
+                let songs_line = match arg("songs") {
+                    Some(s) => format!("Requested structure: {s}.\n"),
+                    None => "Inspect the current racks and organize them into a clean live setlist.\n".into(),
+                };
+                let text = format!(
+                    "Set up a live performance setlist in kabelsalat.\n{songs_line}\n\
+                     Workflow:\n\
+                     1. Read `kabelsalat://rigs`, `kabelsalat://setlist`, and `get_show_controls`.\n\
+                     2. Assign always-on instruments/mics/buses to show level with `set_level` (so song switches never cut them).\n\
+                     3. Create or update songs and parts via `set_setlist_song` (or import saved sessions via `add_song_from_session` to share identical plugin instances), configuring per-part key ranges, velocity layers, FX bypasses, and `set_part_sends` for seamless dry/wet transitions.\n\
+                     4. Bind any requested pedals/footswitches with `set_show_control`, and run `preshow_check` to verify gig readiness."
+                );
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Build a live setlist with parts, send scenes, and show controls"))
+            }
+            "troubleshoot-audio" => {
+                let symptom_line = match arg("symptom") {
+                    Some(s) => format!("Reported symptom: {s}.\n"),
+                    None => "Diagnose audio/MIDI health and identify any routing, latency, or CPU issues.\n".into(),
+                };
+                let text = format!(
+                    "Troubleshoot audio, MIDI, or performance issues in kabelsalat.\n{symptom_line}\n\
+                     Workflow:\n\
+                     1. Start with `get_status`, `get_engine_info`, `audio_doctor`, and `get_graph` (plus `get_matrix` if MIDI notes aren't reaching an instrument).\n\
+                     2. Check DSP %, `late_blocks`, `xruns`, `buffer_frames`, PipeWire quantum/RT scheduling, and top CPU nodes.\n\
+                     3. Check for missing MIDI/audio cables, muted/soloed strips or bypassed units, or buses routed to an unavailable output (`get_bus_outputs`, `get_output_routes`).\n\
+                     4. Explain the root cause concisely and propose concrete fixes (e.g. `set_buffer_size`, switching Unsampled Piano to `'light'`, bypassing heavy FX, or repairing cables)."
+                );
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Diagnose audio crackles, xruns, latency, or silent routing"))
+            }
+            _ => Err(McpError::invalid_params(
+                format!("unknown kabelsalat prompt '{name}'"),
+                None,
+            )),
+        }
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(rmcp::model::Implementation::new(
-                "kabelsalat",
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions(
-                "Control plane for the kabelsalat live audio/MIDI graph — headless engine, \
-or attached to the RUNNING GUI app (--attach) so you control what the user sees. \
-Demo patch nodes: 0=KEYS, 1=SURGE A, 2=DELAY A, 3=MASTER OUT, 4=SURGE B, 5=DELAY B.",
-            )
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(rmcp::model::Implementation::new(
+            "kabelsalat",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(MCP_INSTRUCTIONS)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(Self::resource_defs()))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.read_resource_uri(&request.uri).map(Into::into)
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult::with_all_items(Self::prompt_defs()))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        Self::build_prompt(&request.name, request.arguments.as_ref()).map(Into::into)
     }
 }
 
@@ -6745,9 +7455,6 @@ fn try_build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> anyhow::Result<AudioHandles
     let (soundcheck_feed, soundcheck) = crate::soundcheck::channel(sample_rate as u32);
     engine.set_soundcheck(soundcheck_feed);
     let _ = crate::soundcheck::LIVE.set(soundcheck);
-    let (listen_tap, listen_capture) = crate::listen::tap(sample_rate as u32);
-    engine.set_listen_tap(listen_tap);
-    crate::listen::install(listen_capture);
     let level = engine.level_handle();
     let node_times = engine.node_times_handle();
     bridge::SAMPLE_RATE.store(sample_rate as u32, Ordering::Relaxed);
@@ -6786,9 +7493,6 @@ fn dummy_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
     let (soundcheck_feed, soundcheck) = crate::soundcheck::channel(sample_rate as u32);
     engine.set_soundcheck(soundcheck_feed);
     let _ = crate::soundcheck::LIVE.set(soundcheck);
-    let (listen_tap, listen_capture) = crate::listen::tap(sample_rate as u32);
-    engine.set_listen_tap(listen_tap);
-    crate::listen::install(listen_capture);
     let level = engine.level_handle();
     let node_times = engine.node_times_handle();
     std::thread::Builder::new()
@@ -6876,7 +7580,7 @@ pub fn run() -> anyhow::Result<()> {
     eprintln!("kabelsalat mcp: headless control-plane server (MCP over stdio)");
     let rigs = Arc::new(Mutex::new(RigSnapshot::default()));
     let mut audio = build_audio(rigs.clone());
-    let (ci_enabled, ci_bars) = crate::assistant::load_count_in();
+    let (ci_enabled, ci_bars) = crate::config::load_count_in();
     if ci_enabled || ci_bars != 1 {
         let _ = audio.bus.send(Command::SetCountIn { enabled: ci_enabled, bars: ci_bars });
     }
@@ -6899,6 +7603,7 @@ pub fn run() -> anyhow::Result<()> {
         record: audio.record,
         record_sync: crate::config::load_record_sync(),
         rig_presets_dir: crate::session::rig_presets_dir(),
+        sessions_dir: default_sessions_dir(),
         setlists_dir_default: crate::session::default_setlists_dir(),
         setlists_dir_custom: crate::session::setlists_dir_configured(),
         open_setlist: None,
@@ -6909,12 +7614,12 @@ pub fn run() -> anyhow::Result<()> {
         reopen_last_session: crate::config::load_reopen_last_session(),
         ui_scale: crate::config::load_ui_scale(),
         system_ime: crate::config::load_system_ime(),
-        reduce_motion: crate::assistant::load_reduce_motion(),
-        autosave: crate::assistant::load_session_autosave(),
+        reduce_motion: crate::config::load_reduce_motion(),
+        autosave: crate::config::load_session_autosave(),
         retro_minutes: crate::record::retro_minutes_setting(),
-        cable_opacity: crate::assistant::load_cable_opacity(),
-        cable_tension: crate::assistant::load_cable_tension(),
-        cpu_overlay: crate::assistant::load_config_value("ui_cpu_overlay").and_then(|v| v.as_bool()).unwrap_or(false),
+        cable_opacity: crate::config::load_cable_opacity(),
+        cable_tension: crate::config::load_cable_tension(),
+        cpu_overlay: crate::config::load_config_value("ui_cpu_overlay").and_then(|v| v.as_bool()).unwrap_or(false),
     }));
     if state.lock().unwrap().record_sync {
         let _ = send_cmd(&mut state.lock().unwrap(), Command::SetRecordSync { on: true });
@@ -6955,6 +7660,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         record: Arc::new(crate::record::RecorderShared::new()),
         record_sync: crate::config::load_record_sync(),
         rig_presets_dir: crate::session::rig_presets_dir(),
+        sessions_dir: default_sessions_dir(),
         setlists_dir_default: crate::session::default_setlists_dir(),
         setlists_dir_custom: crate::session::setlists_dir_configured(),
         open_setlist: None,
@@ -6965,12 +7671,12 @@ pub fn run_attach() -> anyhow::Result<()> {
         reopen_last_session: crate::config::load_reopen_last_session(),
         ui_scale: crate::config::load_ui_scale(),
         system_ime: crate::config::load_system_ime(),
-        reduce_motion: crate::assistant::load_reduce_motion(),
-        autosave: crate::assistant::load_session_autosave(),
+        reduce_motion: crate::config::load_reduce_motion(),
+        autosave: crate::config::load_session_autosave(),
         retro_minutes: crate::record::retro_minutes_setting(),
-        cable_opacity: crate::assistant::load_cable_opacity(),
-        cable_tension: crate::assistant::load_cable_tension(),
-        cpu_overlay: crate::assistant::load_config_value("ui_cpu_overlay").and_then(|v| v.as_bool()).unwrap_or(false),
+        cable_opacity: crate::config::load_cable_opacity(),
+        cable_tension: crate::config::load_cable_tension(),
+        cpu_overlay: crate::config::load_config_value("ui_cpu_overlay").and_then(|v| v.as_bool()).unwrap_or(false),
     };
     // Connect + pull the live graph before serving; a missing socket surfaces
     // here as an actionable error ("start the app"), not mid-tool-call.
@@ -7115,6 +7821,16 @@ mod tests {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
                 .join(format!("test-mcp-rig-presets-{}", std::process::id())),
+            sessions_dir: {
+                static SESS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let dir = std::env::var_os("CARGO_TARGET_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("test-mcp-sessions")
+                    .join(format!("{}-{}", std::process::id(), SESS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+                let _ = std::fs::remove_dir_all(&dir);
+                dir
+            },
             setlists_dir_default: {
                 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let dir = std::env::var_os("CARGO_TARGET_DIR")
@@ -7134,11 +7850,11 @@ mod tests {
             reopen_last_session: crate::config::load_reopen_last_session(),
             ui_scale: crate::config::load_ui_scale(),
             system_ime: crate::config::load_system_ime(),
-            reduce_motion: crate::assistant::load_reduce_motion(),
-            autosave: crate::assistant::load_session_autosave(),
+            reduce_motion: crate::config::load_reduce_motion(),
+            autosave: crate::config::load_session_autosave(),
             retro_minutes: crate::record::retro_minutes_setting(),
-            cable_opacity: crate::assistant::load_cable_opacity(),
-            cable_tension: crate::assistant::load_cable_tension(),
+            cable_opacity: crate::config::load_cable_opacity(),
+            cable_tension: crate::config::load_cable_tension(),
             cpu_overlay: false,
         };
         let server = McpServer {
@@ -8347,5 +9063,238 @@ mod tests {
             on: None,
         })));
         assert_eq!(sess["session_overrides"], json!(true));
+    }
+
+    #[test]
+    fn get_info_advertises_tools_resources_prompts_and_rich_instructions() {
+        let (server, _engine) = local_server();
+        let info = server.get_info();
+        assert_eq!(info.server_info.name, "kabelsalat");
+        assert!(info.capabilities.tools.is_some(), "tools capability advertised");
+        assert!(info.capabilities.resources.is_some(), "resources capability advertised");
+        assert!(info.capabilities.prompts.is_some(), "prompts capability advertised");
+        let instructions = info.instructions.expect("server instructions present");
+        for needle in [
+            "kabelsalat://status",
+            "kabelsalat://graph",
+            "kabelsalat://rigs",
+            "kabelsalat://setlist",
+            "kabelsalat://mixer",
+            "build-rig",
+            "setup-keyboard-split",
+            "set_split",
+            "low_octave: 1",
+            "Dexed",
+            "set_send",
+            "set_master_target",
+            "confirm: true",
+        ] {
+            assert!(
+                instructions.contains(needle),
+                "ServerInfo::instructions missing '{needle}'"
+            );
+        }
+        assert!(
+            !instructions.contains("listen(") && !instructions.contains("listening model"),
+            "instructions should not reference removed listen tool"
+        );
+    }
+
+    #[test]
+    fn all_tools_have_annotations_and_listen_is_removed() {
+        let (server, _engine) = local_server();
+        let tools = server.tool_router.list_all();
+        assert!(tools.len() >= 150, "expected >= 150 tools, got {}", tools.len());
+        assert!(
+            !tools.iter().any(|t| t.name.as_ref() == "listen"),
+            "listen tool must be removed"
+        );
+        for t in &tools {
+            assert!(
+                t.annotations.is_some(),
+                "tool '{}' is missing MCP ToolAnnotations",
+                t.name
+            );
+        }
+        let by_name = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name.as_ref() == name)
+                .unwrap_or_else(|| panic!("missing tool '{name}'"))
+                .annotations
+                .as_ref()
+                .unwrap()
+        };
+        for ro in ["get_graph", "get_status", "get_matrix", "list_sessions", "preshow_check", "audio_doctor", "measure_mix"] {
+            let a = by_name(ro);
+            assert_eq!(a.read_only_hint, Some(true), "{ro} should be read_only");
+            assert_eq!(a.destructive_hint, Some(false), "{ro} should not be destructive");
+        }
+        for dest in ["remove_node", "delete_rig", "load_session", "reset_params", "load_template", "install_instrument"] {
+            let a = by_name(dest);
+            assert_eq!(a.read_only_hint, Some(false), "{dest} should not be read_only");
+            assert_eq!(a.destructive_hint, Some(true), "{dest} should be destructive");
+        }
+        assert_eq!(by_name("install_instrument").open_world_hint, Some(true));
+        for mut_safe in ["add_node", "set_param", "set_bpm", "save_session", "play_note", "select_rig"] {
+            let a = by_name(mut_safe);
+            assert_eq!(a.read_only_hint, Some(false), "{mut_safe} should not be read_only");
+            assert_eq!(a.destructive_hint, Some(false), "{mut_safe} should not be destructive");
+        }
+        assert_eq!(by_name("set_bpm").idempotent_hint, Some(true));
+        assert_eq!(by_name("add_node").idempotent_hint, Some(false));
+    }
+
+    #[test]
+    fn resources_list_and_read_all_live_uris() {
+        let (server, mut engine) = local_server();
+        let mut buf = vec![0.0f32; 256 * 2];
+        for _ in 0..4 {
+            engine.render(&mut buf, 2);
+        }
+        let defs = McpServer::resource_defs();
+        let uris: Vec<&str> = defs.iter().map(|r| r.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            [
+                "kabelsalat://status",
+                "kabelsalat://graph",
+                "kabelsalat://rigs",
+                "kabelsalat://setlist",
+                "kabelsalat://mixer",
+            ]
+        );
+        for def in &defs {
+            assert_eq!(def.mime_type.as_deref(), Some("application/json"));
+            let res = server.read_resource_uri(&def.uri).expect("read resource");
+            assert_eq!(res.contents.len(), 1);
+            let ResourceContents::TextResourceContents { uri, mime_type, text, .. } = &res.contents[0] else {
+                panic!("expected text resource contents for {}", def.uri);
+            };
+            assert_eq!(uri, &def.uri);
+            assert_eq!(mime_type.as_deref(), Some("application/json"));
+            let parsed: Value = serde_json::from_str(text).expect("resource is valid JSON");
+            match def.uri.as_str() {
+                "kabelsalat://status" => {
+                    assert!(parsed.get("sample_rate").is_some(), "{parsed}");
+                    assert!(parsed.get("nodes").is_some(), "{parsed}");
+                }
+                "kabelsalat://graph" => {
+                    assert!(parsed["nodes"].is_array(), "{parsed}");
+                    assert!(parsed["edges"].is_array(), "{parsed}");
+                }
+                "kabelsalat://rigs" => {
+                    assert!(parsed["rigs"].is_array(), "{parsed}");
+                    assert!(parsed.get("active").is_some(), "{parsed}");
+                }
+                "kabelsalat://setlist" => {
+                    assert!(parsed["songs"].is_array(), "{parsed}");
+                    assert!(parsed.get("show_controls").is_some(), "{parsed}");
+                }
+                "kabelsalat://mixer" => {
+                    for k in ["meter", "master_target", "sends", "bus_outputs", "output_routes"] {
+                        assert!(parsed.get(k).is_some(), "mixer resource missing {k}: {parsed}");
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(server.read_resource_uri("kabelsalat://nonexistent").is_err());
+    }
+
+    #[test]
+    fn prompts_list_and_render_with_and_without_arguments() {
+        let defs = McpServer::prompt_defs();
+        let names: Vec<&str> = defs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "build-rig",
+                "setup-keyboard-split",
+                "mix-check",
+                "setup-setlist",
+                "troubleshoot-audio",
+            ]
+        );
+        for name in &names {
+            let res = McpServer::build_prompt(name, None).expect("build default prompt");
+            assert!(res.description.is_some(), "prompt {name} missing description");
+            assert_eq!(res.messages.len(), 1);
+            assert_eq!(res.messages[0].role, Role::User);
+        }
+
+        let mut args = JsonObject::new();
+        args.insert("instrument".into(), json!("Unsampled Piano"));
+        args.insert("effects".into(), json!("tape delay and hall reverb"));
+        args.insert("name".into(), json!("Main Piano"));
+        let res = McpServer::build_prompt("build-rig", Some(&args)).unwrap();
+        let ContentBlock::Text(t) = &res.messages[0].content else { panic!("expected text"); };
+        assert!(t.text.contains("Unsampled Piano") && t.text.contains("Main Piano") && t.text.contains("tape delay"));
+
+        let mut split_args = JsonObject::new();
+        split_args.insert("low_sound".into(), json!("upright bass"));
+        split_args.insert("high_sound".into(), json!("Rhodes"));
+        split_args.insert("split_note".into(), json!("F#3"));
+        let res = McpServer::build_prompt("setup-keyboard-split", Some(&split_args)).unwrap();
+        let ContentBlock::Text(t) = &res.messages[0].content else { panic!("expected text"); };
+        assert!(t.text.contains("upright bass") && t.text.contains("Rhodes") && t.text.contains("F#3"));
+
+        assert!(McpServer::build_prompt("does-not-exist", None).is_err());
+    }
+
+    #[test]
+    fn parity_tools_matrix_sessions_rigs_and_play_note_work_headless() {
+        let (server, mut engine) = local_server();
+        let mut buf = vec![0.0f32; 256 * 2];
+
+        // get_matrix & set_matrix_cell
+        let mat = tool_json(&server.get_matrix());
+        assert!(mat["sinks"].as_array().unwrap().len() >= 2, "{mat}");
+        let cell = tool_json(&server.set_matrix_cell(Parameters(SetMatrixCellArgs {
+            node: 1,
+            source: "keys".into(),
+            on: false,
+        })));
+        assert_eq!(cell, json!({"node": 1, "source": "keys", "on": false}));
+        let bad_cell = server.set_matrix_cell(Parameters(SetMatrixCellArgs {
+            node: 1,
+            source: "bogus".into(),
+            on: true,
+        })).unwrap();
+        assert_eq!(bad_cell.is_error, Some(true));
+
+        // select_rig
+        let sel = tool_json(&server.select_rig(Parameters(SelectRigArgs { rig: 0, only: Some(false) })));
+        assert_eq!(sel["rig"], json!(0));
+        let bad_sel = server.select_rig(Parameters(SelectRigArgs { rig: 99, only: None })).unwrap();
+        assert_eq!(bad_sel.is_error, Some(true));
+
+        // list_sessions / save_session / load_session roundtrip
+        let empty = tool_json(&server.list_sessions());
+        assert_eq!(empty["sessions"], json!([]));
+        let saved = tool_json(&server.save_session(Parameters(SessionNameArgs { name: "Gig One".into() })));
+        assert_eq!(saved["saved"], json!("Gig One"));
+        let listed = tool_json(&server.list_sessions());
+        assert_eq!(listed["sessions"], json!(["Gig One"]));
+        let loaded = tool_json(&server.load_session(Parameters(SessionNameArgs { name: "Gig One".into() })));
+        assert_eq!(loaded["loaded"], json!("Gig One"));
+        engine.render(&mut buf, 2);
+
+        // play_note sends NoteOn and schedules automatic NoteOff
+        let played = tool_json(&server.play_note(Parameters(PlayNoteArgs {
+            note: 60,
+            ms: Some(25),
+            velocity: Some(0.75),
+            source: None,
+        })));
+        assert_eq!(played["note"], json!(60));
+        assert_eq!(played["ms"], json!(25));
+        engine.render(&mut buf, 2);
+        std::thread::sleep(Duration::from_millis(50));
+        engine.render(&mut buf, 2);
+
+        // UI-only tools fail clearly in headless mode
+        assert_eq!(server.flip_rack().unwrap().is_error, Some(true));
+        assert_eq!(server.set_octave(Parameters(SetOctaveArgs { octave: 4 })).unwrap().is_error, Some(true));
     }
 }

@@ -246,7 +246,7 @@ pub fn stream_channels(sink_channels: Option<usize>) -> usize {
 /// audio thread, and only where the stream is opened.
 pub fn wanted_stream_channels(target: Option<&str>) -> usize {
     let Some(sinks_json) = pactl(&["-f", "json", "list", "sinks"]) else { return 2 };
-    let chosen = crate::assistant::load_config_str("audio_output").filter(|s| !s.is_empty());
+    let chosen = crate::config::load_config_str("audio_output").filter(|s| !s.is_empty());
     let known = |n: &&str| sink_channel_count(&sinks_json, n).is_some();
     let default = pactl(&["get-default-sink"]).unwrap_or_default().trim().to_string();
     let sink = target.filter(known).or(chosen.as_deref().filter(known)).unwrap_or(default.as_str());

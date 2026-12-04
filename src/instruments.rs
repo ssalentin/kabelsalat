@@ -370,7 +370,7 @@ pub fn builtin() -> Vec<Profile> {
 }
 
 fn user_dir() -> std::path::PathBuf {
-    crate::assistant::config_path().with_file_name("instruments")
+    crate::config::config_path().with_file_name("instruments")
 }
 
 /// Built-in profiles, then the user's (a user file with a built-in's id

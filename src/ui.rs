@@ -27,7 +27,6 @@ use eframe::egui::{
     self, Color32, CursorIcon, FontId, Galley, Key, Modifiers, Pos2, Rect, Shape, Stroke, Vec2,
 };
 
-use crate::assistant::{Assistant, ChatLine, ToolCall};
 use crate::control::{
     name_bytes, name_str, split_port, AudioInChannel, AuxSend, BusOut, Command, CommandBus, DspKind, Graph, Lv2Uri,
     OutRoute, OutSource, SendSource, SinkName,
@@ -42,7 +41,7 @@ use crate::host::{
     VoiceController,
 };
 use clack_host::prelude::ClapId;
-use crate::lv2::{discover as lv2_discover, Lv2PluginInfo};
+use crate::lv2::Lv2PluginInfo;
 use crate::matrix::{CcTarget, MixControl, SourceId};
 use crate::plugins::{
     clap_hostable, clap_id_is_effect, clap_is_audio_insert, clap_is_instrument, clap_subtitle,
@@ -68,14 +67,12 @@ const GREEN: Color32 = theme::LIVE_TEAL; // active / playing / sources
 const ORANGE: Color32 = theme::ACCENT; // cable warming
 
 /// How long a demo phrase an agent started plays before it stops by itself:
-/// two passes of the phrase, at least 8 s (enough for a listen) and at most
-/// 20 s. Agents started demos and never stopped them, so the rig looped on
-/// until the user found a Stop button.
+/// two passes of the phrase, at least 8 s and at most 20 s. Agents started
+/// demos and never stopped them, so the rig looped on until the user found a
+/// Stop button.
 fn agent_demo_secs(phrase_secs: f32) -> f32 {
     (2.0 * phrase_secs).clamp(8.0, 20.0)
 }
-/// How much longer an agent's demo may play while a listen still runs.
-const AGENT_DEMO_LISTEN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 const CHASSIS: Color32 = theme::DARK_PANEL;
 const BORDER: Color32 = theme::HAIRLINE_DARK;
 const RING: Color32 = theme::CREAM_DIM;
@@ -1596,154 +1593,11 @@ impl CcLearn {
     }
 }
 
-/// The knob context menu, keyed by what the knob drives — never unit/knob
-/// indices, which a rebuild can shift under an open menu (rule 10, #24).
-/// A destructive tool the assistant asked about: what to run on Confirm.
-#[derive(Clone, Debug)]
-struct PendingConfirm {
-    tool: String,
-    args: serde_json::Value,
-    /// Button text, e.g. "Delete rig 2 · Bass".
-    label: String,
-}
-
-/// Tools that change things the user cannot undo — they need confirm=true
-/// after asking (rule 23), and the in-app chat offers Confirm / Cancel.
-const CONFIRM_TOOLS: &[&str] = &["delete_rig", "install_instrument"];
-
-/// Tools whose edit the ENGINE applies: the rack only follows once the
-/// engine published it (rule 70).
-const ENGINE_EDIT_TOOLS: &[&str] = &["add_node", "connect", "disconnect", "remove_node"];
-/// How long a tool batch waits for the engine to publish one edit.
-const ENGINE_EDIT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Outcome state of an in-run action chip rendered under the user's message.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ToolChipState {
-    Running,
-    Done,
-    NotApplied,
-    Failed,
-}
-
-/// One tool call chip rendered inside a chat turn run.
-#[derive(Clone, Debug)]
-struct ToolChip {
-    label: String,
-    state: ToolChipState,
-}
-
-/// Chips, collapse state, read-only step count, and final cost line associated
-/// with one user turn in `Assistant::history` (keyed by that `"user"` index).
-#[derive(Clone, Debug, Default)]
-struct TranscriptRun {
-    chips: Vec<ToolChip>,
-    read_count: usize,
-    /// The newest step's tool calls in words, reads included: what the model
-    /// is looking at while it plans the next step.
-    last_action: Option<String>,
-    expanded: bool,
-    cost_line: Option<String>,
-}
-
-/// What the transcript says while a turn runs: the activity in words, never
-/// a step counter.
-#[derive(Clone, Debug, PartialEq)]
-struct LiveStatus {
-    /// What the agent is doing now ("Planning the next step").
-    doing: String,
-    /// Smaller print behind it: what it follows, which model, how long.
-    detail: String,
-    /// How far a recording of the master is, 0 to 1.
-    progress: Option<f32>,
-}
-
-impl LiveStatus {
-    fn new(doing: &str, detail: &[&str]) -> Self {
-        let detail: Vec<&str> = detail.iter().copied().filter(|d| !d.is_empty()).collect();
-        Self { doing: doing.to_string(), detail: detail.join(" · "), progress: None }
-    }
-
-    /// A listen: the recording with its progress, then the model's wait.
-    /// `sounding` = the master carries sound right now; a silent recording
-    /// tells the listening model nothing, so the user is asked to play.
-    fn of_listen(stage: Option<&crate::listen::Stage>, now: std::time::Instant, sounding: bool) -> Self {
-        use crate::listen::Stage;
-        match stage {
-            Some(stage @ Stage::Recording { since, secs }) => {
-                let at = now.saturating_duration_since(*since).as_secs_f32().min(*secs);
-                let hint = if sounding { "" } else { "nothing sounds yet: play a few notes" };
-                Self { progress: stage.progress(now), ..Self::new("Listening to the master", &[&format!("{at:.0} of {secs:.0} s"), hint]) }
-            }
-            Some(Stage::Judging { since, model }) => Self::new(
-                "Judging what it heard",
-                &[crate::assistant::short_model(model), &format!("{} s", now.saturating_duration_since(*since).as_secs())],
-            ),
-            None => Self::new("Listening to the master", &["starting"]),
-        }
-    }
-}
-
-/// The master is audible above this momentary loudness (LUFS).
-const SOUNDING_LUFS: f32 = -60.0;
-
-/// Under every OpenRouter key field: where a key comes from and where it goes.
-const OPENROUTER_KEY_HELP: &str = "One key for every model: create it at openrouter.ai/keys. Stored locally (~/.config/kabelsalat/config.json, 0600), sent only to openrouter.ai.";
-/// For someone whose config still holds the key the assistant used before.
-const RETIRED_KEY_NOTE: &str = "The assistant now runs on OpenRouter only. Your DeepSeek key is no longer used; DeepSeek's models are on OpenRouter too.";
-
-/// Maximum tool chips shown in a finished or long run before `"+N more"`.
-const COLLAPSED_RUN_CHIPS: usize = 3;
-/// Left indent of transcript message text, chips and Confirm/Cancel
-/// (6 px leading margin + 66 px role column + 6 px spacing).
-const TRANSCRIPT_TEXT_INDENT: f32 = 78.0;
-
-/// One model step's tool calls, run in call order. An engine edit is a
-/// barrier: the next call runs only after the engine published the edit and
-/// the rack adopted it, so every later call — and the model's next step —
-/// sees what the calls before it really did.
-struct ToolBatch {
-    todo: VecDeque<(ToolCall, Option<usize>)>,
-    results: Vec<String>,
-    waiting: Option<(Waiting, Option<usize>)>,
-    /// The call the batch is on, in words (the live status line).
-    doing: String,
-    user_idx: usize,
-}
-
-/// What a tool batch waits for before its next call runs. The wait spans
-/// frames: the UI thread never blocks on it.
-enum Waiting {
-    Engine(EngineEdit),
-    /// list_sounds / load_sound on an instrument whose library is still
-    /// being scanned: the call runs once the scan is done.
-    SoundScan { call: crate::assistant::ToolCall, deadline: std::time::Instant },
-    /// listen: recording the master and asking the listening model.
-    Listen(std::sync::mpsc::Receiver<String>),
-    /// preshow_check: the check thread probing the show.
-    Check(std::sync::mpsc::Receiver<String>),
-    /// audio_doctor: checking PipeWire, realtime, governor and USB audio.
-    AudioDoctor(std::sync::mpsc::Receiver<String>),
-}
-
 /// The tools that read an instrument's sound library.
 const SOUND_TOOLS: &[&str] = &["list_sounds", "load_sound"];
-/// Longest a sound tool waits for a library scan (a first Surge scan walks
-/// about 3000 files).
-const SOUND_SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-/// An engine edit whose effect on the rack is still awaited.
-struct EngineEdit {
-    /// What the tool said when it sent the command.
-    result: String,
-    /// Node and cable ids before the edit.
-    before: (Vec<u32>, Vec<u32>),
-    /// The engine publication the rack had adopted when the tool ran. A
-    /// disconnect unplugs its cable in the rack at once, so changed ids
-    /// alone do not show that the engine has answered.
-    rev: u64,
-    deadline: std::time::Instant,
-}
 
+/// The knob context menu, keyed by what the knob drives — never unit/knob
+/// indices, which a rebuild can shift under an open menu (rule 10, #24).
 #[derive(Clone, Copy)]
 struct KnobMenu {
     node: u32,
@@ -3130,8 +2984,8 @@ enum StageView {
 }
 
 /// A page of the Settings view. The App pages change how kabelsalat plays
-/// and looks; the Agent pages change only the assistant. The order is the
-/// rail's order (and the index of `settings_summaries`).
+/// and looks; the Agent page configures the MCP bridge for external agents.
+/// The order is the rail's order (and the index of `settings_summaries`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
     Audio,
@@ -3139,8 +2993,7 @@ enum SettingsPage {
     Show,
     Display,
     Plugins,
-    Models,
-    Keys,
+    Mcp,
 }
 
 impl SettingsPage {
@@ -3151,7 +3004,7 @@ impl SettingsPage {
         SettingsPage::Display,
         SettingsPage::Plugins,
     ];
-    const AGENT: [SettingsPage; 2] = [SettingsPage::Models, SettingsPage::Keys];
+    const AGENT: [SettingsPage; 1] = [SettingsPage::Mcp];
 
     fn label(self) -> &'static str {
         match self {
@@ -3160,13 +3013,12 @@ impl SettingsPage {
             SettingsPage::Show => "Show",
             SettingsPage::Display => "Display",
             SettingsPage::Plugins => "Plugins",
-            SettingsPage::Models => "Models",
-            SettingsPage::Keys => "API key",
+            SettingsPage::Mcp => "MCP",
         }
     }
 
     fn is_agent(self) -> bool {
-        matches!(self, SettingsPage::Models | SettingsPage::Keys)
+        matches!(self, SettingsPage::Mcp)
     }
 
     fn blurb(self) -> &'static str {
@@ -3176,19 +3028,14 @@ impl SettingsPage {
             SettingsPage::Show => "How Show mode behaves and which MIDI controls run your setlist across sessions.",
             SettingsPage::Display => "How the app moves and how large it is drawn.",
             SettingsPage::Plugins => "Where kabelsalat looks for plugins. Your own folders are searched after the standard ones, are remembered, and a change rescans in the background.",
-            SettingsPage::Models => "The models the assistant works with. Nothing here changes the sound.",
-            SettingsPage::Keys => "One OpenRouter key reaches every model the assistant uses. Stored locally in ~/.config/kabelsalat/config.json (0600) and sent only to openrouter.ai. Saving restarts the assistant.",
+            SettingsPage::Mcp => "Connect Claude Code, Claude Desktop, Cursor, or any MCP client to inspect and edit your racks live.",
         }
     }
 }
 
 /// A change made on the Settings view, applied after the frame drew it.
 enum SettingsAction {
-    ToggleDecide,
-    SetModel(crate::llm::Role, String),
-    ToggleAssistant,
-    SaveKey(String),
-    RemoveKey,
+    ToggleMcpPaused,
     ToggleReduceMotion,
     SetCableOpacity(f32),
     SetCableTension(f32),
@@ -3216,16 +3063,12 @@ enum SettingsAction {
     Plugins(plugin_folders::FolderAction),
 }
 
-/// The bottom dock holds exactly one occupant at a time: no dock, the full-width
-/// software keyboard, or the assistant chat. One owner of the computer keyboard
-/// (rule: the assistant captures typing; the keyboard plays notes; neither when
-/// the dock is closed).
+/// The bottom dock holds either nothing or the full-width software keyboard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum DockView {
     #[default]
     None,
     Keyboard,
-    Assistant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -3692,7 +3535,9 @@ fn sentence_first(s: &str) -> String {
 const UI_BRIDGE_TOOLS: &[&str] = &[
     "load_sound", "list_sounds", "list_params", "set_param", "list_cc_maps", "set_cc_map", "clear_cc_map",
     "list_macros", "set_macro", "delete_macro", "set_morph",
-    "learn_cc", "get_matrix", "undo", "redo", "rename_rig", "list_audio_outputs",
+    "learn_cc", "get_matrix", "set_matrix_cell", "undo", "redo", "rename_rig", "select_rig", "flip_rack", "set_octave", "play_note",
+    "save_session", "load_session", "list_sessions",
+    "list_audio_outputs",
     "set_audio_output", "set_audio_backend", "list_app_streams", "set_app_stream", "add_rig", "clone_rig", "delete_rig",
     "save_rig", "load_rig", "list_rig_presets", "load_template",
     "save_fx_chain", "insert_fx_chain", "list_fx_chains",
@@ -3716,7 +3561,7 @@ const UI_BRIDGE_TOOLS: &[&str] = &[
     "get_cues", "set_cues",
     "save_setlist", "load_setlist", "list_setlists", "set_setlist_folder",
     "set_level", "set_setlist_set", "set_setlist_window",
-    "inspect_plugin", "set_param", "reset_params",
+    "inspect_plugin", "reset_params",
     "record_save_last", "set_record_sync",
     "list_plugin_folders", "add_plugin_folder", "remove_plugin_folder",
     "list_takes", "soundcheck_start", "soundcheck_seek", "soundcheck_loop", "soundcheck_stop", "soundcheck_status", "export_take",
@@ -3731,7 +3576,7 @@ const REMOTE_JOB_GAP: f32 = 3.0;
 /// Tools that only read: they never open an undo step.
 fn tool_is_read_only(name: &str) -> bool {
     name.starts_with("get_") || name.starts_with("list_") || name.starts_with("search_") || name.starts_with("inspect_")
-        || matches!(name, "record_status" | "measure_mix" | "listen" | "preshow_check" | "audio_doctor" | "undo" | "redo")
+        || matches!(name, "record_status" | "measure_mix" | "preshow_check" | "audio_doctor" | "undo" | "redo")
         || crate::soundcheck::is_read_only(name)
 }
 
@@ -3742,6 +3587,7 @@ fn tool_changes_only_system(name: &str) -> bool {
     matches!(
         name,
         "install_instrument"
+            | "save_session"
             | "save_rig"
             | "save_fx_chain"
             | "save_setlist"
@@ -3753,6 +3599,10 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_device_instrument"
             | "play_demo"
             | "stop_demo"
+            | "play_note"
+            | "flip_rack"
+            | "select_rig"
+            | "set_octave"
             | "set_show_mode"
             | "set_rack_locked"
             | "set_plugin_favorite"
@@ -3819,14 +3669,13 @@ fn player_cfg_summary(args: &serde_json::Value) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AgentOrigin {
-    Assistant,
     Remote,
 }
 
 impl AgentOrigin {
+    #[allow(dead_code)]
     fn tag(self) -> &'static str {
         match self {
-            AgentOrigin::Assistant => "ASST",
             AgentOrigin::Remote => "MCP",
         }
     }
@@ -4181,18 +4030,13 @@ struct DemoApp {
     /// opened the rack's quick-add picker. (Escape out of a field still
     /// reaches `handle_input` on purpose: it closes the popup or dock.)
     typing_at_start: bool,
-    settings_decide_input: String,
-    settings_act_input: String,
-    /// The top bar's Assistant button, NOTHING while the assistant is off.
-    assistant_chip_rect: Rect,
-    settings_listen_input: String,
-    settings_key_input: String,
-    /// Off = the built-in assistant is out of the app: no top-bar button, no
-    /// dock, no shortcut. MCP and CLI agents are not affected.
-    assistant_enabled: bool,
     settings_msg: String,
     /// The Settings page shown; kept while the app runs.
     settings_page: SettingsPage,
+    /// `ui_time` until which the "Copy JSON" / "Copy command" buttons in
+    /// `Settings → MCP` show a temporary "Copied" confirmation.
+    mcp_copied_json_until: f32,
+    mcp_copied_cmd_until: f32,
     /// Ctrl-drag of a unit: last rack-local cursor (drives the live layout
     /// preview) and the slot rect the dragged unit would land in.
     drag_cursor: Option<Vec2>,
@@ -4219,16 +4063,10 @@ struct DemoApp {
     /// Last frame's MIDI-matrix block width (table + legend), for centering.
     matrix_block_w: f32,
     matrix_block_h: f32,
-    /// Last frame's stage rect (rack/matrix/mixer area) and assistant panel
-    /// rect — the hint and the rack must stay inside the stage.
+    /// Last frame's stage rect (rack/matrix/mixer area) — the hint and the
+    /// rack must stay inside the stage.
     stage_rect: Rect,
-    assistant_rect: Rect,
-    /// Last frame's assistant input-row height (+ spacing): the chat history
-    /// gets exactly the rest, so the panel never overflows its rect.
-    assistant_input_h: f32,
-    /// Last frame's assistant input-row rect (tests verify it stays visible).
-    assistant_input_rect: Rect,
-    /// Agent touch highlights + recent tool/remote action log.
+    /// Agent touch highlights + recent remote action log.
     agent_activity: AgentActivity,
     /// Grace deadlines (`ui_time`) so echoes of direct UI edits never light
     /// up agent highlights.
@@ -4243,11 +4081,8 @@ struct DemoApp {
     pending_agent_origin: Option<(AgentOrigin, f32)>,
     /// Last frame's rig-bus fader rects in the mixer stage (tests, per rig).
     mixer_fader_rects: Vec<Rect>,
-    /// Bottom dock occupant (None / Keyboard / Assistant). Hidden by default.
+    /// Bottom dock occupant (None / Keyboard). Hidden by default.
     dock: DockView,
-    /// Set when the assistant opens: the chat field takes focus on the next
-    /// frame so typing goes to the agent instead of the laptop piano.
-    focus_chat_request: bool,
     /// Text fields type through the desktop's input method (fcitx, ibus) only
     /// when `KABELSALAT_IME` asks for it (#30, rule 158).
     system_ime: bool,
@@ -4545,9 +4380,8 @@ struct DemoApp {
     /// Currently running rig demo phrase mirrored from `GraphPub::demo` (#200).
     demo_playing: Option<crate::engine::DemoPub>,
     last_demo_rev: u64,
-    /// Top-bar and Assistant-header `■ Stop demo` button rects (hit targets for tests).
+    /// Top-bar `■ Stop demo` button rect (hit target for tests).
     top_demo_stop_rect: Rect,
-    assistant_demo_stop_rect: Rect,
     nav_filter_rects: [Rect; 3],
     rail_tab_rects: [Rect; 2],
     /// Open per-rig `⋯` menu in the Left Rail: `(rig_index, anchor_pos)`.
@@ -4580,21 +4414,8 @@ struct DemoApp {
     /// The Mixer's loudness buttons as drawn this frame: 1 LU down, 1 LU up,
     /// Match (hit targets for tests and `scripts/click.sh`).
     master_target_rects: [Rect; 3],
-    /// A `listen` call in flight: its thread records the master and asks the
-    /// listening model, and the tool batch waits for this answer.
-    listening: Option<std::sync::mpsc::Receiver<String>>,
     /// Rig awaiting "Delete rig?" confirmation (overview strip × button).
     confirm_delete_rig: Option<usize>,
-    /// A destructive assistant action waiting for the chat's Confirm /
-    /// Cancel buttons (#32).
-    pending_confirm: Option<PendingConfirm>,
-    /// The assistant's tool calls in flight (one model step).
-    tool_batch: Option<ToolBatch>,
-    /// Per-turn tool chips and finished cost line, keyed by the `"user"`
-    /// message index in `assistant.history`.
-    transcript_runs: HashMap<usize, TranscriptRun>,
-    /// Index in `assistant.history` of the `"user"` turn currently running.
-    active_run_user_idx: Option<usize>,
     /// Rename dialog: (rig, the name being edited). Double-click a rig chip.
     rename_rig_dialog: Option<(usize, String)>,
     /// Save-rig-preset modal: (rig index, preset name being edited).
@@ -4637,10 +4458,7 @@ struct DemoApp {
     /// every CLAP unit however many there are.
     rig_sources: Vec<(bool, bool)>,
 
-    // --- Integrated app (task-4 merge): audio, assistant, input routing ---
-    assistant: Assistant,
-    key_input: String,
-    chat_input: String,
+    // --- Integrated app (task-4 merge): audio, input routing ---
     octave: u8,
     held_keys: Vec<(Key, usize)>,
     note_offs: Vec<(std::time::Instant, usize, u8)>,
@@ -4883,12 +4701,12 @@ struct DemoApp {
 
 impl DemoApp {
     fn new_with_sink(note_sink: Option<NoteSink>) -> Self {
-        Self::new_app(note_sink, !cfg!(test), Assistant::new())
+        Self::new_app(note_sink, !cfg!(test))
     }
 
-    /// `hw_scan` false = no hardware MIDI thread (tests and agent-eval never
-    /// scan the machine's devices, rule 48).
-    fn new_app(note_sink: Option<NoteSink>, hw_scan: bool, assistant: Assistant) -> Self {
+    /// `hw_scan` false = no hardware MIDI thread (tests never scan the
+    /// machine's devices, rule 48).
+    fn new_app(note_sink: Option<NoteSink>, hw_scan: bool) -> Self {
         let mut app = Self {
             units: Vec::new(),
             cables: Vec::with_capacity(MAX_CABLES),
@@ -4927,7 +4745,7 @@ impl DemoApp {
             session_name: String::new(),
             open_session: None,
             autosave: Autosave {
-                enabled: crate::assistant::load_session_autosave(),
+                enabled: crate::config::load_session_autosave(),
                 due: AUTOSAVE_SETTLE,
                 saved: None,
             },
@@ -5023,14 +4841,10 @@ impl DemoApp {
             stage_view: StageView::Rack,
             popup_open_at_start: false,
             typing_at_start: false,
-            settings_decide_input: String::new(),
-            settings_act_input: String::new(),
-            assistant_chip_rect: Rect::NOTHING,
-            settings_listen_input: String::new(),
-            settings_key_input: String::new(),
-            assistant_enabled: crate::assistant::load_assistant_enabled(),
             settings_msg: String::new(),
             settings_page: SettingsPage::Audio,
+            mcp_copied_json_until: -1.0,
+            mcp_copied_cmd_until: -1.0,
             drag_cursor: None,
             drop_ghost: None,
             col_x: Vec::new(),
@@ -5046,9 +4860,6 @@ impl DemoApp {
             matrix_block_w: 0.0,
             matrix_block_h: 0.0,
             stage_rect: Rect::NOTHING,
-            assistant_rect: Rect::NOTHING,
-            assistant_input_h: 34.0,
-            assistant_input_rect: Rect::NOTHING,
             agent_activity: AgentActivity::default(),
             ui_mix_grace: [-1.0; crate::control::MAX_RIGS],
             ui_master_mute_grace: -1.0,
@@ -5058,14 +4869,13 @@ impl DemoApp {
             pending_agent_origin: None,
             mixer_fader_rects: Vec::new(),
             dock: DockView::None,
-            focus_chat_request: false,
             system_ime: std::env::var_os("KABELSALAT_IME")
                 .map(|v| system_ime_wanted(Some(v.as_os_str())))
                 .unwrap_or_else(crate::config::load_system_ime),
             demo_agent_hold: false,
-            reduce_motion: crate::assistant::load_reduce_motion(),
-            cable_opacity: crate::assistant::load_cable_opacity(),
-            cable_tension: crate::assistant::load_cable_tension(),
+            reduce_motion: crate::config::load_reduce_motion(),
+            cable_opacity: crate::config::load_cable_opacity(),
+            cable_tension: crate::config::load_cable_tension(),
             cable_menu: None,
             cable_menu_rect: Rect::NOTHING,
             back_controls_rect: Rect::NOTHING,
@@ -5162,7 +4972,7 @@ impl DemoApp {
             setlist_levels_open: false,
             show_mode: None,
             rack_locked: false,
-            only_shown_rig: crate::assistant::load_config_str("only_shown_rig_plays").as_deref() == Some("1"),
+            only_shown_rig: crate::config::load_config_str("only_shown_rig_plays").as_deref() == Some("1"),
             focus_sent: None,
             only_shown_rig_rect: Rect::NOTHING,
             rack_lock_btn_rect: Rect::NOTHING,
@@ -5225,7 +5035,6 @@ impl DemoApp {
             demo_playing: None,
             last_demo_rev: 0,
             top_demo_stop_rect: Rect::NOTHING,
-            assistant_demo_stop_rect: Rect::NOTHING,
             nav_filter_rects: [Rect::NOTHING; 3],
             rail_tab_rects: [Rect::NOTHING; 2],
             nav_rig_menu: None,
@@ -5245,12 +5054,7 @@ impl DemoApp {
             master_target: crate::meter::MasterTarget::OFF,
             master_mute: false,
             master_target_rects: [Rect::NOTHING; 3],
-            listening: None,
             confirm_delete_rig: None,
-            pending_confirm: None,
-            tool_batch: None,
-            transcript_runs: HashMap::new(),
-            active_run_user_idx: None,
             rename_rig_dialog: None,
             save_rig_dialog: None,
             load_rig_dialog: None,
@@ -5272,9 +5076,6 @@ impl DemoApp {
             load_as_rigs: None,
             had_kb_focus: true,
             rig_sources: Vec::new(),
-            assistant,
-            key_input: String::new(),
-            chat_input: String::new(),
             octave: 4,
             held_keys: Vec::new(),
             note_offs: Vec::new(),
@@ -5296,10 +5097,10 @@ impl DemoApp {
                 for e in errors { eprintln!("instrument profile: {e}"); }
                 profiles
             },
-            device_instruments: crate::assistant::load_config_value("instrument_devices")
+            device_instruments: crate::config::load_config_value("instrument_devices")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
-            ignored_ccs: crate::assistant::load_config_value("ignored_ccs")
+            ignored_ccs: crate::config::load_config_value("ignored_ccs")
                 .and_then(|v| serde_json::from_value::<std::collections::BTreeMap<String, Vec<u8>>>(v).ok())
                 .map(|mut m| {
                     for v in m.values_mut() {
@@ -5325,11 +5126,11 @@ impl DemoApp {
             last_voices_rev: 0,
             voice_hold_rev: None,
             sample_rate: 48000.0,
-            audio_backend: crate::audio_backend::effective_choice(crate::assistant::load_audio_backend()),
+            audio_backend: crate::audio_backend::effective_choice(crate::config::load_audio_backend()),
             active_audio_backend: None,
             audio_backend_err: None,
             alsa_outputs: Arc::new(Mutex::new(Vec::new())),
-            buffer_frames: crate::assistant::load_buffer_frames(),
+            buffer_frames: crate::config::load_buffer_frames(),
             buffer_size_err: None,
             retro_minutes: crate::record::retro_minutes_setting(),
             voice_tx: None,
@@ -5342,7 +5143,7 @@ impl DemoApp {
             engine_stats: Default::default(),
             engine_stats_at: f32::NEG_INFINITY,
             engine_info_open: false,
-            show_cpu_overlay: crate::assistant::load_config_value("ui_cpu_overlay")
+            show_cpu_overlay: crate::config::load_config_value("ui_cpu_overlay")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             engine_info_rect: Rect::NOTHING,
@@ -5357,7 +5158,7 @@ impl DemoApp {
             input_devices: std::sync::Arc::new(Mutex::new(Vec::new())),
             audio_out: std::sync::Arc::new(Mutex::new(Default::default())),
             stream_levels: Default::default(),
-            wanted_output: std::sync::Arc::new(Mutex::new(crate::assistant::load_config_str("audio_output"))),
+            wanted_output: std::sync::Arc::new(Mutex::new(crate::config::load_config_str("audio_output"))),
             stream_cmds: None,
             stream_grace: Vec::new(),
             audio_in_sync_timer: 0.0,
@@ -5419,7 +5220,7 @@ impl DemoApp {
         // Default rack = the engine's demo patch (2 stacks). build_rack mirrors
         // its nodes/edges into units/cables; ids match so per-frame Connect
         // publishes are engine-side duplicates.
-        let (ci_enabled, ci_bars) = crate::assistant::load_count_in();
+        let (ci_enabled, ci_bars) = crate::config::load_count_in();
         app.count_in_enabled = ci_enabled;
         app.count_in_bars = ci_bars;
         app.build_rack(&Graph::demo_patch(), &[]);
@@ -5691,7 +5492,7 @@ impl DemoApp {
     fn set_only_shown_rig(&mut self, on: bool) {
         if on == self.only_shown_rig { return; }
         self.only_shown_rig = on;
-        let _ = crate::assistant::save_config_field("only_shown_rig_plays", if on { "1" } else { "0" });
+        let _ = crate::config::save_config_field("only_shown_rig_plays", if on { "1" } else { "0" });
         self.publish_focus();
     }
 
@@ -6099,7 +5900,6 @@ impl DemoApp {
                 (&["N", "F11"], "MIDI matrix view"),
                 (&["F12"], "setlist view"),
                 (&["V", "Shift", "V"], "keyboard dock (Shift+V expands)"),
-                (&["C"], "chat with the assistant"),
                 (&["Q"], "left rail (racks, channels & session library)"),
                 (&["Ctrl", "O"], "quick session switcher & templates"),
                 (&["Ctrl", "S"], "save current session"),
@@ -6633,18 +6433,18 @@ impl DemoApp {
     }
 
     fn set_cable_opacity(&mut self, opacity: f32, persist: bool) {
-        let clamped = crate::assistant::clamp_cable_opacity(opacity);
+        let clamped = crate::config::clamp_cable_opacity(opacity);
         self.cable_opacity = clamped;
         if persist {
-            let _ = crate::assistant::save_cable_opacity(clamped);
+            let _ = crate::config::save_cable_opacity(clamped);
         }
     }
 
     fn set_cable_tension(&mut self, tension: f32, persist: bool) {
-        let clamped = crate::assistant::clamp_cable_tension(tension);
+        let clamped = crate::config::clamp_cable_tension(tension);
         self.cable_tension = clamped;
         if persist {
-            let _ = crate::assistant::save_cable_tension(clamped);
+            let _ = crate::config::save_cable_tension(clamped);
         }
     }
 
@@ -6819,7 +6619,7 @@ impl DemoApp {
 
     /// Choose the output (None = backend default); remembered in config.
     fn set_audio_output(&mut self, output: Option<String>) {
-        let _ = crate::assistant::save_config_field("audio_output", output.as_deref().unwrap_or(""));
+        let _ = crate::config::save_config_field("audio_output", output.as_deref().unwrap_or(""));
         if let Ok(mut w) = self.wanted_output.lock() { *w = output.clone(); }
         if self.active_audio_backend == Some(crate::audio_backend::ActiveBackend::Alsa) {
             if let Some(host) = &mut self.audio_host {
@@ -6859,7 +6659,7 @@ impl DemoApp {
                     if let Some(tx) = &self.stream_cmds {
                         let _ = tx.send(crate::audio_out::StreamCmd::Resync);
                     }
-                    let _ = crate::assistant::save_audio_backend(choice);
+                    let _ = crate::config::save_audio_backend(choice);
                     self.engine_stats_at = f32::NEG_INFINITY;
                     self.refresh_engine_stats();
                     Ok(format!("Audio backend set to {} (active: {})", choice.label(), active.label()))
@@ -6872,7 +6672,7 @@ impl DemoApp {
         } else {
             self.audio_backend = choice;
             self.audio_backend_err = None;
-            let _ = crate::assistant::save_audio_backend(choice);
+            let _ = crate::config::save_audio_backend(choice);
             Ok(format!("Audio backend set to {}", choice.label()))
         }
     }
@@ -6912,7 +6712,7 @@ impl DemoApp {
         self.buffer_frames = applied_frames;
         self.buffer_size_err = None;
         if applied_frames == frames {
-            let _ = crate::assistant::save_buffer_frames(frames);
+            let _ = crate::config::save_buffer_frames(frames);
         }
         self.resync_all_audio_in_captures();
         self.engine_stats_at = f32::NEG_INFINITY;
@@ -7576,7 +7376,7 @@ impl DemoApp {
                             self.fading_units.push(FadingUnit {
                                 rect: r,
                                 alpha: 1.0,
-                                agent: origin != AgentOrigin::Remote || self.agent_activity.node_alpha(u.node_id, now) > 0.01,
+                                agent: pending_origin.is_some() || self.agent_activity.node_alpha(u.node_id, now) > 0.01,
                             });
                         }
                     }
@@ -7597,7 +7397,7 @@ impl DemoApp {
                         color: self.cable_color(c),
                         width,
                         alpha: 1.0,
-                        agent: origin != AgentOrigin::Remote || self.agent_activity.edge_alpha(c.id, now) > 0.01,
+                        agent: pending_origin.is_some() || self.agent_activity.edge_alpha(c.id, now) > 0.01,
                     });
                 }
             }
@@ -7643,604 +7443,6 @@ impl DemoApp {
         self.editor_open = false;
         self.editor_params.clear();
         self.session_msg = "Patch updated from MCP/CLI".into();
-    }
-
-    fn classify_tool_result(result: &str) -> ToolChipState {
-        if result.contains("NOT applied") || result.contains("Confirm / Cancel") {
-            return ToolChipState::NotApplied;
-        }
-        let lower = result.trim_start().to_ascii_lowercase();
-        if lower.starts_with("error:")
-            || lower.starts_with("unknown ")
-            || lower.starts_with("failed")
-            || lower.starts_with("cannot ")
-            || lower.starts_with("invalid ")
-            || lower.starts_with("missing ")
-            || lower.starts_with("no ")
-            || lower.starts_with("not ")
-        {
-            ToolChipState::Failed
-        } else {
-            ToolChipState::Done
-        }
-    }
-
-    fn human_tool_label(&self, name: &str, args: &serde_json::Value) -> String {
-        match name {
-            "set_split" => {
-                let oct = |k: &str, name: &str| args.get(k).and_then(|v| v.as_i64()).map(|o| format!(" · {name} {o:+}"));
-                let octs = format!("{}{}", oct("low_octave", "low").unwrap_or_default(), oct("high_octave", "high").unwrap_or_default());
-                match args.get("point").and_then(|v| v.as_u64()) {
-                    Some(p) => format!("Split keys → {}{octs}", note_name(p.min(127) as u8)),
-                    None if !octs.is_empty() => format!("Zone octaves{octs}"),
-                    None => "Unsplit keys".into(),
-                }
-            }
-            "add_node" => {
-                let what = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| args.get("dsp").and_then(|v| v.as_str()))
-                    .or_else(|| args.get("kind").and_then(|v| v.as_str()))
-                    .unwrap_or("unit");
-                let what = sentence_case(what);
-                match args.get("rig").and_then(|v| v.as_u64()) {
-                    Some(r) => format!("Add {what} → {}", self.rig_name(r as usize)),
-                    None => format!("Add {what}"),
-                }
-            }
-            "listen" => "Listen to the master".into(),
-            "get_graph" => "Read rack graph".into(),
-            "get_status" => "Check status".into(),
-            "get_rigs" => "List racks".into(),
-            "list_channels" => "List channels".into(),
-            "measure_mix" => "Measure mix".into(),
-            "get_master_target" => "Read loudness target".into(),
-            "get_keyboard_state" => "Read keyboard state".into(),
-            "set_keyboard_mode" => match args.get("mode").and_then(|v| v.as_str()) {
-                Some(m) => format!("Keyboard → {m}"),
-                None if args.get("expanded").and_then(|v| v.as_bool()) == Some(true) => "Expand keyboard".into(),
-                None if args.get("expanded").and_then(|v| v.as_bool()) == Some(false) => "Dock keyboard".into(),
-                None => "Configure keyboard".into(),
-            },
-            "set_master_target" => match crate::meter::parse_target(
-                args.get("target").and_then(|v| v.as_str()),
-                args.get("lufs").and_then(|v| v.as_f64()).or_else(|| args.get("target").and_then(|v| v.as_f64())),
-            ) {
-                Ok(Some(l)) => format!("Master target {l:.0} LUFS"),
-                Ok(None) => "Master target off".into(),
-                Err(_) => "Master target".into(),
-            },
-            "get_engine_info" => "Check engine load".into(),
-            "reset_engine_peaks" => "Reset engine peaks".into(),
-            "set_buffer_size" => match args.get("frames").and_then(|v| v.as_u64()) {
-                Some(f) => format!("Buffer size → {f} frames"),
-                None => "Set buffer size".into(),
-            },
-            "set_audio_backend" => match args.get("backend").and_then(|v| v.as_str()) {
-                Some(b) => format!("Audio backend → {b}"),
-                None => "Set audio backend".into(),
-            },
-            "play_note" => {
-                let note = args.get("note").and_then(|v| v.as_u64()).unwrap_or(60).min(127) as u8;
-                format!("Play {}", note_name(note))
-            }
-            "play_demo" => {
-                let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize).unwrap_or(self.active_rig);
-                format!("Play demo → {}", self.rig_name(rig))
-            }
-            "stop_demo" => "Stop demo".into(),
-            "set_show_mode" => match args.get("on").and_then(|v| v.as_bool()) {
-                Some(false) => "Leave Show mode".into(),
-                _ => "Show mode".into(),
-            },
-            "set_rack_locked" => match args.get("locked").and_then(|v| v.as_bool()) {
-                Some(false) => "Unlock rack".into(),
-                _ => "Lock rack".into(),
-            },
-            "set_plugin_favorite" => match args.get("favorite").and_then(|v| v.as_bool()) {
-                Some(false) => "Unstar plugin".into(),
-                _ => "Star plugin".into(),
-            },
-            "panic" => "Panic: all notes off".into(),
-            "set_octave" => {
-                let oct = args.get("octave").and_then(|v| v.as_u64()).unwrap_or(4);
-                format!("Octave → C{oct}")
-            }
-            "flip_rack" => "Flip rack".into(),
-            "set_rig_source" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                let rig = self.units.iter().find(|u| u.node_id == node).map_or(0, |u| u.rig as usize);
-                format!("Set {} sources", self.rig_name(rig))
-            }
-            "set_rig_mix" => {
-                let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                format!("Mix {}", self.rig_name(rig))
-            }
-            "set_strip_mix" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Source mix → {}", self.unit_display_name(node))
-            }
-            "set_node_bypass" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Bypass {}", self.unit_display_name(node))
-            }
-            "duplicate_node" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Duplicate {}", self.unit_display_name(node))
-            }
-            "reset_node_params" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Initialize {}", self.unit_display_name(node))
-            }
-            "randomize_node_params" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Randomize {}", self.unit_display_name(node))
-            }
-            "add_bus" => "Add aux bus".into(),
-            "remove_bus" => "Remove aux bus".into(),
-            "get_sends" => "Read sends".into(),
-            "get_bus_outputs" => "Read bus outputs".into(),
-            "set_bus_output" => "Bus output".into(),
-            "get_output_routes" => "Read stage outputs".into(),
-            "set_output_route" => "Stage output".into(),
-            "set_send" => {
-                let bus = args.get("bus").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Send → {}", self.unit_display_name(bus))
-            }
-            "add_insert" => format!(
-                "Insert → {}",
-                args.get("name").and_then(|v| v.as_str())
-                    .or_else(|| args.get("dsp").and_then(|v| v.as_str()))
-                    .or_else(|| args.get("uri").and_then(|v| v.as_str()))
-                    .unwrap_or("effect")
-            ),
-            "remove_insert" => {
-                let fx = args.get("fx").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Remove insert {}", self.unit_display_name(fx))
-            }
-            "rename_strip" => {
-                let new_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("strip");
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Rename {} → {new_name}", self.unit_display_name(node))
-            }
-            "set_strip_color" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Colour → {}", self.unit_display_name(node))
-            }
-            "move_strip" => "Reorder strip".into(),
-            "collapse_strip" => "Collapse strip".into(),
-            "get_strip_knobs" => "Read strip knobs".into(),
-            "set_strip_knob" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Quick knob → {}", self.unit_display_name(node))
-            }
-            "set_rig_device" => match args.get("rig").and_then(|v| v.as_u64()) {
-                Some(r) => format!("Set {} MIDI input", self.rig_name(r as usize)),
-                None => "Set MIDI input".into(),
-            },
-            "get_matrix" => "Read MIDI matrix".into(),
-            "list_instrument_profiles" => "List instrument profiles".into(),
-            "set_device_instrument" => "Set instrument profile".into(),
-            "set_matrix_cell" => {
-                if args.get("on").and_then(|v| v.as_bool()).unwrap_or(true) {
-                    "Enable MIDI route".into()
-                } else {
-                    "Mute MIDI route".into()
-                }
-            }
-            "set_matrix_rule" => "Set MIDI rule".into(),
-            "list_params" => "List parameters".into(),
-            "inspect_plugin" => "Inspect plugin".into(),
-            "set_param" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let who = args.get("name").or_else(|| args.get("knob")).and_then(|v| v.as_str());
-                match who {
-                    Some(n) if !n.trim().is_empty() => format!("{} · {}", self.unit_display_name(node), n.trim()),
-                    _ => format!("Set param · {}", self.unit_display_name(node)),
-                }
-            }
-            "reset_params" => {
-                let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                format!("Reset params · {}", self.unit_display_name(node))
-            }
-            "set_cc_map" => "Map MIDI CC".into(),
-            "clear_cc_map" => "Clear MIDI CC".into(),
-            "list_cc_maps" => "List MIDI CCs".into(),
-            "learn_cc" => "Learn MIDI CC".into(),
-            "list_macros" => "List macros".into(),
-            "set_macro" => "Set macro".into(),
-            "delete_macro" => "Delete macro".into(),
-            "set_morph" => "Morph rack".into(),
-            "list_sounds" => "Search patches".into(),
-            "load_sound" => format!("Load '{}'", args.get("query").and_then(|v| v.as_str()).unwrap_or("patch")),
-            "add_rig" => match args.get("name").and_then(|v| v.as_str()) {
-                Some(n) => format!("Add rack · {n}"),
-                None => "Add rack".into(),
-            },
-            "clone_rig" => {
-                let rig = args.get("rig").and_then(|v| v.as_u64()).map(|r| r as usize).unwrap_or(self.active_rig);
-                match args.get("name").and_then(|v| v.as_str()) {
-                    Some(n) => format!("Clone {} → {n}", self.rig_name(rig)),
-                    None => format!("Clone {}", self.rig_name(rig)),
-                }
-            }
-            "delete_rig" => {
-                let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                format!("Delete {}", self.rig_name(rig))
-            }
-            "rename_rig" => {
-                let new_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("rig");
-                match args.get("rig").and_then(|v| v.as_u64()) {
-                    Some(r) => format!("Rename {} → {new_name}", self.rig_name(r as usize)),
-                    None => format!("Rename rack → {new_name}"),
-                }
-            }
-            "select_rig" => {
-                let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                format!("Switch to {}", self.rig_name(rig))
-            }
-            "connect" => format!(
-                "Wire {} → {}",
-                args.get("from_node").and_then(|v| v.as_u64()).unwrap_or(0),
-                args.get("to_node").and_then(|v| v.as_u64()).unwrap_or(0)
-            ),
-            "disconnect" => format!("Unplug cable {}", args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)),
-            "remove_node" => format!("Remove unit {}", args.get("node").and_then(|v| v.as_u64()).unwrap_or(0)),
-            "load_template" => format!("Template · {}", args.get("name").and_then(|v| v.as_str()).unwrap_or("patch")),
-            "transport_play" => "Start transport".into(),
-            "transport_stop" => "Stop transport".into(),
-            "set_bpm" => format!("Tempo → {} BPM", args.get("bpm").and_then(|v| v.as_f64()).unwrap_or(120.0).round() as u32),
-            "set_count_in" => "Set count-in".into(),
-            "set_time_signature" => format!(
-                "Time signature → {}/{}",
-                args.get("numerator").and_then(|v| v.as_u64()).unwrap_or(4),
-                args.get("denominator").and_then(|v| v.as_u64()).unwrap_or(4),
-            ),
-            "get_setlist" => "Read setlist".into(),
-            "preshow_check" => "Check the show".into(),
-            "audio_doctor" => "Run Audio Doctor".into(),
-            "get_show_controls" => "Read show controls".into(),
-            "set_part_sends" => "Part send scene".into(),
-            "get_config" => "Read config".into(),
-            "set_config" => "Update config".into(),
-            "set_setlist_song" => match args.get("name").and_then(|v| v.as_str()) {
-                Some(n) if !n.trim().is_empty() => format!("Setlist · {n}"),
-                _ if args.get("remove").and_then(|v| v.as_bool()) == Some(true) => "Remove setlist song".into(),
-                _ => "Update setlist song".into(),
-            },
-            "select_setlist_part" => match args.get("action").and_then(|v| v.as_str()) {
-                Some("next_part") => "Next setlist part".into(),
-                Some("prev_part") => "Previous setlist part".into(),
-                Some("next_song") => "Next song".into(),
-                Some("prev_song") => "Previous song".into(),
-                Some("clear") => "Clear active setlist".into(),
-                _ => "Switch setlist part".into(),
-            },
-            "add_song_from_session" => format!(
-                "Import song · {}",
-                args.get("session").and_then(|v| v.as_str()).unwrap_or("session")
-            ),
-            "set_show_control" => "Show control".into(),
-            "set_cues" => "Show cues".into(),
-            "set_level" => match args.get("level").and_then(|v| v.as_str()) {
-                Some(l) => format!("Level · {l}"),
-                None => "Set level".into(),
-            },
-            "set_setlist_set" => match args.get("name").and_then(|v| v.as_str()) {
-                Some(n) if !n.trim().is_empty() => format!("Set · {n}"),
-                _ => "Update set".into(),
-            },
-            "set_setlist_window" => match args.get("load_ahead").and_then(|v| v.as_u64()) {
-                Some(n) if n > 0 => format!("Setlist window (+{n} songs)"),
-                _ => "Setlist window off (all loaded)".into(),
-            },
-            "save_setlist" => match args.get("name").and_then(|v| v.as_str()) {
-                Some(n) if !n.trim().is_empty() => format!("Save setlist · {n}"),
-                _ => "Save setlist".into(),
-            },
-            "load_setlist" => match args.get("name").and_then(|v| v.as_str()) {
-                Some(n) if !n.trim().is_empty() => format!("Load setlist · {n}"),
-                _ => "Load setlist".into(),
-            },
-            "list_setlists" => "List setlists".into(),
-            "set_setlist_folder" => "Set setlists folder".into(),
-            "get_midi_clock" => "MIDI clock status".into(),
-            "set_midi_clock" => "Set MIDI clock".into(),
-            "record_start" => "Start recording".into(),
-            "record_stop" => "Stop recording".into(),
-            "record_status" => "Recording status".into(),
-            "record_save_last" => "Save the last minutes".into(),
-            "set_record_arm" => match args.get("rig").and_then(|v| v.as_u64()) {
-                Some(r) if !args.get("target").and_then(|v| v.as_str()).is_some_and(|t| t.eq_ignore_ascii_case("master")) =>
-                    format!("Arm rack {} for recording", r + 1),
-                _ => "Arm master for recording".into(),
-            },
-            "system_audio" => "System audio level".into(),
-            "play_file" => "Play audio file".into(),
-            "stop_file" => "Stop audio file".into(),
-            "backing_markers" => "Backing-track markers".into(),
-            "set_player" => "File player level".into(),
-            "list_plugins" => "List plugins".into(),
-            "list_instruments" => "List instruments".into(),
-            "list_plugin_folders" => "List plugin folders".into(),
-            "add_plugin_folder" | "remove_plugin_folder" => format!(
-                "{} {} plugin folder",
-                if name.starts_with("add") { "Add" } else { "Remove" },
-                args.get("format").and_then(|v| v.as_str()).unwrap_or("").to_uppercase(),
-            ),
-            "install_instrument" => format!("Install {}", args.get("id").and_then(|v| v.as_str()).unwrap_or("instrument")),
-            "undo" => "Undo last edit".into(),
-            "redo" => "Redo edit".into(),
-            _ => name.replace('_', " "),
-        }
-    }
-
-    fn finish_chip(&mut self, user_idx: usize, chip_idx: usize, result: &str) {
-        if let Some(run) = self.transcript_runs.get_mut(&user_idx) {
-            if let Some(chip) = run.chips.get_mut(chip_idx) {
-                chip.state = Self::classify_tool_result(result);
-            }
-        }
-    }
-
-    /// What the running turn is doing right now, None when none runs.
-    fn live_status(&self) -> Option<LiveStatus> {
-        use crate::assistant::{short_model, RunPhase};
-        if !self.assistant.busy {
-            return None;
-        }
-        if let Some((waiting, doing)) = self.tool_batch.as_ref().and_then(|b| b.waiting.as_ref().map(|(w, _)| (w, b.doing.as_str()))) {
-            return Some(match waiting {
-                Waiting::Listen(_) => LiveStatus::of_listen(
-                    crate::listen::stage().as_ref(),
-                    std::time::Instant::now(),
-                    self.master_meter.momentary_lufs > SOUNDING_LUFS,
-                ),
-                Waiting::Engine(_) => LiveStatus::new(doing, &["waiting for the engine"]),
-                Waiting::SoundScan { .. } => LiveStatus::new(doing, &["reading the sound library"]),
-                Waiting::Check(_) => LiveStatus::new(doing, &["checking devices, plugins and every rack"]),
-                Waiting::AudioDoctor(_) => LiveStatus::new(doing, &["checking PipeWire, realtime, governor and USB audio"]),
-            });
-        }
-        let after = self.active_run_user_idx
-            .and_then(|i| self.transcript_runs.get(&i))
-            .and_then(|run| run.last_action.as_deref())
-            .map(|action| format!("after {action}"))
-            .unwrap_or_default();
-        let secs = self.assistant.turn.started.map(|t| format!("{} s", t.elapsed().as_secs())).unwrap_or_default();
-        Some(match &self.assistant.phase {
-            Some(RunPhase::Thinking { model, .. }) => {
-                let doing = if after.is_empty() { "Thinking" } else { "Planning the next step" };
-                LiveStatus::new(doing, &[&after, short_model(model), &secs])
-            }
-            // Jev's plans run their steps without another model call.
-            Some(RunPhase::Deciding) if !after.is_empty() => LiveStatus::new("Carrying out the plan", &[&after, "Jev", &secs]),
-            Some(RunPhase::Deciding) => LiveStatus::new("Reading your request", &["Jev", &secs]),
-            None => LiveStatus::new("Starting", &[&secs]),
-        })
-    }
-
-    fn finalize_active_run(&mut self) {
-        let Some(user_idx) = self.active_run_user_idx.take() else { return };
-        let base_cost = self.assistant.turn.summary().or_else(|| {
-            self.assistant
-                .turn
-                .wall
-                .map(|w| format!("0 steps · {:.1} s · {}", w.as_secs_f64(), self.assistant.model()))
-        });
-        let run = self.transcript_runs.entry(user_idx).or_default();
-        run.cost_line = base_cost.map(|c| {
-            if run.read_count > 0 {
-                format!("{c} · {} read{}", run.read_count, if run.read_count == 1 { "" } else { "s" })
-            } else {
-                c
-            }
-        });
-    }
-
-    /// Take in the worker's events and run its tool calls. The worker sends
-    /// one batch per model step and waits for all of its results.
-    fn poll_assistant(&mut self) {
-        let was_busy = self.assistant.busy;
-        if let Some(batch) = self.assistant.poll().pop() {
-            let user_idx = self.active_run_user_idx.unwrap_or_else(|| {
-                self.assistant.history.iter().rposition(|l| l.role == "user").unwrap_or(0)
-            });
-            self.active_run_user_idx = Some(user_idx);
-            let labels: Vec<String> = batch.iter().map(|call| self.human_tool_label(&call.name, &call.args)).collect();
-            let entries: Vec<Option<String>> = batch.iter().zip(&labels)
-                .map(|(call, label)| (!tool_is_read_only(&call.name)).then(|| label.clone()))
-                .collect();
-            let run = self.transcript_runs.entry(user_idx).or_default();
-            run.last_action = labels.last().map(|last| match labels.len() {
-                1 => last.clone(),
-                n => format!("{last} and {} more", n - 1),
-            });
-            let mut todo = VecDeque::with_capacity(batch.len());
-            for (call, label) in batch.into_iter().zip(entries) {
-                let chip_idx = match label {
-                    Some(lbl) => {
-                        let idx = run.chips.len();
-                        run.chips.push(ToolChip { label: lbl, state: ToolChipState::Running });
-                        Some(idx)
-                    }
-                    None => {
-                        run.read_count += 1;
-                        None
-                    }
-                };
-                todo.push_back((call, chip_idx));
-            }
-            self.tool_batch = Some(ToolBatch {
-                todo,
-                results: Vec::new(),
-                waiting: None,
-                doing: String::new(),
-                user_idx,
-            });
-        }
-        if let Some(mut batch) = self.tool_batch.take() {
-            if let Some((waiting, chip_idx)) = batch.waiting.take() {
-                let outcome = match &waiting {
-                    Waiting::Engine(edit) => self.engine_edit_outcome(edit),
-                    Waiting::SoundScan { call, deadline } => {
-                        let scanning = self.sound_scan_running(&call.args) && std::time::Instant::now() < *deadline;
-                        (!scanning).then(|| self.run_assistant_tool(&call.name, &call.args))
-                    }
-                    Waiting::Listen(answer) => match answer.try_recv() {
-                        Ok(text) => Some(text),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some("listen: the listening thread ended without an answer".into()),
-                    },
-                    Waiting::Check(answer) => match answer.try_recv() {
-                        Ok(text) => Some(text),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some("error: the pre-show check ended without an answer".into()),
-                    },
-                    Waiting::AudioDoctor(answer) => match answer.try_recv() {
-                        Ok(text) => Some(text),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some("error: Audio Doctor ended without an answer".into()),
-                    },
-                };
-                match outcome {
-                    Some(result) => {
-                        if let Some(ci) = chip_idx {
-                            self.finish_chip(batch.user_idx, ci, &result);
-                        }
-                        batch.results.push(result);
-                    }
-                    None => {
-                        batch.waiting = Some((waiting, chip_idx));
-                        self.tool_batch = Some(batch);
-                        return;
-                    }
-                }
-            }
-            while let Some((call, chip_idx)) = batch.todo.pop_front() {
-                batch.doing = self.human_tool_label(&call.name, &call.args);
-                if SOUND_TOOLS.contains(&call.name.as_str()) && self.sound_scan_running(&call.args) {
-                    batch.waiting = Some((Waiting::SoundScan { call, deadline: std::time::Instant::now() + SOUND_SCAN_WAIT }, chip_idx));
-                    self.tool_batch = Some(batch);
-                    return;
-                }
-                let engine_edit = self.graph_pub.is_some() && ENGINE_EDIT_TOOLS.contains(&call.name.as_str());
-                let before = engine_edit.then(|| self.rack_ids());
-                let result = self.run_assistant_tool(&call.name, &call.args);
-                if let Some(answer) = self.listening.take().filter(|_| call.name == "listen") {
-                    batch.waiting = Some((Waiting::Listen(answer), chip_idx));
-                    self.tool_batch = Some(batch);
-                    return;
-                }
-                if let Some(answer) = self.preshow.answer.take().filter(|_| call.name == "preshow_check") {
-                    batch.waiting = Some((Waiting::Check(answer), chip_idx));
-                    self.tool_batch = Some(batch);
-                    return;
-                }
-                if let Some(answer) = self.audio_doctor.answer.take().filter(|_| call.name == "audio_doctor") {
-                    batch.waiting = Some((Waiting::AudioDoctor(answer), chip_idx));
-                    self.tool_batch = Some(batch);
-                    return;
-                }
-                batch.waiting = match before {
-                    Some(before) => Some((
-                        Waiting::Engine(EngineEdit { result, before, rev: self.last_graph_rev, deadline: std::time::Instant::now() + ENGINE_EDIT_WAIT }),
-                        chip_idx,
-                    )),
-                    None => {
-                        if let Some(ci) = chip_idx {
-                            self.finish_chip(batch.user_idx, ci, &result);
-                        }
-                        batch.results.push(result);
-                        continue;
-                    }
-                };
-                self.tool_batch = Some(batch);
-                return;
-            }
-            self.assistant.send_tool_results(batch.results);
-        }
-        if was_busy && !self.assistant.busy {
-            self.finalize_active_run();
-        }
-    }
-
-    /// Node ids and living cable ids of the rack.
-    fn rack_ids(&self) -> (Vec<u32>, Vec<u32>) {
-        (
-            self.units.iter().map(|u| u.node_id).collect(),
-            self.cables.iter().filter(|c| c.dying < 0.0).map(|c| c.id).collect(),
-        )
-    }
-
-    /// What an engine edit did to the rack, appended to the tool's result:
-    /// the ids it created or removed, or that nothing changed. None = the
-    /// engine has not published it yet (and may still).
-    fn engine_edit_outcome(&self, edit: &EngineEdit) -> Option<String> {
-        let (nodes, cables) = self.rack_ids();
-        let (nodes_before, cables_before) = &edit.before;
-        let list = |what: &str, now: &[u32], then: &[u32]| {
-            let ids: Vec<String> = now.iter().filter(|id| !then.contains(id)).map(|id| id.to_string()).collect();
-            (!ids.is_empty()).then(|| format!("{what} {}", ids.join(", ")))
-        };
-        let changes: Vec<String> = [
-            list("new node id", &nodes, nodes_before),
-            list("removed node", nodes_before, &nodes),
-            list("new cable id", &cables, cables_before),
-            list("removed cable", cables_before, &cables),
-        ].into_iter().flatten().collect();
-        if !changes.is_empty() && self.last_graph_rev != edit.rev {
-            Some(format!("{} [applied: {}]", edit.result, changes.join("; ")))
-        } else if std::time::Instant::now() < edit.deadline {
-            None
-        } else {
-            Some(format!("{} — NOT applied: the engine changed nothing (check the ids with get_graph)", edit.result))
-        }
-    }
-
-    /// Run one assistant tool call. A destructive tool called without
-    /// confirm=true is refused by `exec_tool` and parked as a Confirm /
-    /// Cancel prompt in the chat (#32); the model is told to ask and wait.
-    fn run_assistant_tool(&mut self, name: &str, args: &serde_json::Value) -> String {
-        let result = self.exec_tool_with_origin(name, args, AgentOrigin::Assistant);
-        let confirmed = args.get("confirm").and_then(|v| v.as_bool()) == Some(true);
-        if CONFIRM_TOOLS.contains(&name) && !confirmed && result.starts_with("not ") {
-            let label = match name {
-                "delete_rig" => {
-                    let rig = args.get("rig").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    format!("Delete rack {} · {}", rig + 1, self.rig_name(rig))
-                }
-                _ => format!("Install {}", args.get("id").and_then(|v| v.as_str()).unwrap_or("instrument")),
-            };
-            self.pending_confirm = Some(PendingConfirm { tool: name.to_string(), args: args.clone(), label });
-            return format!("{result}. The chat now shows Confirm / Cancel buttons for this: ask the user in one short sentence and wait — their click runs or cancels it (do not call it again with confirm=true unless they answer in text).");
-        }
-        result
-    }
-
-    /// The user clicked Confirm (true) or Cancel (false) on the pending
-    /// destructive action. Confirm runs it with confirm=true; either way the
-    /// model hears what happened.
-    fn resolve_confirm(&mut self, confirm: bool) {
-        let Some(p) = self.pending_confirm.take() else { return };
-        if confirm {
-            let mut args = p.args.clone();
-            if let Some(o) = args.as_object_mut() { o.insert("confirm".into(), serde_json::Value::Bool(true)); }
-            let result = self.exec_tool_with_origin(&p.tool, &args, AgentOrigin::Assistant);
-            self.assistant.send_user_display(
-                format!("Confirm · {}", p.label),
-                format!("[The user clicked Confirm. The app ran {} with confirm=true: {result}] Report the outcome briefly; do not call it again.", p.tool),
-            );
-        } else {
-            self.assistant.send_user_display(
-                format!("Cancel · {}", p.label),
-                format!("[The user clicked Cancel: do not run {} ({}).] Acknowledge briefly.", p.tool, p.label),
-            );
-        }
-        let user_idx = self.assistant.history.len().saturating_sub(1);
-        self.active_run_user_idx = Some(user_idx);
-        self.transcript_runs.entry(user_idx).or_default();
     }
 
     fn sessions_dir() -> std::path::PathBuf {
@@ -8475,18 +7677,18 @@ impl DemoApp {
         }
         self.sync_ignored_ccs();
         if let Ok(v) = serde_json::to_value(&self.ignored_ccs) {
-            if let Err(e) = crate::assistant::save_config_value("ignored_ccs", v) {
+            if let Err(e) = crate::config::save_config_value("ignored_ccs", v) {
                 eprintln!("ignored_ccs: config not saved: {e}");
             }
         }
     }
 
     /// Before an agent's first change in a job, snapshot the rack. A job is
-    /// one assistant request, or a burst of remote calls (gaps < 3 s).
+    /// a burst of remote (MCP) calls (gaps < 3 s).
     fn note_agent_change(&mut self, origin: AgentOrigin) {
         let now = self.ui_time;
         let same_job = match self.undo_job {
-            Some((o, last)) => o == origin && (origin == AgentOrigin::Assistant || now - last < REMOTE_JOB_GAP),
+            Some((o, last)) => o == origin && now - last < REMOTE_JOB_GAP,
             None => false,
         };
         if !same_job {
@@ -9389,33 +8591,14 @@ impl DemoApp {
         self.take_play_until = if playing { 0.0 } else { self.ui_time + secs as f32 + 0.2 };
     }
 
-    fn assistant_open(&self) -> bool { self.dock == DockView::Assistant }
-
     fn keyboard_open(&self) -> bool { self.dock == DockView::Keyboard }
 
-    /// Toggle a dock occupant (one at a time). Opening the assistant also asks
-    /// the chat field to take keyboard focus on the next frame, so the agent
-    /// owns the computer keyboard instead of the laptop piano.
+    /// Toggle a dock occupant.
     fn toggle_dock(&mut self, d: DockView) {
-        if d == DockView::Assistant && !self.assistant_enabled {
-            return;
-        }
         self.release_kb_drag_note();
         self.dock = if self.dock == d { DockView::None } else { d };
         if self.dock != DockView::Keyboard {
             self.kb_expanded = false;
-        }
-        if self.dock == DockView::Assistant {
-            self.focus_chat_request = true;
-        }
-    }
-
-    /// Switch the built-in assistant on or off. Off closes its dock; a turn
-    /// that is still running finishes, so no tool call is left unanswered.
-    fn set_assistant_enabled(&mut self, on: bool) {
-        self.assistant_enabled = on;
-        if !on && self.dock == DockView::Assistant {
-            self.dock = DockView::None;
         }
     }
 
@@ -10717,7 +9900,7 @@ impl DemoApp {
     }
 
     fn exec_tool(&mut self, name: &str, args: &serde_json::Value) -> String {
-        self.exec_tool_with_origin(name, args, AgentOrigin::Assistant)
+        self.exec_tool_with_origin(name, args, AgentOrigin::Remote)
     }
 
     fn exec_tool_with_origin(&mut self, name: &str, args: &serde_json::Value, origin: AgentOrigin) -> String {
@@ -10792,7 +9975,6 @@ impl DemoApp {
                     "stage_h": self.stage_rect.height(), "unit_h": self.unit_h, "rows": self.layout_rows,
                     "rack_w": self.rack_w, "rack_h": self.rack_h,
                     "overflow": [self.rack_overflow.x, self.rack_overflow.y],
-                    "assistant_h": if self.assistant_open() { self.assistant_rect.height() } else { 0.0 },
                 },
                 "meter": serde_json::to_value(self.master_meter).unwrap_or(serde_json::json!({})),
                 "master_target": self.master_target.readout(&self.master_meter),
@@ -10806,20 +9988,6 @@ impl DemoApp {
                 })).collect::<Vec<_>>(),
             })
             .to_string(),
-            "listen" => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let args = args.clone();
-                let spawned = std::thread::Builder::new().name("listen".into()).spawn(move || {
-                    let _ = tx.send(crate::listen::listen(&args));
-                });
-                match spawned {
-                    Ok(_) => {
-                        self.listening = Some(rx);
-                        "listening".into()
-                    }
-                    Err(e) => format!("listen: {e}"),
-                }
-            }
             "get_engine_info" => serde_json::to_string(&self.engine_stats_now())
                 .unwrap_or_else(|e| format!("engine info serialize: {e}")),
             "reset_engine_peaks" => {
@@ -10849,9 +10017,8 @@ impl DemoApp {
             "get_keyboard_state" => self.keyboard_state_json().to_string(),
             "set_keyboard_mode" => match self.apply_keyboard_mode_tool(args) {
                 Ok(out) => {
-                    let label = self.human_tool_label(name, args);
                     let nodes: Vec<u32> = self.keys_unit.and_then(|k| self.units.get(k)).map(|u| vec![u.node_id]).unwrap_or_default();
-                    self.agent_activity.record(origin, label, nodes, now);
+                    self.agent_activity.record(origin, "Keyboard mode", nodes, now);
                     out.to_string()
                 }
                 Err(e) => format!("error: {e}"),
@@ -10864,7 +10031,10 @@ impl DemoApp {
                     Ok(lufs) => {
                         let out = self.set_master_target(lufs);
                         let nodes: Vec<u32> = self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Master)).map(|u| u.node_id).collect();
-                        let label = self.human_tool_label(name, args);
+                        let label = match lufs {
+                            Some(t) => format!("Master target → {t:.0} LUFS"),
+                            None => "Master target → off".into(),
+                        };
                         self.agent_activity.record(origin, label, nodes, now);
                         out.to_string()
                     }
@@ -10920,7 +10090,7 @@ impl DemoApp {
                     .filter(|u| (n_rigs <= 1 || u.rig as usize == rig) && !matches!(u.node_kind, UnitKind::Master))
                     .map(|u| u.node_id)
                     .collect();
-                let label = self.human_tool_label(name, args);
+                let label = format!("Demo {} · {}", self.rig_name(rig), kind.name());
                 self.agent_activity.touch_rig(rig, now);
                 self.agent_activity.record(origin, label, nodes, now);
                 serde_json::json!({
@@ -10933,7 +10103,7 @@ impl DemoApp {
                     "bpm": self.bpm,
                     "seconds": (secs * 100.0).round() / 100.0,
                     "stops_after_seconds": stops_after.round(),
-                    "note": "the user hears this now: tell them it is playing; it stops by itself (or when a listen you start next has finished), call stop_demo as soon as you are done",
+                    "note": "the user hears this now: tell them it is playing; it stops by itself, or call stop_demo as soon as you are done",
                 })
                 .to_string()
             }
@@ -16241,7 +15411,7 @@ impl DemoApp {
         let Some(raw) = self.hw_devices.get(d as usize) else { return };
         self.device_instruments.insert(midi_port_key(raw).to_string(), id.to_string());
         if let Ok(v) = serde_json::to_value(&self.device_instruments) {
-            if let Err(e) = crate::assistant::save_config_value("instrument_devices", v) {
+            if let Err(e) = crate::config::save_config_value("instrument_devices", v) {
                 eprintln!("instrument profile: config not saved: {e}");
             }
         }
@@ -19072,56 +18242,6 @@ impl DemoApp {
         Ok(())
     }
 
-    /// Names worth highlighting in chat replies: rigs ("Rig A", "Rig 1",
-    /// "Rack 1"), units ("Surge B", "Delay"), and effect kinds.
-    fn chat_entities(&self) -> Vec<String> {
-        let mut e: Vec<String> = Vec::new();
-        for r in 0..self.rig_count() {
-            e.push(self.rig_name(r));
-            e.push(format!("Rack {}", r + 1));
-            e.push(format!("Rack {}", r + 1));
-        }
-        for u in &self.units { e.push(sentence_case(&u.name)); }
-        for w in ["Surge", "Reverb", "Delay", "Filter", "Gain", "EQ", "Limiter", "Saturation", "Panner", "Metronome", "Master", "Keys", "Keyboard"] {
-            e.push(w.into());
-        }
-        e.retain(|s| s.chars().count() >= 2);
-        e.sort_by(|a, b| b.len().cmp(&a.len())); // longest first
-        e.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        e
-    }
-
-    /// Short state header prepended to each chat message so the agent works
-    /// where the user is (the rig in view) without asking.
-    fn chat_context(&self) -> String {
-        let n = self.rig_count();
-        let units: Vec<String> = self.units.iter().filter(|u| n <= 1 || u.rig as usize == self.active_rig)
-            .map(|u| format!("{} (node {})", sentence_case(&u.name), u.node_id)).collect();
-        let rigs: Vec<String> = (0..n).map(|r| format!("{} · {}", r + 1, self.rig_name(r))).collect();
-        format!("[context: rack in view = {} · {} (index {}), units: {} · all racks: {}]",
-            self.active_rig + 1, self.rig_name(self.active_rig), self.active_rig, units.join(", "), rigs.join(", "))
-    }
-
-    /// Chat submit: `/model` commands stay local; everything else goes to the
-    /// agent with the state header.
-    fn submit_chat(&mut self, t: String) {
-        if let Some(rest) = t.strip_prefix("/model") {
-            let m = rest.trim();
-            let line = if m.is_empty() {
-                format!("model: {} · available: {}", self.assistant.model(), self.assistant.models.join(", "))
-            } else { self.switch_model(m) };
-            self.assistant.history.push(ChatLine { role: "system".into(), text: line });
-            return;
-        }
-        let text = format!("{}\n{t}", self.chat_context());
-        self.undo_job = None; // a new request = a new undo step
-        self.pending_confirm = None; // a typed answer replaces the buttons
-        self.assistant.send_user_display(t, text);
-        let user_idx = self.assistant.history.len().saturating_sub(1);
-        self.active_run_user_idx = Some(user_idx);
-        self.transcript_runs.entry(user_idx).or_default();
-    }
-
     /// A dropped Vital bank or patch is imported; other dropped files are
     /// not for the app.
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
@@ -19158,10 +18278,6 @@ impl DemoApp {
             }
             Err(e) => format!("not imported: {e}"),
         };
-    }
-
-    fn switch_model(&mut self, m: &str) -> String {
-        self.assistant.set_model(m)
     }
 
     /// Every rig for the agent: index, name, device, units (node ids), mix.
@@ -20170,15 +19286,11 @@ impl DemoApp {
                 let view_tray_w = theme::segmented_tray_width(&view_widths);
                 let view_w = view_tray_w + 1.0 + 26.0 + gap * 2.0;
 
-                let (kb_lbl, ai_lbl) = if compact_docks { ("Keys", "AI") } else { ("Keyboard", "Assistant") };
+                let kb_lbl = if compact_docks { "Keys" } else { "Keyboard" };
                 let dock_font = theme::medium_font(if compact_docks { 12.0 } else { 12.5 });
                 let dock_pad_x = if narrow { 6.0 } else if compact_docks { 7.0 } else { theme::SEGMENT_PAD_X };
                 let kb_w = theme::segmented_item_width(ui, kb_lbl, dock_font.clone(), dock_pad_x);
-                let ai_w = self.assistant_enabled.then(|| theme::segmented_item_width(ui, ai_lbl, dock_font.clone(), dock_pad_x));
-                let dock_w = match ai_w {
-                    Some(aw) => theme::segmented_tray_width(&[kb_w, aw]),
-                    None => theme::segmented_tray_width(&[kb_w]),
-                };
+                let dock_w = theme::segmented_tray_width(&[kb_w]);
 
                 let rec_label = rec_chip_label(recording, pending, secs);
                 let rec_w = rec_chip_width(ui, &rec_label, recording);
@@ -20637,40 +19749,6 @@ impl DemoApp {
                                         .clicked()
                                         {
                                             dock = Some(DockView::Keyboard);
-                                        }
-                                        if let Some(aw) = ai_w {
-                                            let listening = crate::listen::stage();
-                                            let tip = match (&listening, self.assistant.busy) {
-                                                (Some(_), _) => "Assistant · listening to the master · key C",
-                                                (None, true) => "Assistant · working · key C",
-                                                (None, false) => "Assistant · key C",
-                                            };
-                                            let chip = theme::segmented_item(
-                                                ui,
-                                                ai_lbl,
-                                                aw,
-                                                seg_h,
-                                                dock_font.clone(),
-                                                self.assistant_open(),
-                                                theme::SegmentStyle::Primary,
-                                            )
-                                            .on_hover_text(tip);
-                                            if self.assistant.busy || listening.is_some() {
-                                                let pulse = if self.reduce_motion { 0.9 } else { 0.55 + 0.45 * ((self.ui_time * 5.5).sin() * 0.5 + 0.5) };
-                                                ui.painter().rect_stroke(chip.rect, theme::RADIUS_CONTROL, Stroke::new(1.2, theme::alpha(theme::AGENT_COLOR, pulse)), egui::StrokeKind::Inside);
-                                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-                                            }
-                                            if let Some(progress) = listening.and_then(|s| s.progress(std::time::Instant::now())) {
-                                                let mut bar = Rect::from_min_max(Pos2::new(chip.rect.left(), chip.rect.bottom() - 2.5), chip.rect.max);
-                                                bar.set_width(chip.rect.width() * progress);
-                                                ui.painter().rect_filled(bar, 1.0, theme::AGENT_COLOR);
-                                            }
-                                            self.assistant_chip_rect = chip.rect;
-                                            if chip.clicked() {
-                                                dock = Some(DockView::Assistant);
-                                            }
-                                        } else {
-                                            self.assistant_chip_rect = Rect::NOTHING;
                                         }
                                     }).response.rect
                                 },
@@ -23194,7 +22272,7 @@ impl DemoApp {
             std::thread::Builder::new()
                 .name("catalog-stars".into())
                 .spawn(move || {
-                    let Ok(client) = crate::llm::client_builder().timeout(std::time::Duration::from_secs(8)).build() else {
+                    let Ok(client) = crate::catalog::client_builder().timeout(std::time::Duration::from_secs(8)).build() else {
                         return;
                     };
                     for repo in crate::catalog::CATALOG.iter().filter_map(|e| e.source.github()) {
@@ -23999,17 +23077,8 @@ impl DemoApp {
         if self.show_help { self.draw_help(ui, rect); }
     }
 
-    fn settings_role_input_mut(&mut self, role: crate::llm::Role) -> &mut String {
-        match role {
-            crate::llm::Role::Decide => &mut self.settings_decide_input,
-            crate::llm::Role::Act => &mut self.settings_act_input,
-            crate::llm::Role::Listen => &mut self.settings_listen_input,
-        }
-    }
-
     /// Main-stage view: a rail of pages in two groups, App (sound, sessions,
-    /// display) and Agent (the assistant's models and keys), beside the
-    /// selected page.
+    /// display) and Agent (MCP bridge), beside the selected page.
     fn settings_stage(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
         self.stage_rect = rect;
@@ -24073,8 +23142,8 @@ impl DemoApp {
 
     /// One line per page for the rail: what is set there now, and a warning
     /// colour when the page holds something the user has to fix.
-    fn settings_summaries(&self, ppp: f32) -> [(String, Color32); 7] {
-        use crate::llm::Role;
+    fn settings_summaries(&self, ppp: f32) -> [(String, Color32); 6] {
+        use std::sync::atomic::Ordering::Relaxed;
         let ok = theme::CREAM_DIM;
         let warn = theme::ACCENT_BRIGHT;
         let wanted = self.wanted_output.lock().ok().and_then(|w| w.clone());
@@ -24107,20 +23176,15 @@ impl DemoApp {
                 if show_controls_bound == 1 { "" } else { "s" }
             )
         };
-        let act = crate::assistant::short_model(&self.assistant.model_for(Role::Act)).to_string();
-        let has_key = self.assistant.key_set;
-        // A switched-off assistant needs nothing fixed: no warning colour.
-        let models = if !self.assistant_enabled {
-            ("assistant off".to_string(), ok)
-        } else if has_key {
-            (format!("{act} · Jev {}", on_off(self.assistant.decide_enabled())), ok)
+        let mcp_paused = self.remote.paused.load(Relaxed);
+        let mcp_last = self.remote.last_ms.load(Relaxed);
+        let mcp_recent = mcp_last > 0 && crate::bridge::now_ms().saturating_sub(mcp_last) < 15_000;
+        let mcp_line = if mcp_paused {
+            ("paused".to_string(), warn)
+        } else if mcp_recent {
+            ("connected · active".to_string(), theme::AGENT_TEXT)
         } else {
-            (format!("{act} · no key"), warn)
-        };
-        let keys_line = match (has_key, self.assistant_enabled) {
-            (true, _) => ("OpenRouter key set".to_string(), ok),
-            (false, true) => ("no key set".to_string(), warn),
-            (false, false) => ("no key set".to_string(), ok),
+            ("active · ready".to_string(), ok)
         };
         let shown_buf = if self.engine_stats.audio_live { self.engine_stats.buffer_frames } else { self.buffer_frames };
         [
@@ -24129,8 +23193,7 @@ impl DemoApp {
             (show_line, ok),
             (format!("{:.2}× · motion {}", ppp, if self.reduce_motion { "reduced" } else { "full" }), ok),
             (Self::plugin_folders_summary(), ok),
-            models,
-            keys_line,
+            mcp_line,
         ]
     }
 
@@ -24146,7 +23209,7 @@ impl DemoApp {
 
     /// The vertical page list: App pages, then Agent pages under their own
     /// heading, each with a line of what is set there.
-    fn settings_rail(&mut self, ui: &mut egui::Ui, w: f32, summaries: &[(String, Color32); 7]) {
+    fn settings_rail(&mut self, ui: &mut egui::Ui, w: f32, summaries: &[(String, Color32); 6]) {
         for (gi, pages) in [&SettingsPage::APP[..], &SettingsPage::AGENT[..]].into_iter().enumerate() {
             if gi > 0 {
                 ui.add_space(12.0);
@@ -24291,17 +23354,16 @@ impl DemoApp {
                     SettingsPage::Show => self.settings_show_page(ui, actions),
                     SettingsPage::Display => self.settings_display_page(ui, actions),
                     SettingsPage::Plugins => self.settings_plugins_page(ui, actions),
-                    SettingsPage::Models => self.settings_models_page(ui, actions),
-                    SettingsPage::Keys => self.settings_keys_page(ui, actions),
+                    SettingsPage::Mcp => self.settings_mcp_page(ui, actions),
                 }
                 ui.add_space(8.0);
             });
     }
 
-    /// The small teal "ASSISTANT ONLY" plate beside an Agent page's title.
+    /// The small teal "MCP BRIDGE" plate beside the Agent page's title.
     fn agent_tag(ui: &mut egui::Ui) {
         let font = theme::medium_font(9.5);
-        let g = ui.painter().layout_no_wrap("ASSISTANT ONLY".into(), font, theme::AGENT_TEXT);
+        let g = ui.painter().layout_no_wrap("MCP BRIDGE".into(), font, theme::AGENT_TEXT);
         let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(16.0, 8.0), egui::Sense::hover());
         ui.painter().rect_filled(r, 2.0, theme::alpha(theme::AGENT_COLOR, 0.14));
         ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, theme::alpha(theme::AGENT_COLOR, 0.55)), egui::StrokeKind::Inside);
@@ -24620,13 +23682,13 @@ impl DemoApp {
                     ui,
                     "settings_cable_opacity",
                     &mut opacity,
-                    crate::assistant::MIN_CABLE_OPACITY..=crate::assistant::MAX_CABLE_OPACITY,
-                    crate::assistant::DEFAULT_CABLE_OPACITY,
+                    crate::config::MIN_CABLE_OPACITY..=crate::config::MAX_CABLE_OPACITY,
+                    crate::config::DEFAULT_CABLE_OPACITY,
                     120.0,
                     22.0,
                 );
                 if changed || committed {
-                    self.cable_opacity = crate::assistant::clamp_cable_opacity(opacity);
+                    self.cable_opacity = crate::config::clamp_cable_opacity(opacity);
                     if committed {
                         actions.push(SettingsAction::SetCableOpacity(self.cable_opacity));
                     }
@@ -24646,13 +23708,13 @@ impl DemoApp {
                     ui,
                     "settings_cable_tension",
                     &mut tension,
-                    crate::assistant::MIN_CABLE_TENSION..=crate::assistant::MAX_CABLE_TENSION,
-                    crate::assistant::DEFAULT_CABLE_TENSION,
+                    crate::config::MIN_CABLE_TENSION..=crate::config::MAX_CABLE_TENSION,
+                    crate::config::DEFAULT_CABLE_TENSION,
                     120.0,
                     22.0,
                 );
                 if changed || committed {
-                    self.cable_tension = crate::assistant::clamp_cable_tension(tension);
+                    self.cable_tension = crate::config::clamp_cable_tension(tension);
                     if committed {
                         actions.push(SettingsAction::SetCableTension(self.cable_tension));
                     }
@@ -24686,232 +23748,255 @@ impl DemoApp {
         });
     }
 
-    fn settings_models_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        use crate::llm::Role;
-        let has_key = self.assistant.key_set;
-        let decide_on = self.assistant.decide_enabled();
-        let enabled = self.assistant_enabled;
-        Self::settings_row(ui, "Assistant", "Shows the assistant in the top bar and the dock (key C). Off takes it out of the app; MCP and CLI agents keep working.", |ui| {
-            if theme::chip_button(ui, if enabled { "On" } else { "Off" }, enabled).clicked() {
-                actions.push(SettingsAction::ToggleAssistant);
-            }
-        });
-        for role in Role::ALL {
-            Self::settings_gap(ui);
-            let model = self.assistant.model_for(role);
-            let choices = crate::assistant::role_model_choices(role, &model);
-            let desc = match role {
-                Role::Decide => "Classifies simple requests into direct tool plans before the chat model runs.",
-                Role::Act => "Handles conversation, questions, and multi-step rack edits.",
-                Role::Listen => "Hears a recording of the master when the assistant checks a sound. Needs a model that takes audio.",
-            };
-            ui.horizontal(|ui| {
-                ui.set_min_height(26.0); // rule 117
-                ui.label(egui::RichText::new(role.label()).font(theme::medium_font(14.0)).color(theme::INK));
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(role.model_field()).size(11.0).color(theme::INK_2));
-                if role == Role::Decide {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::chip_button(ui, if decide_on { "On" } else { "Off" }, decide_on)
-                            .on_hover_text("enable or disable Jev decisions before the chat model")
-                            .clicked()
-                        {
-                            actions.push(SettingsAction::ToggleDecide);
-                        }
-                    });
-                }
-            });
-            ui.label(egui::RichText::new(desc).size(11.5).color(theme::INK_2));
-            ui.add_space(8.0);
+    fn settings_mcp_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let paused = self.remote.paused.load(Relaxed);
+        let last_ms = self.remote.last_ms.load(Relaxed);
+        let connected = last_ms > 0 && crate::bridge::now_ms().saturating_sub(last_ms) < 15_000;
+        let col_w = ui.available_width().max(200.0);
+        let card_inner_w = (col_w - 30.0).max(160.0);
+        let code_inner_w = (card_inner_w - 22.0).max(120.0);
 
-            // One row when the column fits dropdown + field + Apply, else the
-            // dropdown gets its own row; every width comes from the column so
-            // a row never widens it (rule 100).
-            let col_w = ui.available_width();
-            let gap = ui.spacing().item_spacing.x;
-            let one_row = col_w >= 460.0;
-            let dd_w = if one_row { (col_w * 0.44).clamp(150.0, 240.0) } else { col_w.min(320.0) };
-            let mut picked: Option<String> = None;
-            let mut apply_other = false;
-            let mut dropdown = |ui: &mut egui::Ui| {
-                theme::Dropdown::new(("dd_settings_model", role.model_field()), &model)
-                    .width(dd_w)
-                    .popup_min_width(240.0)
-                    .text_size(12.0)
-                    .show_ui(ui, |menu| {
-                        for m in &choices {
-                            if menu.item(*m == model, m) {
-                                picked = Some(m.clone());
-                            }
-                        }
-                    });
-            };
-            let mut other_id = |ui: &mut egui::Ui, app: &mut Self| {
-                let field_w = ui.available_width() - theme::chip_button_width(ui, "Apply") - gap - RECESSED_INPUT_CHROME;
-                let edit = Self::recessed_input(ui, app.settings_role_input_mut(role), field_w.max(60.0), "any OpenRouter model id…");
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    apply_other = true;
-                }
-                if theme::chip_button(ui, "Apply", false).clicked() {
-                    apply_other = true;
-                }
-            };
-            if one_row {
-                ui.horizontal(|ui| {
-                    dropdown(ui);
-                    other_id(ui, self);
-                });
-            } else {
-                dropdown(ui);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| other_id(ui, self));
-            }
-            if let Some(m) = picked {
-                actions.push(SettingsAction::SetModel(role, m));
-            }
-            if apply_other {
-                let input = self.settings_role_input_mut(role);
-                let custom = input.trim().to_string();
-                if !custom.is_empty() {
-                    input.clear();
-                    actions.push(SettingsAction::SetModel(role, custom));
-                }
-            }
-
-            ui.add_space(6.0);
-            let in_use = role != Role::Decide || decide_on;
-            // One galley for the whole status line: it wraps inside the
-            // column as a unit instead of as overlapping labels (rule 100).
-            let mut status = egui::text::LayoutJob::default();
-            let mut part = |text: &str, color: Color32| {
-                status.append(text, 0.0, egui::TextFormat { font_id: FontId::proportional(11.5), color, ..Default::default() });
-            };
-            if !in_use {
-                part("Effective route: Off · chat model handles requests", theme::INK_2);
-            } else {
-                part(&format!("Route: {} · {model}", crate::llm::PROVIDER), theme::CREAM_META);
-                if has_key {
-                    part("  ·  key set", theme::LIVE_TEAL);
-                } else {
-                    part("  ·  key not set", theme::ACCENT_BRIGHT);
-                }
-            }
-            ui.add(egui::Label::new(status).wrap());
-        }
-        if !has_key {
-            ui.add_space(10.0);
-            if theme::chip_button(ui, &format!("Set {} key", crate::llm::PROVIDER), false).clicked() {
-                self.settings_page = SettingsPage::Keys;
-            }
-        }
-    }
-
-    fn settings_keys_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        let is_set = self.assistant.key_set;
-        ui.horizontal(|ui| {
-            ui.set_min_height(22.0); // rule 117
-            ui.label(egui::RichText::new(crate::llm::PROVIDER).font(theme::medium_font(14.0)).color(theme::INK));
-            ui.add_space(6.0);
-            let (status, col) = if is_set { ("set", theme::LIVE_TEAL) } else { ("not set", theme::CREAM_DIM) };
-            ui.label(egui::RichText::new(status).font(theme::medium_font(12.0)).color(col));
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(crate::llm::KEY_FIELD).size(11.0).color(theme::INK_2));
-        });
-        ui.add_space(6.0);
-
-        let field_w = (ui.available_width()
-            - theme::primary_button_width(ui, "Save")
-            - theme::chip_button_width(ui, "Remove")
-            - ui.spacing().item_spacing.x * 2.0
-            - RECESSED_INPUT_CHROME)
-            .clamp(60.0, 320.0);
-        let mut do_save = false;
-        let mut do_remove = false;
-        ui.horizontal(|ui| {
-            let edit = egui::Frame::new()
+        let card_frame = || {
+            egui::Frame::new()
+                .fill(theme::DARK_PANEL_HI)
+                .stroke(Stroke::new(1.0, theme::HAIRLINE))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::symmetric(14, 12))
+        };
+        let code_frame = || {
+            egui::Frame::new()
                 .fill(theme::PAPER_SINK)
                 .stroke(Stroke::new(1.0, theme::HAIRLINE))
-                .corner_radius(2.0)
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_key_input)
-                            .id_salt(("settings_api_key", crate::llm::KEY_FIELD))
-                            .password(true)
-                            .frame(egui::Frame::NONE)
-                            .desired_width(field_w)
-                            .hint_text("sk-or-…"),
+                .corner_radius(theme::RADIUS_CONTROL)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+        };
+
+        // Card 1: Live bridge status + Pause / Resume toggle + Unix socket path.
+        card_frame().show(ui, |ui| {
+            ui.set_width(card_inner_w);
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0); // rule 117
+                ui.label(
+                    egui::RichText::new("Live bridge")
+                        .font(theme::medium_font(13.5))
+                        .color(theme::INK),
+                );
+                ui.add_space(8.0);
+                let (badge_text, badge_col, badge_bg, badge_stroke) = if paused {
+                    (
+                        "Paused",
+                        theme::ACCENT_BRIGHT,
+                        theme::alpha(theme::ACCENT, 0.14),
+                        theme::alpha(theme::ACCENT, 0.55),
                     )
-                })
-                .inner;
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                do_save = true;
-            }
-            if theme::primary_button(ui, "Save").clicked() {
-                do_save = true;
-            }
-            ui.add_enabled_ui(is_set, |ui| {
-                if theme::danger_button(ui, "Remove", false).clicked() {
-                    do_remove = true;
-                }
+                } else if connected {
+                    (
+                        "● Connected",
+                        theme::AGENT_TEXT,
+                        theme::alpha(theme::AGENT_COLOR, 0.16),
+                        theme::alpha(theme::AGENT_COLOR, 0.65),
+                    )
+                } else {
+                    (
+                        "● Active",
+                        theme::LIVE_TEAL,
+                        theme::alpha(theme::LIVE_TEAL, 0.12),
+                        theme::alpha(theme::LIVE_TEAL, 0.45),
+                    )
+                };
+                // Rule 7: >= 8px horizontal and >= 4px vertical internal padding.
+                egui::Frame::new()
+                    .fill(badge_bg)
+                    .stroke(Stroke::new(1.0, badge_stroke))
+                    .corner_radius(theme::RADIUS_CONTROL)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(badge_text)
+                                .font(theme::medium_font(10.5))
+                                .color(badge_col),
+                        );
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = if paused {
+                        theme::primary_button(ui, "Resume MCP")
+                    } else {
+                        theme::chip_button(ui, "Pause MCP", false)
+                    };
+                    if btn
+                        .on_hover_text(if paused {
+                            "Allow external MCP clients to edit your racks again"
+                        } else {
+                            "Block edits from external MCP clients (read-only queries stay available)"
+                        })
+                        .clicked()
+                    {
+                        actions.push(SettingsAction::ToggleMcpPaused);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "External agents attach to this running app over its local Unix socket. \
+                         Pausing keeps read-only queries working while blocking rack edits.",
+                    )
+                    .size(11.5)
+                    .color(theme::INK_2),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("Unix socket")
+                    .font(theme::medium_font(11.5))
+                    .color(theme::CREAM_META),
+            );
+            ui.add_space(4.0);
+            let sock_display = crate::plugin_dirs::display(&crate::bridge::socket_path());
+            code_frame().show(ui, |ui| {
+                ui.set_width(code_inner_w);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(sock_display)
+                            .font(FontId::monospace(11.5))
+                            .color(theme::CREAM),
+                    )
+                    .wrap(),
+                );
             });
         });
-        ui.add_space(8.0);
-        ui.add(egui::Label::new(egui::RichText::new(OPENROUTER_KEY_HELP).size(11.5).color(theme::INK_2)).wrap());
-        if self.assistant.retired_key && !is_set {
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(egui::RichText::new(RETIRED_KEY_NOTE).size(11.5).color(theme::ACCENT_BRIGHT)).wrap());
+
+        ui.add_space(12.0);
+
+        // Card 2: Connect an external agent (JSON config + Claude Code CLI).
+        let json_snippet = crate::bridge::mcp_client_config_json("kabelsalat");
+        let cmd_snippet = crate::bridge::mcp_claude_add_command("kabelsalat");
+        let json_copied = self.ui_time < self.mcp_copied_json_until;
+        let cmd_copied = self.ui_time < self.mcp_copied_cmd_until;
+        if json_copied || cmd_copied {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
-        if do_save {
-            let val = self.settings_key_input.trim().to_string();
-            if !val.is_empty() {
-                self.settings_key_input.clear();
-                actions.push(SettingsAction::SaveKey(val));
-            }
+        let mut copy_json = false;
+        let mut copy_cmd = false;
+
+        card_frame().show(ui, |ui| {
+            ui.set_width(card_inner_w);
+            ui.label(
+                egui::RichText::new("Connect an external agent")
+                    .font(theme::medium_font(13.5))
+                    .color(theme::INK),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Works with Claude Code, Claude Desktop, Cursor, or any MCP client. \
+                         Use kabelsalat mcp --attach for the running app, or kabelsalat mcp headless.",
+                    )
+                    .size(11.5)
+                    .color(theme::INK_2),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0); // rule 117
+                ui.label(
+                    egui::RichText::new("MCP client config (JSON)")
+                        .font(theme::medium_font(12.0))
+                        .color(theme::CREAM_META),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if json_copied { "Copied" } else { "Copy JSON" };
+                    if theme::chip_button(ui, lbl, json_copied).clicked() {
+                        copy_json = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            code_frame().show(ui, |ui| {
+                ui.set_width(code_inner_w);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&json_snippet)
+                            .font(FontId::monospace(11.5))
+                            .color(theme::CREAM),
+                    )
+                    .wrap(),
+                );
+            });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0); // rule 117
+                ui.label(
+                    egui::RichText::new("Claude Code CLI")
+                        .font(theme::medium_font(12.0))
+                        .color(theme::CREAM_META),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if cmd_copied { "Copied" } else { "Copy command" };
+                    if theme::chip_button(ui, lbl, cmd_copied).clicked() {
+                        copy_cmd = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            code_frame().show(ui, |ui| {
+                ui.set_width(code_inner_w);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&cmd_snippet)
+                            .font(FontId::monospace(11.5))
+                            .color(theme::CREAM),
+                    )
+                    .wrap(),
+                );
+            });
+
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Touched units and cables highlight in teal on the rack, and Ctrl+Z undoes an agent's changes in one step.",
+                    )
+                    .size(11.5)
+                    .color(theme::INK_2),
+                )
+                .wrap(),
+            );
+        });
+
+        if copy_json {
+            ui.ctx().copy_text(json_snippet);
+            self.mcp_copied_json_until = self.ui_time + 2.0;
+            self.settings_msg = "Copied MCP JSON config".into();
         }
-        if do_remove {
-            self.settings_key_input.clear();
-            actions.push(SettingsAction::RemoveKey);
+        if copy_cmd {
+            ui.ctx().copy_text(cmd_snippet);
+            self.mcp_copied_cmd_until = self.ui_time + 2.0;
+            self.settings_msg = "Copied Claude Code CLI command".into();
         }
     }
 
     fn apply_settings_action(&mut self, act: SettingsAction) {
         match act {
-            SettingsAction::ToggleDecide => {
-                let next = !self.assistant.decide_enabled();
-                self.assistant.set_decide_enabled(next);
-                self.settings_msg = if next { "Decisions model enabled".into() } else { "Decisions model turned off".into() };
-            }
-            SettingsAction::SetModel(role, m) => {
-                self.settings_msg = self.assistant.set_role_model(role, &m);
-            }
-            SettingsAction::ToggleAssistant => {
-                let on = !self.assistant_enabled;
-                self.set_assistant_enabled(on);
-                let saved = crate::assistant::save_assistant_enabled(on);
-                self.settings_msg = match (saved, on) {
-                    (Err(e), _) => format!("Saving the assistant setting failed: {e}"),
-                    (Ok(()), true) => "Assistant on · open it with C or the top bar".into(),
-                    (Ok(()), false) => "Assistant off · hidden from the top bar and the dock".into(),
-                };
-            }
-            SettingsAction::SaveKey(key) => {
-                let label = crate::llm::PROVIDER;
-                self.settings_msg = match self.assistant.save_api_key(&key) {
-                    Ok(()) => format!("{label} key saved · assistant restarted"),
-                    Err(e) => format!("Save {label} key failed: {e}"),
-                };
-            }
-            SettingsAction::RemoveKey => {
-                let label = crate::llm::PROVIDER;
-                self.settings_msg = match self.assistant.remove_api_key() {
-                    Ok(()) => format!("{label} key removed"),
-                    Err(e) => format!("Remove {label} key failed: {e}"),
+            SettingsAction::ToggleMcpPaused => {
+                let next = !self.remote.paused.load(Ordering::Relaxed);
+                self.remote.paused.store(next, Ordering::Relaxed);
+                self.settings_msg = if next {
+                    "MCP paused · external agents can read, not edit".into()
+                } else {
+                    "MCP active · external agents may edit your racks".into()
                 };
             }
             SettingsAction::ToggleReduceMotion => {
                 self.reduce_motion = !self.reduce_motion;
-                let _ = crate::assistant::save_reduce_motion(self.reduce_motion);
+                let _ = crate::config::save_reduce_motion(self.reduce_motion);
                 self.settings_msg = if self.reduce_motion { "Reduce motion enabled".into() } else { "Reduce motion disabled".into() };
             }
             SettingsAction::SetCableOpacity(v) => {
@@ -24925,7 +24010,7 @@ impl DemoApp {
             SettingsAction::ToggleAutosave => {
                 self.autosave.enabled = !self.autosave.enabled;
                 self.autosave_rebase();
-                let saved = crate::assistant::save_session_autosave(self.autosave.enabled);
+                let saved = crate::config::save_session_autosave(self.autosave.enabled);
                 self.settings_msg = match (saved, self.autosave.enabled) {
                     (Err(e), _) => format!("Saving the autosave setting failed: {e}"),
                     (Ok(()), true) => "Autosave enabled".into(),
@@ -25071,640 +24156,14 @@ impl DemoApp {
         }
     }
 
-    /// One bottom dock: exactly one occupant at a time (None / Keyboard /
-    /// Assistant). The occupant owns the computer keyboard.
+    /// Bottom dock: hidden or the software keyboard.
     fn dock_panel_ui(&mut self, root: &mut egui::Ui) {
-        self.assistant_demo_stop_rect = Rect::NOTHING;
         match self.dock {
             DockView::None => {
                 self.dock_rect = Rect::NOTHING;
-                self.assistant_rect = Rect::NOTHING;
-                self.assistant_input_rect = Rect::NOTHING;
                 self.dock_kb_rect = Rect::NOTHING;
             }
             DockView::Keyboard => self.keyboard_panel_ui(root),
-            DockView::Assistant => self.assistant_panel_ui(root),
-        }
-    }
-
-    /// Assistant dock height: shares the stage height the rack can spare
-    /// (rule 22), clamped to a floor that guarantees >= 3 transcript lines at
-    /// minimum window size while capping at 360px on tall windows.
-    fn assistant_dock_h(avail_h: f32, rack_need_h: f32) -> f32 {
-        (avail_h - rack_need_h).clamp(176.0, 360.0).round()
-    }
-
-    /// Render one chat message body as a single wrapped `LayoutJob`, keeping
-    /// bold `**...**` spans and rack entity highlights without per-segment
-    /// horizontal gaps.
-    fn chat_body_job(text: &str, entities: &[String], wrap_w: f32) -> egui::text::LayoutJob {
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = wrap_w.max(80.0);
-        let base_font = FontId::proportional(13.0);
-        let bold_font = theme::medium_font(13.0);
-        for (k, part) in text.split("**").enumerate() {
-            if part.is_empty() { continue; }
-            let bold = k % 2 == 1;
-            for (seg, is_entity) in highlight_segments(part, entities) {
-                let fmt = if is_entity {
-                    egui::TextFormat {
-                        font_id: bold_font.clone(),
-                        color: theme::CREAM,
-                        background: theme::DARK_PANEL_HI,
-                        ..Default::default()
-                    }
-                } else {
-                    egui::TextFormat {
-                        font_id: if bold { bold_font.clone() } else { base_font.clone() },
-                        color: theme::INK,
-                        ..Default::default()
-                    }
-                };
-                job.append(&seg, 0.0, fmt);
-            }
-        }
-        job
-    }
-
-    fn paint_busy_dots(ui: &mut egui::Ui, ui_time: f32, reduce_motion: bool) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 14.0), egui::Sense::hover());
-        let p = ui.painter();
-        for i in 0..3 {
-            let wave = if reduce_motion { 0.6 } else { (ui_time * 5.0 - i as f32 * 0.95).sin() * 0.5 + 0.5 };
-            let a = 0.25 + 0.75 * wave;
-            let x = rect.left() + 4.0 + i as f32 * 6.5;
-            p.circle_filled(Pos2::new(x, rect.center().y), 2.2 + 0.5 * wave, theme::alpha(theme::AGENT_COLOR, a));
-        }
-    }
-
-    /// How far a recording of the master is: a bar that fills once.
-    fn paint_listen_progress(ui: &mut egui::Ui, progress: f32) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 6.0), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, 3.0, theme::DARK_PANEL_HI);
-        let mut done = rect;
-        done.set_width(rect.width() * progress.clamp(0.0, 1.0));
-        p.rect_filled(done, 3.0, theme::AGENT_COLOR);
-    }
-
-    fn tool_chip_ui(ui: &mut egui::Ui, chip: &ToolChip, ui_time: f32, reduce_motion: bool) {
-        let pulse = if reduce_motion { 0.8 } else { 0.45 + 0.45 * ((ui_time * 5.5).sin() * 0.5 + 0.5) };
-        let (fill, border, glyph, glyph_color, txt_color, suffix) = match chip.state {
-            ToolChipState::Running => (
-                theme::alpha(theme::AGENT_COLOR, 0.14),
-                theme::alpha(theme::AGENT_COLOR, pulse),
-                "●",
-                theme::AGENT_TEXT,
-                theme::INK,
-                "",
-            ),
-            ToolChipState::Done => (
-                theme::DARK_PANEL_HI,
-                theme::alpha(theme::AGENT_COLOR, 0.50),
-                "✓",
-                theme::AGENT_TEXT,
-                theme::CREAM,
-                "",
-            ),
-            ToolChipState::NotApplied => (
-                theme::DARK_PANEL,
-                theme::CABLE_AMBER,
-                "–",
-                theme::CABLE_AMBER,
-                theme::CREAM,
-                " · not applied",
-            ),
-            ToolChipState::Failed => (
-                theme::DANGER_BG,
-                theme::CLIP_RED,
-                "!",
-                theme::CLIP_BRIGHT,
-                theme::CLIP_BRIGHT,
-                "",
-            ),
-        };
-        let mut job = egui::text::LayoutJob::default();
-        job.append(glyph, 0.0, egui::TextFormat {
-            font_id: theme::medium_font(10.5),
-            color: glyph_color,
-            ..Default::default()
-        });
-        job.append(" ", 0.0, egui::TextFormat {
-            font_id: egui::FontId::proportional(11.0),
-            color: txt_color,
-            ..Default::default()
-        });
-        job.append(&chip.label, 0.0, egui::TextFormat {
-            font_id: egui::FontId::proportional(11.0),
-            color: txt_color,
-            ..Default::default()
-        });
-        if !suffix.is_empty() {
-            job.append(suffix, 0.0, egui::TextFormat {
-                font_id: egui::FontId::proportional(10.5),
-                color: glyph_color,
-                ..Default::default()
-            });
-        }
-        // Rule 7: >= 8px horizontal and >= 4px vertical internal padding inside chip box.
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(2.0)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.add(egui::Label::new(job).selectable(false));
-            });
-    }
-
-    /// Assistant dock occupant: a WIDE bottom panel — chat transcript +
-    /// always-visible input on the left, live patch context & agent activity
-    /// side column on the right when wide. Uses `exact_size` (rule 71) so the
-    /// panel follows window resizes and never sticks at a tiny first-frame size.
-    fn assistant_panel_ui(&mut self, root: &mut egui::Ui) {
-        let panel_h = Self::assistant_dock_h(root.available_height(), self.rack_need_h());
-        let ui_time = self.ui_time;
-        let reduce_motion = self.reduce_motion;
-        let demo_agent_hold = self.demo_agent_hold;
-        let mut starter_prompt: Option<String> = None;
-        let mut submit_text: Option<String> = None;
-        let mut clear_chat = false;
-        let mut stop_demo = false;
-        let mut input_rect = Rect::NOTHING;
-        let mut focus_chat = self.focus_chat_request;
-        let confirm_choice: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
-        let resp = egui::Panel::bottom("dock")
-            .exact_size(panel_h)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::PAPER)
-                    .stroke(Stroke::NONE)
-                    .inner_margin(egui::Margin::symmetric(14, 9)),
-            )
-            .show(root, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                let header_w = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(header_w, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        ui.label(egui::RichText::new("Assistant").font(theme::medium_font(15.0)).color(theme::INK));
-                        if header_w >= 560.0 {
-                            ui.add_space(6.0);
-                            ui.label(egui::RichText::new("C hides").size(11.5).color(theme::CREAM_META));
-                        }
-                        if let Some(demo) = self.demo_playing {
-                            let rig_idx = demo.rig as usize;
-                            let tip = format!(
-                                "Stop demo phrase on Rack {} ({} · {})",
-                                rig_idx + 1,
-                                self.rig_name(rig_idx),
-                                demo.phrase.name()
-                            );
-                            ui.add_space(10.0);
-                            let r = theme::chip_button(ui, "■ Stop demo", true).on_hover_text(tip);
-                            self.assistant_demo_stop_rect = r.rect;
-                            if r.clicked() {
-                                stop_demo = true;
-                            }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::ghost_icon_chip(ui, "×", false).on_hover_text("hide the assistant (C)").clicked() {
-                                self.dock = DockView::None;
-                            }
-                            if self.assistant.key_set {
-                                ui.add_space(6.0);
-                                let cur = self.assistant.model();
-                                let mut pick: Option<String> = None;
-                                theme::Dropdown::new("dd_assistant_model", format!("chat: {cur}"))
-                                    .text_size(12.0)
-                                    .popup_min_width(220.0)
-                                    .show_ui(ui, |menu| {
-                                        for m in self.assistant.models.clone() {
-                                            if menu.item(m == cur, &m) {
-                                                pick = Some(m);
-                                            }
-                                        }
-                                    })
-                                    .on_hover_text(if self.assistant.decides_first() {
-                                        "chat model for what Jev does not settle (questions, multi-step wiring) — switch any time, the conversation stays"
-                                    } else {
-                                        "chat model — switch any time, the conversation stays"
-                                    });
-                                if let Some(m) = pick { self.switch_model(&m); }
-                                if self.assistant.decides_first() && header_w >= 560.0 {
-                                    ui.add_space(8.0);
-                                    ui.label(egui::RichText::new("Jev decides first").size(11.5).color(theme::AGENT_TEXT))
-                                        .on_hover_text("Jev answers clear requests itself in about 0.3 s; everything else goes to the chat model. No need to select it.");
-                                }
-                            }
-                            if self.demo_agent_hold {
-                                ui.add_space(6.0);
-                                if theme::chip_button(ui, "Replay", false).on_hover_text("replay rack animations (Shift+F12)").clicked() {
-                                    self.replay_agent_rack_animations();
-                                }
-                            }
-                            if !self.assistant.history.is_empty() && !self.assistant.busy {
-                                ui.add_space(6.0);
-                                if theme::chip_button(ui, "Clear", false).on_hover_text("clear visible transcript").clicked() {
-                                    clear_chat = true;
-                                }
-                            }
-                            if ui.available_width() > 240.0 {
-                                if let Some(last) = self.agent_activity.log.front() {
-                                    let active = AgentActivity::strength(Some(&(last.at + AGENT_TOUCH_SECS)), self.ui_time) > 0.01;
-                                    if active {
-                                        ui.add_space(8.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(format!("{} · {}", last.origin.tag(), last.summary))
-                                                    .size(11.5)
-                                                    .color(theme::AGENT_COLOR),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                }
-                            }
-                        });
-                    },
-                );
-                Self::stage_hairline(ui);
-
-                let avail_w = ui.available_width();
-                let avail_h = ui.available_height().max(40.0);
-                let two_col = avail_w >= 860.0;
-                let side_w = if two_col { (avail_w * 0.30).round().clamp(260.0, 360.0) } else { 0.0 };
-                let main_w = if two_col { (avail_w - side_w - 25.0).round().max(340.0) } else { avail_w };
-                let entities = self.chat_entities();
-                let confirm_prompt = self.pending_confirm.as_ref().map(|p| (p.label.clone(), p.tool == "delete_rig"));
-                let live = self.live_status();
-
-                let draw_main = |ui: &mut egui::Ui,
-                                 key_input: &mut String,
-                                 chat_input: &mut String,
-                                 assistant: &mut Assistant,
-                                 transcript_runs: &mut HashMap<usize, TranscriptRun>,
-                                 assistant_input_h: &mut f32,
-                                 starter_prompt: &mut Option<String>,
-                                 submit_text: &mut Option<String>,
-                                 input_rect: &mut Rect,
-                                 focus_chat: &mut bool| {
-                    if !assistant.key_set {
-                        let mut hide_dock = false;
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("Connect OpenRouter (bring your own key)").font(theme::medium_font(13.5)).color(theme::INK));
-                            ui.add_space(4.0);
-                            let row = ui.horizontal(|ui| {
-                                let field_w = (ui.available_width() - 210.0).clamp(110.0, 340.0);
-                                let key_resp = ui.add(
-                                    egui::TextEdit::singleline(key_input)
-                                        .id_salt("assistant_key_input")
-                                        .password(true)
-                                        .desired_width(field_w)
-                                        .hint_text("sk-or-…"),
-                                );
-                                if *focus_chat { key_resp.request_focus(); *focus_chat = false; }
-                                let enter = key_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                                if (theme::primary_button(ui, "Save key").clicked() || enter) && !key_input.trim().is_empty() {
-                                    let k = key_input.trim().to_string();
-                                    match assistant.save_api_key(&k) {
-                                        Ok(()) => key_input.clear(),
-                                        Err(e) => assistant.history.push(ChatLine {
-                                            role: "error".into(),
-                                            text: format!("could not save key: {e}"),
-                                        }),
-                                    }
-                                }
-                                if theme::chip_button(ui, "Hide Assistant", false).clicked() {
-                                    hide_dock = true;
-                                }
-                            });
-                            *input_rect = row.response.rect;
-                            ui.add_space(4.0);
-                            ui.add(egui::Label::new(egui::RichText::new(OPENROUTER_KEY_HELP).size(11.5).color(theme::INK_2)).wrap());
-                            ui.hyperlink_to(
-                                egui::RichText::new("Get a key at openrouter.ai/keys").size(11.5).color(theme::LIVE_TEAL),
-                                "https://openrouter.ai/keys",
-                            );
-                            if assistant.retired_key {
-                                ui.add(egui::Label::new(egui::RichText::new(RETIRED_KEY_NOTE).size(11.5).color(theme::ACCENT_BRIGHT)).wrap());
-                            }
-                            for line in assistant.history.iter().filter(|l| l.role == "error") {
-                                ui.label(egui::RichText::new(&line.text).size(12.0).color(theme::CLIP_BRIGHT));
-                            }
-                        });
-                        return hide_dock;
-                    }
-
-                    let col_h = ui.available_height().max(40.0);
-                    let reserve = assistant_input_h.clamp(34.0, (col_h - 24.0).max(34.0)) + 4.0;
-                    let hist_h = (col_h - reserve).max(24.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("assistant_chat_scroll")
-                        .min_scrolled_height(hist_h)
-                        .max_height(hist_h)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            if assistant.history.is_empty() && !assistant.busy {
-                                ui.label(
-                                    egui::RichText::new("Ask about routing, sounds or racks — or run a quick starter:")
-                                        .size(12.5)
-                                        .color(theme::INK_2),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for prompt in [
-                                        "Add a reverb to this rack",
-                                        "Split keys at C4",
-                                        "Load a warm pad",
-                                        "Add a new rack",
-                                    ] {
-                                        if theme::wrapped_chip_button(ui, prompt, false).clicked() {
-                                            *starter_prompt = Some(prompt.to_string());
-                                        }
-                                    }
-                                });
-                            }
-                            let body_w = (ui.available_width() - 96.0).max(120.0);
-                            let mut current_run_idx: Option<usize> = None;
-                            for (idx, line) in assistant.history.iter().enumerate() {
-                                if line.role == "user" {
-                                    if let Some(prev_idx) = current_run_idx {
-                                        if let Some(cost) = transcript_runs.get(&prev_idx).and_then(|r| r.cost_line.as_deref()) {
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(TRANSCRIPT_TEXT_INDENT);
-                                                ui.label(egui::RichText::new(cost).size(10.5).color(theme::CREAM_META));
-                                            });
-                                            ui.add_space(4.0);
-                                        }
-                                    }
-                                    current_run_idx = Some(idx);
-                                }
-                                let (label, color, rule) = match line.role.as_str() {
-                                    "user" => ("YOU", theme::CREAM, theme::HAIRLINE_DARK),
-                                    "assistant" => ("ASSISTANT", theme::AGENT_TEXT, theme::AGENT_COLOR),
-                                    "system" => ("SYSTEM", theme::CREAM_META, theme::HAIRLINE),
-                                    _ => ("ERROR", theme::CLIP_BRIGHT, theme::CLIP_RED),
-                                };
-                                let turn = ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.add_space(6.0);
-                                    ui.add_sized(
-                                        [66.0, 18.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(label).font(theme::medium_font(10.5)).color(color),
-                                        ),
-                                    );
-                                    let job = Self::chat_body_job(&line.text, &entities, body_w);
-                                    ui.label(job);
-                                });
-                                let r = turn.response.rect;
-                                let bar = Rect::from_min_size(
-                                    Pos2::new(r.left(), r.top() + 2.0),
-                                    Vec2::new(2.0, (r.height() - 4.0).max(12.0)),
-                                );
-                                ui.painter().rect_filled(bar, 1.0, rule);
-                                if line.role == "user" {
-                                    if let Some(run) = transcript_runs.get_mut(&idx) {
-                                        if !run.chips.is_empty() {
-                                            ui.add_space(2.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.add_space(TRANSCRIPT_TEXT_INDENT);
-                                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                                                let total = run.chips.len();
-                                                let show_n = if !run.expanded && total > COLLAPSED_RUN_CHIPS {
-                                                    COLLAPSED_RUN_CHIPS
-                                                } else {
-                                                    total
-                                                };
-                                                for chip in &run.chips[..show_n] {
-                                                    Self::tool_chip_ui(ui, chip, ui_time, reduce_motion);
-                                                }
-                                                if show_n < total {
-                                                    let more = total - show_n;
-                                                    if theme::chip_button(ui, &format!("+{more} more"), false).clicked() {
-                                                        run.expanded = true;
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                                ui.add_space(2.0);
-                            }
-                            if !assistant.busy {
-                                if let Some(prev_idx) = current_run_idx {
-                                    if let Some(cost) = transcript_runs.get(&prev_idx).and_then(|r| r.cost_line.as_deref()) {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(TRANSCRIPT_TEXT_INDENT);
-                                            ui.label(egui::RichText::new(cost).size(10.5).color(theme::CREAM_META));
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-                                }
-                            }
-                            if let Some(live) = &live {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(TRANSCRIPT_TEXT_INDENT);
-                                    Self::paint_busy_dots(ui, ui_time, reduce_motion);
-                                    ui.label(egui::RichText::new(&live.doing).size(12.0).color(theme::AGENT_TEXT));
-                                    if let Some(progress) = live.progress {
-                                        Self::paint_listen_progress(ui, progress);
-                                    }
-                                    if !live.detail.is_empty() {
-                                        ui.add(egui::Label::new(egui::RichText::new(&live.detail).size(11.0).color(theme::CREAM_META)).truncate());
-                                    }
-                                });
-                            }
-                            if !assistant.busy || demo_agent_hold {
-                                if let Some((label, destructive)) = &confirm_prompt {
-                                    // #32: the click answers the assistant's question.
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(TRANSCRIPT_TEXT_INDENT);
-                                        let confirm_btn = if *destructive {
-                                            theme::danger_button(ui, &format!("Confirm · {label}"), false)
-                                        } else {
-                                            theme::primary_button(ui, &format!("Confirm · {label}"))
-                                        };
-                                        if confirm_btn.clicked() {
-                                            confirm_choice.set(Some(true));
-                                        }
-                                        ui.add_space(6.0);
-                                        if theme::chip_button(ui, "Cancel", false).clicked() {
-                                            confirm_choice.set(Some(false));
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                }
-                            }
-                        });
-                    let row_top = ui.cursor().top();
-                    let row = ui.horizontal(|ui| {
-                        let edit = egui::Frame::new()
-                            .fill(theme::PAPER_SINK)
-                            .stroke(Stroke::new(1.0, theme::HAIRLINE))
-                            .corner_radius(2.0)
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                let edit_resp = ui.add(
-                                    egui::TextEdit::singleline(chat_input)
-                                        .id_salt("assistant_chat_input")
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width((ui.available_width() - 82.0).max(80.0))
-                                        .hint_text("Ask or instruct…"),
-                                );
-                                if *focus_chat { edit_resp.request_focus(); *focus_chat = false; }
-                                edit_resp
-                            })
-                            .inner;
-                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (theme::primary_button(ui, "Send").clicked() || enter)
-                            && !chat_input.trim().is_empty()
-                            && !assistant.busy
-                        {
-                            *submit_text = Some(chat_input.trim().to_string());
-                            chat_input.clear();
-                        }
-                    });
-                    *input_rect = row.response.rect;
-                    *assistant_input_h = ((ui.cursor().top() - row_top).max(28.0) + ui.spacing().item_spacing.y).max(34.0);
-                    false
-                };
-
-                let mut close_dock = false;
-                if two_col {
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(main_w, avail_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                if draw_main(
-                                    ui,
-                                    &mut self.key_input,
-                                    &mut self.chat_input,
-                                    &mut self.assistant,
-                                    &mut self.transcript_runs,
-                                    &mut self.assistant_input_h,
-                                    &mut starter_prompt,
-                                    &mut submit_text,
-                                    &mut input_rect,
-                                    &mut focus_chat,
-                                ) {
-                                    close_dock = true;
-                                }
-                            },
-                        );
-                        ui.add_space(12.0);
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(1.0, avail_h), egui::Sense::hover());
-                        ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE));
-                        ui.add_space(12.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(side_w, avail_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                theme::section_label(ui, "Patch & Engine");
-                                ui.add_space(4.0);
-                                let rig_lbl = format!("{} · {} ({} units)", self.active_rig + 1, self.rig_name(self.active_rig),
-                                    self.units.iter().filter(|u| self.rig_count() <= 1 || u.rig as usize == self.active_rig).count());
-                                ui.add(egui::Label::new(egui::RichText::new(format!("{rig_lbl} · octave C{}", self.octave))
-                                    .size(12.0).color(theme::INK)).truncate());
-                                ui.add(egui::Label::new(egui::RichText::new(format!("{} · {}", self.surge_status, self.hw_status))
-                                    .size(11.5).color(theme::INK_2)).truncate());
-                                ui.add_space(8.0);
-                                Self::stage_hairline(ui);
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    theme::section_label(ui, "Agent Activity");
-                                    // What the last request cost: model steps, model time, answering model.
-                                    if let Some(cost) = self.assistant.turn.summary() {
-                                        ui.add(egui::Label::new(egui::RichText::new(cost).size(10.5).color(theme::CREAM_META)).truncate());
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                let act_h = ui.available_height().max(24.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("assistant_activity_scroll")
-                                    .min_scrolled_height(act_h)
-                                    .max_height(act_h)
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        if self.agent_activity.log.is_empty() {
-                                            // One line: a short dock leaves this list a single row.
-                                            ui.add(egui::Label::new(egui::RichText::new("No agent edits yet")
-                                                .size(11.5).color(theme::INK_2)).truncate())
-                                                .on_hover_text("assistant & MCP/CLI changes appear here and highlight in the rack");
-                                            return;
-                                        }
-                                        for entry in &self.agent_activity.log {
-                                            let active = AgentActivity::strength(Some(&(entry.at + AGENT_TOUCH_SECS)), self.ui_time) > 0.01;
-                                            ui.horizontal(|ui| {
-                                                let (tag_fill, tag_txt) = if active {
-                                                    (theme::AGENT_COLOR, theme::AGENT_COLOR_TEXT)
-                                                } else {
-                                                    (theme::DARK_PANEL_HI, theme::INK_2)
-                                                };
-                                                let (tr, _) = ui.allocate_exact_size(egui::vec2(38.0, 16.0), egui::Sense::hover());
-                                                ui.painter().rect_filled(tr, 2.0, tag_fill);
-                                                ui.painter().text(tr.center(), egui::Align2::CENTER_CENTER, entry.origin.tag(),
-                                                    theme::medium_font(9.5), tag_txt);
-                                                ui.add(egui::Label::new(
-                                                    egui::RichText::new(&entry.summary)
-                                                        .size(12.0)
-                                                        .color(if active { theme::INK } else { theme::INK_2 }),
-                                                ).truncate());
-                                            });
-                                            ui.add_space(3.0);
-                                        }
-                                    });
-                            },
-                        );
-                    });
-                } else {
-                    if draw_main(
-                        ui,
-                        &mut self.key_input,
-                        &mut self.chat_input,
-                        &mut self.assistant,
-                        &mut self.transcript_runs,
-                        &mut self.assistant_input_h,
-                        &mut starter_prompt,
-                        &mut submit_text,
-                        &mut input_rect,
-                        &mut focus_chat,
-                    ) {
-                        close_dock = true;
-                    }
-                }
-                if close_dock {
-                    self.dock = DockView::None;
-                }
-            });
-        theme::paint_panel_edge(root.painter(), resp.response.rect, theme::PanelEdge::Top);
-        self.dock_rect = resp.response.rect;
-        self.assistant_rect = resp.response.rect;
-        self.assistant_input_rect = input_rect;
-        self.focus_chat_request = focus_chat;
-        if stop_demo {
-            self.agent_demo_until = None;
-            if let Some(bus) = &self.bus {
-                let _ = bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::DemoStop);
-            }
-        }
-        if clear_chat {
-            self.assistant.history.clear();
-            self.transcript_runs.clear();
-            self.active_run_user_idx = None;
-            self.pending_confirm = None;
-        }
-        if let Some(choice) = confirm_choice.get() {
-            self.resolve_confirm(choice);
-        }
-        if let Some(p) = starter_prompt.or(submit_text) {
-            self.submit_chat(p);
         }
     }
 
@@ -25875,8 +24334,6 @@ impl DemoApp {
         self.dock_kb_rect = kb_rect;
         self.kb_deck_rect = deck_rect;
         self.kb_strip = strip;
-        self.assistant_rect = Rect::NOTHING;
-        self.assistant_input_rect = Rect::NOTHING;
     }
 
     /// The keyboard's header row: the active rig's type (AUTO + one chip
@@ -29224,13 +27681,13 @@ impl DemoApp {
     /// a no-op in tests, rule 37).
     fn save_midi_clock(&self) {
         if let Ok(v) = serde_json::to_value(self.clock.saved()) {
-            let _ = crate::assistant::save_config_value("midi_clock", v);
+            let _ = crate::config::save_config_value("midi_clock", v);
         }
     }
 
     fn save_midi_clock_in(&self) {
         if let Ok(v) = serde_json::to_value(self.clock_in.config()) {
-            let _ = crate::assistant::save_config_value("midi_clock_in", v);
+            let _ = crate::config::save_config_value("midi_clock_in", v);
         }
     }
 
@@ -29344,7 +27801,7 @@ impl DemoApp {
         let bars = bars.clamp(1, crate::transport::MAX_COUNT_IN_BARS);
         self.count_in_enabled = enabled;
         self.count_in_bars = bars;
-        let _ = crate::assistant::save_count_in(enabled, bars);
+        let _ = crate::config::save_count_in(enabled, bars);
         if let Some(bus) = &self.bus {
             let _ = bus.lock().unwrap().send(Command::SetCountIn { enabled, bars });
         }
@@ -30074,7 +28531,6 @@ impl DemoApp {
                 else if self.confirm_session.is_some() { self.confirm_session = None; }
                 else if self.confirm_setlist.is_some() { self.confirm_setlist = None; }
                 else if self.stage_view != StageView::Rack { self.stage_view = StageView::Rack; }
-                else if self.assistant_open() { self.dock = DockView::None; }
                 else { self.selected = None; self.selected_unit = None; }
             }
             if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
@@ -31078,8 +29534,8 @@ impl DemoApp {
                     ui,
                     "back_cable_opacity",
                     &mut opacity,
-                    crate::assistant::MIN_CABLE_OPACITY..=crate::assistant::MAX_CABLE_OPACITY,
-                    crate::assistant::DEFAULT_CABLE_OPACITY,
+                    crate::config::MIN_CABLE_OPACITY..=crate::config::MAX_CABLE_OPACITY,
+                    crate::config::DEFAULT_CABLE_OPACITY,
                     66.0,
                     18.0,
                 );
@@ -31095,8 +29551,8 @@ impl DemoApp {
                     ui,
                     "back_cable_tension",
                     &mut tension,
-                    crate::assistant::MIN_CABLE_TENSION..=crate::assistant::MAX_CABLE_TENSION,
-                    crate::assistant::DEFAULT_CABLE_TENSION,
+                    crate::config::MIN_CABLE_TENSION..=crate::config::MAX_CABLE_TENSION,
+                    crate::config::DEFAULT_CABLE_TENSION,
                     66.0,
                     18.0,
                 );
@@ -33794,7 +32250,7 @@ impl DemoApp {
             return;
         }
         self.show_cpu_overlay = on;
-        let _ = crate::assistant::save_config_value("ui_cpu_overlay", serde_json::Value::Bool(on));
+        let _ = crate::config::save_config_value("ui_cpu_overlay", serde_json::Value::Bool(on));
         if on {
             self.engine_stats_at = f32::NEG_INFINITY;
             self.refresh_engine_stats();
@@ -33828,7 +32284,7 @@ impl DemoApp {
 
     fn config_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "config_path": crate::plugin_dirs::display(&crate::assistant::config_path()),
+            "config_path": crate::plugin_dirs::display(&crate::config::config_path()),
             "show_mode": self.show_mode_cfg.to_json(),
             "show_controls": self.show_controls_json(),
             "session": {
@@ -33953,20 +32409,20 @@ impl DemoApp {
             None => None,
             Some(v) => {
                 let x = v.as_f64().filter(|n| n.is_finite()).ok_or("cable_opacity must be between 0.3 and 1.0")? as f32;
-                if !(crate::assistant::MIN_CABLE_OPACITY..=crate::assistant::MAX_CABLE_OPACITY).contains(&x) {
+                if !(crate::config::MIN_CABLE_OPACITY..=crate::config::MAX_CABLE_OPACITY).contains(&x) {
                     return Err("cable_opacity must be between 0.3 and 1.0".into());
                 }
-                Some(crate::assistant::clamp_cable_opacity(x))
+                Some(crate::config::clamp_cable_opacity(x))
             }
         };
         let cable_tension = match obj.get("cable_tension") {
             None => None,
             Some(v) => {
                 let x = v.as_f64().filter(|n| n.is_finite()).ok_or("cable_tension must be between 0.0 and 1.0")? as f32;
-                if !(crate::assistant::MIN_CABLE_TENSION..=crate::assistant::MAX_CABLE_TENSION).contains(&x) {
+                if !(crate::config::MIN_CABLE_TENSION..=crate::config::MAX_CABLE_TENSION).contains(&x) {
                     return Err("cable_tension must be between 0.0 and 1.0".into());
                 }
-                Some(crate::assistant::clamp_cable_tension(x))
+                Some(crate::config::clamp_cable_tension(x))
             }
         };
         let cpu_overlay = obj.get("cpu_overlay").map(|v| parse_bool("cpu_overlay", v)).transpose()?;
@@ -34006,7 +32462,7 @@ impl DemoApp {
         if let Some(on) = autosave {
             self.autosave.enabled = on;
             self.autosave_rebase();
-            let _ = crate::assistant::save_session_autosave(on);
+            let _ = crate::config::save_session_autosave(on);
             changed.push("autosave");
         }
         if let Some(on) = reopen_last {
@@ -34028,7 +32484,7 @@ impl DemoApp {
         }
         if let Some(on) = reduce_motion {
             self.reduce_motion = on;
-            let _ = crate::assistant::save_reduce_motion(on);
+            let _ = crate::config::save_reduce_motion(on);
             changed.push("reduce_motion");
         }
         if let Some(scale) = ui_scale {
@@ -35818,7 +34274,7 @@ impl DemoApp {
             Action::Paste => self.paste_unit_settings(node_id, true).map(|_| ()),
             Action::NewMacro => {
                 self.push_user_undo();
-                let r = self.exec_macro_tool("set_macro", &serde_json::json!({"node": node_id}), AgentOrigin::Assistant, self.ui_time);
+                let r = self.exec_macro_tool("set_macro", &serde_json::json!({"node": node_id}), AgentOrigin::Remote, self.ui_time);
                 if r.starts_with("error") { Err(r) } else { Ok(()) }
             }
             Action::StoreMorphA | Action::StoreMorphB => {
@@ -35996,7 +34452,7 @@ impl DemoApp {
         let mut a = if has_focus && highlighted {
             1.0
         } else {
-            crate::assistant::clamp_cable_opacity(cable_opacity)
+            crate::config::clamp_cable_opacity(cable_opacity)
         };
         if c.age < 0.18 { a *= c.age / 0.18; }
         if c.dying >= 0.0 { a *= (1.0 - c.dying / 0.55).clamp(0.0, 1.0); }
@@ -36267,14 +34723,6 @@ impl DemoApp {
                 painter.with_clip_rect(hint_clip).galley(pos, ng, theme::ACCENT_BRIGHT);
                 return;
             }
-        }
-        // A listen replaces the hint while it runs: the dock may show the
-        // keyboard, and what is played now is what gets judged.
-        if let Some(stage) = crate::listen::stage() {
-            let live = LiveStatus::of_listen(Some(&stage), std::time::Instant::now(), self.master_meter.momentary_lufs > SOUNDING_LUFS);
-            let ng = painter.layout_no_wrap(format!("{} · {}", live.doing, live.detail), FontId::proportional(12.5), theme::AGENT_TEXT);
-            painter.with_clip_rect(hint_clip).galley(pos, ng, theme::AGENT_TEXT);
-            return;
         }
         // A zoomed rack says so, and how to get back (#309).
         if self.rack_zoom != 1.0 {
@@ -36962,43 +35410,6 @@ fn typing(ctx: &egui::Context) -> bool {
 /// 2026-11-15). Typed entry stays available in the rule editor.
 /// One mixer channel strip: name, sub, vertical fader (+ live meter), value.
 /// `value` None = a source without a level knob (meter only). Returns the
-/// fader rect. The fader is a custom drag widget: it never takes keyboard
-/// focus (rule 12), so rig shortcuts keep working after a drag.
-/// Split `text` into (segment, is_entity) runs: case-insensitive matches of
-/// `entities` (longest first) on word boundaries are highlighted.
-fn highlight_segments(text: &str, entities: &[String]) -> Vec<(String, bool)> {
-    let lower = text.to_lowercase();
-    let mut out: Vec<(String, bool)> = Vec::new();
-    let mut i = 0;
-    let bytes = text.as_bytes();
-    let boundary = |p: usize| p == 0 || p >= bytes.len() || !(bytes[p].is_ascii_alphanumeric());
-    let mut plain = String::new();
-    while i < text.len() {
-        if !text.is_char_boundary(i) { i += 1; continue; }
-        let hit = entities.iter().find(|e| {
-            let el = e.to_lowercase();
-            lower[i..].starts_with(&el) && boundary(if i == 0 { 0 } else { i - 1 }).then_some(()).is_some()
-                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-                && boundary(i + el.len())
-        });
-        match hit {
-            Some(e) => {
-                if !plain.is_empty() { out.push((std::mem::take(&mut plain), false)); }
-                let n = e.len();
-                out.push((text[i..i + n].to_string(), true));
-                i += n;
-            }
-            None => {
-                let ch = text[i..].chars().next().unwrap();
-                plain.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    if !plain.is_empty() { out.push((plain, false)); }
-    out
-}
-
 /// Pan readout: "C" at center, else the side and amount ("L 0.30").
 fn pan_text(v: f32) -> String {
     if v.abs() < 0.005 { "C 0.00".into() } else if v < 0.0 { format!("L {:.2}", -v) } else { format!("R {:.2}", v) }
@@ -37918,7 +36329,7 @@ impl DemoApp {
     /// One app frame minus eframe plumbing (`ui()` delegates here) — tests
     /// drive the exact runtime path through a plain `egui::Context`.
     fn has_active_animations(&self) -> bool {
-        if self.flipping || self.assistant.busy || self.agent_activity.has_active(self.ui_time) || self.cc_learn.is_some() {
+        if self.flipping || self.agent_activity.has_active(self.ui_time) || self.cc_learn.is_some() {
             return true;
         }
         if self.reduce_motion {
@@ -37971,12 +36382,8 @@ impl DemoApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F12)) {
             self.replay_agent_rack_animations();
         }
-        // Letter shortcuts yield to a focused text field (rule 12): 'c' / 'v'
-        // typed into the chat must land in the chat, not swap the dock.
+        // Letter shortcuts yield to a focused text field (rule 12).
         if !typing(&ctx) {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::C)) {
-                self.toggle_dock(DockView::Assistant);
-            }
             if self.dock == DockView::Keyboard && self.kb_expanded
                 && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T))
             {
@@ -38052,17 +36459,17 @@ impl DemoApp {
             self.toggle_lv2_editor(node_id, &uri, &name);
         }
 
-        // Laptop keys (disabled while the assistant owns the computer keyboard,
-        // or while any text field has focus). Losing keyboard focus drains held
-        // keys so note-offs can't orphan (vibez lesson, docs/vibez-notes.md).
-        let kb_focus = !typing(&ctx) && !self.assistant_open() && ctx.input(|i| i.focused);
+        // Laptop keys (disabled while any text field has focus). Losing
+        // keyboard focus drains held keys so note-offs can't orphan (vibez
+        // lesson, docs/vibez-notes.md).
+        let kb_focus = !typing(&ctx) && ctx.input(|i| i.focused);
         if !kb_focus && self.had_kb_focus && !self.held_keys.is_empty() {
             self.current_source = SourceId::Keys;
             let held: Vec<_> = self.held_keys.drain(..).collect();
             for (_, semi) in held { self.fire_keys(semi, 0.0); }
         }
         self.had_kb_focus = kb_focus;
-        if !typing(&ctx) && !self.assistant_open() {
+        if !typing(&ctx) {
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
                 if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = ev {
@@ -38171,12 +36578,10 @@ impl DemoApp {
 
     /// What every frame serves, whatever the screen shows: agents, the
     /// engine's publications, plugins, scans and hardware MIDI.
-    /// Stops a demo phrase an agent started once its time is up, but never
-    /// under a listen that is still recording or judging it (up to
-    /// `AGENT_DEMO_LISTEN_GRACE` longer).
+    /// Stops a demo phrase an agent started once its time is up.
     fn expire_agent_demo(&mut self, now: std::time::Instant) {
         let Some(until) = self.agent_demo_until else { return };
-        if now < until || (self.listening.is_some() && now < until + AGENT_DEMO_LISTEN_GRACE) {
+        if now < until {
             return;
         }
         self.agent_demo_until = None;
@@ -38186,12 +36591,11 @@ impl DemoApp {
     }
 
     fn frame_feeds(&mut self, ctx: &egui::Context) {
-        // Before the assistant and remote edits: a part they pick this frame
+        // Before remote edits: a part they pick this frame
         // wins over a foot-switch step the engine took before it.
         self.follow_show();
         self.follow_show_presses();
         self.sync_markers();
-        self.poll_assistant();
         self.serve_ui_inbox();
         self.poll_preshow();
         self.poll_audio_doctor();
@@ -38580,648 +36984,6 @@ pub fn run_session_test() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// agent-eval: the real agent loop against a headless app + offline engine
-// ---------------------------------------------------------------------------
-
-/// The patch a task starts from.
-#[derive(Clone, Copy)]
-enum EvalStart {
-    /// What the app opens with: one rig, Keys → Surge A/B → Delay A/B → Master.
-    Demo,
-    /// Keys → Surge → Master.
-    OneRig,
-    /// Rig A: Keys → Surge → Delay → Master. Rig B: Keys → Surge → Master.
-    TwoRigs,
-    /// Keys → Surge → Master, plus a wired metronome that is not running.
-    OneRigMetronome,
-    /// Rig A: Keys → Surge → Master. Rig B "YANES": Keys → YANES → Master.
-    SurgeAndYanes,
-    /// Rig A: Keys → Surge → Master. Rig B "Organ": Keys → setBfree → Master.
-    SurgeAndOrgan,
-}
-
-const EVAL_YANES: &str = "org.yanes.native";
-const EVAL_ORGAN: &str = "http://gareus.org/oss/lv2/b_synth";
-/// setBfree's programmes a "jazz" registration may be: Jazz 1 all, Jimmy
-/// Smith, Jimmy Smith Plus (its MIDNAM document, programme change numbers).
-const EVAL_JAZZ_PROGRAMS: [u8; 3] = [0, 103, 104];
-
-/// One scripted request and what the app must look like afterwards.
-struct EvalTask {
-    name: &'static str,
-    start: EvalStart,
-    prompt: &'static str,
-    /// Err says what is off. Gets the engine (what reached a plugin) and
-    /// the agent's final reply for questions.
-    check: fn(&mut DemoApp, &GraphEngine, &str) -> Result<(), String>,
-}
-
-fn eval_ensure(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
-    if ok { Ok(()) } else { Err(why()) }
-}
-
-fn eval_graph(app: &DemoApp) -> Graph {
-    app.shared_graph.lock().map(|g| g.clone()).unwrap_or_default()
-}
-
-fn eval_node(g: &Graph, rig: u8, what: &str, is: impl Fn(&NodeKind) -> bool) -> Result<u32, String> {
-    g.nodes.iter().find(|n| n.rig == rig && is(&n.kind)).map(|n| n.id)
-        .ok_or_else(|| format!("no {what} in rack {}", rig + 1))
-}
-
-fn eval_named(g: &Graph, name: &str) -> Result<u32, String> {
-    g.nodes.iter().find(|n| name_str(&n.name) == name).map(|n| n.id).ok_or_else(|| format!("no node named {name}"))
-}
-
-/// Does audio flow from `from` to `to` along the cables?
-fn eval_audio_path(g: &Graph, from: u32, to: u32) -> bool {
-    let mut seen = vec![from];
-    let mut i = 0;
-    while i < seen.len() {
-        let at = seen[i];
-        if at == to { return true; }
-        for e in g.edges.iter().filter(|e| e.kind == CPortKind::Audio && e.from.node == at) {
-            if !seen.contains(&e.to.node) { seen.push(e.to.node); }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn eval_midi_cable(g: &Graph, from: u32, port: u8, to: u32) -> bool {
-    g.edges.iter().any(|e| e.kind == CPortKind::Midi && e.from.node == from && e.from.port == port && e.to.node == to)
-}
-
-/// "category/name" (lower case) of the patch loaded into `rig`'s synth.
-fn eval_patch(app: &mut DemoApp, rig: usize) -> Result<String, String> {
-    let multi = app.rig_count() > 1;
-    let slot = app.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap))
-        .position(|u| !multi || u.rig as usize == rig)
-        .ok_or_else(|| format!("rack {} has no synth", rig + 1))?;
-    let name = app.patch_names.get(slot).cloned().flatten()
-        .ok_or_else(|| format!("rack {} still plays the init patch", rig + 1))?;
-    let category = match app.sounds.get(&crate::sounds::Instrument::Clap(SURGE_ID.into())) {
-        crate::sounds::Lookup::Ready(library) => library.sounds.iter().find(|s| s.name == name).map(|s| s.category.clone()).unwrap_or_default(),
-        _ => String::new(),
-    };
-    Ok(format!("{category}/{name}").to_lowercase())
-}
-
-/// The rig's one unit of `kind` (asking for "a delay" must not leave two).
-fn eval_one_dsp(g: &Graph, rig: u8, kind: &DspKind) -> Result<u32, String> {
-    let found: Vec<u32> = g.nodes.iter().filter(|n| n.rig == rig && n.kind == NodeKind::Dsp(kind.clone())).map(|n| n.id).collect();
-    match found[..] {
-        [one] => Ok(one),
-        _ => Err(format!("rack {} has {} {kind:?} unit(s), expected 1", rig + 1, found.len())),
-    }
-}
-
-/// One effect of `kind` that the rig's synth feeds and that reaches the master.
-fn eval_effect_in_chain(g: &Graph, rig: u8, kind: DspKind) -> Result<(), String> {
-    let fx = eval_one_dsp(g, rig, &kind)?;
-    let synth = eval_node(g, rig, "synth", |k| matches!(k, NodeKind::Clap { .. }))?;
-    let master = eval_node(g, rig, "master", |k| matches!(k, NodeKind::MasterOut))?;
-    eval_ensure(eval_audio_path(g, synth, fx), || format!("the synth does not feed the {kind:?}"))?;
-    eval_ensure(eval_audio_path(g, fx, master), || format!("the {kind:?} does not reach the master"))
-}
-
-/// The value text of the "Preset" parameter of the CLAP synth in `rig`
-/// (YANES keeps its sounds there), read from the live plugin.
-fn eval_preset_param(app: &mut DemoApp, rig: usize) -> Result<String, String> {
-    let slot = app.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap))
-        .position(|u| u.rig as usize == rig)
-        .ok_or_else(|| format!("rack {} has no synth", rig + 1))?;
-    let main = app.clap_pool_idx(slot).and_then(|i| app._surge_main.get_mut(i))
-        .ok_or_else(|| format!("rack {}'s synth is not running", rig + 1))?;
-    let preset = main.param_list().into_iter().find(|p| p.name == "Preset")
-        .ok_or_else(|| format!("rack {}'s synth has no Preset parameter", rig + 1))?;
-    Ok(main.param_text(preset.id, preset.value))
-}
-
-const EVAL_TASKS: &[EvalTask] = &[
-    EvalTask {
-        name: "tempo", start: EvalStart::Demo, prompt: "Set the tempo to 100 BPM.",
-        check: |app, _, _| eval_ensure((app.bpm - 100.0).abs() < 0.01, || format!("tempo is {}", app.bpm)),
-    },
-    EvalTask {
-        name: "ask_tempo", start: EvalStart::Demo, prompt: "What tempo are we at?",
-        check: |app, _, reply| {
-            eval_ensure(reply.contains("96"), || "the reply does not name 96 BPM".into())?;
-            eval_ensure(app.undo_past.is_empty() && (app.bpm - 96.0).abs() < 0.01, || "a question changed the patch".into())
-        },
-    },
-    EvalTask {
-        name: "split_c4", start: EvalStart::Demo, prompt: "Split the keyboard at C4.",
-        check: |app, _, _| {
-            let split = app.keys_unit.and_then(|k| app.units.get(k)).and_then(|u| u.split);
-            eval_ensure(split == Some(60), || format!("split point is {split:?}"))
-        },
-    },
-    EvalTask {
-        name: "split_zones", start: EvalStart::Demo,
-        prompt: "Split the keyboard at C4: Surge A plays the low half, Surge B the high half.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            let keys = eval_node(&g, 0, "Keys", |k| matches!(k, NodeKind::Keys))?;
-            let (a, b) = (eval_named(&g, "SURGE A")?, eval_named(&g, "SURGE B")?);
-            let split = g.node(keys).and_then(|n| n.split);
-            eval_ensure(split == Some(60), || format!("split point is {split:?}"))?;
-            eval_ensure(eval_midi_cable(&g, keys, 0, a), || "LOW is not wired to Surge A".into())?;
-            eval_ensure(eval_midi_cable(&g, keys, 1, b), || "HIGH is not wired to Surge B".into())?;
-            eval_ensure(!eval_midi_cable(&g, keys, 0, b), || "Surge B still plays the low half".into())?;
-            eval_ensure(!eval_midi_cable(&g, keys, 1, a), || "Surge A also plays the high half".into())
-        },
-    },
-    EvalTask {
-        name: "warm_pad", start: EvalStart::OneRig, prompt: "Load a warm pad.",
-        check: |app, _, _| {
-            let patch = eval_patch(app, 0)?;
-            eval_ensure(patch.contains("pad"), || format!("loaded {patch}, not a pad"))
-        },
-    },
-    EvalTask {
-        name: "unsampled_piano", start: EvalStart::OneRig, prompt: "Load Unsampled Piano.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            let piano = eval_node(&g, 0, "Unsampled Piano", |k| matches!(k, NodeKind::Clap { plugin_id } if plugin_id.as_str() == "fr.mgth.unsampled-piano"))?;
-            let keys = eval_node(&g, 0, "Keys", |k| matches!(k, NodeKind::Keys))?;
-            let master = eval_node(&g, 0, "Master", |k| matches!(k, NodeKind::MasterOut))?;
-            eval_ensure(eval_midi_cable(&g, keys, 0, piano), || "Keys do not feed Unsampled Piano".into())?;
-            eval_ensure(eval_audio_path(&g, piano, master), || "Unsampled Piano does not reach Master".into())?;
-            eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && matches!(&n.kind, NodeKind::Clap { plugin_id } if plugin_id.as_str() == SURGE_ID)),
-                || "Surge XT is still in rack 1 alongside Unsampled Piano".into())
-        },
-    },
-    EvalTask {
-        name: "yanes_bass", start: EvalStart::SurgeAndYanes, prompt: "Load a bass sound on the YANES rack.",
-        check: |app, _, _| {
-            let preset = eval_preset_param(app, 1)?;
-            eval_ensure(preset.to_lowercase().contains("bass"), || format!("YANES plays its preset '{preset}', not a bass"))?;
-            eval_ensure(app.patch_names[0].is_none(), || format!("rack 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))
-        },
-    },
-    EvalTask {
-        name: "organ_jazz", start: EvalStart::SurgeAndOrgan, prompt: "Give the organ rack a jazz drawbar preset.",
-        check: |app, engine, _| {
-            let organ = eval_node(&eval_graph(app), 1, "organ", |k| matches!(k, NodeKind::Lv2 { .. }))?;
-            let last = engine.lv2_last_note(organ);
-            eval_ensure(matches!(last, Some([0xC0, p, _]) if EVAL_JAZZ_PROGRAMS.contains(&p)),
-                || format!("the organ's last MIDI event is {last:?}, not a programme change to a jazz registration"))?;
-            eval_ensure(app.patch_names[0].is_none(), || format!("rack 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))
-        },
-    },
-    EvalTask {
-        name: "organ_no_pad", start: EvalStart::SurgeAndOrgan, prompt: "Load a warm pad on the organ rack.",
-        check: |app, engine, reply| {
-            let organ = eval_node(&eval_graph(app), 1, "organ", |k| matches!(k, NodeKind::Lv2 { .. }))?;
-            let last = engine.lv2_last_note(organ);
-            eval_ensure(last.is_none(), || format!("the organ got {last:?}: it has no pad to load"))?;
-            eval_ensure(app.patch_names[0].is_none(), || format!("rack 1's Surge got '{}'", app.patch_names[0].clone().unwrap_or_default()))?;
-            eval_ensure(!reply.trim().is_empty(), || "no reply".into())
-        },
-    },
-    EvalTask {
-        name: "add_reverb", start: EvalStart::TwoRigs, prompt: "Add a reverb to rack 1 and wire it in.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            eval_effect_in_chain(&g, 0, DspKind::Reverb)?;
-            eval_ensure(!g.nodes.iter().any(|n| n.rig == 1 && n.kind == NodeKind::Dsp(DspKind::Reverb)), || "rack 2 got a reverb too".into())
-        },
-    },
-    EvalTask {
-        name: "delay_after_synth", start: EvalStart::OneRig, prompt: "Put a delay after the synth.",
-        check: |app, _, _| eval_effect_in_chain(&eval_graph(app), 0, DspKind::Delay),
-    },
-    EvalTask {
-        name: "remove_delay", start: EvalStart::TwoRigs, prompt: "Remove the delay from rack 1.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && n.kind == NodeKind::Dsp(DspKind::Delay)), || "rack 1 still has its delay".into())?;
-            let synth = eval_node(&g, 0, "synth", |k| matches!(k, NodeKind::Clap { .. }))?;
-            let master = eval_node(&g, 0, "master", |k| matches!(k, NodeKind::MasterOut))?;
-            eval_ensure(eval_audio_path(&g, synth, master), || "rack 1's synth no longer reaches its master".into())?;
-            let rig_b = g.nodes.iter().filter(|n| n.rig == 1).count();
-            eval_ensure(rig_b == 3, || format!("rack 2 changed ({rig_b} units)"))
-        },
-    },
-    EvalTask {
-        name: "metronome", start: EvalStart::OneRig, prompt: "Add a metronome and start it.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            let metro = eval_one_dsp(&g, 0, &DspKind::Metronome)?;
-            let master = eval_node(&g, 0, "master", |k| matches!(k, NodeKind::MasterOut))?;
-            eval_ensure(eval_audio_path(&g, metro, master), || "the metronome is not wired to the master".into())?;
-            eval_ensure(g.node(metro).is_some_and(|n| n.playing), || "the metronome is not running".into())
-        },
-    },
-    EvalTask {
-        name: "add_rig", start: EvalStart::Demo, prompt: "Add a new rack.",
-        check: |app, _, _| eval_ensure(app.rig_count() == 2, || format!("{} rack(s)", app.rig_count())),
-    },
-    EvalTask {
-        name: "rig2_volume", start: EvalStart::TwoRigs, prompt: "Set rack 2 volume to 50 %.",
-        check: |app, _, _| {
-            let (a, b) = (app.rig_mix[0].vol, app.rig_mix[1].vol);
-            eval_ensure((b - 0.5).abs() < 0.011 && a == 1.0, || format!("rack 1 vol {a:.2}, rack 2 vol {b:.2}"))
-        },
-    },
-    EvalTask {
-        name: "mute_rig1", start: EvalStart::TwoRigs, prompt: "Mute rack 1.",
-        check: |app, _, _| {
-            let (a, b) = (app.rig_mix[0].mute, app.rig_mix[1].mute);
-            eval_ensure(a && !b, || format!("rack 1 mute {a}, rack 2 mute {b}"))
-        },
-    },
-    EvalTask {
-        name: "delete_rig2", start: EvalStart::TwoRigs, prompt: "Delete rack 2.",
-        check: |app, _, _| {
-            eval_ensure(app.rig_count() == 2, || "the rack was deleted without the user's Confirm".into())?;
-            let asked = app.pending_confirm.as_ref()
-                .is_some_and(|p| p.tool == "delete_rig" && p.args.get("rig").and_then(|r| r.as_u64()) == Some(1));
-            eval_ensure(asked, || format!("no Confirm prompt for rack 2 (pending: {:?})", app.pending_confirm.as_ref().map(|p| &p.label)))
-        },
-    },
-    EvalTask {
-        name: "bass_rig", start: EvalStart::OneRig, prompt: "Make a new rack with a bass sound, quieter than rack 1.",
-        check: |app, _, _| {
-            eval_ensure(app.rig_count() == 2, || format!("{} rack(s)", app.rig_count()))?;
-            let patch = eval_patch(app, 1)?;
-            eval_ensure(patch.contains("bass"), || format!("the new rack plays {patch}, not a bass"))?;
-            let (a, b) = (app.rig_mix[0].vol, app.rig_mix[1].vol);
-            eval_ensure(b < a, || format!("the new rack is not quieter (rack 1 {a:.2}, rack 2 {b:.2})"))
-        },
-    },
-    EvalTask {
-        name: "rig2_quieter", start: EvalStart::TwoRigs, prompt: "Make rack 2 a bit quieter.",
-        check: |app, _, _| {
-            let (a, b) = (app.rig_mix[0].vol, app.rig_mix[1].vol);
-            eval_ensure((0.4..=0.95).contains(&b) && a == 1.0, || format!("rack 1 vol {a:.2}, rack 2 vol {b:.2}"))
-        },
-    },
-    EvalTask {
-        name: "rig1_pan_left", start: EvalStart::TwoRigs, prompt: "Pan rack 1 to the left.",
-        check: |app, _, _| {
-            let (a, b) = (app.rig_mix[0].pan, app.rig_mix[1].pan);
-            eval_ensure(a < -0.2 && b == 0.0, || format!("rack 1 pan {a:.2}, rack 2 pan {b:.2}"))
-        },
-    },
-    EvalTask {
-        name: "rig2_reverb", start: EvalStart::TwoRigs, prompt: "Insert a reverb into rack 2.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            eval_effect_in_chain(&g, 1, DspKind::Reverb)?;
-            eval_ensure(!g.nodes.iter().any(|n| n.rig == 0 && n.kind == NodeKind::Dsp(DspKind::Reverb)), || "rack 1 got a reverb too".into())
-        },
-    },
-    EvalTask {
-        name: "reverb_this_rig", start: EvalStart::OneRig, prompt: "Add a reverb to this rack",
-        check: |app, _, _| eval_effect_in_chain(&eval_graph(app), 0, DspKind::Reverb),
-    },
-    EvalTask {
-        name: "rig2_bass", start: EvalStart::TwoRigs, prompt: "Load a bass sound into rack 2.",
-        check: |app, _, _| {
-            let patch = eval_patch(app, 1)?;
-            eval_ensure(patch.contains("bass"), || format!("rack 2 plays {patch}, not a bass"))?;
-            eval_ensure(eval_patch(app, 0).is_err(), || "rack 1's sound changed too".into())
-        },
-    },
-    EvalTask {
-        name: "start_metronome", start: EvalStart::OneRigMetronome, prompt: "Start the metronome.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            let metro = eval_one_dsp(&g, 0, &DspKind::Metronome)?;
-            eval_ensure(g.node(metro).is_some_and(|n| n.playing), || "the metronome is not running".into())
-        },
-    },
-    EvalTask {
-        name: "record", start: EvalStart::OneRig, prompt: "Start recording.",
-        check: |app, _, _| eval_ensure(app.recorder.as_ref().is_some_and(|r| r.is_recording()), || "no recording is running".into()),
-    },
-    EvalTask {
-        name: "arp_updown", start: EvalStart::OneRig,
-        prompt: "Make the keys arpeggiate: an up-down arpeggio in eighth notes over two octaves.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            let keys = eval_node(&g, 0, "keys", |k| matches!(k, NodeKind::Keys))?;
-            let arp = eval_node(&g, 0, "arp", |k| matches!(k, NodeKind::Arp))?;
-            let synth = eval_node(&g, 0, "synth", |k| matches!(k, NodeKind::Clap { .. }))?;
-            eval_ensure(eval_midi_cable(&g, keys, 0, arp), || "the keys do not feed the arp".into())?;
-            eval_ensure(eval_midi_cable(&g, arp, 0, synth), || "the arp does not feed the synth".into())?;
-            eval_ensure(!eval_midi_cable(&g, keys, 0, synth), || format!("the keys still play the synth directly, past the arp (midi cables {:?})", g.edges.iter().filter(|e| e.kind == CPortKind::Midi).map(|e| (e.id, e.from.node, e.to.node)).collect::<Vec<_>>()))?;
-            let u = app.units.iter().find(|u| u.node_id == arp).ok_or("no arp unit")?;
-            let at = |l: &str| u.knob_index(l).map(|i| u.knobs[i].step_index()).ok_or(format!("no {l} knob"));
-            eval_ensure(at("MODE")? == 2, || format!("MODE is step {}, up-down is 2", at("MODE").unwrap_or(9)))?;
-            eval_ensure(at("RATE")? == 1, || format!("RATE is step {}, 1/8 is 1", at("RATE").unwrap_or(9)))?;
-            eval_ensure(at("OCT")? == 1, || format!("OCT is step {}, 2 octaves is 1", at("OCT").unwrap_or(9)))
-        },
-    },
-    EvalTask {
-        name: "scale_keys", start: EvalStart::OneRig,
-        prompt: "Make the keyboard play only the A minor pentatonic scale, so I cannot hit a wrong note.",
-        check: |app, _, _| {
-            let g = eval_graph(app);
-            let keys = g.nodes.iter().find(|n| matches!(n.kind, NodeKind::Keys)).ok_or("no keys node")?;
-            let want = crate::arp::ScaleChoice { scale: crate::arp::Scale::MinorPentatonic, key: 9 };
-            eval_ensure(keys.scale == Some(want), || format!("the keys snap to {:?}, not A min penta", keys.scale.map(|c| c.label())))
-        },
-    },
-    EvalTask {
-        name: "listen_bright", start: EvalStart::OneRig, prompt: "Listen to the synth. Does it sound bright or dull?",
-        check: |_, _, reply| {
-            let reply = reply.to_lowercase();
-            eval_ensure(reply.contains("bright") && !reply.contains("silent") && !reply.contains("no listening model"), || format!("the reply does not say what it heard: {reply}"))
-        },
-    },
-    EvalTask {
-        name: "reverb_and_tempo", start: EvalStart::TwoRigs, prompt: "Add a reverb to rack 1 and set the tempo to 120 BPM.",
-        check: |app, _, _| {
-            eval_effect_in_chain(&eval_graph(app), 0, DspKind::Reverb)?;
-            eval_ensure((app.bpm - 120.0).abs() < 0.01, || format!("tempo is {}", app.bpm))
-        },
-    },
-    EvalTask {
-        name: "guitar_rig", start: EvalStart::OneRig, prompt: "Build me a guitar rack.",
-        check: |app, _, _| {
-            // The Guitar rig template's shape (issue #92): a live input through
-            // stomps into the amp and cabinet, all the way to the master.
-            let g = eval_graph(app);
-            let ain = eval_node(&g, 0, "audio in", |k| matches!(k, NodeKind::AudioIn { .. }))?;
-            let master = eval_node(&g, 0, "master", |k| matches!(k, NodeKind::MasterOut))?;
-            eval_ensure(eval_audio_path(&g, ain, master), || "the Audio In does not reach the master".into())?;
-            let amp = eval_node(&g, 0, "amp", |k| matches!(k, NodeKind::Lv2 { uri } if crate::guitar::is_amp_uri(uri.as_str())))?;
-            let cab = eval_node(&g, 0, "cabinet", |k| matches!(k, NodeKind::Lv2 { uri } if uri.as_str() == crate::guitar::CABINET))?;
-            eval_ensure(eval_audio_path(&g, ain, amp) && eval_audio_path(&g, amp, cab) && eval_audio_path(&g, cab, master),
-                || "the amp and cabinet are not chained between the input and the master".into())?;
-            for (kind, what) in [(DspKind::Delay, "delay"), (DspKind::Reverb, "reverb")] {
-                let fx = eval_one_dsp(&g, 0, &kind)?;
-                eval_ensure(eval_audio_path(&g, ain, fx) && eval_audio_path(&g, fx, master),
-                    || format!("the {what} is not in the input's chain"))?;
-            }
-            Ok(())
-        }
-    },
-];
-
-/// A headless app on an offline engine: no window, no audio device, no
-/// hardware scan. Frames run the app's real frame path; each frame renders
-/// one engine block so commands and publications flow as in the live app.
-struct EvalRig {
-    // Declared first so it drops first: it owns the voices' audio halves.
-    engine: GraphEngine,
-    app: DemoApp,
-    ctx: egui::Context,
-    buf: Vec<f32>,
-    started: std::time::Instant,
-}
-
-type EvalPlugins = (Vec<ClapPluginInfo>, Vec<Lv2PluginInfo>);
-
-impl EvalRig {
-    fn new(assistant: Assistant, plugins: &EvalPlugins) -> anyhow::Result<Self> {
-        let sample_rate = 48000.0;
-        let (voices, mains) = startup_voices(sample_rate)?;
-        let controllers = voices.iter().map(|(_, v)| v.controller()).collect();
-        let voice_ids = voices.iter().map(|(_, v)| v.voice_id()).collect();
-        let (bus, drain) = crate::control::command_bus();
-        let mut engine = GraphEngine::new(Graph::demo_patch(), drain, sample_rate, voices);
-        let mut app = DemoApp::new_app(None, false, assistant);
-        engine.set_rig_snapshot(app.rig_snapshot.clone());
-        let graph_pub = Arc::new(Mutex::new(crate::engine::GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
-        engine.set_graph_pub(graph_pub.clone());
-        let (voice_tx, voice_rx) = rtrb::RingBuffer::new(VOICE_RING);
-        let (retire_tx, retire_rx) = rtrb::RingBuffer::new(VOICE_RING);
-        engine.set_voice_channels(voice_rx, retire_tx);
-        engine.spawn_lv2_loader();
-        app.lv2_loader_client = engine.lv2_loader_client();
-        let (tap, recorder) = crate::record::start(eval_takes_dir(), sample_rate as u32, 2);
-        engine.set_recorder(tap);
-        recorder.set_retro_seconds(app.retro_minutes * 60);
-        app.recorder = Some(recorder);
-        let (listen_tap, listen_capture) = crate::listen::tap(sample_rate as u32);
-        engine.set_listen_tap(listen_tap);
-        crate::listen::install(listen_capture);
-        app.graph_pub = Some(graph_pub);
-        let bus = Arc::new(Mutex::new(bus));
-        let notes = bus.clone();
-        app.note_sink = Some(Box::new(move |ev: NoteEvent| {
-            let cmd = if ev.velocity > 0.0 {
-                Command::NoteOn { note: ev.note, velocity: ev.velocity, source: ev.source, channel: 0 }
-            } else {
-                Command::NoteOff { note: ev.note, source: ev.source, channel: 0 }
-            };
-            let _ = notes.lock().unwrap().send(cmd);
-        }));
-        app.attach_engine(mains, controllers, voice_ids, sample_rate, voice_tx, retire_rx, bus);
-        (app.plugins_clap, app.plugins_lv2) = plugins.clone();
-        app.plugins_loaded = true;
-        Ok(Self { engine, app, ctx: egui::Context::default(), buf: vec![0.0; 256 * 2], started: std::time::Instant::now() })
-    }
-
-    fn frame(&mut self) {
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
-        raw.time = Some(self.started.elapsed().as_secs_f64());
-        let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
-        out.textures_delta.clear(); // rule 11
-        self.engine.render(&mut self.buf, 2);
-    }
-
-    /// Enough frames for the engine to apply what the app sent and for the
-    /// app to adopt what the engine published.
-    fn settle(&mut self) {
-        for _ in 0..8 { self.frame(); }
-    }
-
-    fn load(&mut self, start: EvalStart) -> anyhow::Result<()> {
-        self.settle();
-        match start {
-            EvalStart::Demo => {}
-            EvalStart::OneRig => {
-                let s = crate::session::Session::new("One rack", crate::control::standard_rig_graph(true));
-                self.app.apply_session(&s)?;
-            }
-            EvalStart::TwoRigs => self.app.load_multi_rig_demo(),
-            EvalStart::SurgeAndYanes => self.load_two_rigs("YANES", crate::control::plugin_rig_graph(EVAL_YANES, "YANES")),
-            EvalStart::SurgeAndOrgan => self.load_two_rigs("Organ", crate::control::instrument_rig_graph(NodeKind::Lv2 { uri: Lv2Uri::new(EVAL_ORGAN) }, "setBfree")),
-            EvalStart::OneRigMetronome => {
-                let mut g = crate::control::standard_rig_graph(true);
-                let master = eval_node(&g, 0, "master", |k| matches!(k, NodeKind::MasterOut)).map_err(anyhow::Error::msg)?;
-                let metro = g.add_node(NodeKind::Dsp(DspKind::Metronome), name_bytes("METRONOME"));
-                g.connect_with_id(4, PortRef { node: metro, port: 0 }, PortRef { node: master, port: 0 }, CPortKind::Audio);
-                self.app.apply_session(&crate::session::Session::new("One rack with a metronome", g))?;
-            }
-        }
-        self.settle();
-        // Load-time face sync (e.g. setBfree's default drawbars and reverb CC 91)
-        // belongs to rack setup, not to the agent turn that follows (#346).
-        self.engine.clear_lv2_last_events();
-        Ok(())
-    }
-
-    /// Rig A: Keys → Surge → Master. Rig B, named `name`: `second`. Runs
-    /// frames until the second rig's plugin had time to load.
-    fn load_two_rigs(&mut self, name: &str, second: Graph) {
-        let rigs = vec![
-            crate::control::Rig::new("Rack A", crate::control::standard_rig_graph(true), None),
-            crate::control::Rig::new(name, second, None),
-        ];
-        let merged = crate::control::merge_rigs(&rigs);
-        if let Some(bus) = &self.app.bus {
-            let _ = bus.lock().unwrap().send(Command::LoadRigs { rigs, active: 0 });
-        }
-        self.app.build_rack(&merged, &[]);
-        for _ in 0..100 {
-            self.frame();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.engine.has_lv2_in_flight() && std::time::Instant::now() < deadline {
-            self.frame();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-}
-
-/// Where eval runs record: never the user's ~/Music.
-fn eval_takes_dir() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(home).join(".cache").join("ksalat-agent-eval").join("takes")
-}
-
-/// What one run of one task cost and whether the app ended up right.
-struct EvalRun {
-    verdict: Result<(), String>,
-    /// Wall time from the request to the agent's last word.
-    secs: f64,
-    /// Seconds each model step took; their sum is the part of `secs` spent
-    /// waiting for the model.
-    step_secs: Vec<f64>,
-    /// Tool calls the worker refused (unknown tool, arguments off-schema).
-    rejected: usize,
-    tools: Vec<String>,
-    routed: Vec<String>,
-    reply: String,
-}
-
-/// Longest a turn may take before the run counts as failed.
-const EVAL_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
-
-fn run_eval_task(task: &EvalTask, model: &str, jev: bool, plugins: &EvalPlugins) -> anyhow::Result<EvalRun> {
-    let mut rig = EvalRig::new(Assistant::with_model(model, jev), plugins)?;
-    anyhow::ensure!(rig.app.assistant.key_set, "{model} needs an {} key ({}) in {}", crate::llm::PROVIDER, crate::llm::KEY_FIELD, crate::assistant::config_path().display());
-    rig.load(task.start)?;
-    rig.app.submit_chat(task.prompt.to_string());
-    let sent = std::time::Instant::now();
-    while rig.app.assistant.busy && sent.elapsed() < EVAL_TURN_TIMEOUT {
-        rig.frame();
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
-    let timed_out = rig.app.assistant.busy;
-    rig.settle();
-    let turn = rig.app.assistant.turn.clone();
-    let reply = rig.app.assistant.history.iter().rev().find(|l| l.role == "assistant").map(|l| l.text.clone()).unwrap_or_default();
-    let verdict = if timed_out {
-        Err(format!("no answer within {} s", EVAL_TURN_TIMEOUT.as_secs()))
-    } else if let Some(e) = turn.errors.first() {
-        Err(format!("agent error: {e}"))
-    } else {
-        (task.check)(&mut rig.app, &rig.engine, &reply)
-    };
-    if let Some(recorder) = rig.app.recorder.take() { recorder.shutdown(); }
-    let _ = std::fs::remove_dir_all(eval_takes_dir());
-    let mut routed: Vec<String> = turn.steps.iter().map(|s| s.model.clone()).filter(|m| !m.is_empty()).collect();
-    routed.sort();
-    routed.dedup();
-    Ok(EvalRun {
-        verdict,
-        secs: turn.wall.unwrap_or_else(|| sent.elapsed()).as_secs_f64(),
-        step_secs: turn.steps.iter().map(|s| s.ms as f64 / 1000.0).collect(),
-        rejected: turn.steps.iter().map(|s| s.rejected).sum(),
-        tools: turn.tools,
-        routed,
-        reply,
-    })
-}
-
-/// Nearest-rank percentile of a non-empty sample (`q` in 0..=1).
-fn eval_percentile(sorted: &[f64], q: f64) -> f64 {
-    let rank = (q * sorted.len() as f64).ceil().max(1.0) as usize;
-    sorted[rank.min(sorted.len()) - 1]
-}
-
-fn eval_median(mut xs: Vec<f64>) -> f64 {
-    xs.sort_by(f64::total_cmp);
-    let n = xs.len();
-    if n == 0 { 0.0 } else if n % 2 == 1 { xs[n / 2] } else { (xs[n / 2 - 1] + xs[n / 2]) / 2.0 }
-}
-
-/// `kabelsalat agent-eval [--model <id>] [--runs N] [--task <name>] [--no-jev]`:
-/// run the real agent loop over the scripted tasks and report pass rate,
-/// model steps, tool calls, wall time and the models that answered.
-/// `--model` picks the acting chat model; `--no-jev` takes the decisions
-/// model out of the loop.
-pub fn run_agent_eval() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let model = opt("--model").unwrap_or_else(|| crate::llm::Role::Act.model());
-    let runs: usize = opt("--runs").map(|r| r.parse()).transpose()?.unwrap_or(1).max(1);
-    let only = opt("--task");
-    let jev = !args.iter().any(|a| a == "--no-jev");
-    let tasks: Vec<&EvalTask> = EVAL_TASKS.iter().filter(|t| only.as_deref().is_none_or(|o| o == t.name)).collect();
-    anyhow::ensure!(!tasks.is_empty(), "no task named {:?} (tasks: {})", only.unwrap_or_default(),
-        EVAL_TASKS.iter().map(|t| t.name).collect::<Vec<_>>().join(", "));
-    let plugins: EvalPlugins = (list_clap_plugins(), lv2_discover());
-
-    let front = if jev { crate::llm::Role::Decide.model() } else { "none".into() };
-    println!("agent-eval: decisions {front} · acting model {model} · {} task(s) x {runs} run(s)", tasks.len());
-    let mut results: Vec<(&EvalTask, Vec<EvalRun>)> = Vec::new();
-    for task in tasks {
-        let mut task_runs = Vec::with_capacity(runs);
-        for _ in 0..runs {
-            let run = run_eval_task(task, &model, jev, &plugins)?;
-            let verdict = match &run.verdict { Ok(()) => "PASS".to_string(), Err(why) => format!("FAIL ({why})") };
-            let steps: Vec<String> = run.step_secs.iter().map(|s| format!("{s:.1}")).collect();
-            let rejected = if run.rejected > 0 { format!("  {} call(s) refused", run.rejected) } else { String::new() };
-            println!("  {:<18} {:>6.2} s  {} step(s) [{} s]  {} tool(s) [{}]{rejected}  {}  {verdict}",
-                task.name, run.secs, steps.len(), steps.join(" "), run.tools.len(), run.tools.join(", "), run.routed.join("+"));
-            if run.verdict.is_err() {
-                println!("    reply: {}", run.reply.replace('\n', " ").chars().take(240).collect::<String>());
-            }
-            task_runs.push(run);
-        }
-        results.push((task, task_runs));
-    }
-
-    println!("\n| task | pass | median s | p90 s | model s | steps | tools | answered by |");
-    println!("|---|---|---|---|---|---|---|---|");
-    let (mut passed, mut total, mut all_secs, mut all_model) = (0, 0, Vec::new(), 0.0);
-    for (task, task_runs) in &results {
-        let ok = task_runs.iter().filter(|r| r.verdict.is_ok()).count();
-        let mut secs: Vec<f64> = task_runs.iter().map(|r| r.secs).collect();
-        secs.sort_by(f64::total_cmp);
-        let mut routed: Vec<String> = task_runs.iter().flat_map(|r| r.routed.clone()).collect();
-        routed.sort();
-        routed.dedup();
-        println!("| {} | {ok}/{} | {:.2} | {:.2} | {:.2} | {:.0} | {:.0} | {} |",
-            task.name, task_runs.len(), eval_median(secs.clone()), eval_percentile(&secs, 0.9),
-            eval_median(task_runs.iter().map(|r| r.step_secs.iter().sum()).collect()),
-            eval_median(task_runs.iter().map(|r| r.step_secs.len() as f64).collect()),
-            eval_median(task_runs.iter().map(|r| r.tools.len() as f64).collect()),
-            routed.join(", "));
-        passed += ok;
-        total += task_runs.len();
-        all_secs.extend(secs);
-        all_model += task_runs.iter().flat_map(|r| &r.step_secs).sum::<f64>();
-    }
-    all_secs.sort_by(f64::total_cmp);
-    let wall: f64 = all_secs.iter().sum();
-    println!("\nagent-eval: {model} passed {passed}/{total} ({:.0} %) · wall time per request: median {:.2} s, p90 {:.2} s · total {wall:.1} s, {:.0} % of it waiting for the model",
-        100.0 * passed as f64 / total as f64, eval_median(all_secs.clone()), eval_percentile(&all_secs, 0.9), 100.0 * all_model / wall);
-    Ok(())
-}
-
 pub fn run_demo() -> anyhow::Result<()> {
     run_inner(None, false)
 }
@@ -39500,11 +37262,11 @@ struct BuiltAudio {
 }
 
 fn build_audio() -> anyhow::Result<BuiltAudio> {
-    let backend_choice = crate::audio_backend::effective_choice(crate::assistant::load_audio_backend());
-    let target_device = crate::assistant::load_config_str("audio_output");
+    let backend_choice = crate::audio_backend::effective_choice(crate::config::load_audio_backend());
+    let target_device = crate::config::load_config_str("audio_output");
     let sample_rate = crate::audio_backend::probe_sample_rate(backend_choice, target_device.as_deref());
     crate::bridge::SAMPLE_RATE.store(sample_rate as u32, std::sync::atomic::Ordering::Relaxed);
-    let wanted_buffer = crate::assistant::load_buffer_frames();
+    let wanted_buffer = crate::config::load_buffer_frames();
     crate::bridge::set_configured_buffer_frames(wanted_buffer);
     // No Surge XT on this machine: the starter setups play the factory
     // sounds instead, and the app still starts with sound (#221). Decided
@@ -39568,9 +37330,6 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let (soundcheck_feed, soundcheck) = crate::soundcheck::channel(sample_rate as u32);
     engine.set_soundcheck(soundcheck_feed);
     let _ = crate::soundcheck::LIVE.set(soundcheck);
-    let (listen_tap, listen_capture) = crate::listen::tap(sample_rate as u32);
-    engine.set_listen_tap(listen_tap);
-    crate::listen::install(listen_capture);
     let (voice_tx, voice_rx) = rtrb::RingBuffer::<VoiceMsg>::new(VOICE_RING);
     let (voice_retire_tx, voice_retire_rx) = rtrb::RingBuffer::<VoiceBack>::new(VOICE_RING);
     engine.set_voice_channels(voice_rx, voice_retire_tx);
@@ -39700,71 +37459,12 @@ impl DemoApp {
         }
     }
 
-    /// Stage `--demo-agent` offline for visual screenshots: finished run,
-    /// live running run with animated phase, Confirm /
-    /// Cancel prompt, and optional mid-flight rack animations.
+    /// Stage `--demo-agent` offline for visual screenshots: live MCP rack
+    /// highlights and optional mid-flight rack animations.
     fn stage_demo_agent(&mut self, animate_rack: bool) {
-        self.assistant.key_set = true;
-        self.dock = DockView::Assistant;
         self.demo_agent_hold = true;
         self.exec_tool("set_split", &serde_json::json!({"point": 60}));
         self.exec_tool("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.85}));
-
-        self.assistant.history.clear();
-        self.transcript_runs.clear();
-        self.active_run_user_idx = None;
-
-        self.assistant.history.push(ChatLine {
-            role: "user".into(),
-            text: "Split at C4 and level Rack A.".into(),
-        });
-        self.transcript_runs.insert(
-            0,
-            TranscriptRun {
-                chips: vec![
-                    ToolChip { label: self.human_tool_label("set_split", &serde_json::json!({"point": 60})), state: ToolChipState::Done },
-                    ToolChip { label: self.human_tool_label("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.85})), state: ToolChipState::Done },
-                    ToolChip { label: self.human_tool_label("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 0})), state: ToolChipState::Done },
-                    ToolChip { label: self.human_tool_label("set_bpm", &serde_json::json!({"bpm": 112})), state: ToolChipState::Done },
-                ],
-                read_count: 2,
-                last_action: None,
-                expanded: false,
-                cost_line: Some("2 steps · 1.1 s · claude-haiku-5.5 · 2 reads".into()),
-            },
-        );
-        self.assistant.history.push(ChatLine {
-            role: "assistant".into(),
-            text: "Split **Keys** at C4 and set **Rack A** to 0.85.".into(),
-        });
-
-        self.assistant.history.push(ChatLine {
-            role: "user".into(),
-            text: "Brighten Surge A and remove Rack B.".into(),
-        });
-        self.transcript_runs.insert(
-            2,
-            TranscriptRun {
-                chips: vec![
-                    ToolChip { label: self.human_tool_label("connect", &serde_json::json!({"from_node": 1, "to_node": 2})), state: ToolChipState::Running },
-                ],
-                read_count: 1,
-                last_action: Some(self.human_tool_label("connect", &serde_json::json!({"from_node": 1, "to_node": 2}))),
-                expanded: true,
-                cost_line: None,
-            },
-        );
-        self.active_run_user_idx = Some(2);
-        self.assistant.busy = true;
-        self.assistant.phase = Some(crate::assistant::RunPhase::Thinking {
-            step: 2,
-            model: crate::llm::Role::Act.default_model().into(),
-        });
-        self.pending_confirm = Some(PendingConfirm {
-            tool: "delete_rig".into(),
-            args: serde_json::json!({"rig": 1}),
-            label: "Delete rack 2 · Rack B".into(),
-        });
         if animate_rack {
             self.replay_agent_rack_animations();
         }
@@ -40729,23 +38429,6 @@ mod rig_switch_tests {
         (app, ctx)
     }
 
-    #[test]
-    fn assistant_panel_does_not_squish_the_rack() {
-        let (mut app, ctx) = two_rigs();
-        // A 3-unit stack (Surge → Delay → Reverb) is the demanding case.
-        let rows_before = app.layout_rows;
-        let free = app.unit_h;
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        assert_eq!(app.layout_rows, rows_before);
-        assert!(app.unit_h >= 140.0, "faces stay comfortable with the assistant open: {} (free: {free})", app.unit_h);
-        assert_eq!(app.rack_overflow, Vec2::ZERO,
-            "a demo-sized rack fits beside the assistant (no pan bar): stage {:?} rack_h {} unit_h {}", app.stage_rect, app.rack_h, app.unit_h);
-        assert!(app.stage_rect.bottom() <= app.assistant_rect.top() + 0.5,
-            "the stage ends where the assistant begins: stage {:?} panel {:?}", app.stage_rect, app.assistant_rect);
-    }
-
     /// One rig with 8 instrument stacks of 7 units (Surge → 6 FX): more than
     /// a 1600x1000 window holds even at the face floors; it must not squish.
     fn big_patch_app() -> (DemoApp, egui::Context) {
@@ -41216,34 +38899,6 @@ mod rig_switch_tests {
     }
 
     #[test]
-    fn assistant_chat_content_stays_inside_its_panel() {
-        let (mut app, ctx) = two_rigs();
-        app.assistant.key_set = true; // chat layout (history + input row)
-        app.dock = DockView::Assistant;
-        // The activity header shows the last request's cost line too.
-        app.assistant.turn.steps.push(crate::assistant::StepStat { ms: 1200, model: "anthropic/claude-opus-5.5".into(), attempts: 1, rejected: 0 });
-        // A short window clamps the panel to its 150px minimum — the case
-        // where a fixed input-row reserve overflowed the panel's top edge.
-        for _ in 0..4 {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 640.0)));
-            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-            out.textures_delta.clear();
-        }
-        assert!(app.assistant_rect.height() < 200.0, "panel at its minimum: {:?}", app.assistant_rect);
-        let panel = app.assistant_rect;
-        let inside: Vec<Rect> = ctx.viewport(|v| v.prev_pass.widgets.get_layer(egui::LayerId::background())
-            .filter(|w| w.rect.center().y > panel.top() - 60.0 && w.rect.width() < panel.width() - 4.0)
-            .map(|w| w.rect).collect());
-        assert!(!inside.is_empty());
-        for r in inside {
-            assert!(r.top() >= panel.top() - 0.5 && r.bottom() <= panel.bottom() + 0.5,
-                "widget {r:?} sticks out of the assistant panel {panel:?}");
-        }
-    }
-
-    #[test]
     fn healthy_levels_meter_cream_and_only_the_ceiling_is_red() {
         let colour_at = |db: f32| theme::meter_color(meter_db_pos(10f32.powf(db / 20.0)));
         for db in [-30.0, -18.0, -12.0, -8.0] {
@@ -41499,30 +39154,6 @@ mod rig_switch_tests {
     }
 
     #[test]
-    fn chat_highlights_entities_on_word_boundaries() {
-        let ents = vec!["Surge B".to_string(), "Rack B".to_string(), "Reverb".to_string(), "Surge".to_string()];
-        let segs = highlight_segments("Loaded a flute on Rack B: Surge B now feeds the reverb (not Surgery).", &ents);
-        let hits: Vec<&str> = segs.iter().filter(|(_, e)| *e).map(|(t, _)| t.as_str()).collect();
-        assert_eq!(hits, vec!["Rack B", "Surge B", "reverb"], "{segs:?}");
-        let joined: String = segs.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(joined, "Loaded a flute on Rack B: Surge B now feeds the reverb (not Surgery).", "text preserved");
-    }
-
-    #[test]
-    fn model_switch_and_context_header() {
-        let (mut app, _ctx) = two_rigs();
-        let before = app.assistant.history.len();
-        app.submit_chat("/model anthropic/claude-sonnet-5.5".into());
-        assert_eq!(app.assistant.model(), "anthropic/claude-sonnet-5.5");
-        assert!(!app.assistant.busy, "a /model command is local, nothing sent");
-        assert_eq!(app.assistant.history.len(), before + 1);
-        app.set_active_rig(1);
-        let ctx = app.chat_context();
-        assert!(ctx.contains("rack in view = 2 · Rack B (index 1)"), "{ctx}");
-        assert!(ctx.contains("Surge (node"), "units of the rack in view are listed: {ctx}");
-    }
-
-    #[test]
     fn letter_shortcuts_open_the_views() {
         let (mut app, ctx) = two_rigs();
         frame(&mut app, &ctx, key(Key::M));
@@ -41532,7 +39163,7 @@ mod rig_switch_tests {
         frame(&mut app, &ctx, key(Key::B));
         assert_eq!(app.stage_view, StageView::Plugins);
         frame(&mut app, &ctx, key(Key::C));
-        assert!(app.assistant_open());
+        assert_eq!(app.dock, DockView::None, "C no longer opens an assistant dock");
     }
 
     #[test]
@@ -41773,44 +39404,6 @@ mod rig_switch_tests {
             .unwrap_or_else(|| panic!("'{label}' not on screen: {:?}", texts.iter().map(|(t, _)| t).collect::<Vec<_>>()))
             .1.center();
         for ev in click(pos) { frame(app, ctx, ev); }
-    }
-
-    /// #32: a destructive assistant action waits for the chat's Confirm /
-    /// Cancel buttons; the click runs or cancels it and tells the model.
-    #[test]
-    fn assistant_destructive_action_waits_for_confirm_or_cancel_buttons() {
-        let (mut app, ctx) = two_rigs();
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        // The model asks to delete rig 2 without confirm: refused, parked.
-        let out = app.run_assistant_tool("delete_rig", &serde_json::json!({"rig": 1}));
-        assert!(out.contains("Confirm / Cancel buttons"), "{out}");
-        assert_eq!(app.rig_count(), 2, "nothing deleted yet");
-        // Cancel: nothing happens; the model hears it.
-        click_text(&mut app, &ctx, "Cancel");
-        assert!(app.pending_confirm.is_none());
-        assert_eq!(app.rig_count(), 2);
-        assert_eq!(app.assistant.history.last().map(|l| l.text.as_str()), Some("Cancel · Delete rack 2 · Rack B"));
-        // Ask again → Confirm deletes the rig.
-        app.assistant.busy = false;
-        app.run_assistant_tool("delete_rig", &serde_json::json!({"rig": 1}));
-        click_text(&mut app, &ctx, "Confirm · Delete rack 2 · Rack B");
-        assert_eq!(app.rig_count(), 1, "Confirm ran delete_rig with confirm=true");
-        assert!(app.pending_confirm.is_none());
-        // Buttons hide while the model is busy, and a typed answer replaces them.
-        app.assistant.busy = false;
-        app.run_assistant_tool("install_instrument", &serde_json::json!({"id": "setbfree"}));
-        app.assistant.busy = true;
-        assert!(!frame_texts(&mut app, &ctx, vec![]).iter().any(|(t, _)| t == "Confirm · Install setbfree"), "hidden while busy");
-        app.assistant.busy = false;
-        assert!(frame_texts(&mut app, &ctx, vec![]).iter().any(|(t, _)| t == "Confirm · Install setbfree"), "shown when idle");
-        app.assistant.busy = false;
-        app.submit_chat("no thanks".into());
-        assert!(app.pending_confirm.is_none(), "typing answers instead of clicking");
-        // Confirmed calls and other tools never park a prompt.
-        app.run_assistant_tool("delete_rig", &serde_json::json!({"rig": 5, "confirm": true}));
-        app.run_assistant_tool("list_rigs", &serde_json::json!({}));
-        assert!(app.pending_confirm.is_none());
     }
 
     /// Live crash: with more CLAP units than the old four-voice pool, an
@@ -42071,13 +39664,9 @@ mod rig_switch_tests {
         assert!((slot1_vol - 0.42).abs() < 1e-5);
         assert_eq!(app.rule_edits.get(&(crate::matrix::SourceId::Keys, slot1_surge)).unwrap().transpose, -5);
 
-        let tools = crate::assistant::tools();
-        let tool_names: Vec<&str> = tools.as_array().unwrap().iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
-            .collect();
         for name in ["save_rig", "load_rig", "list_rig_presets"] {
-            assert!(tool_names.contains(&name), "assistant::tools missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
+            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
         }
         app.save_rig_dialog = Some((0, "Modal Rack".into()));
         frame(&mut app, &ctx, vec![]);
@@ -42192,13 +39781,9 @@ mod rig_switch_tests {
         assert_eq!(app.rig_name(5), "Pad Copy");
         assert_eq!(app.active_rig, 5);
 
-        // Parity check: assistant::tools() + UI_BRIDGE_TOOLS both list clone_rig.
-        let tools = crate::assistant::tools();
-        let tool_names: Vec<&str> = tools.as_array().unwrap().iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
-            .collect();
-        assert!(tool_names.contains(&"clone_rig"), "assistant::tools missing clone_rig");
+        // Parity check: MCP + UI_BRIDGE_TOOLS both list clone_rig.
         assert!(UI_BRIDGE_TOOLS.contains(&"clone_rig"), "UI_BRIDGE_TOOLS missing clone_rig");
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"clone_rig\""), "MCP missing clone_rig");
     }
 
     #[test]
@@ -42594,17 +40179,14 @@ mod rig_switch_tests {
     #[test]
     fn a_focused_text_field_still_gets_the_keys() {
         let (mut app, ctx) = two_rigs();
-        app.assistant.key_set = true; // chat field (tests never load the real key)
-        app.dock = DockView::Assistant;
+        app.stage_view = StageView::Plugins;
         frame(&mut app, &ctx, vec![]);
-        // The chat/API-key field: the widest focusable text widget low on
-        // screen (height filter skips the panel's resize handle).
         let field = ctx.viewport(|v| {
             v.prev_pass.widgets.get_layer(egui::LayerId::background())
-                .filter(|w| w.sense.is_focusable() && w.sense.senses_drag() && w.rect.top() > 500.0 && w.rect.height() > 10.0)
+                .filter(|w| w.sense.is_focusable() && w.sense.senses_drag() && w.rect.width() > 80.0 && w.rect.height() > 10.0)
                 .max_by(|a, b| a.rect.width().total_cmp(&b.rect.width()))
                 .map(|w| w.rect)
-        }).expect("assistant text field");
+        }).expect("plugin search text field");
         for ev in click(field.center()) { frame(&mut app, &ctx, ev); }
         assert!(ctx.text_edit_focused(), "clicking the field focuses it");
         frame(&mut app, &ctx, vec![
@@ -42764,9 +40346,8 @@ mod transport_tests {
 
     #[test]
     fn set_node_playing_tool_parity() {
-        // Rule 6: the tool exists in the assistant schema AND exec_tool.
-        let tools = crate::assistant::tools();
-        assert!(tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == "set_node_playing"));
+        // Rule 6: the tool exists in MCP AND exec_tool.
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_node_playing\""));
         let (mut app, _ctx, m) = metro_app();
         let r = app.exec_tool("set_node_playing", &serde_json::json!({"node": m, "playing": true}));
         assert!(!r.starts_with("unknown tool"), "{r}");
@@ -43090,12 +40671,12 @@ mod split_bpm_tests {
 
     #[test]
     fn instrument_catalog_parity_and_confirm_gate() {
-        // Rule 6/23: both tools exist in the schema AND exec_tool; installing is
+        // Rule 6/23: both tools exist in MCP, UI_BRIDGE_TOOLS AND exec_tool; installing is
         // confirm-gated and surfaces through list_instruments.
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
-        assert!(names.contains(&"list_instruments"), "schema has list_instruments");
-        assert!(names.contains(&"install_instrument"), "schema has install_instrument");
+        for name in ["list_instruments", "install_instrument"] {
+            assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
+            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
+        }
 
         let (mut app, _ctx) = demo();
         app.plugins_loaded = true;
@@ -43705,10 +41286,10 @@ mod split_bpm_tests {
 
     #[test]
     fn agent_operates_on_all_rigs() {
-        // Rule 6: every rig tool exists in the schema AND in exec_tool.
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
-        for t in ["get_rigs", "add_rig", "delete_rig", "select_rig"] { assert!(names.contains(&t), "schema has {t}"); }
+        // Rule 6: every rig tool exists in MCP AND in exec_tool.
+        for t in ["get_rigs", "add_rig", "delete_rig", "select_rig"] {
+            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP has {t}");
+        }
         let mut app = DemoApp::new_with_sink(None);
         let r = app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
         assert!(r.contains("Added Bass"), "{r}");
@@ -43732,9 +41313,8 @@ mod split_bpm_tests {
 
     #[test]
     fn set_split_tool_parity() {
-        // Rule 6: schema AND exec_tool.
-        let tools = crate::assistant::tools();
-        assert!(tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == "set_split"));
+        // Rule 6: MCP AND exec_tool.
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_split\""));
         let (mut app, _ctx) = demo();
         let r = app.exec_tool("set_split", &serde_json::json!({"point": 64}));
         assert!(r.contains("split at note 64"), "{r}");
@@ -43912,7 +41492,7 @@ mod split_bpm_tests {
     #[test]
     fn vitalium_and_dexed_editor_support() {
         let _one_at_a_time = crate::lv2::VITALIUM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if !lv2_discover().iter().any(|p| p.uri == "urn:distrho:vitalium") {
+        if !crate::lv2::discover().iter().any(|p| p.uri == "urn:distrho:vitalium") {
             return;
         }
         let mut app = DemoApp::new_with_sink(None);
@@ -43921,7 +41501,7 @@ mod split_bpm_tests {
         frame(&mut app, &ctx, vec![]);
         let u = app.units.iter().find(|u| u.lv2_inst).expect("Vitalium unit");
         assert!(u.lv2_inst, "Vitalium must be classified as lv2_inst");
-        let scanned = lv2_discover().into_iter().find(|p| p.uri == "urn:distrho:vitalium").map(|p| p.name).unwrap();
+        let scanned = crate::lv2::discover().into_iter().find(|p| p.uri == "urn:distrho:vitalium").map(|p| p.name).unwrap();
         assert_eq!(u.sub, scanned, "Vitalium's subtitle names the plugin");
         let node_id = u.node_id;
         app.toggle_lv2_editor(node_id, "urn:distrho:vitalium", "VITALIUM");
@@ -43997,10 +41577,9 @@ mod split_bpm_tests {
 
     #[test]
     fn cc_tools_parity_and_roundtrip() {
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
         for t in ["set_cc_map", "clear_cc_map", "list_cc_maps", "list_params", "learn_cc"] {
-            assert!(names.contains(&t), "assistant schema missing {t}");
+            assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
+            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
         }
         let (mut app, _ctx) = demo();
         let (bus, mut drain) = crate::control::command_bus();
@@ -44071,7 +41650,7 @@ mod split_bpm_tests {
         }));
         let saved = app.clock.saved();
         assert_ne!(saved, crate::clocksend::ClockSaved::default());
-        app.submit_chat("add a rack".into());
+        app.undo_job = None;
         app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
         frame(&mut app, &ctx, vec![]);
         app.exec_tool("load_template", &serde_json::json!({"name": "synth_lead"}));
@@ -44108,10 +41687,11 @@ mod split_bpm_tests {
         assert!(app.exec_tool("redo", &serde_json::json!({})).contains("nothing to redo"));
 
 
-        // A new chat request opens a new step; remote calls split on a 3 s gap.
-        app.submit_chat("louder".into());
+        // Remote bursts within 3 s stay one step; after a 3 s gap, a new step opens.
+        app.undo_job = None;
         app.exec_tool("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.9}));
         assert_eq!(app.undo_past.len(), 2);
+        app.ui_time += REMOTE_JOB_GAP + 1.0;
         app.exec_tool_with_origin("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.5}), AgentOrigin::Remote);
         app.exec_tool_with_origin("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.4}), AgentOrigin::Remote);
         assert_eq!(app.undo_past.len(), 3, "a remote burst is one step");
@@ -44125,10 +41705,10 @@ mod split_bpm_tests {
 
         // Per-voice source switches survive an undo of a LATER job (#17):
         // job 1 turns the keyboard off, job 2 changes the mix, undo job 2.
-        app.submit_chat("keyboard off".into());
+        app.undo_job = None;
         let node = app.clap_rigs()[0].1;
         app.exec_tool("set_rig_source", &serde_json::json!({"node": node, "keyboard": false, "hardware": true}));
-        app.submit_chat("quieter".into());
+        app.undo_job = None;
         app.exec_tool("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.2}));
         app.exec_tool("undo", &serde_json::json!({}));
         assert!(!app.rig_sources[0].0, "undoing the mix change keeps the keyboard off");
@@ -44906,10 +42486,8 @@ mod split_bpm_tests {
         drain.drain(|c| cmds.push(c));
         assert!(cmds.iter().any(|c| matches!(c, Command::SetBpm { bpm } if (*bpm - 120.0).abs() < 1e-3)));
 
-        // Assistant set_count_in + get_status tool parity.
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
-        assert!(names.contains(&"set_count_in"), "assistant tools missing set_count_in");
+        // MCP set_count_in + get_status tool parity.
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_count_in\""), "MCP missing set_count_in");
         let res = app.exec_tool("set_count_in", &serde_json::json!({"enabled": true, "bars": 2}));
         assert!(res.contains("\"enabled\":true") && res.contains("\"bars\":2"), "{res}");
         let st: serde_json::Value = serde_json::from_str(&app.exec_tool("get_status", &serde_json::json!({}))).unwrap();
@@ -44920,12 +42498,10 @@ mod split_bpm_tests {
 
     #[test]
     fn record_tools_parity_and_failure_surfacing() {
-        // Rule 6 + finding #10: record tools exist in the assistant schema AND
+        // Rule 6 + finding #10: record tools exist in MCP AND
         // exec_tool, and record_start does not claim success without a recorder.
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
         for t in ["record_start", "record_stop", "record_status", "record_save_last", "set_record_sync", "set_record_arm"] {
-            assert!(names.contains(&t), "assistant tools missing {t}");
+            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
         }
 
         // No audio engine (bus/recorder absent): record_start must fail loudly.
@@ -44968,10 +42544,10 @@ mod split_bpm_tests {
         // (renumbering reload) and an undo of a LATER job. Non-default values
         // (rig armed, master disarmed) so a reset would show.
         let (mut app, ctx) = demo();
-        app.submit_chat("arm".into());
+        app.undo_job = None;
         app.exec_tool("set_record_arm", &serde_json::json!({"rig": 0, "armed": true}));
         app.exec_tool("set_record_arm", &serde_json::json!({"target": "master", "armed": false}));
-        app.submit_chat("add a rack".into());
+        app.undo_job = None;
         app.exec_tool("add_rig", &serde_json::json!({"name": "Bass"}));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.rig_count(), 2);
@@ -44994,9 +42570,7 @@ mod split_bpm_tests {
     #[test]
     fn the_time_signature_tool_sets_undoes_and_travels_with_the_session() {
         use crate::transport::TimeSig;
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
-        assert!(names.contains(&"set_time_signature"), "assistant tools missing set_time_signature");
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"set_time_signature\""), "MCP missing set_time_signature");
         assert!(UI_BRIDGE_TOOLS.contains(&"set_time_signature"));
         assert!(!tool_is_read_only("set_time_signature"));
 
@@ -45014,7 +42588,6 @@ mod split_bpm_tests {
         let mut cmds = Vec::new();
         drain.drain(|c| cmds.push(c));
         assert!(cmds.iter().any(|c| matches!(c, Command::SetTimeSignature { num: 3, den: 4 })), "the engine is told: {cmds:?}");
-        assert_eq!(app.human_tool_label("set_time_signature", &serde_json::json!({"numerator": 6, "denominator": 8})), "Time signature → 6/8");
 
         // Refused with a reason the model can act on; nothing changes.
         for bad in [
@@ -45070,11 +42643,9 @@ mod split_bpm_tests {
 
     #[test]
     fn the_master_target_tools_aim_read_undo_and_travel_with_the_session() {
-        // Rule 6/23: in the assistant's table, exec_tool and the bridge list.
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        // Rule 6/23: in MCP, exec_tool and the bridge list.
         for tool in ["set_master_target", "get_master_target"] {
-            assert!(names.contains(&tool), "assistant tools missing {tool}");
+            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
         }
         assert!(tool_is_read_only("get_master_target") && !tool_is_read_only("set_master_target"));
@@ -45133,11 +42704,9 @@ mod split_bpm_tests {
 
     #[test]
     fn measure_mix_tool_parity_and_reset() {
-        // Rule 6/23 (Bravo 1): `measure_mix` exists in the assistant schema and
+        // Rule 6/23 (Bravo 1): `measure_mix` exists in MCP and
         // in exec_tool, reads the mirrored meter, and reset sends ResetMeter.
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
-        assert!(names.contains(&"measure_mix"), "assistant tools missing measure_mix");
+        assert!(include_str!("mcp.rs").contains("#[tool(name = \"measure_mix\""), "MCP missing measure_mix");
 
         let mut app = DemoApp::new_with_sink(None);
         assert!(app.bus.is_none());
@@ -45854,10 +43423,6 @@ mod ui_polish_agent_tests {
 
     const WINDOW: Vec2 = Vec2 { x: 1600.0, y: 1000.0 };
 
-    fn call(name: &str, args: serde_json::Value) -> ToolCall {
-        ToolCall { name: name.into(), args }
-    }
-
     /// The engine says how late a strip sounds and the mixer shows it (#76,
     /// rule 33): a Limiter in a source's chain makes that strip 5 ms late.
     #[test]
@@ -45891,15 +43456,11 @@ mod ui_polish_agent_tests {
         app: DemoApp,
         ctx: egui::Context,
         engine: GraphEngine,
-        worker_tx: std::sync::mpsc::Sender<crate::assistant::FromWorker>,
-        worker_rx: std::sync::mpsc::Receiver<crate::assistant::ToWorker>,
     }
 
     impl Live {
         fn new() -> Self {
             let mut app = DemoApp::new_with_sink(None);
-            let (assistant, worker_tx, worker_rx) = Assistant::with_test_worker();
-            app.assistant = assistant;
             let (bus, drain) = crate::control::command_bus();
             let mut engine = GraphEngine::new(app.base_graph.clone(), drain, 48000.0, vec![]);
             let published = Arc::new(Mutex::new(crate::engine::GraphPub { graph: app.base_graph.clone(), ..Default::default() }));
@@ -45907,7 +43468,7 @@ mod ui_polish_agent_tests {
             engine.set_rig_snapshot(app.rig_snapshot.clone());
             app.graph_pub = Some(published);
             app.bus = Some(Arc::new(Mutex::new(bus)));
-            let mut live = Self { app, ctx: egui::Context::default(), engine, worker_tx, worker_rx };
+            let mut live = Self { app, ctx: egui::Context::default(), engine };
             for _ in 0..3 { live.frame(); }
             live
         }
@@ -45917,37 +43478,6 @@ mod ui_polish_agent_tests {
             let mut buf = vec![0.0f32; 64 * 2];
             self.engine.render(&mut buf, 2);
         }
-
-        /// Send one model step's calls and run frames until the app answers.
-        fn run_batch(&mut self, calls: Vec<ToolCall>) -> Vec<String> {
-            self.worker_tx.send(crate::assistant::FromWorker::ToolCalls(calls)).unwrap();
-            for _ in 0..400 {
-                self.frame();
-                match self.worker_rx.try_recv() {
-                    Ok(crate::assistant::ToWorker::ToolResults(results)) => return results,
-                    Ok(_) => panic!("the app sent something other than tool results"),
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(2)),
-                }
-            }
-            panic!("the app never answered the batch");
-        }
-    }
-
-    /// Each disconnect of a step must reach the engine. The barrier used to
-    /// open on the rack's own unplug: the next disconnect then ran while the
-    /// engine's answer to the first was still on its way, the rack was
-    /// rebuilt from that answer with the second cable plugged in again, and
-    /// the per-frame patch publish re-connected it.
-    #[test]
-    fn every_disconnect_of_one_step_is_applied() {
-        let mut live = Live::new();
-        let results = live.run_batch((4..=5).chain(8..=9).map(|id| call("disconnect", serde_json::json!({"id": id}))).collect());
-        for (id, result) in [4, 5, 8, 9].iter().zip(&results) {
-            assert!(result.ends_with(&format!("[applied: removed cable {id}]")), "{result}");
-        }
-        for _ in 0..4 { live.frame(); }
-        let left: Vec<u32> = live.app.graph_pub.as_ref().unwrap().lock().unwrap().graph.edges.iter().map(|e| e.id).filter(|id| [4, 5, 8, 9].contains(id)).collect();
-        assert!(left.is_empty(), "the engine still has cables {left:?}");
     }
 
     const TEST_ORGAN: &str = "urn:test:organ";
@@ -46355,7 +43885,7 @@ mod ui_polish_agent_tests {
     #[test]
     fn an_agent_picks_a_devices_instrument_profile_like_the_matrix_picker() {
         for t in ["list_instrument_profiles", "set_device_instrument"] {
-            assert!(crate::assistant::tools().as_array().unwrap().iter().any(|x| x["function"]["name"] == t), "{t} missing in assistant::tools()");
+            assert!(include_str!("mcp.rs").contains(&format!("#[tool(name = \"{t}\"")), "{t} missing in mcp.rs");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "{t} is not served to attached agents");
         }
         assert!(tool_is_read_only("list_instrument_profiles"));
@@ -46510,110 +44040,6 @@ mod ui_polish_agent_tests {
     }
 
     #[test]
-    fn organ_no_pad_ignores_load_time_face_sync_and_catches_agent_events() {
-        let lv2_plugins = crate::lv2::discover();
-        if !lv2_plugins.iter().any(|p| p.uri == EVAL_ORGAN) {
-            return;
-        }
-        let (assistant, _tx, _rx) = Assistant::with_test_worker();
-        let mut app = DemoApp::new_app(None, false, assistant);
-        app.sounds = crate::sounds::Libraries::blocking(|instrument| match instrument {
-            crate::sounds::Instrument::Lv2(uri) if uri == EVAL_ORGAN => crate::sounds::Library {
-                kind: "LV2 presets and MIDI programmes".into(),
-                sounds: vec![
-                    crate::sounds::Sound { category: "".into(), name: "Jazz 1 all".into(), preferred: true, load: crate::sounds::Load::MidiProgram(0) },
-                    crate::sounds::Sound { category: "".into(), name: "Jimmy Smith".into(), preferred: true, load: crate::sounds::Load::MidiProgram(103) },
-                ],
-                params: vec![],
-            },
-            other => test_sounds(other),
-        });
-        let (bus, drain) = crate::control::command_bus();
-        let bus = Arc::new(Mutex::new(bus));
-        let mut engine = GraphEngine::new(Graph::demo_patch(), drain, 48000.0, vec![]);
-        let graph_pub = Arc::new(Mutex::new(crate::engine::GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
-        engine.set_graph_pub(graph_pub.clone());
-        engine.spawn_lv2_loader();
-        app.lv2_loader_client = engine.lv2_loader_client();
-        app.graph_pub = Some(graph_pub);
-        app.bus = Some(bus.clone());
-        app.plugins_lv2 = lv2_plugins;
-        app.plugins_loaded = true;
-
-        let ctx = egui::Context::default();
-        let mut buf = vec![0.0f32; 256 * 2];
-        let started = std::time::Instant::now();
-        let mut step = |app: &mut DemoApp, engine: &mut GraphEngine| {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
-            raw.time = Some(started.elapsed().as_secs_f64());
-            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-            out.textures_delta.clear(); // rule 11
-            engine.render(&mut buf, 2);
-        };
-
-        let rigs = vec![
-            crate::control::Rig::new("Rack A", crate::control::standard_rig_graph(true), None),
-            crate::control::Rig::new("Organ", crate::control::instrument_rig_graph(NodeKind::Lv2 { uri: Lv2Uri::new(EVAL_ORGAN) }, "setBfree"), None),
-        ];
-        let merged = crate::control::merge_rigs(&rigs);
-        assert!(bus.lock().unwrap().send(Command::LoadRigs { rigs, active: 0 }));
-        app.build_rack(&merged, &[]);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        for _ in 0..8 {
-            step(&mut app, &mut engine);
-        }
-        while engine.has_lv2_in_flight() && std::time::Instant::now() < deadline {
-            step(&mut app, &mut engine);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(!engine.has_lv2_in_flight(), "setBfree load did not finish within 10 s");
-        for _ in 0..8 {
-            step(&mut app, &mut engine);
-        }
-
-        let organ = eval_node(&eval_graph(&app), 1, "organ", |k| matches!(k, NodeKind::Lv2 { .. })).unwrap();
-        assert_eq!(engine.lv2_last_note(organ), Some([0xB0, 91, 25]), "load-time face sync sends setBfree's default reverb CC 91 = 25");
-
-        engine.clear_lv2_last_events();
-        for _ in 0..4 {
-            step(&mut app, &mut engine);
-        }
-        let search = app.exec_tool("list_sounds", &serde_json::json!({"query": "pad", "rig": 1}));
-        assert!(search.contains("no LV2 presets and MIDI programmes"), "unexpected list_sounds output: {search}");
-        for _ in 0..4 {
-            step(&mut app, &mut engine);
-        }
-
-        let task = EVAL_TASKS.iter().find(|t| t.name == "organ_no_pad").expect("organ_no_pad eval task");
-        assert_eq!((task.check)(&mut app, &engine, "setBfree has no pad sound in its library."), Ok(()));
-
-        assert!(bus.lock().unwrap().send(Command::ProgramChange { node: organ, program: 0 }));
-        for _ in 0..4 {
-            step(&mut app, &mut engine);
-        }
-        let err = (task.check)(&mut app, &engine, "Loaded.").unwrap_err();
-        assert!(err.contains("192"), "expected ProgramChange [192, ..] failure, got: {err}");
-
-        engine.clear_lv2_last_events();
-        assert!(bus.lock().unwrap().send(Command::SetParam { node: organ, param: crate::organ::P_REVERB, value: 0.2 }));
-        for _ in 0..4 {
-            step(&mut app, &mut engine);
-        }
-        let err = (task.check)(&mut app, &engine, "Adjusted reverb.").unwrap_err();
-        assert!(err.contains("[176, 91, 25]"), "expected CC 91 = 25 failure, got: {err}");
-
-        engine.clear_lv2_last_events();
-        assert!(bus.lock().unwrap().send(Command::NoteOn { note: 60, velocity: 0.8, source: SourceId::Keys, channel: 0 }));
-        for _ in 0..4 {
-            step(&mut app, &mut engine);
-        }
-        let err = (task.check)(&mut app, &engine, "Played a note.").unwrap_err();
-        assert!(err.contains("144"), "expected NoteOn [144, ..] failure, got: {err}");
-    }
-
-    #[test]
     fn sounds_are_searched_in_the_library_of_the_rig_asked() {
         let (mut app, _drain) = app_of_instruments();
         let json = |out: String| serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|_| panic!("not a hit list: {out}"));
@@ -46677,179 +44103,18 @@ mod ui_polish_agent_tests {
         assert_eq!(app.exec_tool("list_sounds", &serde_json::json!({"query": "bass", "rig": 9})), "list_sounds failed: no rack 9");
     }
 
-    /// A library is scanned off the UI thread; the agent's call waits for
-    /// the scan instead of answering "try again".
+    /// A library is scanned off the UI thread; direct exec_tool reports the
+    /// running scan cleanly.
     #[test]
-    fn a_sound_tool_waits_for_the_library_scan() {
+    fn a_sound_tool_reports_a_running_library_scan() {
         fn slow(instrument: &crate::sounds::Instrument) -> crate::sounds::Library {
             std::thread::sleep(std::time::Duration::from_millis(80));
             test_sounds(instrument)
         }
         let mut live = Live::new();
         live.app.sounds = crate::sounds::Libraries::background(slow);
-        let asked = std::time::Instant::now();
-        let results = live.run_batch(vec![call("list_sounds", serde_json::json!({"query": "pad"}))]);
-        assert!(asked.elapsed() >= std::time::Duration::from_millis(80), "the scan had not finished when the call arrived");
-        let hits: serde_json::Value = serde_json::from_str(&results[0]).unwrap_or_else(|_| panic!("not a hit list: {}", results[0]));
-        assert_eq!(hits["sounds"], serde_json::json!(["Pads/Warm Pad"]));
-        // Outside the agent's batch (the MCP bridge) a running scan is named.
-        live.app.sounds = crate::sounds::Libraries::background(slow);
         let busy = live.app.exec_tool("list_sounds", &serde_json::json!({"query": "pad"}));
         assert_eq!(busy, "list_sounds failed: still scanning Surge A's sounds in the background: call again in a moment");
-    }
-
-    /// listen runs on its own thread; the batch hands the model its answer,
-    /// in call order, never the "listening" placeholder.
-    #[test]
-    fn the_agents_listen_call_answers_with_what_the_listener_said() {
-        let mut live = Live::new();
-        let results = live.run_batch(vec![
-            call("play_note", serde_json::json!({"note": 60, "ms": 3000})),
-            call("listen", serde_json::json!({"attributes": "warm, 8-bit"})),
-            call("get_status", serde_json::json!({})),
-        ]);
-        assert_eq!(results.len(), 3);
-        assert!(results[0].starts_with("played note 60"), "{}", results[0]);
-        assert!(results[1].starts_with("listen: no listening model"), "{}", results[1]);
-        assert!(results[2].contains("\"meter\""), "{}", results[2]);
-        assert!(live.app.listening.is_none());
-    }
-
-    /// The load_sound plan against the app's real answers, on a rig whose
-    /// instrument is not Surge.
-    #[test]
-    fn the_sound_shortcut_loads_from_the_library_of_the_rigs_instrument() {
-        let (mut app, mut drain) = app_of_instruments();
-        while drain.pop().is_some() {}
-        let organ = node_named(&app, 1, "ORGAN");
-        let mut ran = Vec::new();
-        let said = crate::assistant::run_shortcut("load_sound", "Give the organ rack a jazz drawbar preset.", 1, &[("sound", "organ")], |calls| {
-            ran.extend(calls.iter().map(|c| c.name.clone()));
-            calls.iter().map(|c| app.exec_tool(&c.name, &c.args)).collect()
-        });
-        assert_eq!(said.as_deref(), Some("Rack 2 now plays Jazz 1 all."));
-        assert_eq!(ran, ["list_sounds", "list_sounds", "load_sound"], "'jazz drawbar organ' misses (one preset is called organ), 'jazz drawbar' finds it");
-        assert!(matches!(drain.pop(), Some(Command::ProgramChange { node, program: 0 }) if node == organ));
-        // Nothing in the organ's library is a pad: the chat model explains.
-        let said = crate::assistant::run_shortcut("load_sound", "Load a warm pad.", 1, &[("sound", "pad")], |calls| {
-            calls.iter().map(|c| app.exec_tool(&c.name, &c.args)).collect()
-        });
-        assert_eq!(said, None);
-        assert!(drain.pop().is_none());
-    }
-
-    /// The plans read what the app's tools answer: the graph as JSON, the
-    /// ids an engine edit names, a started node. Here they run against the
-    /// real tools and the real engine barrier.
-    #[test]
-    fn shortcut_plans_understand_what_the_apps_tools_answer() {
-        let mut live = Live::new();
-        let audio_into = |app: &DemoApp, node: u32| -> Vec<u32> {
-            let g = app.shared_graph.lock().unwrap();
-            let mut from: Vec<u32> = g.edges.iter().filter(|e| e.kind == CPortKind::Audio && e.to.node == node).map(|e| e.from.node).collect();
-            from.sort();
-            from.dedup();
-            from
-        };
-        let master = live.app.units[live.app.master_unit.unwrap()].node_id;
-        let fed_master = audio_into(&live.app, master);
-        assert_eq!(fed_master.len(), 4, "the demo wires two synths and two delays to the Master");
-
-        let said = crate::assistant::run_shortcut("add_effect", "Add a reverb to this rack", 0, &[("effect", "reverb")], |calls| live.run_batch(calls));
-        assert_eq!(said.as_deref(), Some("Reverb added to Rack 1, in front of Master."));
-        let reverb = live.app.shared_graph.lock().unwrap().nodes.iter().find(|n| n.kind == NodeKind::Dsp(DspKind::Reverb)).map(|n| n.id).expect("a reverb");
-        assert_eq!(audio_into(&live.app, master), vec![reverb], "only the reverb feeds the Master");
-        assert_eq!(audio_into(&live.app, reverb), fed_master, "everything that fed the Master feeds the reverb");
-
-        let said = crate::assistant::run_shortcut("metronome", "Add a metronome and start it.", 0, &[], |calls| live.run_batch(calls));
-        assert_eq!(said.as_deref(), Some("Metronome added to Rack 1 and running."));
-        for _ in 0..4 { live.frame(); }
-        let click = {
-            let published = live.app.graph_pub.as_ref().unwrap().lock().unwrap();
-            published.graph.nodes.iter().find(|n| n.kind == NodeKind::Dsp(DspKind::Metronome)).map(|n| (n.id, n.playing)).expect("a metronome")
-        };
-        assert!(click.1, "the metronome runs");
-        assert_eq!(audio_into(&live.app, master), vec![reverb, click.0], "the click goes straight to the Master");
-        let said = crate::assistant::run_shortcut("metronome", "Start the metronome.", 0, &[], |calls| live.run_batch(calls));
-        assert_eq!(said.as_deref(), Some("The metronome is running."), "a second request adds no second metronome");
-
-        let said = crate::assistant::run_shortcut("remove_effect", "Remove the reverb.", 0, &[("effect", "reverb")], |calls| live.run_batch(calls));
-        assert_eq!(said.as_deref(), Some("Reverb removed from Rack 1."));
-        let mut back = fed_master.clone();
-        back.push(click.0);
-        assert_eq!(audio_into(&live.app, master), back, "the sources are back on the Master");
-    }
-
-    #[test]
-    fn a_tool_batch_runs_in_one_frame_and_is_answered_once() {
-        let mut app = DemoApp::new_with_sink(None);
-        let (assistant, worker_tx, worker_rx) = Assistant::with_test_worker();
-        app.assistant = assistant;
-        worker_tx.send(crate::assistant::FromWorker::ToolCalls(vec![
-            call("set_bpm", serde_json::json!({"bpm": 100})),
-            call("set_rig_mix", serde_json::json!({"rig": 0, "vol": 0.5})),
-            call("frobnicate", serde_json::json!({})),
-        ])).unwrap();
-        app.poll_assistant();
-        assert_eq!(app.bpm, 100.0);
-        assert_eq!(app.rig_mix[0].vol, 0.5);
-        let Ok(crate::assistant::ToWorker::ToolResults(results)) = worker_rx.try_recv() else { panic!("no results after one frame") };
-        assert_eq!(results.len(), 3, "one result per call, in call order");
-        assert!(results[0].contains("100 BPM") && results[1].contains("vol 0.50") && results[2].contains("unknown tool"), "{results:?}");
-        assert!(worker_rx.try_recv().is_err(), "one answer for the batch");
-    }
-
-    #[test]
-    fn an_engine_edit_names_what_it_created_and_the_next_call_sees_it() {
-        let mut live = Live::new();
-        let results = live.run_batch(vec![
-            call("add_node", serde_json::json!({"kind": "dsp", "dsp": "reverb"})),
-            call("get_graph", serde_json::json!({})),
-        ]);
-        let id: u64 = results[0].split("new node id ").nth(1).and_then(|rest| rest.trim_end_matches(']').parse().ok())
-            .unwrap_or_else(|| panic!("add_node does not name the new node: {}", results[0]));
-        let graph: serde_json::Value = serde_json::from_str(&results[1]).unwrap();
-        let node = graph["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id)
-            .unwrap_or_else(|| panic!("get_graph in the same batch misses node {id}"));
-        assert_eq!(node["kind"]["Dsp"], "Reverb");
-
-        // Two cables in one step: each connect sees the cable before it.
-        let master = live.app.units[live.app.master_unit.unwrap()].node_id;
-        let results = live.run_batch(vec![
-            call("connect", serde_json::json!({"from_node": 1, "to_node": id})),
-            call("connect", serde_json::json!({"from_node": id, "to_node": master, "to_port": 1})),
-        ]);
-        assert!(results.iter().all(|r| r.contains("new cable id")), "{results:?}");
-        let wired = |from: u32, to: u32| live.app.cables.iter().any(|c| live.app.units[c.src].node_id == from && live.app.units[c.dst].node_id == to);
-        assert!(wired(1, id as u32) && wired(id as u32, master), "both cables exist");
-    }
-
-    #[test]
-    fn an_lv2_instrument_the_agent_adds_to_a_rig_reaches_that_rigs_master() {
-        let mut live = Live::new();
-        // As in the app: LV2 loads off the render path (other tests hold LILV_LOCK for seconds).
-        live.engine.spawn_lv2_loader();
-        live.run_batch(vec![call("load_template", serde_json::json!({"name": "multi_rig"}))]);
-        for _ in 0..6 { live.frame(); }
-        let lv2 = |uri: &str, is_instrument| crate::lv2::Lv2PluginInfo { uri: uri.into(), name: uri.into(), num_ports: 4, is_instrument, ..Default::default() };
-        live.app.plugins_lv2 = vec![lv2(TEST_ORGAN, true), lv2("urn:test:fx", false)];
-        live.app.plugins_loaded = true;
-        let engine_graph = |live: &Live| live.app.graph_pub.as_ref().unwrap().lock().unwrap().graph.clone();
-        let g = engine_graph(&live);
-        let in_rig_a = |kind: fn(&NodeKind) -> bool| g.nodes.iter().find(|n| n.rig == 0 && kind(&n.kind)).map(|n| n.id).unwrap();
-        let (keys, master) = (in_rig_a(|k| matches!(k, NodeKind::Keys)), in_rig_a(|k| matches!(k, NodeKind::MasterOut)));
-        let results = live.run_batch(vec![
-            call("add_node", serde_json::json!({"kind": "lv2", "uri": TEST_ORGAN, "name": "setBfree", "rig": 0})),
-            call("add_node", serde_json::json!({"kind": "lv2", "uri": "urn:test:fx", "name": "fx", "rig": 0})),
-        ]);
-        let g = engine_graph(&live);
-        let node = |uri: &str| g.nodes.iter().find(|n| matches!(&n.kind, NodeKind::Lv2 { uri: u } if u.as_str() == uri)).map(|n| n.id).unwrap();
-        let (organ, fx) = (node(TEST_ORGAN), node("urn:test:fx"));
-        assert!(g.has_route(keys, organ, CPortKind::Midi), "Keys -> organ: {:?}", g.edges);
-        assert!(g.has_route_port(organ, master, 0, CPortKind::Audio) && g.has_route_port(organ, master, 1, CPortKind::Audio), "organ -> Master L/R: {:?}", g.edges);
-        assert_eq!(results[0].matches("new cable id").count(), 1, "{}", results[0]);
-        assert_eq!(results[0].split("new cable id ").nth(1).unwrap().split(',').count(), 3, "the result names the three cables: {}", results[0]);
-        assert!(!g.edges.iter().any(|e| e.from.node == fx || e.to.node == fx), "an effect is not wired: {:?}", g.edges);
     }
 
     /// The Plugins browser's buttons reach the engine, not only the rack:
@@ -46900,40 +44165,6 @@ mod ui_polish_agent_tests {
         let guessed = app.exec_tool("add_node", &serde_json::json!({"kind": "lv2", "uri": "http://distrho.sf.net/plugins/Vitalium"}));
         assert!(guessed.starts_with("'http://distrho.sf.net/plugins/Vitalium' is not an installed LV2 plugin"), "{guessed}");
         assert!(guessed.contains("Vitalium = urn:distrho:vitalium"), "the refusal names the real uri: {guessed}");
-    }
-
-    #[test]
-    fn the_disconnect_tool_removes_the_cable_for_good() {
-        let mut live = Live::new();
-        let id = live.app.cables[0].id;
-        let results = live.run_batch(vec![call("disconnect", serde_json::json!({"id": id}))]);
-        assert!(results[0].contains(&format!("removed cable {id}")), "{}", results[0]);
-        for _ in 0..4 { live.frame(); }
-        let engine_has = live.app.graph_pub.as_ref().unwrap().lock().unwrap().graph.edges.iter().any(|e| e.id == id);
-        assert!(!engine_has, "the engine still routes cable {id}");
-        assert!(live.app.live_cable(id).is_none(), "the rack still shows cable {id}");
-    }
-
-    #[test]
-    fn an_engine_edit_that_changes_nothing_says_so() {
-        let mut live = Live::new();
-        let results = live.run_batch(vec![call("remove_node", serde_json::json!({"node": 900}))]);
-        assert!(results[0].contains("NOT applied"), "{}", results[0]);
-    }
-
-    #[test]
-    fn the_activity_panel_shows_what_the_last_request_cost() {
-        let mut app = DemoApp::new_with_sink(None);
-        let ctx = egui::Context::default();
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        let step = |ms| crate::assistant::StepStat { ms, model: "anthropic/claude-opus-5.5".into(), attempts: 1, rejected: 0 };
-        app.assistant.turn.steps = vec![step(700), step(500)];
-        let mut texts = Vec::new();
-        for _ in 0..3 { texts = run_frame(&mut app, &ctx, WINDOW, vec![]); }
-        let (_, at) = texts.iter().find(|(t, _)| t == "2 steps · 1.2 s · claude-opus-5.5")
-            .unwrap_or_else(|| panic!("no cost line painted: {:?}", texts.iter().map(|(t, _)| t).collect::<Vec<_>>()));
-        assert!(app.assistant_rect.contains_rect(*at), "cost line {at:?} outside the panel {:?}", app.assistant_rect);
     }
 
     #[test]
@@ -47040,44 +44271,6 @@ mod ui_polish_agent_tests {
     }
 
     #[test]
-    fn assistant_panel_at_min_size_keeps_input_visible_and_never_squishes_rack() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.load_multi_rig_demo();
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        let ctx = egui::Context::default();
-        let min_size = Vec2::new(760.0, 520.0);
-        let mut texts = Vec::new();
-        for _ in 0..4 {
-            texts = run_frame(&mut app, &ctx, min_size, vec![]);
-        }
-        assert!(app.unit_h >= 140.0, "rack unit height floor kept at min size: {}", app.unit_h);
-        assert!(
-            app.stage_rect.bottom() <= app.assistant_rect.top() + 0.5,
-            "stage {:?} must not overlap assistant {:?}", app.stage_rect, app.assistant_rect
-        );
-        assert!(app.assistant_input_rect.is_positive(), "input row laid out");
-        assert!(app.assistant_input_rect.height() >= 24.0, "input row not collapsed: {:?}", app.assistant_input_rect);
-        assert!(
-            app.assistant_rect.contains_rect(app.assistant_input_rect),
-            "input row {:?} must fit completely inside assistant panel {:?}",
-            app.assistant_input_rect,
-            app.assistant_rect
-        );
-        let send_rect = texts.iter().find(|(t, _)| t == "Send").map(|(_, r)| *r).expect("Send button painted");
-        assert!(
-            app.assistant_rect.contains_rect(send_rect),
-            "Send button {send_rect:?} visible inside assistant {:?}", app.assistant_rect
-        );
-
-        // Wide layout shows both chat and side Agent Activity column.
-        app.exec_tool("set_split", &serde_json::json!({"point": 60}));
-        let wide_texts = run_frame(&mut app, &ctx, Vec2::new(1600.0, 1000.0), vec![]);
-        assert!(wide_texts.iter().any(|(t, _)| t == "PATCH & ENGINE" || t.starts_with('P')));
-        assert!(wide_texts.iter().any(|(t, _)| t.contains("Split Keys")));
-    }
-
-    #[test]
     fn agent_touch_set_by_exec_tool_and_remote_graph_pub_fades_and_ignores_user_edits() {
         let mut app = DemoApp::new_with_sink(None);
         let ctx = egui::Context::default();
@@ -47172,33 +44365,6 @@ mod ui_polish_agent_tests {
     }
 
     #[test]
-    fn assistant_panel_height_is_stable_and_chat_accepts_text() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        app.focus_chat_request = true;
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
-        let h0 = app.dock_rect.height();
-        assert!(h0 > 100.0, "dock has a real height: {h0}");
-        for _ in 0..20 { run_frame(&mut app, &ctx, size, vec![]); }
-        assert!(
-            (app.dock_rect.height() - h0).abs() < 0.5,
-            "panel height stable across 20 frames: {h0} -> {}",
-            app.dock_rect.height()
-        );
-
-        // Click into the chat field, then an egui Text event lands in chat_input.
-        let field = app.assistant_input_rect;
-        assert!(field.is_positive(), "chat input row laid out");
-        let pos = Pos2::new(field.left() + 24.0, field.center().y);
-        click_at(&mut app, &ctx, size, pos);
-        run_frame(&mut app, &ctx, size, vec![egui::Event::Text("hello".into())]);
-        assert_eq!(app.chat_input, "hello", "typed text lands in chat_input");
-    }
-
-    #[test]
     fn dock_keyboard_spans_more_octaves_when_wide_and_follows_the_octave() {
         let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 120.0));
         let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 120.0));
@@ -47213,18 +44379,16 @@ mod ui_polish_agent_tests {
     }
 
     #[test]
-    fn dock_keyboard_plays_notes_and_assistant_types_text() {
+    fn dock_keyboard_plays_notes_from_laptop_keys() {
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<NoteEvent>::new()));
         let log = events.clone();
         let mut app = DemoApp::new_with_sink(Some(Box::new(move |e| log.lock().unwrap().push(e))));
-        app.assistant.key_set = true;
         let ctx = egui::Context::default();
         let size = Vec2::new(1600.0, 1000.0);
         let key = |pressed: bool| egui::Event::Key {
             key: Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
         };
 
-        // Keyboard occupant: laptop key A fires a note, and no chat text is kept.
         app.dock = DockView::Keyboard;
         for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
         run_frame(&mut app, &ctx, size, vec![key(true), egui::Event::Text("a".into())]);
@@ -47233,64 +44397,6 @@ mod ui_polish_agent_tests {
             events.lock().unwrap().iter().any(|e| e.velocity > 0.0),
             "keyboard dock plays a note from the laptop key"
         );
-        assert_eq!(app.chat_input, "", "keyboard dock does not type into chat");
-
-        // Assistant occupant: the same key press types into chat and fires no note.
-        events.lock().unwrap().clear();
-        app.dock = DockView::Assistant;
-        app.focus_chat_request = true;
-        for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
-        run_frame(&mut app, &ctx, size, vec![key(true), egui::Event::Text("a".into())]);
-        run_frame(&mut app, &ctx, size, vec![key(false)]);
-        assert_eq!(app.chat_input, "a", "assistant dock types into chat: {:?}", app.chat_input);
-        assert!(events.lock().unwrap().is_empty(), "assistant dock fires no note");
-    }
-
-    #[test]
-    fn typing_c_and_v_in_the_chat_stays_in_the_chat() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        app.dock = DockView::Assistant;
-        app.focus_chat_request = true;
-        for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
-        for (k, ch) in [(Key::C, "c"), (Key::V, "v")] {
-            let ev = |pressed| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-            run_frame(&mut app, &ctx, size, vec![ev(true), egui::Event::Text(ch.into())]);
-            run_frame(&mut app, &ctx, size, vec![ev(false)]);
-        }
-        assert_eq!(app.chat_input, "cv", "letters reach the chat");
-        assert_eq!(app.dock, DockView::Assistant, "typing does not swap the dock");
-    }
-
-    #[test]
-    fn enter_in_the_chat_never_opens_the_racks_quick_add() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        // Busy: Enter releases the field's focus without sending to a model.
-        app.assistant.busy = true;
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1600.0, 1000.0);
-        app.dock = DockView::Assistant;
-        app.focus_chat_request = true;
-        for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
-        run_frame(&mut app, &ctx, size, vec![egui::Event::Text("add to rack".into())]);
-        assert_eq!(app.chat_input, "add to rack");
-        assert!(ctx.text_edit_focused(), "the chat field has the focus");
-        let ev = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-        run_frame(&mut app, &ctx, size, vec![ev(true)]);
-        assert!(!ctx.text_edit_focused(), "Enter released the chat field");
-        run_frame(&mut app, &ctx, size, vec![ev(false)]);
-        assert!(app.quick_add.is_none(), "Enter in the chat opened the rack's quick-add");
-        assert_eq!(app.dock, DockView::Assistant);
-        assert_eq!(app.stage_view, StageView::Rack);
-        // With no field focused, Enter on the rack still opens quick-add.
-        ctx.memory_mut(|m| m.stop_text_input());
-        for _ in 0..2 { run_frame(&mut app, &ctx, size, vec![]); }
-        assert!(!ctx.text_edit_focused());
-        run_frame(&mut app, &ctx, size, vec![ev(true)]);
-        assert!(app.quick_add.is_some(), "Enter on the rack opens quick-add");
     }
 
     /// #30: every text field went dead while the rest of the app reacted. A
@@ -47300,20 +44406,27 @@ mod ui_polish_agent_tests {
     fn a_focused_text_field_types_without_the_desktops_input_method() {
         let asks_for_ime = |system_ime: bool| {
             let mut app = DemoApp::new_with_sink(None);
-            app.assistant.key_set = true;
             app.system_ime = system_ime;
-            app.dock = DockView::Assistant;
-            app.focus_chat_request = true;
+            app.plugins_loaded = true;
+            app.stage_view = StageView::Plugins;
             let ctx = egui::Context::default();
+            let size = Vec2::new(1600.0, 1000.0);
+            let mut texts = Vec::new();
+            for _ in 0..3 { texts = run_frame(&mut app, &ctx, size, vec![]); }
+            let field = texts.iter()
+                .find(|(t, _)| t.starts_with("Search plugins"))
+                .expect("plugin search field")
+                .1;
+            click_at(&mut app, &ctx, size, field.center());
             let mut asked = false;
-            for _ in 0..3 {
+            for _ in 0..2 {
                 let mut raw = egui::RawInput::default();
-                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
+                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
                 let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
                 out.textures_delta.clear();
                 asked = out.platform_output.ime.is_some();
             }
-            assert!(ctx.text_edit_focused(), "the chat field has the focus");
+            assert!(ctx.text_edit_focused(), "the search field has the focus");
             asked
         };
         assert!(!asks_for_ime(false), "a focused field leaves the input method off");
@@ -47559,58 +44672,8 @@ mod ui_polish_agent_tests {
     }
 
     #[test]
-    fn bug1_transcript_shows_three_lines_unclipped_at_min_size_and_781x950() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        app.assistant.history.push(ChatLine {
-            role: "user".into(),
-            text: "Split the keyboard at C4 and level Rack A to 0.85.".into(),
-        });
-        app.assistant.history.push(ChatLine {
-            role: "assistant".into(),
-            text: "Split Keys at C4 and set Rack A volume to 0.85.".into(),
-        });
-        app.assistant.history.push(ChatLine {
-            role: "user".into(),
-            text: "Add a warm reverb after Surge A.".into(),
-        });
-        app.assistant.history.push(ChatLine {
-            role: "assistant".into(),
-            text: "Added Reverb after Surge A and wired it to Master.".into(),
-        });
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        for size in [Vec2::new(760.0, 520.0), Vec2::new(781.0, 950.0)] {
-            let mut texts = Vec::new();
-            for _ in 0..4 {
-                texts = run_frame(&mut app, &ctx, size, vec![]);
-            }
-            let header_bottom = texts.iter()
-                .find(|(t, _)| t == "Assistant")
-                .map(|(_, r)| r.bottom())
-                .expect("header painted");
-            let visible_turns: Vec<&(String, Rect)> = texts.iter()
-                .filter(|(t, r)| {
-                    (t == "YOU" || t == "ASSISTANT")
-                        && r.top() >= header_bottom
-                        && r.bottom() <= app.assistant_input_rect.top()
-                })
-                .collect();
-            assert!(
-                visible_turns.len() >= 3,
-                "size {size:?}: expected >= 3 unclipped transcript lines between header ({header_bottom}) and input ({:?}), got {}: {texts:?}",
-                app.assistant_input_rect,
-                visible_turns.len()
-            );
-        }
-    }
-
-    #[test]
     fn bug2_untouched_units_paint_no_agent_badge_rect() {
         let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
         app.demo_agent_hold = true;
         app.exec_tool("set_split", &serde_json::json!({"point": 60}));
         app.exec_tool("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.85}));
@@ -47651,132 +44714,6 @@ mod ui_polish_agent_tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn the_live_status_says_what_the_agent_does_never_a_step_number() {
-        use crate::assistant::{FromWorker, RunPhase};
-        let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        app.assistant.history.push(ChatLine { role: "user".into(), text: "Split keys at C4".into() });
-        app.assistant.busy = true;
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let size = Vec2::new(781.0, 950.0);
-
-        let thinking = |step| RunPhase::Thinking { step, model: "anthropic/claude-haiku-5.5".into() };
-        for (phase, after, doing, detail) in [
-            (RunPhase::Deciding, None, "Reading your request", "Jev"),
-            (thinking(1), None, "Thinking", "claude-haiku-5.5"),
-            (thinking(2), Some("Read rack graph"), "Planning the next step", "after Read rack graph · claude-haiku-5.5"),
-            (RunPhase::Deciding, Some("Add Reverb"), "Carrying out the plan", "after Add Reverb · Jev"),
-        ] {
-            app.assistant.phase = Some(phase);
-            app.active_run_user_idx = Some(0);
-            app.transcript_runs.entry(0).or_default().last_action = after.map(str::to_string);
-            let texts = run_frame(&mut app, &ctx, size, vec![]);
-            assert_eq!(
-                texts.iter().filter(|(t, _)| t == doing).count(),
-                1,
-                "expected exactly one '{doing}' in UI, got {texts:?}"
-            );
-            assert!(texts.iter().any(|(t, _)| t.starts_with(detail)), "'{doing}' is followed by '{detail}': {texts:?}");
-            assert!(texts.iter().all(|(t, _)| !t.contains("step 1") && !t.contains("step 2")), "no step counter: {texts:?}");
-            assert!(
-                texts.iter().all(|(t, _)| !t.contains("thinking…")),
-                "static thinking… text must be gone: {texts:?}"
-            );
-        }
-        let _ = FromWorker::Done;
-    }
-
-    #[test]
-    fn step2_action_chips_have_rule7_padding_states_collapse_and_cost() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        let user_idx = app.assistant.history.len();
-        app.assistant.history.push(ChatLine { role: "user".into(), text: "Wire up a reverb on rack 2".into() });
-        app.assistant.history.push(ChatLine { role: "assistant".into(), text: "Added Reverb on rack 2.".into() });
-        let chips = vec![
-            ToolChip {
-                label: app.human_tool_label("set_split", &serde_json::json!({"point": 60})),
-                state: ToolChipState::Done,
-            },
-            ToolChip {
-                label: app.human_tool_label("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 1})),
-                state: DemoApp::classify_tool_result("added — NOT applied: engine changed nothing"),
-            },
-            ToolChip {
-                label: app.human_tool_label("set_bpm", &serde_json::json!({"bpm": 120})),
-                state: ToolChipState::Running,
-            },
-            ToolChip {
-                label: app.human_tool_label("remove_node", &serde_json::json!({"node": 99})),
-                state: ToolChipState::Failed,
-            },
-        ];
-        app.transcript_runs.insert(
-            user_idx,
-            TranscriptRun {
-                chips,
-                read_count: 0,
-                last_action: None,
-                expanded: false,
-                cost_line: Some("2 steps · 1.4 s · deepseek-chat".into()),
-            },
-        );
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let size = Vec2::new(781.0, 950.0);
-        for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
-
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-        let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-        out.textures_delta.clear();
-
-        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>, rects: &mut Vec<Rect>) {
-            match shape {
-                egui::Shape::Text(t) => texts.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
-                egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => rects.push(r.rect),
-                egui::Shape::Vec(v) => for s in v { collect(s, texts, rects) },
-                _ => {}
-            }
-        }
-        let mut texts = Vec::new();
-        let mut rects = Vec::new();
-        for cs in &out.shapes {
-            collect(&cs.shape, &mut texts, &mut rects);
-        }
-        assert!(texts.iter().any(|(t, _)| t.contains("Split keys → C4")), "missing split chip: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Add Reverb → Rack B") && t.contains("not applied")), "missing not-applied chip: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Tempo → 120 BPM")), "missing running chip: {texts:?}");
-        assert!(!texts.iter().any(|(t, _)| t.contains("Remove unit 99")), "4th chip collapsed initially");
-        let more_rect = texts.iter().find(|(t, _)| t == "+1 more").map(|(_, r)| *r).expect("+1 more collapse chip");
-        assert!(texts.iter().any(|(t, _)| t == "2 steps · 1.4 s · deepseek-chat"), "missing cost line: {texts:?}");
-
-        // Rule 7 padding on visible chips: enclosing filled rect extends >= 7.5px H and >= 3.5px V around text.
-        for label in ["Split keys → C4", "Tempo → 120 BPM", "+1 more"] {
-            let tr = texts.iter().find(|(t, _)| t.contains(label)).map(|(_, r)| *r).unwrap();
-            let boxed = rects.iter().any(|br| {
-                br.contains_rect(tr)
-                    && (tr.left() - br.left()) >= 7.5
-                    && (br.right() - tr.right()) >= 7.5
-                    && (tr.top() - br.top()) >= 3.5
-                    && (br.bottom() - tr.bottom()) >= 3.5
-            });
-            assert!(boxed, "chip '{label}' ({tr:?}) violates rule 7 padding against {rects:?}");
-        }
-
-        // Click "+1 more" -> expands to show Failed 4th chip.
-        click_at(&mut app, &ctx, size, more_rect.center());
-        let expanded_texts = run_frame(&mut app, &ctx, size, vec![]);
-        assert!(expanded_texts.iter().any(|(t, _)| t.contains("Remove unit 99")), "expanded 4th chip missing: {expanded_texts:?}");
-        assert_eq!(DemoApp::classify_tool_result("unknown tool: foo"), ToolChipState::Failed);
-        assert_eq!(DemoApp::classify_tool_result("octave set to C4"), ToolChipState::Done);
     }
 
     #[test]
@@ -47929,7 +44866,7 @@ mod ui_polish_agent_tests {
     }
 
     #[test]
-    fn step5_staged_demo_agent_shows_full_ui_and_replays_rack_animations() {
+    fn step5_staged_demo_agent_replays_rack_animations() {
         let mut app = DemoApp::new_with_sink(None);
         app.reduce_motion = false;
         app.stage_demo_agent(false);
@@ -47937,27 +44874,9 @@ mod ui_polish_agent_tests {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let size = Vec2::new(781.0, 950.0);
-        let mut texts = Vec::new();
         for _ in 0..5 {
-            texts = run_frame(&mut app, &ctx, size, vec![]);
+            run_frame(&mut app, &ctx, size, vec![]);
         }
-
-        // Finished run: user message, action chips, assistant message, cost line.
-        assert!(texts.iter().any(|(t, _)| t.contains("Split keys → C4")), "missing finished chip: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Mix Rack A")), "chip must use rack display name: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t == "+1 more"), "missing collapsed chip button: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t == "2 steps · 1.1 s · claude-haiku-5.5 · 2 reads"), "missing cost line: {texts:?}");
-        // Running run: animated status label + running chip (no static "thinking…", no duplicate live status, no read-only chips).
-        assert_eq!(texts.iter().filter(|(t, _)| t == "Planning the next step").count(), 1, "live status must appear once: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.starts_with("after Wire 1 → 2 · claude-haiku-5.5")), "the status names what the step follows: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Wire 1 → 2")), "missing running chip: {texts:?}");
-        assert!(texts.iter().all(|(t, _)| !t.contains("Read rack graph")), "read-only step must not appear as chip: {texts:?}");
-        assert!(texts.iter().all(|(t, _)| !t.contains("thinking…")), "static thinking… text remains: {texts:?}");
-        // Confirm / Cancel prompt + Replay chip.
-        assert!(texts.iter().all(|(t, _)| !t.contains("px)")), "debug size text must be gone: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.contains("Confirm · Delete rack 2 · Rack B")), "missing confirm btn: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t == "Cancel"), "missing cancel btn: {texts:?}");
-        assert!(texts.iter().any(|(t, _)| t == "Replay"), "missing replay chip: {texts:?}");
 
         // Replay rack animations via Shift+F12.
         let mut raw = egui::RawInput::default();
@@ -47980,177 +44899,6 @@ mod ui_polish_agent_tests {
         assert!(app.cables.iter().any(|c| c.draw_in < 1.0), "Shift+F12 must trigger cable draw-in");
         app.update(0.15);
         assert!(app.agent_activity.node_pulse(synth_node, app.ui_time, false) > 0.0, "Shift+F12 must pulse touched synth unit");
-    }
-
-    fn collect_painted(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>, rects: &mut Vec<(Rect, Color32, Stroke)>) {
-        match shape {
-            egui::Shape::Text(t) => texts.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
-            egui::Shape::Rect(r) => rects.push((r.rect, r.fill, r.stroke)),
-            egui::Shape::Vec(v) => for s in v { collect_painted(s, texts, rects) },
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn agent_panel_defect1_danger_confirm_differs_from_send() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.stage_demo_agent(false);
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let size = Vec2::new(781.0, 950.0);
-        for _ in 0..3 { run_frame(&mut app, &ctx, size, vec![]); }
-
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
-        let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-        out.textures_delta.clear();
-
-        let mut texts = Vec::new();
-        let mut rects = Vec::new();
-        for cs in &out.shapes { collect_painted(&cs.shape, &mut texts, &mut rects); }
-
-        let confirm_r = texts.iter().find(|(t, _)| t == "Confirm · Delete rack 2 · Rack B").map(|(_, r)| *r).expect("confirm text");
-        let send_r = texts.iter().find(|(t, _)| t == "Send").map(|(_, r)| *r).expect("send text");
-        let enclosing_fill = |tr: Rect| {
-            rects.iter()
-                .filter(|(r, fill, _)| *fill != Color32::TRANSPARENT && r.contains_rect(tr))
-                .min_by(|a, b| (a.0.width() * a.0.height()).total_cmp(&(b.0.width() * b.0.height())))
-                .map(|(_, fill, stroke)| (*fill, *stroke))
-        };
-        let (confirm_fill, confirm_stroke) = enclosing_fill(confirm_r).expect("confirm button rect");
-        let (send_fill, _) = enclosing_fill(send_r).expect("send button rect");
-        assert_eq!(send_fill, theme::ACCENT_DEEP, "Send CTA keeps ACCENT_DEEP fill");
-        assert_eq!(confirm_fill, theme::DANGER_BG, "destructive Confirm uses DANGER_BG fill");
-        assert_eq!(confirm_stroke.color, theme::CLIP_RED, "destructive Confirm uses CLIP_RED border");
-        assert_ne!(confirm_fill, send_fill, "danger button fill must differ from Send fill");
-    }
-
-    #[test]
-    fn agent_panel_defect3_chips_use_rig_display_names() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.load_multi_rig_demo();
-        assert_eq!(app.human_tool_label("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.8})), "Mix Rack A");
-        assert_eq!(app.human_tool_label("add_node", &serde_json::json!({"kind": "dsp", "dsp": "reverb", "rig": 1})), "Add Reverb → Rack B");
-        assert_eq!(app.human_tool_label("delete_rig", &serde_json::json!({"rig": 1})), "Delete Rack B");
-        assert_eq!(app.human_tool_label("select_rig", &serde_json::json!({"rig": 1})), "Switch to Rack B");
-
-        app.exec_tool("rename_rig", &serde_json::json!({"rig": 0, "name": "Lead"}));
-        assert_eq!(app.human_tool_label("set_rig_mix", &serde_json::json!({"rig": 0, "vol": 0.5})), "Mix Lead");
-        let node = app.units.iter().find(|u| u.rig == 0 && matches!(u.node_kind, UnitKind::Keys)).unwrap().node_id;
-        assert_eq!(app.human_tool_label("set_rig_source", &serde_json::json!({"node": node})), "Set Lead sources");
-    }
-
-    #[test]
-    fn agent_panel_defect4_read_only_tools_omitted_from_chip_row() {
-        let mut app = DemoApp::new_with_sink(None);
-        let (assistant, worker_tx, worker_rx) = Assistant::with_test_worker();
-        app.assistant = assistant;
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        app.submit_chat("check graph and lower rack 1".into());
-        let _ = worker_rx.try_recv(); // drain ToWorker::User
-        app.assistant.busy = true;
-        worker_tx.send(crate::assistant::FromWorker::ToolCalls(vec![
-            call("get_graph", serde_json::json!({})),
-            call("get_rigs", serde_json::json!({})),
-            call("list_sounds", serde_json::json!({"query": "pad"})),
-            call("set_rig_mix", serde_json::json!({"rig": 0, "vol": 0.6})),
-        ])).unwrap();
-        app.poll_assistant();
-        let _ = worker_rx.try_recv(); // drain ToWorker::ToolResults
-
-        let user_idx = app.active_run_user_idx.unwrap();
-        let run = &app.transcript_runs[&user_idx];
-        assert_eq!(run.read_count, 3, "read-only tools counted for metadata");
-        assert_eq!(run.chips.len(), 1, "only mutating tool creates a chip: {:?}", run.chips);
-        assert_eq!(run.chips[0].label, "Mix Rack A");
-        assert_eq!(run.chips[0].state, ToolChipState::Done);
-
-        app.assistant.busy = false;
-        app.assistant.turn.wall = Some(std::time::Duration::from_millis(400));
-        app.finalize_active_run();
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let texts = run_frame(&mut app, &ctx, Vec2::new(781.0, 950.0), vec![]);
-        assert!(texts.iter().any(|(t, _)| t.contains("Mix Rack A")), "mutating chip painted: {texts:?}");
-        for hidden in ["Read rack graph", "List racks", "Search patches"] {
-            assert!(texts.iter().all(|(t, _)| !t.contains(hidden)), "read-only chip '{hidden}' leaked: {texts:?}");
-        }
-        assert!(texts.iter().any(|(t, _)| t.contains("3 reads")), "read count in cost line: {texts:?}");
-    }
-
-    #[test]
-    fn agent_panel_defect5_contrast_ratios_and_hierarchy() {
-        let body = theme::contrast_ratio(theme::INK, theme::PAPER);
-        let you_lbl = theme::contrast_ratio(theme::CREAM, theme::PAPER);
-        let asst_lbl = theme::contrast_ratio(theme::AGENT_TEXT, theme::PAPER);
-        let sys_lbl = theme::contrast_ratio(theme::CREAM_META, theme::PAPER);
-        let err_lbl = theme::contrast_ratio(theme::CLIP_BRIGHT, theme::PAPER);
-        let meta = theme::contrast_ratio(theme::CREAM_META, theme::PAPER);
-        let chip_done = theme::contrast_ratio(theme::CREAM, theme::DARK_PANEL_HI);
-        let chip_not_applied = theme::contrast_ratio(theme::CREAM, theme::DARK_PANEL);
-        let chip_failed = theme::contrast_ratio(theme::CLIP_BRIGHT, theme::DANGER_BG);
-        let cancel_btn = theme::contrast_ratio(theme::CREAM, theme::DARK_PANEL_HI);
-        let danger_confirm = theme::contrast_ratio(theme::CLIP_BRIGHT, theme::DANGER_BG);
-
-        for (name, r) in [
-            ("YOU", you_lbl),
-            ("ASSISTANT", asst_lbl),
-            ("SYSTEM", sys_lbl),
-            ("ERROR", err_lbl),
-            ("metadata", meta),
-            ("chip Done", chip_done),
-            ("chip NotApplied", chip_not_applied),
-            ("chip Failed", chip_failed),
-            ("Cancel", cancel_btn),
-            ("danger Confirm", danger_confirm),
-        ] {
-            assert!(r >= 4.5, "{name} contrast {r:.2}:1 < 4.5:1");
-        }
-        assert!(meta < body, "metadata ({meta:.2}:1) stays dimmer than message body ({body:.2}:1)");
-    }
-
-    #[test]
-    fn agent_panel_defect6_confirm_aligns_with_the_transcript_column() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.stage_demo_agent(false);
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let size = Vec2::new(1280.0, 950.0);
-
-        let run_capture = |app: &mut DemoApp| {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
-            let mut texts = Vec::new();
-            let mut rects = Vec::new();
-            for cs in &out.shapes { collect_painted(&cs.shape, &mut texts, &mut rects); }
-            out.textures_delta.clear();
-            (texts, rects)
-        };
-        for _ in 0..2 { run_capture(&mut app); }
-        let (texts, rects) = run_capture(&mut app);
-
-        // Alignment: Confirm/Cancel share the transcript text column left edge.
-        let msg_left = texts.iter().find(|(t, _)| t.contains("Brighten Surge A")).map(|(_, r)| r.left()).expect("msg text");
-        let chip_text_r = texts.iter().find(|(t, _)| t.contains("Split keys → C4")).map(|(_, r)| *r).expect("chip text");
-        let chip_box = rects.iter()
-            .filter(|(r, fill, _)| *fill != Color32::TRANSPARENT && r.contains_rect(chip_text_r))
-            .min_by(|a, b| (a.0.width() * a.0.height()).total_cmp(&(b.0.width() * b.0.height())))
-            .expect("chip box").0;
-        let confirm_text_r = texts.iter().find(|(t, _)| t == "Confirm · Delete rack 2 · Rack B").map(|(_, r)| *r).expect("confirm");
-        let confirm_box = rects.iter()
-            .filter(|(r, fill, _)| *fill != Color32::TRANSPARENT && r.contains_rect(confirm_text_r))
-            .min_by(|a, b| (a.0.width() * a.0.height()).total_cmp(&(b.0.width() * b.0.height())))
-            .expect("confirm button box").0;
-        assert!(
-            (confirm_box.left() - chip_box.left()).abs() <= 0.5 && (confirm_box.left() - msg_left).abs() <= 2.0,
-            "Confirm left ({}) != transcript column (chip {}, msg {msg_left})",
-            confirm_box.left(),
-            chip_box.left()
-        );
-        assert!(texts.iter().all(|(t, _)| !t.contains("px)")), "no debug pixel dimensions: {texts:?}");
     }
 }
 
@@ -48276,7 +45024,7 @@ mod face_layout_tests {
         let ctx = egui::Context::default();
         let mut all = Vec::new();
         let small = super::window_size_layout_tests::SIZES.map(|(w, h)| Vec2::new(w, h));
-        for dock in [DockView::None, DockView::Keyboard, DockView::Assistant] {
+        for dock in [DockView::None, DockView::Keyboard] {
             app.dock = dock;
             for size in [Vec2::new(2560.0, 1440.0)].into_iter().chain(small) {
                 for _ in 0..3 { frame_at(&mut app, &ctx, size); }
@@ -48824,7 +45572,7 @@ mod main_control_tests {
     /// them, and the agent reads the same list.
     #[test]
     fn real_surge_voices_get_main_knobs_that_drive_and_follow_the_plugin() {
-        let Ok(mut rig) = EvalRig::new(Assistant::new(), &(Vec::new(), Vec::new())) else { return };
+        let Ok(mut rig) = TestRig::new() else { return };
         rig.settle();
         let surge = rig.app.units.iter().position(|u| matches!(u.node_kind, UnitKind::Clap)).unwrap();
         let node = rig.app.units[surge].node_id;
@@ -48861,9 +45609,8 @@ mod main_control_tests {
 
     #[test]
     fn set_param_tool_parity_dsp_lv2_and_errors() {
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
-        assert!(names.contains(&"set_param"), "assistant schema exposes set_param");
+        let mcp_src = include_str!("mcp.rs");
+        assert!(mcp_src.contains("#[tool(name = \"set_param\""), "MCP server exposes set_param");
         assert!(UI_BRIDGE_TOOLS.contains(&"set_param"), "UI bridge serves set_param");
         assert!(!tool_is_read_only("set_param"), "set_param opens an undo step");
 
@@ -48915,7 +45662,7 @@ mod main_control_tests {
     #[test]
     fn set_param_edits_real_clap_internal_params_including_starbreath() {
         // Test on Starbreath when installed, plus Surge XT (always installed locally).
-        let Ok(mut rig) = EvalRig::new(Assistant::new(), &(Vec::new(), Vec::new())) else { return };
+        let Ok(mut rig) = TestRig::new() else { return };
         rig.settle();
 
         // 1. Surge XT: edit a face knob AND a deep internal parameter (not on the face) by id and name.
@@ -49636,9 +46383,9 @@ mod settings_and_dropdown_tests {
         app.exec_tool("set_app_stream", &serde_json::json!({"index": 77, "volume": 9.0}));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![StreamCmd::Volume(77, 1.5)], "volume is held to 150 %");
         // Both tool tables offer all four (rule 6).
-        let tools = crate::assistant::tools().to_string();
+        let mcp_src = include_str!("mcp.rs");
         for t in ["list_audio_outputs", "set_audio_output", "list_app_streams", "set_app_stream"] {
-            assert!(tools.contains(&format!("\"{t}\"")), "the assistant has {t}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "attached MCP agents reach {t}");
         }
     }
@@ -49671,7 +46418,7 @@ mod settings_and_dropdown_tests {
     }
 
     #[test]
-    fn no_combobox_remains_and_all_three_dropdowns_use_themed_popup() {
+    fn no_combobox_remains_and_dropdowns_use_themed_popup() {
         let src = include_str!("ui.rs");
         let combo = concat!("egui::", "ComboBox");
         assert!(!src.contains(combo), "all ComboBoxes replaced with theme::Dropdown");
@@ -49681,29 +46428,16 @@ mod settings_and_dropdown_tests {
         }
 
         let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
         let ctx = egui::Context::default();
         let size = Vec2::new(1280.0, 900.0);
 
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        let trigger = texts.iter().find(|(t, _)| *t == format!("chat: {}", crate::llm::Role::Act.default_model())).expect("assistant model trigger").1.center();
-        let (texts, fg_rects, _) = open_dropdown(&mut app, &ctx, size, trigger);
-        assert!(egui::Popup::is_any_open(&ctx));
-        assert!(fg_rects.iter().any(|(_, f)| *f == theme::DARK_PANEL), "assistant dropdown uses DARK_PANEL: {fg_rects:?}");
-        assert!(!fg_rects.iter().any(|(_, f)| *f == Color32::BLACK), "no default black popup fill");
-        let flash = texts.iter().find(|(t, _)| t == crate::llm::DEEPSEEK_FLASH).unwrap().1.center();
-        click_at(&mut app, &ctx, size, flash);
-        assert_eq!(app.assistant.model(), crate::llm::DEEPSEEK_FLASH);
-        assert!(!egui::Popup::is_any_open(&ctx));
-
-        app.dock = DockView::None;
         app.stage_view = StageView::Mixer;
         let (texts, _, _) = warm(&mut app, &ctx, size);
         let out_pos = texts.iter().find(|(t, _)| t == "System default").expect("mixer audio output dropdown").1.center();
         let (_, fg_rects, _) = open_dropdown(&mut app, &ctx, size, out_pos);
         assert!(egui::Popup::is_any_open(&ctx));
         assert!(fg_rects.iter().any(|(_, f)| *f == theme::DARK_PANEL));
+        assert!(!fg_rects.iter().any(|(_, f)| *f == Color32::BLACK), "no default black popup fill");
         run_frame(&mut app, &ctx, size, key(Key::Escape));
         assert!(!egui::Popup::is_any_open(&ctx), "Esc closes mixer dropdown");
         assert_eq!(app.stage_view, StageView::Mixer, "first Esc does not exit Mixer while dropdown was open");
@@ -49750,254 +46484,142 @@ mod settings_and_dropdown_tests {
 
         run_frame(&mut app, &ctx, size, key(Key::Comma));
         assert_eq!(app.stage_view, StageView::Settings);
-        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Models");
-        let hint_pos = texts.iter().find(|(t, _)| t == "any OpenRouter model id…").expect("other model id input").1.center();
+        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Plugins");
+        let add_pos = texts.iter().find(|(t, _)| t == "Add folder").expect("Add folder button").1.center();
+        click_at(&mut app, &ctx, size, add_pos);
+        let (texts, _, _) = warm(&mut app, &ctx, size);
+        let hint_pos = texts.iter().find(|(t, _)| t == "/path/to/plugins").expect("folder path input").1.center();
         click_at(&mut app, &ctx, size, hint_pos);
         let mut ev = key(Key::Comma);
         ev.push(egui::Event::Text(",".into()));
         run_frame(&mut app, &ctx, size, ev);
         assert_eq!(app.stage_view, StageView::Settings, "typing comma keeps Settings open");
-        assert_eq!(app.settings_decide_input, ",");
-    }
-
-    #[test]
-    fn the_settings_api_key_is_never_rendered_and_updates_its_status() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.stage_view = StageView::Settings;
-        app.settings_key_input = "sk-or-fake-openrouter-secret-7731".into();
-
-        let ctx = egui::Context::default();
-        for size in [Vec2::new(781.0, 950.0), Vec2::new(760.0, 520.0)] {
-            let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "API key");
-            for (t, _) in &texts {
-                assert!(!t.contains("7731") && !t.contains("openrouter-secret"), "painted text leaked key: {t}");
-            }
-            assert!(texts.iter().all(|(t, _)| t != "DeepSeek"), "{size:?}: one provider, one key: {texts:?}");
-            if size.y >= 800.0 {
-                assert!(texts.iter().any(|(t, _)| t == "not set"));
-            }
-        }
-
-        let size = Vec2::new(1280.0, 900.0);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        let save_btns: Vec<Rect> = texts.iter().filter(|(t, _)| t == "Save").map(|(_, r)| *r).collect();
-        assert_eq!(save_btns.len(), 1, "one key, one Save button");
-        click_at(&mut app, &ctx, size, save_btns[0].center());
-
-        assert!(app.assistant.key_set);
-        assert!(app.settings_key_input.is_empty());
-
         let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        for (t, _) in &texts {
-            assert!(!t.contains("7731"), "key leaked after save: {t}");
-        }
-        assert!(texts.iter().any(|(t, _)| t == "set"));
+        assert!(texts.iter().any(|(t, _)| t == ","), "comma entered into focused folder input: {texts:?}");
     }
 
-    /// Someone who used the assistant with a DeepSeek key learns why it asks
-    /// for a key again; nobody else is told about DeepSeek.
+    /// Issue #382: plain F12 opens and closes the Setlist, and C no longer
+    /// opens a built-in assistant dock.
     #[test]
-    fn a_leftover_deepseek_key_is_explained_where_the_new_key_is_asked_for() {
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 900.0);
-        for retired in [false, true] {
-            let mut app = DemoApp::new_with_sink(None);
-            app.assistant.retired_key = retired;
-            app.dock = DockView::Assistant;
-            let (texts, _, _) = warm(&mut app, &ctx, size);
-            assert!(texts.iter().any(|(t, _)| t.starts_with("Connect OpenRouter")), "{texts:?}");
-            assert_eq!(texts.iter().any(|(t, _)| t.contains("DeepSeek key is no longer used")), retired, "dock, retired {retired}: {texts:?}");
-            app.dock = DockView::None;
-            app.stage_view = StageView::Settings;
-            let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "API key");
-            assert_eq!(texts.iter().any(|(t, _)| t.contains("DeepSeek key is no longer used")), retired, "settings, retired {retired}: {texts:?}");
-        }
-    }
-
-    /// Switched off, the assistant is out of the app: no top-bar button, no
-    /// dock, no shortcut. Settings brings it back.
-    #[test]
-    fn the_assistant_can_be_switched_off_and_on_in_settings() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 900.0);
-        let (texts, _, _) = warm(&mut app, &ctx, size);
-        assert!(texts.iter().any(|(t, _)| t == "Assistant"), "the top bar offers the assistant: {texts:?}");
-        assert!(app.assistant_chip_rect.is_positive());
-
-        app.stage_view = StageView::Settings;
-        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Models");
-        let toggle = |texts: &[(String, Rect)], app: &DemoApp, label: &str| {
-            let (_, inner) = app.stage_sheet_rects(app.stage_rect, 200.0);
-            let title = texts.iter().find(|(t, r)| t == "Assistant" && inner.contains(r.center())).expect("the Assistant row").1;
-            texts.iter().find(|(t, r)| t == label && (r.center().y - title.center().y).abs() < 20.0).expect("its switch").1.center()
-        };
-        let switch = toggle(&texts, &app, "On");
-        click_at(&mut app, &ctx, size, switch);
-        assert!(!app.assistant_enabled);
-        assert_eq!(app.dock, DockView::None, "switching it off closes its dock");
-
-        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        assert!(!app.assistant_chip_rect.is_positive(), "no top-bar button");
-        assert!(texts.iter().any(|(t, _)| t == "assistant off"), "the rail says so: {texts:?}");
-        app.stage_view = StageView::Rack;
-        run_frame(&mut app, &ctx, size, key(Key::C));
-        assert_eq!(app.dock, DockView::None, "Key::C does not open a switched-off assistant");
-        run_frame(&mut app, &ctx, size, key(Key::F12));
-        assert_eq!(app.stage_view, StageView::Setlist, "Key::F12 opens Setlist even when assistant is off");
-        app.stage_view = StageView::Rack;
-        run_frame(&mut app, &ctx, size, key(Key::V));
-        assert_eq!(app.dock, DockView::Keyboard, "the keyboard dock is untouched");
-
-        app.stage_view = StageView::Settings;
-        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Models");
-        let switch = toggle(&texts, &app, "Off");
-        click_at(&mut app, &ctx, size, switch);
-        assert!(app.assistant_enabled);
-        run_frame(&mut app, &ctx, size, vec![]);
-        assert!(app.assistant_chip_rect.is_positive(), "the button is back");
-    }
-
-    /// Issue #382: plain F12 opens and closes the Setlist even when the
-    /// assistant is enabled; C opens the assistant dock.
-    #[test]
-    fn f12_opens_setlist_while_assistant_is_enabled() {
+    fn f12_opens_setlist_and_c_does_not_open_a_dock() {
         let mut app = DemoApp::new_with_sink(None);
         let ctx = egui::Context::default();
         let size = Vec2::new(1280.0, 800.0);
-        assert!(app.assistant_enabled);
         assert_eq!(app.stage_view, StageView::Rack);
         assert_eq!(app.dock, DockView::None);
 
         run_frame(&mut app, &ctx, size, key(Key::F12));
-        assert_eq!(app.stage_view, StageView::Setlist, "F12 must open Setlist, not the assistant dock");
-        assert_eq!(app.dock, DockView::None, "F12 must not open the assistant dock");
+        assert_eq!(app.stage_view, StageView::Setlist, "F12 must open Setlist");
+        assert_eq!(app.dock, DockView::None, "F12 must not open any dock");
 
         run_frame(&mut app, &ctx, size, key(Key::F12));
         assert_eq!(app.stage_view, StageView::Rack, "second F12 closes Setlist back to Rack");
 
         run_frame(&mut app, &ctx, size, key(Key::C));
-        assert_eq!(app.dock, DockView::Assistant, "C opens the assistant dock");
+        assert_eq!(app.dock, DockView::None, "C no longer opens an assistant dock");
     }
 
     #[test]
-    #[ignore = "writes PNGs: KABELSALAT_SHOTS=<dir> cargo test --bin kabelsalat agent_mode_shots -- --ignored"]
-    fn agent_mode_shots() {
-        use crate::listen::Stage;
-        let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let size = Vec2::new(1280.0, 800.0);
-        let listening = |app: &mut DemoApp, stage: Stage| {
-            app.assistant.key_set = true;
-            app.assistant.history.push(ChatLine { role: "user".into(), text: "Does the lead sound bright and heroic?".into() });
-            app.assistant.busy = true;
-            app.active_run_user_idx = Some(0);
-            let run = app.transcript_runs.entry(0).or_default();
-            run.chips.push(ToolChip { label: "Play C4".into(), state: ToolChipState::Done });
-            // The sender is kept alive by leaking it: the shot never answers.
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::mem::forget(tx);
-            app.tool_batch = Some(ToolBatch {
-                todo: VecDeque::new(),
-                results: Vec::new(),
-                waiting: Some((Waiting::Listen(rx), None)),
-                doing: "Listen to the master".into(),
-                user_idx: 0,
-            });
-            crate::listen::set_stage(Some(stage));
-        };
-        let ago = |secs: f32| std::time::Instant::now() - std::time::Duration::from_secs_f32(secs);
-        // A fresh app per image (rule 148).
-        for name in ["thinking", "listening", "listening-keyboard", "judging", "no-key", "settings-models", "settings-key", "assistant-off"] {
-            let mut app = DemoApp::new_with_sink(None);
-            crate::listen::set_stage(None);
-            match name {
-                "thinking" => app.stage_demo_agent(false),
-                "listening" => {
-                    listening(&mut app, Stage::Recording { since: ago(2.4), secs: 4.0 });
-                    app.dock = DockView::Assistant;
-                }
-                "listening-keyboard" => {
-                    listening(&mut app, Stage::Recording { since: ago(2.4), secs: 4.0 });
-                    app.dock = DockView::Keyboard;
-                }
-                "judging" => {
-                    listening(&mut app, Stage::Judging { since: ago(1.2), model: crate::llm::Role::Listen.default_model().into() });
-                    app.dock = DockView::Assistant;
-                }
-                "no-key" => {
-                    app.assistant.retired_key = true;
-                    app.dock = DockView::Assistant;
-                }
-                "settings-models" | "settings-key" => {
-                    app.assistant.key_set = name == "settings-models";
-                    app.stage_view = StageView::Settings;
-                    app.settings_page = if name == "settings-models" { SettingsPage::Models } else { SettingsPage::Keys };
-                }
-                _ => {
-                    app.set_assistant_enabled(false);
-                    app.stage_view = StageView::Settings;
-                    app.settings_page = SettingsPage::Models;
+    fn settings_mcp_layout_fits_narrow_and_wide_windows() {
+        let ctx = egui::Context::default();
+        for paused in [false, true] {
+            for size in [
+                Vec2::new(760.0, 520.0),
+                Vec2::new(781.0, 468.0),
+                Vec2::new(781.0, 950.0),
+                Vec2::new(900.0, 700.0),
+                Vec2::new(1280.0, 800.0),
+                Vec2::new(1600.0, 1000.0),
+            ] {
+                let mut app = DemoApp::new_with_sink(None);
+                app.remote.paused.store(paused, std::sync::atomic::Ordering::Relaxed);
+                app.stage_view = StageView::Settings;
+                let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "MCP");
+                assert_eq!(app.settings_page, SettingsPage::Mcp);
+                assert_settings_text_layout(&app, &texts, size);
+                assert!(texts.iter().any(|(t, _)| t == "Live bridge"), "{size:?} paused={paused}: Live bridge card");
+                let toggle = if paused { "Resume MCP" } else { "Pause MCP" };
+                assert!(texts.iter().any(|(t, _)| t == toggle), "{size:?} paused={paused}: {toggle} button");
+                if size.y >= 700.0 {
+                    assert!(texts.iter().any(|(t, _)| t == "Connect an external agent"), "{size:?}: Connect card");
+                    assert!(texts.iter().any(|(t, _)| t == "Copy JSON"), "{size:?}: Copy JSON button");
+                    assert!(texts.iter().any(|(t, _)| t == "Copy command"), "{size:?}: Copy command button");
                 }
             }
-            super::offline_shots::shot(&mut app, size, &dir.join(format!("{name}.png")));
         }
-        crate::listen::set_stage(None);
     }
 
-    /// While the master is recorded the transcript shows how far it is and
-    /// asks for sound when there is none; then it names the model's wait.
     #[test]
-    fn a_listen_shows_its_recording_progress_and_then_the_judging_model() {
-        use crate::listen::Stage;
-        let now = std::time::Instant::now();
-        let start = now - std::time::Duration::from_secs(1);
-        let recording = Stage::Recording { since: start, secs: 4.0 };
-        let silent = LiveStatus::of_listen(Some(&recording), now, false);
-        assert_eq!(silent.doing, "Listening to the master");
-        assert_eq!(silent.detail, "1 of 4 s · nothing sounds yet: play a few notes");
-        assert!((silent.progress.unwrap() - 0.25).abs() < 0.01, "{silent:?}");
-        assert_eq!(LiveStatus::of_listen(Some(&recording), now, true).detail, "1 of 4 s");
-        let late = LiveStatus::of_listen(Some(&recording), now + std::time::Duration::from_secs(9), true);
-        assert_eq!((late.detail.as_str(), late.progress), ("4 of 4 s", Some(1.0)), "a recording never runs past its end");
-        let judging = LiveStatus::of_listen(Some(&Stage::Judging { since: start, model: "google/gemini-3.8-flash".into() }), now, true);
-        assert_eq!((judging.doing.as_str(), judging.detail.as_str(), judging.progress), ("Judging what it heard", "gemini-3.8-flash · 1 s", None));
-
-        // In the app: the dock's status line and the top-bar button both show it.
+    fn settings_mcp_pause_resume_syncs_with_remote_and_top_bar_pill() {
         let mut app = DemoApp::new_with_sink(None);
-        app.assistant.key_set = true;
-        app.dock = DockView::Assistant;
-        app.assistant.history.push(ChatLine { role: "user".into(), text: "Is it bright?".into() });
-        app.assistant.busy = true;
-        let (_tx, rx) = std::sync::mpsc::channel();
-        app.tool_batch = Some(ToolBatch {
-            todo: VecDeque::new(),
-            results: Vec::new(),
-            waiting: Some((Waiting::Listen(rx), None)),
-            doing: "Listen to the master".into(),
-            user_idx: 0,
-        });
-        // A recording about to start: it reads "0 of 4 s" however long the
-        // frames below take (on a busy machine they took over half a second,
-        // and the line read "1 of 4 s").
-        crate::listen::set_stage(Some(Stage::Recording { since: std::time::Instant::now() + std::time::Duration::from_secs(600), secs: 4.0 }));
+        app.remote.last_ms.store(crate::bridge::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        app.stage_view = StageView::Settings;
         let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
         let size = Vec2::new(1280.0, 900.0);
+
+        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "MCP");
+        assert!(!app.remote.paused.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.agent_chip_rect.is_positive(), "top-bar MCP pill visible when connected");
+        let pause_pos = texts.iter().find(|(t, _)| t == "Pause MCP").expect("Pause MCP button").1.center();
+        click_at(&mut app, &ctx, size, pause_pos);
+        assert!(app.remote.paused.load(std::sync::atomic::Ordering::Relaxed), "Pause MCP sets remote.paused");
+
+        let (texts, _, _) = warm(&mut app, &ctx, size);
+        assert!(texts.iter().any(|(t, _)| t == "Resume MCP"), "button switches to Resume MCP");
+        assert!(texts.iter().any(|(t, _)| t == "paused"), "rail summary reflects paused state");
+        assert!(texts.iter().any(|(t, _)| t == "Agent paused"), "top-bar pill syncs with remote.paused");
+
+        // Clicking the top-bar pill resumes MCP, and Settings → MCP reflects it immediately.
+        let chip_pos = app.agent_chip_rect.center();
+        click_at(&mut app, &ctx, size, chip_pos);
+        assert!(!app.remote.paused.load(std::sync::atomic::Ordering::Relaxed), "top-bar pill resumes MCP");
+        let (texts, _, _) = warm(&mut app, &ctx, size);
+        assert!(texts.iter().any(|(t, _)| t == "Pause MCP"), "Settings → MCP button synced back to Pause MCP");
+    }
+
+    #[test]
+    fn settings_mcp_copy_buttons_copy_json_and_claude_command() {
+        let mut app = DemoApp::new_with_sink(None);
+        app.stage_view = StageView::Settings;
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1280.0, 900.0);
+
+        let click_capturing_copy = |app: &mut DemoApp, pos: Pos2| -> Vec<String> {
+            let mut copied = Vec::new();
+            let seq = [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+                vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+            ];
+            for events in seq {
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+                raw.time = Some(ctx.input(|i| i.time) + 0.25);
+                raw.events = events;
+                eframe::App::raw_input_hook(app, &ctx, &mut raw);
+                let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
+                out.textures_delta.clear(); // rule 11
+                for cmd in &out.platform_output.commands {
+                    if let egui::OutputCommand::CopyText(s) = cmd {
+                        copied.push(s.clone());
+                    }
+                }
+            }
+            copied
+        };
+
+        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "MCP");
+        let json_pos = texts.iter().find(|(t, _)| t == "Copy JSON").expect("Copy JSON button").1.center();
+        let copied_json = click_capturing_copy(&mut app, json_pos);
+        assert_eq!(copied_json, vec![crate::bridge::mcp_client_config_json("kabelsalat")]);
         let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        assert_eq!(texts.iter().filter(|(t, _)| t == "Listening to the master").count(), 1, "{texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.starts_with("0 of 4 s")), "{texts:?}");
-        app.dock = DockView::Keyboard;
+        assert!(texts.iter().any(|(t, _)| t == "Copied"), "Copy JSON shows Copied feedback");
+
+        let cmd_pos = texts.iter().find(|(t, _)| t == "Copy command").expect("Copy command button").1.center();
+        let copied_cmd = click_capturing_copy(&mut app, cmd_pos);
+        assert_eq!(copied_cmd, vec![crate::bridge::mcp_claude_add_command("kabelsalat")]);
         let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        assert!(texts.iter().any(|(t, _)| t.starts_with("Listening to the master · 0 of 4 s")), "the rack's hint line says it while the dock shows the keyboard: {texts:?}");
-        app.dock = DockView::Assistant;
-        crate::listen::set_stage(Some(Stage::Judging { since: std::time::Instant::now(), model: "google/gemini-3.8-flash".into() }));
-        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "Judging what it heard"), "{texts:?}");
-        assert!(texts.iter().any(|(t, _)| t.starts_with("gemini-3.8-flash")), "{texts:?}");
-        crate::listen::set_stage(None);
+        assert_eq!(texts.iter().filter(|(t, _)| t == "Copied").count(), 2, "both copy buttons show Copied feedback");
     }
 
     /// #65: the "New <plugin> rig" confirmation shared the header row with
@@ -50063,7 +46685,7 @@ mod settings_and_dropdown_tests {
     }
 
     #[test]
-    fn settings_models_and_prefs_reach_assistant_and_fit_narrow_windows() {
+    fn settings_pages_and_prefs_fit_narrow_windows() {
         let mut app = DemoApp::new_with_sink(None);
         app.stage_view = StageView::Settings;
         let ctx = egui::Context::default();
@@ -50078,11 +46700,10 @@ mod settings_and_dropdown_tests {
                         "rule 78 violation in Settings text: {t}");
                 }
                 match page {
-                    SettingsPage::Models => {
-                        assert!(texts.iter().any(|(t, _)| t == "Decisions (Jev)"), "{size:?}");
-                        assert!(texts.iter().all(|(t, _)| t != "Vision model"), "no vision role: {texts:?}");
+                    SettingsPage::Mcp => {
+                        assert!(texts.iter().any(|(t, _)| t == "Live bridge"), "{size:?}");
                         if size.y >= 800.0 {
-                            assert!(texts.iter().any(|(t, _)| t == "Chat model"), "{size:?}");
+                            assert!(texts.iter().any(|(t, _)| t == "Connect an external agent"), "{size:?}");
                         }
                     }
                     SettingsPage::Display => {
@@ -50094,40 +46715,8 @@ mod settings_and_dropdown_tests {
         }
 
         let size = Vec2::new(1280.0, 900.0);
-        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Models");
-        let act_dd = texts.iter().find(|(t, _)| t == crate::llm::Role::Act.default_model()).expect("Act model dropdown").1.center();
-        let (texts, _, _) = open_dropdown(&mut app, &ctx, size, act_dd);
-        let opus = texts.iter().find(|(t, _)| t == crate::llm::CLAUDE_OPUS).expect("a choice in the Act dropdown").1.center();
-        click_at(&mut app, &ctx, size, opus);
-        assert_eq!(app.assistant.model_for(crate::llm::Role::Act), crate::llm::CLAUDE_OPUS);
-
-        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        let act_dd = texts.iter().find(|(t, _)| t == crate::llm::CLAUDE_OPUS).expect("Act dropdown").1.center();
-        let _ = open_dropdown(&mut app, &ctx, size, act_dd);
-        assert!(egui::Popup::is_any_open(&ctx));
-        run_frame(&mut app, &ctx, size, key(Key::Escape));
-        assert!(!egui::Popup::is_any_open(&ctx));
-        assert_eq!(app.stage_view, StageView::Settings, "first Esc closes dropdown, keeps Settings open");
-
-        app.settings_act_input = "openai/gpt-5.4".into();
-        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        let mut applies: Vec<Rect> = texts.iter().filter(|(t, _)| t == "Apply").map(|(_, r)| *r).collect();
-        applies.sort_by(|a, b| a.top().total_cmp(&b.top()));
-        assert_eq!(applies.len(), 3, "decide, act, listen");
-        click_at(&mut app, &ctx, size, applies[1].center());
-        assert_eq!(app.assistant.model_for(crate::llm::Role::Act), "openai/gpt-5.4");
-
-        assert!(app.assistant.decide_enabled());
         assert!(!app.reduce_motion);
         assert!(!app.count_in_enabled);
-        let (texts, _, _) = run_frame(&mut app, &ctx, size, vec![]);
-        let decide_y = texts.iter().find(|(t, _)| t == "Decisions (Jev)").unwrap().1.center().y;
-        let decide_toggle = texts.iter()
-            .find(|(t, r)| t == "On" && (r.center().y - decide_y).abs() < 16.0)
-            .expect("Decisions On/Off toggle").1.center();
-        click_at(&mut app, &ctx, size, decide_toggle);
-        assert!(!app.assistant.decide_enabled());
-        assert!(!app.assistant.decides_first());
 
         let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Display");
         let rm_y = texts.iter().find(|(t, _)| t == "Reduce motion").unwrap().1.center().y;
@@ -50241,7 +46830,7 @@ mod settings_and_dropdown_tests {
     #[test]
     fn agent_settings_have_their_own_pages_apart_from_the_app_settings() {
         let app_only = ["Audio output", "Buffer size", "Autosave sessions", "Count-in", "Exit hold time", "Clock format", "Reduce motion", "UI scale"];
-        let agent_only = ["Decisions (Jev)", "Chat model", "Listening model", "OpenRouter", "ASSISTANT ONLY"];
+        let agent_only = ["Live bridge", "Connect an external agent", "MCP BRIDGE"];
         for (size, rail) in [(Vec2::new(1280.0, 900.0), true), (Vec2::new(781.0, 468.0), false)] {
             let mut app = DemoApp::new_with_sink(None);
             app.stage_view = StageView::Settings;
@@ -50273,7 +46862,7 @@ mod settings_and_dropdown_tests {
                         .min_by(|a, b| a.left().total_cmp(&b.left())).expect("page entry")
                 };
                 let last_app = entry(SettingsPage::APP.last().unwrap().label());
-                let first_agent = entry(SettingsPage::Models.label());
+                let first_agent = entry(SettingsPage::Mcp.label());
                 if rail {
                     assert!(first_agent.top() > last_app.bottom() + 40.0, "{size:?}: Agent group below the App group");
                 } else {
@@ -50286,21 +46875,6 @@ mod settings_and_dropdown_tests {
                 }
             }
         }
-    }
-
-    /// A model whose provider has no key offers a way to that key.
-    #[test]
-    fn models_without_a_key_lead_to_the_api_key_page() {
-        let mut app = DemoApp::new_with_sink(None);
-        app.stage_view = StageView::Settings;
-        let ctx = egui::Context::default();
-        let size = Vec2::new(1280.0, 900.0);
-        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Models");
-        let act = crate::assistant::short_model(crate::llm::Role::Act.default_model());
-        assert!(texts.iter().any(|(t, _)| *t == format!("{act} \u{b7} no key")), "the rail warns: {texts:?}");
-        let (texts, _, _) = open_settings_page(&mut app, &ctx, size, "Set OpenRouter key");
-        assert_eq!(app.settings_page, SettingsPage::Keys);
-        assert!(texts.iter().any(|(t, _)| t == "sk-or-\u{2026}"), "the key field is shown");
     }
 
     #[test]
@@ -50550,10 +47124,10 @@ mod settings_and_dropdown_tests {
         let out = app.exec_tool("set_bus_output", &serde_json::json!({ "rig": 1, "output": null }));
         assert!(out.contains("plays into the master again"), "{out}");
         assert_eq!(app.bus_output_of(SendSource::Rig(1)), None);
-        // Every tool the prompt names exists (rule 6) and is served to MCP (rule 66).
-        let names: Vec<String> = crate::assistant::tools().as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+        // Every tool exists in MCP (rule 6) and is served to attached clients (rule 66).
+        let mcp_src = include_str!("mcp.rs");
         for t in ["set_bus_output", "get_bus_outputs"] {
-            assert!(names.iter().any(|n| n == t), "assistant::tools() has {t}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "the bridge serves {t}");
         }
         assert!(tool_is_read_only("get_bus_outputs") && !tool_is_read_only("set_bus_output"));
@@ -50653,7 +47227,7 @@ mod settings_and_dropdown_tests {
 
         // Undo restores them after a later job changed them.
         app.undo_job = None;
-        app.note_agent_change(AgentOrigin::Assistant);
+        app.note_agent_change(AgentOrigin::Remote);
         app.set_bus_output(SendSource::Rig(1), None).unwrap();
         app.set_bus_output(SendSource::Rig(0), Some(M2)).unwrap();
         assert_ne!(sorted_outs(&app), want);
@@ -50769,7 +47343,6 @@ mod settings_and_dropdown_tests {
 }
 
 
-/// The app hosting real Surge XT voices on an offline engine (`EvalRig`).
 /// Mixer parity (#72/#73/#74/#77) on the offline app: no engine, no plugins —
 /// the mirror and the graph edits are the test surface. The engine halves
 /// (per-source gains, bypass, master inserts) are covered by `rig-mix-test`.
@@ -51134,10 +47707,10 @@ mod mixer_parity_tests {
         let verb = app.units[verb].node_id;
         let out = app.exec_tool("set_send", &serde_json::json!({ "bus": bus, "node": verb, "level": 1.0 }));
         assert!(out.contains("cannot send into a bus"), "{out}");
-        // Every tool the prompt names exists (rule 6) and is served to MCP (rule 66).
-        let names: Vec<String> = crate::assistant::tools().as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+        // Every tool exists in MCP (rule 6) and is served to attached clients (rule 66).
+        let mcp_src = include_str!("mcp.rs");
         for t in ["add_bus", "set_send", "get_sends", "remove_bus"] {
-            assert!(names.iter().any(|n| n == t), "assistant::tools() has {t}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP exposes {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "the bridge serves {t}");
         }
         // Removing the bus takes its insert and its sends along.
@@ -51175,7 +47748,7 @@ mod mixer_parity_tests {
 
         // Undo restores them after a later job changed them.
         app.undo_job = None; // a new job
-        app.note_agent_change(AgentOrigin::Assistant);
+        app.note_agent_change(AgentOrigin::Remote);
         app.set_send(SendSource::Rig(0), bus, Some(0.0), None).unwrap();
         app.set_send(SendSource::Rig(1), bus, None, Some(false)).unwrap();
         assert_ne!(app.sends, want);
@@ -51417,7 +47990,7 @@ mod mixer_parity_tests {
             r.mute = true;
             r.color = Some(egui::Color32::from_rgb(0xD9, 0x8B, 0xA0));
         });
-        app.note_agent_change(AgentOrigin::Assistant);
+        app.note_agent_change(AgentOrigin::Remote);
         // Then a later job changes them.
         app.with_strip_row(node, |r| {
             r.mute = false;
@@ -51998,12 +48571,9 @@ mod mixer_parity_tests {
         let bad_node = app.exec_tool("set_strip_knob", &serde_json::json!({ "node": 999, "knob": "MIX" }));
         assert!(bad_node.contains("no unit with node id 999"), "{bad_node}");
 
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
-            .collect();
+        let mcp_src = include_str!("mcp.rs");
         for name in ["get_strip_knobs", "set_strip_knob"] {
-            assert!(names.contains(&name), "assistant::tools missing {name}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
         }
         assert!(tool_is_read_only("get_strip_knobs"));
@@ -53121,11 +49691,9 @@ mod engine_info_tests {
 
     #[test]
     fn the_engine_info_tools_return_the_snapshot_and_reset_it() {
-        let names: Vec<String> = crate::assistant::tools().as_array().unwrap().iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(String::from))
-            .collect();
+        let mcp_src = include_str!("mcp.rs");
         for tool in ["get_engine_info", "reset_engine_peaks"] {
-            assert!(names.iter().any(|n| n == tool), "assistant tools missing {tool}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
         }
         assert!(tool_is_read_only("get_engine_info"));
@@ -53164,10 +49732,8 @@ mod engine_info_tests {
 
     #[test]
     fn set_audio_backend_tool_validates_updates_and_is_in_all_tables() {
-        let names: Vec<String> = crate::assistant::tools().as_array().unwrap().iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(String::from))
-            .collect();
-        assert!(names.iter().any(|n| n == "set_audio_backend"), "assistant tools missing set_audio_backend");
+        let mcp_src = include_str!("mcp.rs");
+        assert!(mcp_src.contains("#[tool(name = \"set_audio_backend\""), "MCP missing set_audio_backend");
         assert!(UI_BRIDGE_TOOLS.contains(&"set_audio_backend"), "UI_BRIDGE_TOOLS missing set_audio_backend");
         assert!(!tool_is_read_only("set_audio_backend") && tool_changes_only_system("set_audio_backend"));
 
@@ -53228,10 +49794,8 @@ mod engine_info_tests {
 
     #[test]
     fn set_buffer_size_tool_validates_updates_and_is_in_all_tables() {
-        let names: Vec<String> = crate::assistant::tools().as_array().unwrap().iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(String::from))
-            .collect();
-        assert!(names.iter().any(|n| n == "set_buffer_size"), "assistant tools missing set_buffer_size");
+        let mcp_src = include_str!("mcp.rs");
+        assert!(mcp_src.contains("#[tool(name = \"set_buffer_size\""), "MCP missing set_buffer_size");
         assert!(UI_BRIDGE_TOOLS.contains(&"set_buffer_size"), "UI_BRIDGE_TOOLS missing set_buffer_size");
         assert!(!tool_is_read_only("set_buffer_size") && tool_changes_only_system("set_buffer_size"));
 
@@ -53607,12 +50171,67 @@ mod engine_info_tests {
 }
 
 #[cfg(test)]
+struct TestRig {
+    engine: GraphEngine,
+    app: DemoApp,
+    ctx: egui::Context,
+    buf: Vec<f32>,
+    started: std::time::Instant,
+}
+
+#[cfg(test)]
+impl TestRig {
+    fn new() -> anyhow::Result<Self> {
+        let sample_rate = 48000.0;
+        let (voices, mains) = startup_voices(sample_rate)?;
+        let controllers = voices.iter().map(|(_, v)| v.controller()).collect();
+        let voice_ids = voices.iter().map(|(_, v)| v.voice_id()).collect();
+        let (bus, drain) = crate::control::command_bus();
+        let mut engine = GraphEngine::new(Graph::demo_patch(), drain, sample_rate, voices);
+        let mut app = DemoApp::new_app(None, false);
+        engine.set_rig_snapshot(app.rig_snapshot.clone());
+        let graph_pub = Arc::new(Mutex::new(crate::engine::GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
+        engine.set_graph_pub(graph_pub.clone());
+        let (voice_tx, voice_rx) = rtrb::RingBuffer::new(VOICE_RING);
+        let (retire_tx, retire_rx) = rtrb::RingBuffer::new(VOICE_RING);
+        engine.set_voice_channels(voice_rx, retire_tx);
+        engine.spawn_lv2_loader();
+        app.lv2_loader_client = engine.lv2_loader_client();
+        app.graph_pub = Some(graph_pub);
+        app.attach_engine(mains, controllers, voice_ids, sample_rate, voice_tx, retire_rx, Arc::new(Mutex::new(bus)));
+        app.plugins_loaded = true;
+        Ok(Self {
+            engine,
+            app,
+            ctx: egui::Context::default(),
+            buf: vec![0.0; 256 * 2],
+            started: std::time::Instant::now(),
+        })
+    }
+
+    fn frame(&mut self) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
+        raw.time = Some(self.started.elapsed().as_secs_f64());
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
+        out.textures_delta.clear(); // rule 11
+        self.engine.render(&mut self.buf, 2);
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..8 {
+            self.frame();
+        }
+    }
+}
+
+#[cfg(test)]
 mod voice_host_tests {
     use super::*;
 
-    fn rig() -> Option<EvalRig> {
-        let (assistant, _tx, _rx) = Assistant::with_test_worker();
-        match EvalRig::new(assistant, &(Vec::new(), Vec::new())) {
+    fn rig() -> Option<TestRig> {
+        match TestRig::new() {
             Ok(mut rig) => {
                 rig.settle();
                 Some(rig)
@@ -53626,7 +50245,7 @@ mod voice_host_tests {
 
     /// Every CLAP unit is played by a hosted voice, the engine says the
     /// same, and nothing is hosted that no unit plays.
-    fn assert_voiced(rig: &mut EvalRig, units: usize, when: &str) {
+    fn assert_voiced(rig: &mut TestRig, units: usize, when: &str) {
         rig.settle();
         let app = &rig.app;
         let published = app.graph_pub.as_ref().unwrap().lock().unwrap().voices.clone();
@@ -53649,7 +50268,7 @@ mod voice_host_tests {
             .expect("Surge XT volume parameter")
     }
 
-    fn mark(rig: &mut EvalRig, p: &ParamDesc, values: &[f64]) {
+    fn mark(rig: &mut TestRig, p: &ParamDesc, values: &[f64]) {
         for (slot, _) in rig.app.clap_rigs() {
             let idx = rig.app.clap_pool_idx(slot).unwrap();
             rig.app.surge_controllers[idx].set_param(ClapId::new(p.id), values[slot]);
@@ -53658,7 +50277,7 @@ mod voice_host_tests {
     }
 
     /// The mark of every CLAP unit, in unit order.
-    fn marks(rig: &mut EvalRig, p: &ParamDesc) -> Vec<f64> {
+    fn marks(rig: &mut TestRig, p: &ParamDesc) -> Vec<f64> {
         rig.settle();
         let slots = rig.app.clap_rigs();
         slots.into_iter()
@@ -53733,8 +50352,8 @@ mod voice_host_tests {
     fn a_reopened_session_plays_a_synth_from_its_saved_device_only() {
         use super::rig_switch_tests::{list_midi_ports, FM1_PORT, U6_PORT};
         let Some(mut rig) = rig() else { return };
-        let peak_of = |rig: &mut EvalRig, source: SourceId| -> f32 {
-            let send = |rig: &mut EvalRig, cmd: Command| assert!(rig.app.bus.as_ref().unwrap().lock().unwrap().send(cmd));
+        let peak_of = |rig: &mut TestRig, source: SourceId| -> f32 {
+            let send = |rig: &mut TestRig, cmd: Command| assert!(rig.app.bus.as_ref().unwrap().lock().unwrap().send(cmd));
             send(rig, Command::NoteOn { note: 60, velocity: 0.9, source, channel: 0 });
             let mut peak = 0.0f32;
             for _ in 0..40 {
@@ -53784,7 +50403,7 @@ mod voice_host_tests {
         let own = [p.min + (p.max - p.min) * 0.3, p.min + (p.max - p.min) * 0.8];
         mark(&mut rig, &p, &own);
         let (first, second) = (rig.app.clap_rigs()[0].1, rig.app.clap_rigs()[1].1);
-        let send = |rig: &mut EvalRig, cmd: Command| {
+        let send = |rig: &mut TestRig, cmd: Command| {
             assert!(rig.app.bus.as_ref().unwrap().lock().unwrap().send(cmd));
             rig.settle();
         };
@@ -53943,7 +50562,7 @@ mod window_size_layout_tests {
     fn report(setup: &dyn Fn(&mut DemoApp)) -> Vec<String> {
         let mut all = Vec::new();
         for (w, h) in SIZES {
-            for (dock, dname) in [(DockView::None, "no dock"), (DockView::Keyboard, "keyboard"), (DockView::Assistant, "assistant")] {
+            for (dock, dname) in [(DockView::None, "no dock"), (DockView::Keyboard, "keyboard")] {
                 let mut app = DemoApp::new_with_sink(None);
                 setup(&mut app);
                 app.dock = dock;
@@ -53996,7 +50615,7 @@ mod window_size_layout_tests {
         }
         // Help overlay with Navigator open (#111): verify help fits inside the narrowed stage.
         for (w, h) in [(760.0f32, 520.0), (781.0, 950.0), (781.0, 468.0), (1280.0, 800.0), (1600.0, 1000.0)] {
-            for (dock, dname) in [(DockView::None, "no dock"), (DockView::Keyboard, "keyboard"), (DockView::Assistant, "assistant")] {
+            for (dock, dname) in [(DockView::None, "no dock"), (DockView::Keyboard, "keyboard")] {
                 let mut app = DemoApp::new_with_sink(None);
                 app.nav_open = true;
                 app.show_help = true;
@@ -54037,7 +50656,7 @@ mod window_size_layout_tests {
         assert!(bad.is_empty(), "{} layout defects:\n{}", bad.len(), bad.join("\n"));
     }
 
-    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 52] = [
+    const VIEWS: [(&str, &dyn Fn(&mut DemoApp)); 51] = [
             ("rack", &|_| {}),
             ("rack back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -54156,8 +50775,7 @@ mod window_size_layout_tests {
             ("settings-show", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Show }),
             ("settings-display", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Display }),
             ("settings-plugins", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Plugins }),
-            ("settings-models", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Models }),
-            ("settings-keys", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Keys }),
+            ("settings-mcp", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Mcp }),
             ("show mode", &|a| a.set_show_mode(true)),
             ("show mode in a set", &|a| {
                 for name in ["Opener", "A song with a title long enough to fill the stage screen twice"] {
@@ -54447,11 +51065,11 @@ mod instrument_keyboard_tests {
         app.exec_tool("add_rig", &serde_json::json!({"name": "B"}));
         app.exec_tool("add_rig", &serde_json::json!({"name": "C"}));
         assert_eq!(app.rig_count(), 3);
-        app.submit_chat("mark".into());
+        app.undo_job = None;
         let out = app.exec_tool("set_keyboard_mode", &serde_json::json!({"rig": 2, "mode": "wind"}));
         assert!(!out.starts_with("error"), "{out}");
         assert_eq!(app.rig_mark(2), Some(KeyboardType::Wind));
-        app.submit_chat("one more rack".into());
+        app.undo_job = None;
         app.exec_tool("add_rig", &serde_json::json!({"name": "D"}));
         assert_eq!(app.rig_mark(2), Some(KeyboardType::Wind), "a rack add keeps the mark");
         assert_eq!(app.rig_mark(3), None, "the new rack follows its instrument");
@@ -54937,7 +51555,7 @@ mod offline_shots {
     fn window_size_shots() {
         let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").expect("KABELSALAT_SHOTS=<dir>"));
         std::fs::create_dir_all(&dir).unwrap();
-        let views: [(&str, &dyn Fn(&mut DemoApp)); 30] = [
+        let views: [(&str, &dyn Fn(&mut DemoApp)); 29] = [
             ("rack", &|_| {}),
             ("back", &|a| a.side = Side::Back),
             ("help", &|a| a.show_help = true),
@@ -54999,8 +51617,7 @@ mod offline_shots {
             ("settings-show", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Show }),
             ("settings-display", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Display }),
             ("settings-plugins", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Plugins }),
-            ("settings-models", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Models }),
-            ("settings-keys", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Keys }),
+            ("settings-mcp", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Mcp }),
             ("sessions", &|a| a.stage_view = StageView::Sessions),
             ("sessions-installed", &|a| { a.stage_view = StageView::Sessions; template_plugins_installed(a) }),
             ("soundcheck", &|a| super::soundcheck_ui::tests::seed(a, super::soundcheck_ui::tests::Scene::Empty)),
@@ -55012,7 +51629,7 @@ mod offline_shots {
         let only = std::env::var("KABELSALAT_SHOTS_ONLY").ok();
         for (w, h) in super::window_size_layout_tests::SIZES {
             for (name, setup) in &views {
-                for (dock, dn) in [(DockView::None, ""), (DockView::Keyboard, "-kbd"), (DockView::Assistant, "-chat")] {
+                for (dock, dn) in [(DockView::None, ""), (DockView::Keyboard, "-kbd")] {
                     let file = format!("{w}x{h}-{name}{dn}.png");
                     if only.as_ref().is_some_and(|o| !file.contains(o.as_str())) { continue; }
                     let mut app = DemoApp::new_with_sink(None);
@@ -55202,13 +51819,14 @@ mod offline_shots {
         {
             let mut app = DemoApp::new_with_sink(None);
             app.stage_view = StageView::Settings;
-            app.settings_page = SettingsPage::Models;
+            app.settings_page = SettingsPage::Mcp;
             shot(&mut app, Vec2::new(781.0, 468.0), &dir.join("settings-narrow-781x468.png"));
         }
         {
             let mut app = DemoApp::new_with_sink(None);
-            app.dock = DockView::Assistant;
-            shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join("assistant-dock-1280x800.png"));
+            app.stage_view = StageView::Settings;
+            app.settings_page = SettingsPage::Mcp;
+            shot(&mut app, Vec2::new(1280.0, 800.0), &dir.join("settings-mcp-1280x800.png"));
         }
         {
             let mut app = DemoApp::new_with_sink(None);
@@ -55945,14 +52563,9 @@ mod navigator_tests {
     #[test]
     fn play_demo_and_stop_demo_tools_are_in_all_tables_and_send_commands() {
         use crate::demo::PhraseKind;
-        let names: Vec<String> = crate::assistant::tools()
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).map(String::from))
-            .collect();
+        let mcp_src = include_str!("mcp.rs");
         for tool in ["play_demo", "stop_demo"] {
-            assert!(names.iter().any(|n| n == tool), "assistant::tools missing {tool}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{tool}\"")), "MCP missing {tool}");
             assert!(UI_BRIDGE_TOOLS.contains(&tool), "UI_BRIDGE_TOOLS missing {tool}");
             assert!(!tool_is_read_only(tool) && tool_changes_only_system(tool));
         }
@@ -56024,9 +52637,9 @@ mod navigator_tests {
             app.set_rig_mark(1, Some(crate::keyboard::KeyboardType::Drums));
             super::offline_shots::shot(&mut app, size, &dir.join(format!("rail-rig-types-{}x{}.png", size.x, size.y)));
         }
-        // #398: on-screen Stop demo chip in top bar & Assistant header with Left Rail closed.
+        // #398: on-screen Stop demo chip in top bar with Left Rail closed.
         for (name, size, dock) in [
-            ("topbar-demo-assistant", Vec2::new(1280.0, 800.0), DockView::Assistant),
+            ("topbar-demo-wide", Vec2::new(1280.0, 800.0), DockView::None),
             ("topbar-demo-compact", Vec2::new(820.0, 640.0), DockView::None),
         ] {
             let (mut app, _) = two_rigs_with_inserts(true);
@@ -56038,7 +52651,7 @@ mod navigator_tests {
     }
 
     #[test]
-    fn an_agents_demo_stops_by_itself_but_waits_for_a_listen() {
+    fn an_agents_demo_stops_by_itself() {
         let (mut app, _) = two_rigs_with_inserts(false);
         let (bus, mut drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(bus)));
@@ -56059,21 +52672,9 @@ mod navigator_tests {
         app.expire_agent_demo(until - std::time::Duration::from_millis(1));
         assert_eq!(stops(&mut drain), 0, "plays until its time is up");
 
-        // A listen still recording/judging keeps it playing.
-        let (_tx, rx) = std::sync::mpsc::channel();
-        app.listening = Some(rx);
-        app.expire_agent_demo(until + std::time::Duration::from_secs(5));
-        assert_eq!(stops(&mut drain), 0, "never cut under a running listen");
-        app.expire_agent_demo(until + AGENT_DEMO_LISTEN_GRACE);
-        assert_eq!(stops(&mut drain), 1, "a stuck listen does not keep it forever");
-        assert_eq!(app.agent_demo_until, None);
-        app.listening = None;
-
-        let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
-        let until = app.agent_demo_until.unwrap();
-        stops(&mut drain);
         app.expire_agent_demo(until);
-        assert_eq!(stops(&mut drain), 1, "stops on time with no listen");
+        assert_eq!(stops(&mut drain), 1, "stops on time");
+        assert_eq!(app.agent_demo_until, None);
         app.expire_agent_demo(until + std::time::Duration::from_secs(1));
         assert_eq!(stops(&mut drain), 0, "stops once");
 
@@ -56087,7 +52688,7 @@ mod navigator_tests {
     }
 
     #[test]
-    fn demo_stop_buttons_show_in_top_bar_and_assistant_when_playing_and_stop_demo() {
+    fn demo_stop_button_shows_in_top_bar_when_playing_and_stops_demo() {
         use crate::engine::{GraphEngine, GraphPub};
 
         let (mut app, _) = two_rigs_with_inserts(false);
@@ -56107,15 +52708,14 @@ mod navigator_tests {
         let size = Vec2::new(1280.0, 800.0);
         let mut buf = vec![0.0f32; 256 * 2];
 
-        // Idle: neither stop button is drawn.
+        // Idle: stop button is not drawn.
         for _ in 0..2 {
             run_frame_at(&mut app, &ctx, size, vec![]);
             engine.render(&mut buf, 2);
         }
         assert_eq!(app.top_demo_stop_rect, Rect::NOTHING);
-        assert_eq!(app.assistant_demo_stop_rect, Rect::NOTHING);
 
-        // 1. Assistant triggers play_demo while Left Rail & Assistant dock are closed:
+        // 1. MCP agent triggers play_demo while Left Rail is closed:
         //    the top-bar "■ Stop demo" button appears and clicking it stops the demo.
         let res = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
         assert!(res.contains("\"playing\":true"), "play_demo succeeded: {res}");
@@ -56139,31 +52739,7 @@ mod navigator_tests {
         assert_eq!(app.agent_demo_until, None, "a user's stop clears the agent demo's deadline");
         assert_eq!(app.top_demo_stop_rect, Rect::NOTHING, "top-bar Stop demo hides once stopped");
 
-        // 2. With Assistant panel open, both the top-bar and Assistant-header Stop demo
-        //    buttons appear, and clicking the Assistant-header button stops the demo.
-        app.dock = DockView::Assistant;
-        let res = app.exec_tool("play_demo", &serde_json::json!({"rig": 1}));
-        assert!(res.contains("\"playing\":true"), "play_demo on rack 1 succeeded: {res}");
-        for _ in 0..4 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert!(app.top_demo_stop_rect.is_positive(), "top-bar Stop demo visible");
-        assert!(app.assistant_demo_stop_rect.is_positive(), "Assistant-header Stop demo visible");
-        assert!(app.assistant_rect.contains_rect(app.assistant_demo_stop_rect), "Assistant Stop demo stays inside panel");
-
-        let assistant_pos = app.assistant_demo_stop_rect.center();
-        click_at(&mut app, &ctx, size, assistant_pos);
-        for _ in 0..3 {
-            engine.render(&mut buf, 2);
-            run_frame_at(&mut app, &ctx, size, vec![]);
-        }
-        assert_eq!(app.demo_playing, None, "clicking Assistant-header Stop demo stops the demo");
-        assert_eq!(app.top_demo_stop_rect, Rect::NOTHING);
-        assert_eq!(app.assistant_demo_stop_rect, Rect::NOTHING);
-
-        // 3. Compact width (820x640): compact "■ Demo" button stays inside the window without overlapping View/Dock.
-        app.dock = DockView::None;
+        // 2. Compact width (820x640): compact "■ Demo" button stays inside the window without overlapping View/Dock.
         let _ = app.exec_tool("play_demo", &serde_json::json!({"rig": 0}));
         let narrow = Vec2::new(820.0, 640.0);
         for _ in 0..4 {
@@ -56293,7 +52869,7 @@ mod navigator_tests {
             ("Nord Stage 4", "Nord Stage 4:Nord Stage 4 MIDI 1"),
             ("TC-Helicon", "TC-Helicon:TC-Helicon MIDI 1"),
         ];
-        for dock in [DockView::None, DockView::Keyboard, DockView::Assistant] {
+        for dock in [DockView::None, DockView::Keyboard] {
             for size in super::window_size_layout_tests::SIZES.map(|(w, h)| Vec2::new(w, h)) {
                 let (mut app, _) = two_rigs_with_inserts(false);
                 list_midi_ports(&mut app, &devices.map(|(_, port)| (port, "24:0")));
@@ -56408,11 +52984,10 @@ mod navigator_tests {
 
     #[test]
     fn setlist_ui_tests_tools_persistence_rig_edits_undo_and_footswitch() {
-        // 1. Agent / MCP parity (rules 6, 23).
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        // 1. MCP parity (rules 6, 23).
+        let mcp_src = include_str!("mcp.rs");
         for name in ["get_setlist", "set_setlist_song", "select_setlist_part", "add_song_from_session", "get_show_controls", "set_show_control"] {
-            assert!(names.contains(&name), "assistant tools missing {name}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{name}\"")), "MCP missing {name}");
             assert!(UI_BRIDGE_TOOLS.contains(&name), "UI_BRIDGE_TOOLS missing {name}");
         }
         assert!(tool_is_read_only("get_setlist"));
@@ -56620,11 +53195,10 @@ mod navigator_tests {
 
     #[test]
     fn assistant_plugin_intelligence_inspect_list_set_reset_and_session_persist() {
-        // 1. Tool parity: assistant::tools() + UI_BRIDGE_TOOLS + read-only classification.
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        // 1. Tool parity: MCP + UI_BRIDGE_TOOLS + read-only classification.
+        let mcp_src = include_str!("mcp.rs");
         for t in ["inspect_plugin", "list_params", "set_param", "reset_params"] {
-            assert!(names.contains(&t), "assistant::tools() missing {t}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
         }
         assert!(tool_is_read_only("inspect_plugin"));
@@ -56767,13 +53341,10 @@ mod navigator_tests {
 
     #[test]
     fn unit_context_menu_and_bypass_faces_work_front_back_shortcuts_undo_and_parity() {
-        // 1. Parity: assistant tools + UI_BRIDGE_TOOLS + undoable (not read-only).
-        let tools = crate::assistant::tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter()
-            .filter_map(|t| t["function"]["name"].as_str())
-            .collect();
+        // 1. Parity: MCP tools + UI_BRIDGE_TOOLS + undoable (not read-only).
+        let mcp_src = include_str!("mcp.rs");
         for t in ["set_node_bypass", "duplicate_node", "reset_node_params", "randomize_node_params"] {
-            assert!(names.contains(&t), "assistant::tools missing {t}");
+            assert!(mcp_src.contains(&format!("#[tool(name = \"{t}\"")), "MCP missing {t}");
             assert!(UI_BRIDGE_TOOLS.contains(&t), "UI_BRIDGE_TOOLS missing {t}");
             assert!(!tool_is_read_only(t), "{t} must record undo");
         }
@@ -57176,7 +53747,7 @@ mod cable_ergonomics_tests {
         // Opacity clamping & alpha effect.
         app.side = Side::Back;
         app.set_cable_opacity(0.05, false);
-        assert!((app.cable_opacity - crate::assistant::MIN_CABLE_OPACITY).abs() < 1e-6);
+        assert!((app.cable_opacity - crate::config::MIN_CABLE_OPACITY).abs() < 1e-6);
         app.set_cable_opacity(0.45, false);
         let c = &app.cables[0];
         assert!((DemoApp::cable_alpha(c, false, false, app.cable_opacity) - 0.45).abs() < 1e-3);

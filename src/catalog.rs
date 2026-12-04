@@ -758,6 +758,19 @@ pub fn repo_url(repo: &str) -> String {
     format!("https://github.com/{repo}")
 }
 
+/// The one way to start an HTTP client: reqwest is built without a TLS
+/// crypto provider of its own (`rustls-no-provider`, so the binary carries
+/// ring instead of aws-lc), and panics on the first HTTPS request unless one
+/// is installed. Installing it here, once per process, covers every client.
+pub fn client_builder() -> reqwest::blocking::ClientBuilder {
+    static TLS: std::sync::Once = std::sync::Once::new();
+    TLS.call_once(|| {
+        // Err only when another provider was installed first; that one serves.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    reqwest::blocking::Client::builder()
+}
+
 /// GitHub's star count for `repo` ("owner/repo"), read live from the REST
 /// API. None when offline, rate-limited or on any other failure: the card
 /// then shows no stars at all.
@@ -1755,5 +1768,13 @@ mod tests {
             missing.is_empty(),
             "docs/PLUGINS.md is missing catalog entries: {missing:?}"
         );
+    }
+
+    #[test]
+    fn an_https_client_builds_with_the_ring_provider() {
+        // Without `client_builder` installing ring, reqwest panics here
+        // ("No provider set"); no request is sent (rule 37).
+        assert!(client_builder().build().is_ok());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 }

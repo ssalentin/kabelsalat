@@ -64,7 +64,7 @@ pub fn run_test() -> anyhow::Result<()> {
     std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
     std::env::set_var("CLAP_PATH", home.join("none"));
     std::env::set_var("LV2_PATH", home.join("none"));
-    anyhow::ensure!(crate::assistant::load_config_str("first_run_done").is_none(), "an isolated home is a first run");
+    anyhow::ensure!(crate::config::load_config_str("first_run_done").is_none(), "an isolated home is a first run");
     let pw = std::process::Command::new("pactl").arg("info").output().map(|o| o.status.success()).unwrap_or(false);
     println!("  PipeWire here: {} ({})", pw, if pw { "the offline engine is checked, the real stream is the bench test" } else { "offline engine stands in" });
 

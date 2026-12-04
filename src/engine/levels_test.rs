@@ -179,7 +179,7 @@ fn render_take(setlist: impl Fn(NodeId) -> Setlist, file: &Path) -> anyhow::Resu
         rack.send_all(sl.gates(&graph).commands());
         blocks.extend(rack.render(per_song, &mut master));
     }
-    let clip = crate::listen::Clip { sample_rate: SR as u32, channels: 2, samples: master.clone() };
+    let clip = crate::analysis::Clip { sample_rate: SR as u32, channels: 2, samples: master.clone() };
     std::fs::write(file, clip.wav())?;
     let back = crate::player::load_file(file)?;
     anyhow::ensure!(back.samples.len() == master.len(), "{} does not read back as written", file.display());
@@ -259,7 +259,7 @@ pub fn run(save_dir: Option<&Path>) -> anyhow::Result<()> {
     // Send scenes (#415): the Stage Sends template's parts under a held tone.
     let scene_file = dir.join("levels-test-send-scenes.wav");
     let take = send_scene_take()?;
-    std::fs::write(&scene_file, crate::listen::Clip { sample_rate: SR as u32, channels: 2, samples: take.master.clone() }.wav())?;
+    std::fs::write(&scene_file, crate::analysis::Clip { sample_rate: SR as u32, channels: 2, samples: take.master.clone() }.wav())?;
     println!("send scenes: the Stage Sends template, Verse → Chorus → Solo → Verse under a held 440 Hz tone → {}", scene_file.display());
     for line in take.report() {
         check(line.0, line.1);

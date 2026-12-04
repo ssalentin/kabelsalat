@@ -46,7 +46,7 @@ impl DemoApp {
         }
         if !self.first_run.checked {
             self.first_run.checked = true;
-            let fresh = *self.first_run.fresh.get_or_insert_with(|| crate::assistant::load_config_str("first_run_done").is_none());
+            let fresh = *self.first_run.fresh.get_or_insert_with(|| crate::config::load_config_str("first_run_done").is_none());
             if self.audio_host.is_some() {
                 // Gather off the UI thread: the doctor reads /proc and rtkit.
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -64,7 +64,7 @@ impl DemoApp {
                     if self.dock == DockView::None {
                         self.dock = DockView::Keyboard;
                     }
-                    let _ = crate::assistant::save_config_field("first_run_done", "1");
+                    let _ = crate::config::save_config_field("first_run_done", "1");
                 }
             }
         }

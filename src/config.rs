@@ -7,7 +7,8 @@
 //!   for Show actions (`NextPart`, `ShowMode`, `Panic`, …) and program-change
 //!   song-selection devices, keyed by stable MIDI port name (`midi_port_key`).
 //! - App startup & behavior preferences: `reopen_last_session`, `last_session`,
-//!   `ui_scale`, `system_ime`, `plugin_sandbox`, and `midi_through`.
+//!   `reopen_last_rig`, `last_rig`, `ui_scale`, `system_ime`, `plugin_sandbox`,
+//!   and `midi_through`.
 //!
 //! Rule 37: every `load_*()` / `save_*()` helper is a no-op returning defaults
 //! under `cfg(test)`, backed by `*_from` / `*_to` path helpers for isolated
@@ -370,6 +371,8 @@ pub const SHOW_MODE_FIELD: &str = "show_mode";
 pub const SHOW_CONTROLS_FIELD: &str = "show_controls";
 pub const REOPEN_LAST_SESSION_FIELD: &str = "reopen_last_session";
 pub const LAST_SESSION_FIELD: &str = "last_session";
+pub const REOPEN_LAST_RIG_FIELD: &str = "reopen_last_rig";
+pub const LAST_RIG_FIELD: &str = "last_rig";
 pub const UI_SCALE_FIELD: &str = "ui_scale";
 pub const SYSTEM_IME_FIELD: &str = "system_ime";
 pub const PLUGIN_SANDBOX_FIELD: &str = "plugin_sandbox";
@@ -939,6 +942,57 @@ pub fn save_last_session(name: Option<&str>) -> std::io::Result<()> {
     save_last_session_to(&config_path(), name)
 }
 
+pub fn load_reopen_last_rig_from(path: &Path) -> bool {
+    load_config_value_from(path, REOPEN_LAST_RIG_FIELD)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn save_reopen_last_rig_to(path: &Path, on: bool) -> std::io::Result<()> {
+    save_config_values_to(path, &[(REOPEN_LAST_RIG_FIELD, json!(on))])
+}
+
+pub fn load_reopen_last_rig() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    load_reopen_last_rig_from(&config_path())
+}
+
+pub fn save_reopen_last_rig(on: bool) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_reopen_last_rig_to(&config_path(), on)
+}
+
+pub fn load_last_rig_from(path: &Path) -> Option<String> {
+    load_config_str_from(path, LAST_RIG_FIELD)
+}
+
+pub fn save_last_rig_to(path: &Path, name: Option<&str>) -> std::io::Result<()> {
+    let val = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| json!(s))
+        .unwrap_or(Value::Null);
+    save_config_values_to(path, &[(LAST_RIG_FIELD, val)])
+}
+
+pub fn load_last_rig() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    load_last_rig_from(&config_path())
+}
+
+pub fn save_last_rig(name: Option<&str>) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_last_rig_to(&config_path(), name)
+}
+
 pub fn valid_ui_scale(scale: f32) -> bool {
     scale.is_finite() && (MIN_UI_SCALE..=MAX_UI_SCALE).contains(&scale)
 }
@@ -1154,9 +1208,15 @@ mod tests {
             show_rig_meters: false,
             start_in_show_mode: true,
         };
+        // Defaults when config.json does not exist yet.
+        assert!(load_reopen_last_rig_from(&path));
+        assert_eq!(load_last_rig_from(&path), None);
+
         save_show_mode_to(&path, &show_mode).unwrap();
         save_reopen_last_session_to(&path, true).unwrap();
         save_last_session_to(&path, Some("Friday Gig")).unwrap();
+        save_reopen_last_rig_to(&path, false).unwrap();
+        save_last_rig_to(&path, Some("Lead Synth")).unwrap();
         save_ui_scale_to(&path, Some(1.75)).unwrap();
         save_system_ime_to(&path, true).unwrap();
         save_plugin_sandbox_to(&path, false).unwrap();
@@ -1165,6 +1225,10 @@ mod tests {
         assert_eq!(load_show_mode_from(&path), show_mode);
         assert!(load_reopen_last_session_from(&path));
         assert_eq!(load_last_session_from(&path).as_deref(), Some("Friday Gig"));
+        assert!(!load_reopen_last_rig_from(&path));
+        assert_eq!(load_last_rig_from(&path).as_deref(), Some("Lead Synth"));
+        save_last_rig_to(&path, None).unwrap();
+        assert_eq!(load_last_rig_from(&path), None);
         assert_eq!(load_ui_scale_from(&path), Some(1.75));
         assert!(load_system_ime_from(&path));
         assert!(!load_plugin_sandbox_from(&path));

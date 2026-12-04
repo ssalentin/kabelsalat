@@ -1814,6 +1814,7 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(&app.exec_tool("get_config", &serde_json::json!({}))).unwrap();
         assert_eq!(cfg["show_mode"]["clock_24h"], true);
         assert_eq!(cfg["session"]["reopen_last_session"], false);
+        assert_eq!(cfg["session"]["reopen_last_rig"], true);
         assert_eq!(cfg["display"]["ui_scale"], serde_json::Value::Null);
 
         let updated: serde_json::Value = serde_json::from_str(&app.exec_tool("set_config", &serde_json::json!({
@@ -1823,6 +1824,7 @@ mod tests {
             "show_rig_meters": false,
             "start_in_show_mode": true,
             "reopen_last_session": true,
+            "reopen_last_rig": false,
             "ui_scale": 1.5,
             "cpu_overlay": true,
             "system_ime": true,
@@ -1835,6 +1837,7 @@ mod tests {
         assert_eq!(updated["show_mode"]["show_rig_meters"], false);
         assert_eq!(updated["show_mode"]["start_in_show_mode"], true);
         assert_eq!(updated["session"]["reopen_last_session"], true);
+        assert_eq!(updated["session"]["reopen_last_rig"], false);
         assert_eq!(updated["display"]["ui_scale"], 1.5);
         assert_eq!(updated["display"]["cpu_overlay"], true);
         assert_eq!(updated["display"]["system_ime"], true);

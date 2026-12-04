@@ -522,7 +522,9 @@ sessions and templates:
   notes and rack meter visibility, **Start in Show mode**, **ALSA Midi Through**,
   and permanent port-keyed **Show controls** (**Learn** or inline **Edit** by
   CC/Note/Program, channel, and MIDI port name).
-- **Settings → Session:** **Reopen last session** and default time signature.
+- **Settings → Session:** **Reopen last session**, **Reopen last rack** (enabled
+  by default — reloads the last saved or opened rack at startup unless a session
+  was reopened), and default time signature.
 - **Settings → Display:** **UI scale** (**Auto** or `1.00×`–`2.50×`), **Rack CPU
   overlay** (`F3`), cable opacity/tension, and **System input method (IME)**.
 - **Settings → Plugins:** **Plugin sandboxing** toggle and custom search

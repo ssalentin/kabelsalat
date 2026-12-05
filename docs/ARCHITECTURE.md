@@ -132,9 +132,9 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   probes (PipeWire quantum/rate, `rtkit`/`RLIMIT_RTPRIO`, CPU governor, USB
   autosuspend, xruns), one-click fixes, round-trip latency test, and live
   xrun check.
-- `keyboard.rs` — adaptive docked on-screen keyboard model (`Piano`,
-  `ElectricPiano`, `JazzOrgan`, `PipeOrgan`, `Synth`, `Bass`, `Wind`, `Drums`),
-  chord readout, and scale fold.
+- `keyboard.rs` — docked on-screen keyboard model (`Keys` / `Pads` surfaces,
+  instrument classification for plugin filtering and auto pad selection, chord
+  readout, and scale fold).
 - `rope.rs`, `theme.rs`, `ui.rs`, `ui/*.rs` — 120 Hz Verlet cable physics,
   Hurricane all-dark editorial palette (`#151412` base, `#1C1C1C` hero rack,
   `#EF4825` accent), native Wayland `eframe`/`egui` 0.37 app implementing

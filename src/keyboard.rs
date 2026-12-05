@@ -122,124 +122,32 @@ impl KeyboardType {
     }
 }
 
-/// A keyboard surface the app can draw: deck, cheek block, keybed/pads look
-/// and full-window console.
+/// A keyboard dock surface the app can draw: a tonal keybed (`Keys`) or a
+/// 2×8 General MIDI drum pad grid (`Pads`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Surface {
-    Piano,
-    ElectricPiano,
-    JazzOrgan,
-    PipeOrgan,
-    Synth,
-    Bass,
-    Wind,
-    Drums,
+    Keys,
+    Pads,
+}
+
+impl Surface {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Surface::Keys => "keys",
+            Surface::Pads => "pads",
+        }
+    }
 }
 
 impl KeyboardType {
-    /// The surface this type is drawn with: each of the eight instrument types
-    /// has its own dock surface and full-window console (#198).
+    /// The dock surface this instrument type opens on: drum kits default to
+    /// `Pads`, every tonal instrument opens on `Keys`.
     pub const fn surface(self) -> Surface {
         match self {
-            KeyboardType::Piano => Surface::Piano,
-            KeyboardType::ElectricPiano => Surface::ElectricPiano,
-            KeyboardType::JazzOrgan => Surface::JazzOrgan,
-            KeyboardType::PipeOrgan => Surface::PipeOrgan,
-            KeyboardType::Synth => Surface::Synth,
-            KeyboardType::Bass => Surface::Bass,
-            KeyboardType::Wind => Surface::Wind,
-            KeyboardType::Drums => Surface::Drums,
+            KeyboardType::Drums => Surface::Pads,
+            _ => Surface::Keys,
         }
     }
-}
-
-/// Which MIDI message the Wind surface's breath controller sends (#198).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BreathTarget {
-    /// MIDI CC 2 (Breath Controller) — standard for Starbreath, EWI, and wind synths.
-    #[default]
-    Cc2,
-    /// MIDI CC 11 (Expression) — supported by orchestral/brass libraries and Surge.
-    Cc11,
-    /// Channel Pressure (Aftertouch) — monophonic wind expression.
-    Aftertouch,
-}
-
-impl BreathTarget {
-    pub const ALL: [BreathTarget; 3] = [BreathTarget::Cc2, BreathTarget::Cc11, BreathTarget::Aftertouch];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            BreathTarget::Cc2 => "CC 2 BREATH",
-            BreathTarget::Cc11 => "CC 11 EXPR",
-            BreathTarget::Aftertouch => "AFTERTOUCH",
-        }
-    }
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            BreathTarget::Cc2 => "CC2",
-            BreathTarget::Cc11 => "CC11",
-            BreathTarget::Aftertouch => "AT",
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            BreathTarget::Cc2 => "cc2",
-            BreathTarget::Cc11 => "cc11",
-            BreathTarget::Aftertouch => "aftertouch",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-            "cc2" | "cc_2" | "breath" => Some(Self::Cc2),
-            "cc11" | "cc_11" | "expr" | "expression" => Some(Self::Cc11),
-            "aftertouch" | "at" | "pressure" | "channel_pressure" => Some(Self::Aftertouch),
-            _ => None,
-        }
-    }
-}
-
-/// Map vertical hit/drag position on a Wind key (`0.0` = top, `1.0` = bottom)
-/// to breath pressure in `0.15..=1.0`.
-pub fn wind_y_breath(y_frac: f32) -> f32 {
-    0.15 + 0.85 * y_frac.clamp(0.0, 1.0)
-}
-
-/// Standard 4-string electric/upright bass tuning, high string to low string
-/// (matching fretboard orientation: G on top, E on bottom).
-pub const BASS_STRINGS: [(&str, u8); 4] = [
-    ("G", 43), // G2
-    ("D", 38), // D2
-    ("A", 33), // A1
-    ("E", 28), // E1
-];
-
-/// Fret inlay positions on the bass neck (12 is a double dot).
-pub const BASS_INLAYS: [u8; 6] = [3, 5, 7, 9, 12, 15];
-
-/// MIDI note for string `string_idx` (0 = G, 3 = E) at `fret` (0 = open).
-pub const fn bass_fret_note(string_idx: usize, fret: u8) -> u8 {
-    BASS_STRINGS[string_idx].1 + fret
-}
-
-/// Find the lowest-fret natural position `(string_idx, fret)` on the 4-string
-/// bass for `note`, within `0..=max_fret`. Prefers the lowest fret (open or
-/// lower position on the neck) so played notes land where a bassist plays them.
-pub fn bass_note_position(note: u8, max_fret: u8) -> Option<(usize, u8)> {
-    let mut best: Option<(usize, u8)> = None;
-    for (si, &(_, open)) in BASS_STRINGS.iter().enumerate() {
-        if note >= open && note - open <= max_fret {
-            let fret = note - open;
-            if best.is_none_or(|(_, bf)| fret < bf) {
-                best = Some((si, fret));
-            }
-        }
-    }
-    best
 }
 
 /// Visual color family for a General MIDI drum pad.
@@ -306,7 +214,7 @@ pub enum KeyboardMode {
 
 impl KeyboardMode {
     /// What `parse` accepts, for error messages and tool descriptions.
-    pub const CHOICES: &'static str = "auto, piano, electric_piano, jazz_organ, pipe_organ, synth, bass, wind or drums";
+    pub const CHOICES: &'static str = "auto, keys, pads, piano, electric_piano, jazz_organ, pipe_organ, synth, bass, wind or drums";
 
     pub fn parse(s: &str) -> Option<Self> {
         let q = s.trim().to_ascii_lowercase();
@@ -534,12 +442,6 @@ fn contains_cue(haystack: &str, cue: &str) -> bool {
         from = start + 1;
     }
     false
-}
-
-/// Map vertical hit position (`0.0` top edge .. `1.0` bottom lip) on a Piano key
-/// to an expressive dynamic velocity in `0.25..=1.0`.
-pub fn piano_y_velocity(y_frac: f32) -> f32 {
-    (0.25 + y_frac.clamp(0.0, 1.0) * 0.75).clamp(0.25, 1.0)
 }
 
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "Bb", "B"];
@@ -856,43 +758,11 @@ mod tests {
     }
 
     #[test]
-    fn piano_y_velocity_scales_soft_top_to_loud_bottom() {
-        assert!((piano_y_velocity(0.0) - 0.25).abs() < 1e-6);
-        assert!((piano_y_velocity(1.0) - 1.0).abs() < 1e-6);
-        assert!(piano_y_velocity(0.75) > piano_y_velocity(0.25));
-    }
-
-    #[test]
-    fn every_keyboard_type_has_its_own_surface() {
-        let mut seen = std::collections::HashSet::new();
+    fn drums_use_pads_and_tonal_types_use_keys() {
         for t in KeyboardType::ALL {
-            assert!(seen.insert(t.surface()), "{t:?} shares a surface");
+            let want = if t == KeyboardType::Drums { Surface::Pads } else { Surface::Keys };
+            assert_eq!(t.surface(), want, "{t:?}");
         }
-        assert_eq!(seen.len(), KeyboardType::ALL.len());
-    }
-
-    #[test]
-    fn breath_target_round_trips_and_y_breath_scales() {
-        for b in BreathTarget::ALL {
-            assert_eq!(BreathTarget::parse(b.as_str()), Some(b));
-        }
-        assert_eq!(BreathTarget::parse("breath"), Some(BreathTarget::Cc2));
-        assert_eq!(BreathTarget::parse("expression"), Some(BreathTarget::Cc11));
-        assert_eq!(BreathTarget::parse("pressure"), Some(BreathTarget::Aftertouch));
-        assert!((wind_y_breath(0.0) - 0.15).abs() < 1e-6);
-        assert!((wind_y_breath(1.0) - 1.0).abs() < 1e-6);
-        assert!(wind_y_breath(0.8) > wind_y_breath(0.2));
-    }
-
-    #[test]
-    fn bass_fretboard_maps_notes_to_lowest_position() {
-        assert_eq!(bass_fret_note(3, 0), 28); // open E1
-        assert_eq!(bass_fret_note(0, 12), 55); // G3 (12th fret on G string)
-        assert_eq!(bass_note_position(28, 15), Some((3, 0))); // E1 = open E
-        assert_eq!(bass_note_position(33, 15), Some((2, 0))); // A1 = open A, not 5th fret E
-        assert_eq!(bass_note_position(43, 15), Some((0, 0))); // G2 = open G
-        assert_eq!(bass_note_position(27, 15), None); // below E1
-        assert_eq!(bass_note_position(59, 15), None); // above 15th fret G (58)
     }
 
     #[test]

@@ -733,23 +733,17 @@ struct PlayNotesArgs {
     /// `set_keyboard_mode`: show (true) or hide (false) the keyboard dock.
     #[serde(default)]
     open: Option<bool>,
-    /// `set_keyboard_mode`: `"auto"` | `"piano"` | `"electric_piano"` | `"jazz_organ"` |
-    /// `"pipe_organ"` | `"synth"` | `"bass"` | `"wind"` | `"drums"`.
+    /// `set_keyboard_mode`: `"auto"` | `"keys"` | `"pads"` (or an instrument
+    /// type such as `"piano"`, `"synth"`, `"drums"`).
     /// `set_arp`: `"up"` | `"down"` | `"up-down"` | `"chord"` | `"random"`.
     #[serde(default)]
     mode: Option<String>,
     /// `set_keyboard_mode`: 0-based rig index (default active).
     #[serde(default)]
     rig: Option<usize>,
-    /// `set_keyboard_mode`: Jazz Organ dual manual.
-    #[serde(default)]
-    dual_manual: Option<bool>,
-    /// `set_keyboard_mode`: Synth scale fold.
+    /// `set_keyboard_mode`: scale fold on the Keys surface.
     #[serde(default)]
     scale_fold: Option<bool>,
-    /// `set_keyboard_mode`: Piano vertical Y velocity modulation.
-    #[serde(default)]
-    y_touch: Option<bool>,
     /// `set_keyboard_mode`: `"gliss"` or `"slide"`.
     #[serde(default)]
     synth_drag: Option<String>,
@@ -1610,12 +1604,18 @@ fn headless_keyboard_state(st: &State) -> Value {
     let active = headless_active_rig(st);
     let rigs: Vec<Value> = (0..headless_rig_count(st)).map(|r| headless_rig_type(st, r)).collect();
     let a = &rigs[active];
+    let mode = a["type"].as_str().unwrap_or(crate::keyboard::KeyboardType::Synth.as_str());
+    let surface = crate::keyboard::KeyboardType::parse(mode)
+        .unwrap_or(crate::keyboard::KeyboardType::Synth)
+        .surface()
+        .as_str();
     json!({
         "open": false,
         "rig": active,
         "auto": !a["marked"].as_bool().unwrap_or(false),
         "marked": a["marked"],
-        "mode": a["type"].as_str().unwrap_or(crate::keyboard::KeyboardType::Synth.as_str()),
+        "surface": surface,
+        "mode": mode,
         "detected_mode": a["detected"].as_str().unwrap_or(crate::keyboard::KeyboardType::Synth.as_str()),
         "rigs": rigs,
     })
@@ -2176,15 +2176,12 @@ impl McpServer {
         ok_json(headless_keyboard_state(&st))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn set_keyboard_mode(
         &self,
         mode: Option<String>,
         rig_arg: Option<usize>,
         open: Option<bool>,
-        dual_manual: Option<bool>,
         scale_fold: Option<bool>,
-        y_touch: Option<bool>,
         synth_drag: Option<String>,
     ) -> Result<CallToolResult, McpError> {
         let parsed_mode = match mode.as_deref() {
@@ -2206,9 +2203,7 @@ impl McpServer {
                 "mode": mode,
                 "rig": rig_arg,
                 "open": open,
-                "dual_manual": dual_manual,
                 "scale_fold": scale_fold,
-                "y_touch": y_touch,
                 "synth_drag": synth_drag,
             }));
         }
@@ -5856,9 +5851,7 @@ impl McpServer {
                 args.mode,
                 args.rig,
                 args.open,
-                args.dual_manual,
                 args.scale_fold,
-                args.y_touch,
                 args.synth_drag,
             ),
             "set_split" => self.set_split(args.node, args.point, args.low_octave, args.high_octave),

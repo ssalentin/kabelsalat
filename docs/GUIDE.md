@@ -97,31 +97,24 @@ Kit** (`kabelsalat.factory.drums`). All three support the sustain pedal and
 appear in the plugin browser alongside installed CLAP, VST3, and LV2 instruments
 (`kabelsalat factory-test` checks them offline).
 
-Every rack carries an instrument type (`piano`, `electric_piano`, `jazz_organ`,
-`pipe_organ`, `synth`, `bass`, `wind`, or `drums`) inferred from the plugin or
-set explicitly per rack and saved with the session. The docked on-screen keyboard
-(**V**) adapts to the active rack:
+The docked on-screen keyboard (**V**) offers two play surfaces switched directly
+from its header (`Keys | Pads`), automatically defaulting to **Pads** when the
+active rack plays a drum kit and **Keys** for every tonal instrument:
 
-- **Piano:** damper and soft pedals, vertical touch velocity, sustained notes
-  marked in teal.
-- **Jazz Organ:** nine drawbars, Leslie STOP/SLOW/FAST, swell pedal,
-  percussion, dual manuals on MIDI channels 1 and 2, and drag glissando.
-- **Pipe Organ:** division tabs, stop controls, couplers, tremulant, and swell
-  pedal.
-- **Synth:** pitch-bend and modulation wheels, macro knobs, X/Y pad, scale
-  highlight and **FOLD**, arpeggiator toggle, sustain, and velocity.
-- **E-Piano:** damper, touch velocity, and tremolo wheel.
-- **Bass:** four-string neck readout alongside the keys.
-- **Wind:** breath controller (CC 2, CC 11, or channel aftertouch) and vertical
-  Y-breath touch.
-- **Drums:** sixteen pads mapped to General MIDI drum notes.
+- **Keys:** pitch-bend and modulation wheels (right-click **MOD** or **SUSTAIN**
+  for MIDI learn), up to four plugin macro knobs with an X/Y morph pad,
+  **SCALE** highlight and **FOLD**, **ARP** toggle, **GLISS/SLIDE** drag mode,
+  sustain pedal (sustained keys marked in teal), and a velocity slider.
+- **Pads:** sixteen pads mapped to General MIDI drum notes (`GM 36–56`) with
+  center-to-edge **HIT-VEL** dynamics, a live velocity meter, a velocity slider,
+  and the kit's main plugin knobs.
 
 Held notes stay visible and sounding until released, with live chord detection
 in the keyboard header. MCP clients read and control the keyboard dock via
 `inspect` (`what: "keyboard"`) and `play_notes` (`action: "set_keyboard_mode"` /
 `"set_octave"`).
 
-<p align="center"><img src="shots/keyboard.png" width="85%" alt="The docked software keyboard adapting to different instrument types: Piano with pedals, Jazz Organ with drawbars and Leslie, Pipe Organ, and Synth with wheels, macros and X/Y pad"/></p>
+<p align="center"><img src="shots/keyboard.png" width="85%" alt="The docked software keyboard in Keys mode (macro knobs, X/Y pad, scale/fold, sustain, pitch and mod wheels) and Pads mode (16 General MIDI drum pads with hit velocity)"/></p>
 
 ### Audio inputs and the tuner
 

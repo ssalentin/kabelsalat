@@ -3903,31 +3903,18 @@ struct DemoApp {
     /// Each rig's instrument-type mark by rig index (#198): `None` = the
     /// rig follows its instrument. Saved as `Session::rig_types`.
     rig_types: Vec<Option<crate::keyboard::KeyboardType>>,
-    kb_soft: bool,
-    kb_y_touch: bool,
     kb_sustained: [bool; 128],
     kb_last_vel: f32,
-    kb_swell: f32,
-    kb_breath: f32,
-    kb_breath_target: crate::keyboard::BreathTarget,
-    kb_y_breath: bool,
     kb_pad_vel: bool,
-    kb_fret_drag: Option<usize>,
     kb_scale_fold: bool,
     kb_synth_drag: crate::keyboard::SynthDragMode,
     /// Currently held pointer note on the virtual keybed (press-and-hold / gliss).
     kb_drag_note: Option<usize>,
     kb_drag_start_x: f32,
-    /// Channel of the held pointer note (the Lower Manual plays 1, #163).
     kb_drag_ch: u8,
     kb_drag_since: std::time::Instant,
-    /// Last frame's type chip rects, one per `KeyboardType::ALL` entry
-    /// (NOTHING while the header shows the compact type menu).
-    kb_mode_rects: [Rect; crate::keyboard::KeyboardType::ALL.len()],
-    /// The compact header's type menu button (narrow windows).
-    kb_type_menu_rect: Rect,
-    /// The bass neck the keyboard drew last, for hit tests.
-    kb_fret_rect: Rect,
+    /// Last frame's dock surface toggle rects: `[Keys, Pads]`.
+    kb_mode_rects: [Rect; 2],
     kb_deck_rect: Rect,
     /// Per-hardware-device activity LEDs for the matrix row headers.
     hw_leds: Vec<f32>,
@@ -4568,25 +4555,16 @@ impl DemoApp {
             kb_sustain: false,
             kb_strip: [Rect::NOTHING; 4],
             rig_types: Vec::new(),
-            kb_soft: false,
-            kb_y_touch: true,
             kb_sustained: [false; 128],
             kb_last_vel: 0.8,
-            kb_swell: 0.85,
-            kb_breath: 0.75,
-            kb_breath_target: crate::keyboard::BreathTarget::Cc2,
-            kb_y_breath: true,
             kb_pad_vel: true,
-            kb_fret_drag: None,
             kb_scale_fold: false,
             kb_synth_drag: crate::keyboard::SynthDragMode::Gliss,
             kb_drag_note: None,
             kb_drag_start_x: 0.0,
             kb_drag_ch: 0,
             kb_drag_since: std::time::Instant::now(),
-            kb_mode_rects: [Rect::NOTHING; crate::keyboard::KeyboardType::ALL.len()],
-            kb_type_menu_rect: Rect::NOTHING,
-            kb_fret_rect: Rect::NOTHING,
+            kb_mode_rects: [Rect::NOTHING; 2],
             kb_deck_rect: Rect::NOTHING,
             hw_leds: Vec::new(),
             load_fade: 1.0,
@@ -14181,14 +14159,12 @@ impl DemoApp {
         }
     }
 
-    /// Sync a standard instrument MIDI CC (1 = Mod, 11 = Swell, 64 = Sustain,
-    /// 67 = Soft) into the keyboard dock / expanded console controls so
-    /// hardware pedals and wheels always move the on-screen controls.
+    /// Sync a standard instrument MIDI CC (1 = Mod, 64 = Sustain) into the
+    /// keyboard dock controls so hardware pedals and wheels move on-screen.
     fn apply_kb_cc_state(&mut self, cc: u8, norm: f32) {
         let v = norm.clamp(0.0, 1.0);
         match cc {
             1 => self.kb_mod = v,
-            11 => self.kb_swell = v,
             64 => {
                 let on = v >= 0.5;
                 self.kb_sustain = on;
@@ -14196,7 +14172,6 @@ impl DemoApp {
                     self.kb_sustained = [false; 128];
                 }
             }
-            67 => self.kb_soft = v >= 0.5,
             _ => {}
         }
     }
@@ -14308,10 +14283,9 @@ impl DemoApp {
                 let _ = bus.lock().map(|mut b| b.send(Command::Cc { source: src, channel: ch, cc, value: val }));
             }
         }
-        // Unmapped passthrough hardware CCs (e.g. a real expression pedal on
-        // CC 11, sustain pedal on CC 64, soft pedal on CC 67, or mod wheel on
-        // CC 1) also sync to the instrument interface when transparently routed.
-        if !synced_kb_target && matches!(cc, 1 | 11 | 64 | 67) {
+        // Unmapped passthrough hardware CCs (mod wheel on CC 1, sustain pedal
+        // on CC 64) also sync to the keyboard dock when transparently routed.
+        if !synced_kb_target && matches!(cc, 1 | 64) {
             if let (Some(_tu), Some(dest)) = (kb_target, kb_target_node) {
                 let transparent = match self.rule_edits.get(&(src, dest)) {
                     Some(e) => e.enabled && !e.cc_only && e.cc_map.is_empty() && e.channel.is_none_or(|c| c == ch),
@@ -21387,29 +21361,23 @@ impl DemoApp {
         use crate::keyboard::Surface;
         let win_h = root.ctx().content_rect().height();
         // Docked: header + keys as `keyboard_dock_h` sizes them, then the
-        // instrument's deck on top of that, never out of the keys (#164),
+        // control deck on top of that, never out of the keys (#164),
         // and only what the rack spares (rule 22). With no room to spare the
         // dock keeps the playable minimum plus the deck, and the rack pans.
         self.kb_learn_rects.clear();
         let avail = root.available_height();
         let need = self.rack_need_h();
         let keys_h = Self::keyboard_dock_h(win_h, avail, need);
-        let ty = self.kb_type();
-        let surface = ty.surface();
+        let surface = self.kb_type().surface();
         let target = self.kb_target_unit();
         let deck_h = match surface {
-            Surface::Drums => 44.0,
-            Surface::Piano | Surface::ElectricPiano | Surface::JazzOrgan | Surface::PipeOrgan | Surface::Synth | Surface::Bass | Surface::Wind => {
-                if keys_h >= 196.0 { 64.0 } else { 40.0 }
-            }
+            Surface::Pads => 44.0,
+            Surface::Keys => if keys_h >= 196.0 { 64.0 } else { 40.0 },
         };
         let h = (keys_h + deck_h + 4.0).min((avail - need).max(KB_DOCK_MIN_H + deck_h + 4.0)).round();
         let cheek_w = match surface {
-            Surface::Piano | Surface::Drums => 46.0,
-            Surface::ElectricPiano => 56.0,
-            Surface::JazzOrgan | Surface::PipeOrgan => 44.0,
-            Surface::Wind => 52.0,
-            Surface::Synth | Surface::Bass => 80.0,
+            Surface::Pads => 46.0,
+            Surface::Keys => 80.0,
         };
         let mut kb_rect = Rect::NOTHING;
         let mut deck_rect = Rect::NOTHING;
@@ -21426,7 +21394,7 @@ impl DemoApp {
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(root, |ui| {
-                self.kb_header(ui, ty, target);
+                self.kb_header(ui, surface, target);
                 ui.add_space(4.0);
                 // --- the surface's control deck ------------------------------
                 deck_rect = ui.allocate_ui_with_layout(
@@ -21434,12 +21402,8 @@ impl DemoApp {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         match surface {
-                            Surface::Piano | Surface::JazzOrgan | Surface::PipeOrgan => self.kb_deck_piano(ui, target, deck_h, &mut strip),
-                            Surface::ElectricPiano => self.kb_deck_epiano(ui, target, deck_h, &mut strip),
-                            Surface::Synth => self.kb_deck_synth(ui, target, deck_h, &mut strip),
-                            Surface::Bass => self.kb_deck_bass(ui, target, deck_h, &mut strip),
-                            Surface::Wind => self.kb_deck_wind(ui, target, deck_h, &mut strip),
-                            Surface::Drums => self.kb_deck_drums(ui, target, deck_h, &mut strip),
+                            Surface::Keys => self.kb_deck_keys(ui, target, deck_h, &mut strip),
+                            Surface::Pads => self.kb_deck_drums(ui, target, deck_h, &mut strip),
                         }
                     },
                 ).response.rect;
@@ -21452,19 +21416,15 @@ impl DemoApp {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             match surface {
-                                Surface::Piano | Surface::Drums => self.kb_cheek_piano(ui, bed_h),
-                                Surface::ElectricPiano => self.kb_cheek_epiano(ui, bed_h, &mut strip),
-                                Surface::JazzOrgan | Surface::PipeOrgan => self.kb_cheek_swell(ui, bed_h),
-                                Surface::Wind => self.kb_cheek_wind(ui, bed_h),
-                                Surface::Synth | Surface::Bass => self.kb_cheek_synth(ui, bed_h, &mut strip),
+                                Surface::Keys => self.kb_cheek_keys(ui, bed_h, &mut strip),
+                                Surface::Pads => self.kb_cheek_velocity(ui, bed_h),
                             }
                         },
                     );
                     let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), bed_h), egui::Sense::hover());
-                    kb_rect = if surface == Surface::Drums {
-                        self.kb_drum_pads(ui, area, 2, 8)
-                    } else {
-                        self.kb_keybed(ui, area, surface, 8.0)
+                    kb_rect = match surface {
+                        Surface::Pads => self.kb_drum_pads(ui, area, 2, 8),
+                        Surface::Keys => self.kb_keybed(ui, area),
                     };
                 });
             });
@@ -21475,64 +21435,41 @@ impl DemoApp {
         self.kb_strip = strip;
     }
 
-    /// The keyboard's header row: the active rig's type (AUTO + one chip
-    /// per type, or one menu in a narrow window), the rig badge, octave,
-    /// chord readout, and close.
-    fn kb_header(&mut self, ui: &mut egui::Ui, ty: crate::keyboard::KeyboardType, target: Option<usize>) {
-        use crate::keyboard::KeyboardType;
+    /// The keyboard's header row: a `Keys | Pads` toggle, the target rack
+    /// name, octave, chord readout, and close.
+    fn kb_header(&mut self, ui: &mut egui::Ui, surface: crate::keyboard::Surface, target: Option<usize>) {
+        use crate::keyboard::{KeyboardType, Surface};
         let octave = self.octave;
         let chord = crate::keyboard::detect_chord(&self.held_note_list());
         let rig = self.active_rig;
-        let mark = self.rig_mark(rig);
-        // Chips, short chips or one menu, decided from the window (rule 64):
-        // what is left beside the title, AUTO and the right-hand controls.
-        let room = ui.ctx().content_rect().width() - 520.0;
-        let row_w = |short: bool| -> f32 {
-            KeyboardType::ALL.iter()
-                .map(|t| theme::chip_button_width(ui, if short { t.short_label() } else { t.label() }) + 2.0 + ui.spacing().item_spacing.x)
-                .sum()
-        };
-        let chips = if row_w(false) <= room { Some(false) } else if row_w(true) <= room { Some(true) } else { None };
-        self.kb_mode_rects = [Rect::NOTHING; KeyboardType::ALL.len()];
-        self.kb_type_menu_rect = Rect::NOTHING;
+        let detected_surface = self.kb_detected().surface();
+        self.kb_mode_rects = [Rect::NOTHING; 2];
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.label(egui::RichText::new("Keyboard").font(theme::medium_font(13.5)).color(theme::INK));
                 ui.add_space(6.0);
-                let mut pick: Option<Option<KeyboardType>> = None;
-                match chips {
-                    Some(short) => {
-                        if theme::chip_button(ui, "AUTO", mark.is_none())
-                            .on_hover_text("this rack follows its instrument")
-                            .clicked()
-                        {
-                            pick = Some(None);
-                        }
-                        ui.add_space(2.0);
-                        for (i, t) in KeyboardType::ALL.iter().enumerate() {
-                            let marked = mark == Some(*t);
-                            let r = theme::chip_button(ui, if short { t.short_label() } else { t.label() }, ty == *t);
-                            self.kb_mode_rects[i] = r.rect;
-                            let tip = if marked { format!("marked {} · click to follow the instrument again", t.label()) } else { format!("mark this rack as {}", t.label()) };
-                            if r.on_hover_text(tip).clicked() {
-                                pick = Some(if marked { None } else { Some(*t) });
-                            }
-                            ui.add_space(2.0);
-                        }
-                    }
-                    None => {
-                        let menu = theme::Dropdown::new("kb_type_menu", ty.label()).popup_min_width(150.0).show_ui(ui, |m| {
-                            if m.item(mark.is_none(), "Auto · follow the instrument") { pick = Some(None); }
-                            for t in KeyboardType::ALL {
-                                if m.item(mark == Some(t), t.label()) { pick = Some(Some(t)); }
-                            }
-                        });
-                        self.kb_type_menu_rect = menu.rect;
-                    }
+                let mut pick: Option<Surface> = None;
+                let keys_r = theme::chip_button(ui, "Keys", surface == Surface::Keys)
+                    .on_hover_text("Play on piano keys");
+                self.kb_mode_rects[0] = keys_r.rect;
+                if keys_r.clicked() { pick = Some(Surface::Keys); }
+                ui.add_space(2.0);
+                let pads_r = theme::chip_button(ui, "Pads", surface == Surface::Pads)
+                    .on_hover_text("Play on 16 General MIDI drum pads");
+                self.kb_mode_rects[1] = pads_r.rect;
+                if pads_r.clicked() { pick = Some(Surface::Pads); }
+                if let Some(wanted) = pick {
+                    let next_mark = if wanted == detected_surface {
+                        None
+                    } else if wanted == Surface::Pads {
+                        Some(KeyboardType::Drums)
+                    } else {
+                        Some(KeyboardType::Synth)
+                    };
+                    self.set_rig_mark(rig, next_mark);
                 }
-                if let Some(m) = pick { self.set_rig_mark(rig, m); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::chip_button(ui, "×", false).on_hover_text("hide the keyboard (V)").clicked() {
                         self.release_kb_drag_note();
@@ -21553,10 +21490,9 @@ impl DemoApp {
                     }
                     if ui.available_width() > 130.0 {
                         ui.add_space(8.0);
-                        let badge = match (mark, target) {
-                            (Some(_), _) => format!("MARKED · {}", self.rig_name(rig).to_uppercase()),
-                            (None, Some(t)) => format!("AUTO · {}", self.rig_name(self.units[t].rig as usize).to_uppercase()),
-                            (None, None) => "AUTO · NO INSTRUMENT".into(),
+                        let badge = match target {
+                            Some(t) => self.rig_name(self.units[t].rig as usize).to_uppercase(),
+                            None => "NO INSTRUMENT".into(),
                         };
                         ui.label(egui::RichText::new(badge).size(10.5).color(theme::CREAM_DIM));
                     }
@@ -21566,18 +21502,17 @@ impl DemoApp {
     }
 
     /// One keybed painted into `area` and played: press-and-hold, glissando,
-    /// SLIDE bends.
-    fn kb_keybed(&mut self, ui: &mut egui::Ui, area: Rect, surface: crate::keyboard::Surface, _gap: f32) -> Rect {
-        use crate::keyboard::{Surface, SynthDragMode};
+    /// SLIDE bends, scale highlight/fold, and sustain marking.
+    fn kb_keybed(&mut self, ui: &mut egui::Ui, area: Rect) -> Rect {
+        use crate::keyboard::SynthDragMode;
         let note_leds = self.note_leds;
         let sustained = self.kb_sustained;
         let split = self.keys_unit.and_then(|k| self.shown_split(k));
         let base = 12 * (self.octave as usize + 1); // the laptop keys' lowest note
         let scale = self.keys_unit.and_then(|k| self.keys_scale(k));
         let bed_resp = ui.interact(area, egui::Id::NULL.with("kb_bed"), egui::Sense::click_and_drag());
-        let (bed, lower): (Rect, Option<Rect>) = (area, None);
-        let scale_surface = matches!(surface, Surface::Synth | Surface::Bass | Surface::Wind);
-        let folded = scale_surface && self.kb_scale_fold && scale.is_some();
+        let bed = area;
+        let folded = self.kb_scale_fold && scale.is_some();
         let fold_keys: Vec<crate::keyboard::FoldedKey> = if folded {
             let count = (((bed.width() - 12.0) / 38.0).floor() as usize).clamp(7, 21);
             crate::keyboard::folded_scale_keys(scale.unwrap(), base as u8, count)
@@ -21592,64 +21527,38 @@ impl DemoApp {
             )
         };
         let painter = ui.painter().clone();
-        let key_fill = match surface {
-            Surface::Piano => Self::KB_IVORY,
-            Surface::ElectricPiano => Color32::from_rgb(0xF1, 0xEC, 0xE1),
-            Surface::JazzOrgan | Surface::PipeOrgan => Self::KB_WATERFALL,
-            Surface::Synth | Surface::Bass | Surface::Wind | Surface::Drums => Self::KB_SYNTH_KEY,
-        };
-        let radius = match surface {
-            Surface::Piano | Surface::ElectricPiano => 3.0,
-            Surface::JazzOrgan | Surface::PipeOrgan => 1.0,
-            Surface::Synth | Surface::Bass | Surface::Wind | Surface::Drums => 2.0,
-        };
-        // One keybed (the upper manual when dual): rails, keys,
-        // scale marks, split divider — pure paint, no state.
-        let paint_bed = |p: &egui::Painter, bed: Rect, ch_label: Option<&str>| {
-            let lit = |semi: usize| note_leds[(base + semi).min(127)] > 0.02;
-            let sus = |semi: usize| sustained[(base + semi).min(127)];
-            // The rail above the keys: crimson felt (piano), warm felt (E-Piano),
-            // walnut-bronze (organs), brass (wind), hairline (synth/bass).
-            let rail = Rect::from_min_size(
-                Pos2::new(bed.left() + 6.0, bed.top() + 1.0),
-                egui::vec2(bed.width() - 12.0, 4.0),
-            );
-            let rail_col = match surface {
-                Surface::Piano => Self::KB_FELT,
-                Surface::ElectricPiano => Color32::from_rgb(0x8A, 0x36, 0x24),
-                Surface::JazzOrgan | Surface::PipeOrgan => theme::DRAWBAR_BROWN,
-                Surface::Wind => Color32::from_rgb(0x9E, 0x7E, 0x45),
-                Surface::Synth | Surface::Bass | Surface::Drums => theme::HAIRLINE,
-            };
-            p.rect_filled(rail, 1.0, rail_col);
-            if let Some(label) = ch_label {
-                p.text(Pos2::new(bed.left() + 10.0, bed.top() + 8.0), egui::Align2::LEFT_TOP,
-                    label, FontId::proportional(8.5), theme::MUTED);
-            }
-            if folded {
-                for (i, k) in fold_keys.iter().enumerate() {
-                    let kr = fold_rect(i);
-                    let is_lit = note_leds[k.midi as usize] > 0.02;
-                    let fill = if is_lit { theme::ACCENT }
-                        else if k.is_root { mix(Self::KB_SYNTH_KEY, theme::LIVE_TEAL, 0.22) }
-                        else { Self::KB_SYNTH_KEY };
-                    p.rect_filled(kr, 2.0, fill);
-                    p.rect_stroke(kr, 2.0, Stroke::new(1.0, BLACK), egui::StrokeKind::Inside);
-                    let ink = if is_lit { BLACK } else { theme::MUTED };
-                    if kr.width() >= 34.0 {
-                        p.text(Pos2::new(kr.center().x, kr.top() + 10.0), egui::Align2::CENTER_TOP,
-                            &k.note_label, FontId::proportional(8.5), ink);
-                    }
-                    p.text(Pos2::new(kr.center().x, kr.bottom() - 9.0), egui::Align2::CENTER_CENTER,
-                        k.degree, theme::medium_font(10.5), if is_lit { BLACK } else if k.is_root { theme::LIVE_TEAL_DEEP } else { theme::INK_2 });
+        let key_fill = Self::KB_KEY;
+        let radius = 2.0;
+        let lit = |semi: usize| note_leds[(base + semi).min(127)] > 0.02;
+        let sus = |semi: usize| sustained[(base + semi).min(127)];
+        let rail = Rect::from_min_size(
+            Pos2::new(bed.left() + 6.0, bed.top() + 1.0),
+            egui::vec2(bed.width() - 12.0, 4.0),
+        );
+        painter.rect_filled(rail, 1.0, theme::HAIRLINE);
+        if folded {
+            for (i, k) in fold_keys.iter().enumerate() {
+                let kr = fold_rect(i);
+                let is_lit = note_leds[k.midi as usize] > 0.02;
+                let fill = if is_lit { theme::ACCENT }
+                    else if k.is_root { mix(Self::KB_KEY, theme::LIVE_TEAL, 0.22) }
+                    else { Self::KB_KEY };
+                painter.rect_filled(kr, 2.0, fill);
+                painter.rect_stroke(kr, 2.0, Stroke::new(1.0, BLACK), egui::StrokeKind::Inside);
+                let ink = if is_lit { BLACK } else { theme::MUTED };
+                if kr.width() >= 34.0 {
+                    painter.text(Pos2::new(kr.center().x, kr.top() + 10.0), egui::Align2::CENTER_TOP,
+                        &k.note_label, FontId::proportional(8.5), ink);
                 }
-                return;
+                painter.text(Pos2::new(kr.center().x, kr.bottom() - 9.0), egui::Align2::CENTER_CENTER,
+                    k.degree, theme::medium_font(10.5), if is_lit { BLACK } else if k.is_root { theme::LIVE_TEAL_DEEP } else { theme::INK_2 });
             }
+        } else {
             let dim = |semi: usize| -> bool {
-                scale_surface && scale.is_some_and(|c| !crate::keyboard::note_in_scale(c, (base + semi) as u8).0)
+                scale.is_some_and(|c| !crate::keyboard::note_in_scale(c, (base + semi) as u8).0)
             };
             let root = |semi: usize| -> bool {
-                scale_surface && scale.is_some_and(|c| crate::keyboard::note_in_scale(c, (base + semi) as u8).1)
+                scale.is_some_and(|c| crate::keyboard::note_in_scale(c, (base + semi) as u8).1)
             };
             for wi in 0..Self::dock_whites(bed) {
                 let kr = Self::dock_key_rect(bed, wi);
@@ -21658,33 +21567,22 @@ impl DemoApp {
                     else if sus(semi) { theme::LIVE_TEAL }
                     else if dim(semi) { mix(key_fill, theme::PAPER, 0.62) }
                     else { key_fill };
-                p.rect_filled(kr, radius, fill);
-                // A tall key is lit from the front: its far end lies in
-                // shade, its near end catches the light.
+                painter.rect_filled(kr, radius, fill);
                 if kr.height() >= Self::KB_SHADED_KEY_H {
                     let face = kr.shrink(1.0);
                     let near = face.height() * 0.3;
-                    Self::kb_vgrad(p, Rect::from_min_max(face.min, Pos2::new(face.right(), face.top() + face.height() * 0.22)),
+                    Self::kb_vgrad(&painter, Rect::from_min_max(face.min, Pos2::new(face.right(), face.top() + face.height() * 0.22)),
                         theme::alpha(Color32::BLACK, 0.16), theme::alpha(Color32::BLACK, 0.0));
-                    Self::kb_vgrad(p, Rect::from_min_max(Pos2::new(face.left(), face.bottom() - near), face.max),
+                    Self::kb_vgrad(&painter, Rect::from_min_max(Pos2::new(face.left(), face.bottom() - near), face.max),
                         theme::alpha(Color32::WHITE, 0.0), theme::alpha(Color32::WHITE, if lit(semi) || sus(semi) { 0.2 } else { 0.1 }));
                 }
-                p.rect_stroke(kr, radius, Stroke::new(1.0, BLACK), egui::StrokeKind::Inside);
-                // The piano / e-piano key-front lip.
-                if matches!(surface, Surface::Piano | Surface::ElectricPiano) && kr.height() >= 50.0 {
-                    let lip = Rect::from_min_max(Pos2::new(kr.left() + 1.0, kr.bottom() - 6.0), kr.max - egui::vec2(1.0, 1.0));
-                    p.rect_filled(lip, 1.0, mix(fill, BLACK, 0.10));
-                }
+                painter.rect_stroke(kr, radius, Stroke::new(1.0, BLACK), egui::StrokeKind::Inside);
                 if root(semi) && !lit(semi) && kr.width() >= 20.0 {
-                    p.circle_filled(Pos2::new(kr.center().x, kr.bottom() - 14.0), 2.5, theme::LIVE_TEAL);
+                    painter.circle_filled(Pos2::new(kr.center().x, kr.bottom() - 14.0), 2.5, theme::LIVE_TEAL);
                 }
-                // C labels orient the player (never on the dual
-                // manuals' channel tags, never on tiny keys).
-                if ch_label.is_none() && surface != Surface::JazzOrgan && surface != Surface::PipeOrgan
-                    && semi % 12 == 0 && kr.width() >= 28.0 && kr.height() >= 54.0
-                {
+                if semi % 12 == 0 && kr.width() >= 28.0 && kr.height() >= 54.0 {
                     let oct = (base + semi) as i32 / 12 - 1;
-                    p.text(Pos2::new(kr.center().x, kr.bottom() - 8.0), egui::Align2::CENTER_CENTER,
+                    painter.text(Pos2::new(kr.center().x, kr.bottom() - 8.0), egui::Align2::CENTER_CENTER,
                         format!("C{oct}"), FontId::proportional(9.0), if lit(semi) { BLACK } else { theme::MUTED });
                 }
             }
@@ -21698,21 +21596,19 @@ impl DemoApp {
                         else { BLACK };
                     let shaded = kr.height() >= Self::KB_SHADED_KEY_H * 0.62;
                     if shaded {
-                        // It stands over the whites and shades them.
-                        p.add(egui::epaint::RectShape::filled(kr.translate(egui::vec2(1.5, 3.0)), 2.0, theme::alpha(Color32::BLACK, 0.36)).with_blur_width(5.0));
+                        painter.add(egui::epaint::RectShape::filled(kr.translate(egui::vec2(1.5, 3.0)), 2.0, theme::alpha(Color32::BLACK, 0.36)).with_blur_width(5.0));
                     }
-                    p.rect_filled(kr, 1.5, fill);
+                    painter.rect_filled(kr, 1.5, fill);
                     if shaded {
-                        // Its top face slopes down to the front edge.
                         let front = (kr.height() * 0.1).clamp(5.0, 14.0);
                         let top = Rect::from_min_max(Pos2::new(kr.left() + 2.0, kr.top()), Pos2::new(kr.right() - 2.0, kr.bottom() - front));
-                        Self::kb_vgrad(p, top, mix(fill, BLACK, 0.12), mix(fill, theme::CREAM, 0.13));
-                        p.line_segment([top.left_bottom(), top.right_bottom()], Stroke::new(1.0, theme::alpha(theme::CREAM, 0.3)));
-                        p.rect_filled(Rect::from_min_max(Pos2::new(kr.left() + 1.0, top.bottom() + 0.5), kr.max - egui::vec2(1.0, 1.0)), 1.0, mix(fill, Color32::BLACK, 0.45));
+                        Self::kb_vgrad(&painter, top, mix(fill, BLACK, 0.12), mix(fill, theme::CREAM, 0.13));
+                        painter.line_segment([top.left_bottom(), top.right_bottom()], Stroke::new(1.0, theme::alpha(theme::CREAM, 0.3)));
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(kr.left() + 1.0, top.bottom() + 0.5), kr.max - egui::vec2(1.0, 1.0)), 1.0, mix(fill, Color32::BLACK, 0.45));
                     }
-                    p.rect_stroke(kr, 1.5, Stroke::new(1.0, if shaded { Color32::from_rgb(0x08, 0x08, 0x08) } else { BORDER }), egui::StrokeKind::Inside);
+                    painter.rect_stroke(kr, 1.5, Stroke::new(1.0, if shaded { Color32::from_rgb(0x08, 0x08, 0x08) } else { BORDER }), egui::StrokeKind::Inside);
                     if root(semi) && !lit(semi) {
-                        p.circle_filled(Pos2::new(kr.center().x, kr.bottom() - 6.0), 2.0, theme::LIVE_TEAL);
+                        painter.circle_filled(Pos2::new(kr.center().x, kr.bottom() - 6.0), 2.0, theme::LIVE_TEAL);
                     }
                 }
             }
@@ -21726,65 +21622,29 @@ impl DemoApp {
                     let x = Self::dock_key_rect(bed, wi).left() - 0.5;
                     let top = Self::dock_key_rect(bed, 0).top() - 4.0;
                     let bot = Self::dock_key_rect(bed, 0).bottom() + 4.0;
-                    p.line_segment([Pos2::new(x, top), Pos2::new(x, bot)], Stroke::new(2.0, theme::CREAM));
+                    painter.line_segment([Pos2::new(x, top), Pos2::new(x, bot)], Stroke::new(2.0, theme::CREAM));
                 }
             }
-        };
-        if folded {
-            paint_bed(&painter, bed, None);
-        } else if let Some(lo) = lower {
-            paint_bed(&painter, bed, Some("UPPER · CH 1"));
-            paint_bed(&painter, lo, Some("LOWER · CH 2"));
-        } else {
-            paint_bed(&painter, bed, None);
         }
         // --- press-and-hold interaction --------------------------
-        // Which key a point lands on: (semitone, channel, Y fraction).
-        let hit = |p: Pos2| -> Option<(usize, u8, f32)> {
+        let hit = |p: Pos2| -> Option<usize> {
             if folded {
                 return fold_keys.iter().enumerate().find(|(i, _)| fold_rect(*i).contains(p))
-                    .map(|(i, k)| (k.midi as usize, 0u8, ((p.y - fold_rect(i).top()) / fold_rect(i).height()).clamp(0.0, 1.0)));
+                    .map(|(_, k)| k.midi as usize);
             }
-            if let Some(lo) = lower {
-                if bed.contains(p) {
-                    return Self::dock_key_hit(bed, p).map(|s| (base + s, 0u8, ((p.y - bed.top()) / bed.height()).clamp(0.0, 1.0)));
-                }
-                if lo.contains(p) {
-                    return Self::dock_key_hit(lo, p).map(|s| (base + s, 1u8, ((p.y - lo.top()) / lo.height()).clamp(0.0, 1.0)));
-                }
-                return None;
-            }
-            Self::dock_key_hit(bed, p).map(|s| (base + s, 0u8, ((p.y - bed.top()) / bed.height()).clamp(0.0, 1.0)))
+            Self::dock_key_hit(bed, p).map(|s| base + s)
         };
-        let y_touch = self.kb_y_touch;
-        let y_breath = self.kb_y_breath;
-        let hit_vel = move |yf: f32| -> f32 {
-            if matches!(surface, Surface::Piano | Surface::ElectricPiano) && y_touch {
-                crate::keyboard::piano_y_velocity(yf)
-            } else {
-                0.95
-            }
-        };
-        let any_bed = |p: Pos2| bed.contains(p) || lower.is_some_and(|lo| lo.contains(p));
         if bed_resp.is_pointer_button_down_on() {
             if let Some(p) = bed_resp.interact_pointer_pos() {
-                if any_bed(p) {
-                    if let Some((semi, ch, yf)) = hit(p) {
-                        let sliding = scale_surface && self.kb_synth_drag == SynthDragMode::Slide;
-                        // Wind Y-BREATH: vertical position on the key continuously drives breath.
-                        if surface == Surface::Wind && y_breath {
-                            let b = crate::keyboard::wind_y_breath(yf);
-                            if (b - self.kb_breath).abs() > 0.008 {
-                                self.kb_send_breath(b);
-                            }
-                        }
+                if bed.contains(p) {
+                    if let Some(semi) = hit(p) {
+                        let sliding = self.kb_synth_drag == SynthDragMode::Slide;
                         match self.kb_drag_note {
                             None => {
-                                let vel = hit_vel(yf);
-                                self.kb_last_vel = vel;
-                                self.kb_press(semi, vel, ch);
+                                self.kb_last_vel = 0.95;
+                                self.kb_press(semi, 0.95, 0);
                                 self.kb_drag_note = Some(semi);
-                                self.kb_drag_ch = ch;
+                                self.kb_drag_ch = 0;
                                 self.kb_drag_start_x = p.x;
                                 self.kb_drag_since = std::time::Instant::now();
                             }
@@ -21799,15 +21659,14 @@ impl DemoApp {
                                         self.kb_bend = bend;
                                         self.kb_bend_cmd(v);
                                     }
-                                } else if old != semi || ch != self.kb_drag_ch {
+                                } else if old != semi {
                                     // Glissando: the smear releases the old key
                                     // and sounds the new one, legato.
                                     self.kb_release(old, self.kb_drag_ch);
-                                    let vel = hit_vel(yf);
-                                    self.kb_last_vel = vel;
-                                    self.kb_press(semi, vel, ch);
+                                    self.kb_last_vel = 0.95;
+                                    self.kb_press(semi, 0.95, 0);
                                     self.kb_drag_note = Some(semi);
-                                    self.kb_drag_ch = ch;
+                                    self.kb_drag_ch = 0;
                                     self.kb_drag_start_x = p.x;
                                 }
                             }
@@ -21824,7 +21683,7 @@ impl DemoApp {
             // keeps sounding for the rest of a click note.
             let ch = self.kb_drag_ch;
             if self.kb_drag_since.elapsed().as_millis() < CLICK_NOTE_MS as u128 {
-                if self.kb_sustain && matches!(surface, Surface::Piano | Surface::ElectricPiano) {
+                if self.kb_sustain {
                     self.kb_sustained[old.min(127)] = true;
                 }
                 self.note_offs.push((self.kb_drag_since + std::time::Duration::from_millis(CLICK_NOTE_MS), old, ch));
@@ -21835,30 +21694,22 @@ impl DemoApp {
         } else if bed_resp.clicked() {
             // Press and release within one frame: a click note.
             if let Some(p) = bed_resp.interact_pointer_pos() {
-                if let Some((semi, ch, yf)) = hit(p) {
-                    if surface == Surface::Wind && y_breath {
-                        self.kb_send_breath(crate::keyboard::wind_y_breath(yf));
-                    }
-                    let vel = hit_vel(yf);
-                    self.kb_last_vel = vel;
-                    self.kb_press(semi, vel, ch);
-                    if self.kb_sustain && matches!(surface, Surface::Piano | Surface::ElectricPiano) {
+                if let Some(semi) = hit(p) {
+                    self.kb_last_vel = 0.95;
+                    self.kb_press(semi, 0.95, 0);
+                    if self.kb_sustain {
                         self.kb_sustained[semi.min(127)] = true;
                     }
-                    self.note_offs.push((std::time::Instant::now() + std::time::Duration::from_millis(CLICK_NOTE_MS), semi, ch));
+                    self.note_offs.push((std::time::Instant::now() + std::time::Duration::from_millis(CLICK_NOTE_MS), semi, 0));
                 }
             }
         }
         bed
     }
 
-    /// Piano ivory, organ waterfall cream, synth matte key, crimson felt.
-    const KB_IVORY: Color32 = Color32::from_rgb(0xEF, 0xEE, 0xE9);
-    const KB_WATERFALL: Color32 = Color32::from_rgb(0xE8, 0xE4, 0xD8);
-    const KB_SYNTH_KEY: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xE6);
-    const KB_FELT: Color32 = Color32::from_rgb(0x6E, 0x24, 0x1C);
-    /// White keys at least this tall (the console's) are shaded as solid
-    /// keys; the dock's short keys stay flat.
+    /// Matte white key fill for the docked keyboard.
+    const KB_KEY: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xE6);
+    /// White keys at least this tall are shaded as solid keys; short keys stay flat.
     const KB_SHADED_KEY_H: f32 = 84.0;
 
     /// Currently sounding notes (every source), for the chord readout.
@@ -21975,11 +21826,11 @@ impl DemoApp {
         }
     }
 
-    /// Note-off from the dock. With the damper down the piano key stays lit
-    /// teal (the plugin holds the sound on CC 64); the note-off still goes
-    /// out, so lifting the pedal releases everything.
+    /// Note-off from the dock. With sustain held, the key stays lit teal
+    /// (the plugin holds the sound on CC 64); the note-off still goes out,
+    /// so lifting the pedal releases everything.
     fn kb_release(&mut self, semi: usize, ch: u8) {
-        if self.kb_sustain && matches!(self.kb_type().surface(), crate::keyboard::Surface::Piano | crate::keyboard::Surface::ElectricPiano) {
+        if self.kb_sustain && self.kb_type().surface() == crate::keyboard::Surface::Keys {
             self.kb_sustained[semi.min(127)] = true;
         }
         self.current_source = SourceId::Keys;
@@ -21998,9 +21849,6 @@ impl DemoApp {
         if let Some(n) = self.kb_drag_note.take() {
             let ch = self.kb_drag_ch;
             self.kb_release(n, ch);
-        }
-        if let Some(n) = self.kb_fret_drag.take() {
-            self.kb_release(n, 0);
         }
         self.kb_reset_bend();
     }
@@ -22144,28 +21992,8 @@ impl DemoApp {
     }
 
 
-    /// A vertical fader at an explicit rect (SWELL): top = 1, bottom = 0.
-    fn kb_fader_at(&mut self, ui: &mut egui::Ui, rect: Rect, value: f32, dest: Option<CcDest>) -> Option<f32> {
-        let resp = ui.interact(rect, ui.id().with(("kb_fader", rect.min.x.to_bits(), rect.min.y.to_bits())), egui::Sense::click_and_drag());
-        let resp = if dest.is_some() { resp.on_hover_text("swell pedal (CC 11) — drag · right-click for MIDI learn") } else { resp };
-        let out = if resp.dragged() || resp.clicked() {
-            resp.interact_pointer_pos().map(|p| 1.0 - ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0))
-        } else {
-            None
-        };
-        let p = ui.painter();
-        p.rect_filled(rect, 2.0, theme::PAPER_SINK);
-        p.rect_stroke(rect, 2.0, Stroke::new(1.0, if resp.hovered() { theme::CREAM_DIM } else { theme::HAIRLINE }), egui::StrokeKind::Inside);
-        let v = out.unwrap_or(value).clamp(0.0, 1.0);
-        let fill = Rect::from_min_max(Pos2::new(rect.left() + 2.0, rect.bottom() - 2.0 - (rect.height() - 4.0) * v), rect.max - egui::vec2(2.0, 2.0));
-        if fill.height() > 0.0 { p.rect_filled(fill, 1.0, theme::CREAM); }
-        self.instrument_learn_ui(ui, &resp, rect, dest);
-        out
-    }
-
-    /// Piano cheekblock: the velocity rail — a live PP..FF meter of the last
-    /// hit (Y-TOUCH reads the same axis).
-    fn kb_cheek_piano(&mut self, ui: &mut egui::Ui, h: f32) {
+    /// Pads cheekblock: the velocity rail — a live PP..FF meter of the last hit.
+    fn kb_cheek_velocity(&mut self, ui: &mut egui::Ui, h: f32) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, h), egui::Sense::hover());
         let p = ui.painter();
         let track = Rect::from_min_max(Pos2::new(rect.center().x - 8.0, rect.top() + 14.0), Pos2::new(rect.center().x + 8.0, rect.bottom() - 16.0));
@@ -22178,24 +22006,9 @@ impl DemoApp {
         p.text(Pos2::new(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER, "PP", FontId::proportional(8.5), theme::INK_2);
     }
 
-
-    /// Pipe Organ cheekblock: SWELL (CC 11), the expression pedal.
-    fn kb_cheek_swell(&mut self, ui: &mut egui::Ui, h: f32) {
-        let swell_dest = self.kb_midi_cc_dest(11);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, h), egui::Sense::hover());
-        let track = Rect::from_min_max(Pos2::new(rect.center().x - 10.0, rect.top() + 6.0), Pos2::new(rect.center().x + 10.0, rect.bottom() - 16.0));
-        if let Some(v) = self.kb_fader_at(ui, track, self.kb_swell, swell_dest) {
-            self.kb_swell = v;
-            self.kb_cc(11, (v * 127.0).round() as u8);
-            self.kb_strip_pulse(0.3 + v * 0.4);
-        }
-        let p = ui.painter();
-        p.text(Pos2::new(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER, "SWELL", FontId::proportional(8.0), theme::CREAM_DIM);
-    }
-
-    /// Synth cheekblock: the spring-return PITCH wheel and the holding MOD
+    /// Keys cheekblock: the spring-return PITCH wheel and the holding MOD
     /// wheel (the strip's first two rects, GitHub #97).
-    fn kb_cheek_synth(&mut self, ui: &mut egui::Ui, h: f32, strip: &mut [Rect; 4]) {
+    fn kb_cheek_keys(&mut self, ui: &mut egui::Ui, h: f32, strip: &mut [Rect; 4]) {
         ui.vertical(|ui| {
             ui.add_space(((h - 56.0) * 0.5).max(0.0));
             ui.horizontal(|ui| {
@@ -22205,39 +22018,6 @@ impl DemoApp {
                 self.kb_wheel_ui(ui, "MOD", false, &mut strip[1]);
             });
         });
-    }
-
-    /// Electric Piano cheekblock: TREMOLO wheel (drives MOD / CC 1) with a
-    /// live pulsing indicator.
-    fn kb_cheek_epiano(&mut self, ui: &mut egui::Ui, h: f32, strip: &mut [Rect; 4]) {
-        ui.vertical(|ui| {
-            ui.add_space(((h - 56.0) * 0.5).max(0.0));
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                self.kb_wheel_ui(ui, "TREM", false, &mut strip[1]);
-            });
-        });
-    }
-
-    /// Wind cheekblock: a large vertical BREATH fader (CC 2 / CC 11 / AT).
-    fn kb_cheek_wind(&mut self, ui: &mut egui::Ui, h: f32) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, h), egui::Sense::hover());
-        let track = Rect::from_min_max(Pos2::new(rect.center().x - 11.0, rect.top() + 6.0), Pos2::new(rect.center().x + 11.0, rect.bottom() - 16.0));
-        // Breath is a stream the player blows, not a control to learn.
-        if let Some(v) = self.kb_fader_at(ui, track, self.kb_breath, None) {
-            self.kb_send_breath(v);
-        }
-        let p = ui.painter();
-        // Teal breath glow over the filled bar.
-        let fill = Rect::from_min_max(
-            Pos2::new(track.left() + 2.0, track.bottom() - 2.0 - (track.height() - 4.0) * self.kb_breath.clamp(0.0, 1.0)),
-            track.max - egui::vec2(2.0, 2.0),
-        );
-        if fill.height() > 1.0 {
-            p.rect_filled(fill, 1.0, theme::LIVE_TEAL);
-        }
-        p.text(Pos2::new(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER,
-            self.kb_breath_target.short_label(), FontId::proportional(8.0), theme::LIVE_TEAL);
     }
 
     /// Playable General MIDI drum pad grid (2×8 in the dock, or 4×4 in the
@@ -22307,167 +22087,9 @@ impl DemoApp {
         area
     }
 
-    /// Playable 4-string bass fretboard painted into `area` (used in both the
-    /// dock deck and the full-window Bass console). Clicking/dragging plays
-    /// the string+fret; sounding notes from keys or MIDI light up on the neck.
-    pub(super) fn kb_bass_fretboard(&mut self, ui: &mut egui::Ui, area: Rect, frets: u8, large: bool) {
-        use crate::keyboard::{bass_fret_note, bass_note_position, BASS_INLAYS, BASS_STRINGS};
-        let p = ui.painter().clone();
-        let nut_w = if large { 34.0 } else { 20.0 };
-        let board = Rect::from_min_max(Pos2::new(area.left() + nut_w, area.top()), area.max);
-        self.kb_fret_rect = area;
-        let resp = ui.interact(area, egui::Id::NULL.with(("kb_bass_fret", large)), egui::Sense::click_and_drag())
-            .on_hover_text("4-string bass neck (G D A E): click or drag along a string to play");
-        // Rosewood fingerboard + nut.
-        p.rect_filled(area, 4.0, Color32::from_rgb(0x1A, 0x12, 0x0D));
-        p.rect_filled(board, 3.0, Color32::from_rgb(0x2E, 0x1E, 0x15));
-        p.rect_filled(Rect::from_min_max(Pos2::new(board.left() - 3.0, board.top() + 1.0), Pos2::new(board.left() + 1.0, board.bottom() - 1.0)),
-            1.0, Color32::from_rgb(0xE8, 0xE0, 0xCE));
-        let fw = board.width() / frets as f32;
-        // Fret wires + pearloid inlays.
-        for f in 1..=frets {
-            let x = board.left() + f as f32 * fw;
-            p.line_segment([Pos2::new(x, board.top() + 2.0), Pos2::new(x, board.bottom() - 2.0)],
-                Stroke::new(if large { 1.6 } else { 1.0 }, Color32::from_rgb(0x98, 0x92, 0x86)));
-            if BASS_INLAYS.contains(&f) {
-                let mx = x - fw * 0.5;
-                let r = if large { 4.2 } else { 2.0 };
-                let col = alpha(Color32::from_rgb(0xE6, 0xDF, 0xCE), 0.35);
-                if f == 12 {
-                    p.circle_filled(Pos2::new(mx, board.top() + board.height() * 0.28), r, col);
-                    p.circle_filled(Pos2::new(mx, board.top() + board.height() * 0.72), r, col);
-                } else {
-                    p.circle_filled(Pos2::new(mx, board.center().y), r, col);
-                }
-            }
-            if large && (f == 3 || f == 5 || f == 7 || f == 9 || f == 12 || f == 15) {
-                p.text(Pos2::new(x - fw * 0.5, board.bottom() - 8.0), egui::Align2::CENTER_CENTER,
-                    f.to_string(), FontId::proportional(8.5), alpha(theme::CREAM_DIM, 0.75));
-            }
-        }
-        // Collect sounding note positions on the neck.
-        let mut active_pos: Vec<(usize, u8, f32)> = Vec::new();
-        for (note, &led) in self.note_leds.iter().enumerate() {
-            if led > 0.02 {
-                if let Some((si, fr)) = bass_note_position(note as u8, frets) {
-                    active_pos.push((si, fr, led.min(1.0)));
-                }
-            }
-        }
-        // Four strings (G thin at top, E thick at bottom).
-        let sh = area.height() / 4.0;
-        let wobble = self.ui_time * 42.0;
-        for (si, &(name, _)) in BASS_STRINGS.iter().enumerate() {
-            let y = area.top() + sh * (si as f32 + 0.5);
-            let thick = (if large { 1.6 } else { 1.0 }) + si as f32 * if large { 0.85 } else { 0.45 };
-            let str_led = active_pos.iter().filter(|(s, _, _)| *s == si).map(|(_, _, l)| *l).fold(0.0f32, f32::max);
-            let dy = if str_led > 0.02 { (wobble + si as f32 * 1.7).sin() * str_led * if large { 2.2 } else { 1.0 } } else { 0.0 };
-            let col = if str_led > 0.02 { mix(Color32::from_rgb(0xC8, 0xBE, 0xAC), theme::ACCENT, 0.65 * str_led) } else { Color32::from_rgb(0xB4, 0xAC, 0x9C) };
-            p.line_segment([Pos2::new(board.left(), y + dy), Pos2::new(board.right() - 2.0, y - dy * 0.5)], Stroke::new(thick, col));
-            p.text(Pos2::new(area.left() + nut_w * 0.45, y), egui::Align2::CENTER_CENTER,
-                name, theme::medium_font(if large { 11.5 } else { 8.5 }), if str_led > 0.02 { theme::ACCENT } else { theme::CREAM_META });
-        }
-        // Draw glowing markers for active notes.
-        for (si, fr, led) in active_pos {
-            let y = area.top() + sh * (si as f32 + 0.5);
-            let x = if fr == 0 { board.left() - 2.0 } else { board.left() + (fr as f32 - 0.5) * fw };
-            let rad = if large { 8.5 } else { 4.2 };
-            p.circle_filled(Pos2::new(x, y), rad + 3.0, alpha(theme::ACCENT, 0.25 * led));
-            p.circle_filled(Pos2::new(x, y), rad, theme::ACCENT);
-            if large {
-                let note = bass_fret_note(si, fr);
-                let label = crate::keyboard::detect_chord(&[note]).unwrap_or_default();
-                p.text(Pos2::new(x, y), egui::Align2::CENTER_CENTER, label, theme::medium_font(8.0), BLACK);
-            }
-        }
-        p.rect_stroke(area, 4.0, Stroke::new(1.0, theme::HAIRLINE), egui::StrokeKind::Inside);
-
-        // Pointer interaction: press and drag along the fretboard.
-        let hit_fret = |pos: Pos2| -> Option<usize> {
-            if !area.contains(pos) { return None; }
-            let si = (((pos.y - area.top()) / sh).floor() as isize).clamp(0, 3) as usize;
-            let fret = if pos.x < board.left() {
-                0
-            } else {
-                (((pos.x - board.left()) / fw).floor() as isize + 1).clamp(1, frets as isize) as u8
-            };
-            Some(bass_fret_note(si, fret) as usize)
-        };
-        if resp.is_pointer_button_down_on() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                if let Some(note) = hit_fret(pos) {
-                    if self.kb_fret_drag != Some(note) {
-                        if let Some(old) = self.kb_fret_drag.take() {
-                            self.kb_release(old, 0);
-                        }
-                        self.kb_last_vel = 0.9;
-                        self.kb_press(note, 0.9, 0);
-                        self.kb_fret_drag = Some(note);
-                    }
-                }
-            }
-        } else if let Some(old) = self.kb_fret_drag.take() {
-            self.kb_release(old, 0);
-        } else if resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                if let Some(note) = hit_fret(pos) {
-                    self.kb_last_vel = 0.9;
-                    self.kb_press(note, 0.9, 0);
-                    self.note_offs.push((std::time::Instant::now() + std::time::Duration::from_millis(CLICK_NOTE_MS), note, 0));
-                }
-            }
-        }
-    }
-
-    /// Piano deck: DAMPER + SOFT pedals, Y-TOUCH, VEL, and the loaded patch's
-    /// own main controls as tone/space knobs (a Rhodes' tremolo, a Wurli's
-    /// drive — whatever the plugin names, rule 89).
-    fn kb_deck_piano(&mut self, ui: &mut egui::Ui, target: Option<usize>, deck_h: f32, strip: &mut [Rect; 4]) {
-        let damper = theme::chip_button(ui, "DAMPER", self.kb_sustain)
-            .on_hover_text("sustain pedal (CC 64): released keys keep sounding, lit teal, until the pedal lifts · right-click for MIDI learn");
-        strip[2] = damper.rect;
-        if damper.clicked() { self.kb_toggle_sustain(); }
-        self.instrument_learn_ui(ui, &damper, damper.rect, self.kb_midi_cc_dest(64));
-        ui.add_space(8.0);
-        let soft = theme::chip_button(ui, "SOFT", self.kb_soft)
-            .on_hover_text("una corda pedal (CC 67) · right-click for MIDI learn");
-        if soft.clicked() {
-            self.kb_soft = !self.kb_soft;
-            self.kb_cc(67, if self.kb_soft { 127 } else { 0 });
-            self.kb_strip_pulse(0.6);
-        }
-        self.instrument_learn_ui(ui, &soft, soft.rect, self.kb_midi_cc_dest(67));
-        ui.add_space(8.0);
-        if theme::chip_button(ui, "Y-TOUCH", self.kb_y_touch)
-            .on_hover_text("vertical hit position sets velocity: top of the key = pp, bottom = ff")
-            .clicked()
-        {
-            self.kb_y_touch = !self.kb_y_touch;
-        }
-        ui.add_space(10.0);
-        strip[3] = self.kb_vel_slider(ui, 110.0);
-        if let Some(t) = target {
-            let mains: Vec<(String, f32)> = self.units[t].knobs.iter()
-                .filter(|k| k.source != KnobSource::BuiltIn)
-                .take(4)
-                .map(|k| (k.label.clone(), k.display_value))
-                .collect();
-            for (label, v) in mains {
-                ui.add_space(8.0);
-                let dest = self.kb_main_dest(Some(t), &label);
-                if let Some(nv) = self.kb_mini_knob(ui, 34.0, deck_h - 4.0, &label, v, dest) {
-                    if let Some(k) = self.units[t].knobs.iter_mut().find(|k| k.label == label && k.source != KnobSource::BuiltIn) {
-                        k.set_immediate(nv);
-                    }
-                }
-            }
-        }
-    }
-
-
-    /// Synth deck: the plugin's main controls as macros, the X/Y morph pad
+    /// Keys deck: the plugin's main controls as macros, the X/Y morph pad
     /// (first two macros), SCALE / FOLD / ARP / DRAG, SUSTAIN and VEL.
-    fn kb_deck_synth(&mut self, ui: &mut egui::Ui, target: Option<usize>, deck_h: f32, strip: &mut [Rect; 4]) {
+    fn kb_deck_keys(&mut self, ui: &mut egui::Ui, target: Option<usize>, deck_h: f32, strip: &mut [Rect; 4]) {
         use crate::keyboard::SynthDragMode;
         let mains: Vec<(String, f32)> = target.map(|t| {
             self.units[t].knobs.iter()
@@ -22570,160 +22192,6 @@ impl DemoApp {
         strip[3] = self.kb_vel_slider(ui, 90.0);
     }
 
-    /// Electric Piano deck: DAMPER, Y-TOUCH, TREMOLO (CC 1 mod wheel shortcut),
-    /// VEL, and the loaded patch's main controls.
-    fn kb_deck_epiano(&mut self, ui: &mut egui::Ui, target: Option<usize>, deck_h: f32, strip: &mut [Rect; 4]) {
-        let damper = theme::chip_button(ui, "DAMPER", self.kb_sustain)
-            .on_hover_text("sustain pedal (CC 64): released tines keep ringing until the pedal lifts");
-        strip[2] = damper.rect;
-        if damper.clicked() { self.kb_toggle_sustain(); }
-        ui.add_space(6.0);
-        if theme::chip_button(ui, "Y-TOUCH", self.kb_y_touch)
-            .on_hover_text("vertical hit position sets velocity: top = soft bell, bottom = bark")
-            .clicked()
-        {
-            self.kb_y_touch = !self.kb_y_touch;
-        }
-        ui.add_space(6.0);
-        let trem_on = self.kb_mod > 0.05;
-        if theme::chip_button(ui, "TREM", trem_on)
-            .on_hover_text("toggle vibrato/tremolo via Mod Wheel (CC 1)")
-            .clicked()
-        {
-            self.kb_mod = if trem_on { 0.0 } else { 0.65 };
-            self.kb_cc(1, (self.kb_mod * 127.0).round() as u8);
-            self.kb_strip_pulse(0.6);
-        }
-        ui.add_space(8.0);
-        strip[3] = self.kb_vel_slider(ui, 100.0);
-        if let Some(t) = target {
-            let mains: Vec<(String, f32)> = self.units[t].knobs.iter()
-                .filter(|k| k.source != KnobSource::BuiltIn)
-                .take(4)
-                .map(|k| (k.label.clone(), k.display_value))
-                .collect();
-            for (label, v) in mains {
-                ui.add_space(6.0);
-                let dest = self.kb_main_dest(Some(t), &label);
-                if let Some(nv) = self.kb_mini_knob(ui, 34.0, deck_h - 4.0, &label, v, dest) {
-                    if let Some(k) = self.units[t].knobs.iter_mut().find(|k| k.label == label && k.source != KnobSource::BuiltIn) {
-                        k.set_immediate(nv);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Bass deck: playable 4-string mini-fretboard, SCALE, GLISS/SLIDE, SUSTAIN,
-    /// VEL and plugin tone controls.
-    fn kb_deck_bass(&mut self, ui: &mut egui::Ui, target: Option<usize>, deck_h: f32, strip: &mut [Rect; 4]) {
-        use crate::keyboard::SynthDragMode;
-        if ui.available_width() > 420.0 {
-            let neck_w = (ui.available_width() * 0.36).clamp(180.0, 340.0);
-            let (neck_r, _) = ui.allocate_exact_size(egui::vec2(neck_w, (deck_h - 4.0).max(34.0)), egui::Sense::hover());
-            self.kb_bass_fretboard(ui, neck_r, 12, false);
-            ui.add_space(8.0);
-        }
-        let scale = self.keys_unit.and_then(|k| self.keys_scale(k));
-        let chip = theme::chip_button(ui, "SCALE", scale.is_some());
-        let chip_rect = chip.rect;
-        if chip.on_hover_text("scale snap + key of the Keys unit").clicked() {
-            self.scale_menu = Some(ScaleMenu { unit: self.keys_idx(), pos: Pos2::new(chip_rect.left(), chip_rect.bottom()) });
-        }
-        ui.add_space(4.0);
-        if theme::chip_button(ui, self.kb_synth_drag.label(), self.kb_synth_drag == SynthDragMode::Slide)
-            .on_hover_text("horizontal drag: GLISS slides note-to-note, SLIDE bends the held bass note")
-            .clicked()
-        {
-            self.kb_synth_drag = match self.kb_synth_drag {
-                SynthDragMode::Gliss => SynthDragMode::Slide,
-                SynthDragMode::Slide => SynthDragMode::Gliss,
-            };
-        }
-        ui.add_space(4.0);
-        let sus = theme::chip_button(ui, "SUSTAIN", self.kb_sustain).on_hover_text("hold pedal (CC 64)");
-        strip[2] = sus.rect;
-        if sus.clicked() { self.kb_toggle_sustain(); }
-        ui.add_space(6.0);
-        strip[3] = self.kb_vel_slider(ui, 84.0);
-        if let Some(t) = target {
-            let mains: Vec<(String, f32)> = self.units[t].knobs.iter()
-                .filter(|k| k.source != KnobSource::BuiltIn)
-                .take(3)
-                .map(|k| (k.label.clone(), k.display_value))
-                .collect();
-            for (label, v) in mains {
-                if ui.available_width() < 40.0 { break; }
-                ui.add_space(4.0);
-                let dest = self.kb_main_dest(Some(t), &label);
-                if let Some(nv) = self.kb_mini_knob(ui, 34.0, deck_h - 4.0, &label, v, dest) {
-                    if let Some(k) = self.units[t].knobs.iter_mut().find(|k| k.label == label && k.source != KnobSource::BuiltIn) {
-                        k.set_immediate(nv);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Wind deck: breath target selector (CC2 / CC11 / AT), Y-BREATH, SCALE,
-    /// GLISS/SLIDE, VEL and plugin controls.
-    fn kb_deck_wind(&mut self, ui: &mut egui::Ui, target: Option<usize>, deck_h: f32, strip: &mut [Rect; 4]) {
-        use crate::keyboard::{BreathTarget, SynthDragMode};
-        for bt in BreathTarget::ALL {
-            if theme::chip_button(ui, bt.short_label(), self.kb_breath_target == bt)
-                .on_hover_text(format!("send breath as {}", bt.label()))
-                .clicked()
-            {
-                self.kb_breath_target = bt;
-                self.kb_send_breath(self.kb_breath);
-            }
-            ui.add_space(2.0);
-        }
-        ui.add_space(6.0);
-        if theme::chip_button(ui, "Y-BREATH", self.kb_y_breath)
-            .on_hover_text("vertical position on a key drives breath live (top = soft, bottom = full)")
-            .clicked()
-        {
-            self.kb_y_breath = !self.kb_y_breath;
-        }
-        ui.add_space(6.0);
-        let scale = self.keys_unit.and_then(|k| self.keys_scale(k));
-        let chip = theme::chip_button(ui, "SCALE", scale.is_some());
-        let chip_rect = chip.rect;
-        if chip.on_hover_text("scale snap + key of the Keys unit").clicked() {
-            self.scale_menu = Some(ScaleMenu { unit: self.keys_idx(), pos: Pos2::new(chip_rect.left(), chip_rect.bottom()) });
-        }
-        ui.add_space(4.0);
-        if theme::chip_button(ui, self.kb_synth_drag.label(), self.kb_synth_drag == SynthDragMode::Slide)
-            .on_hover_text("horizontal drag: GLISS slides note-to-note, SLIDE bends pitch")
-            .clicked()
-        {
-            self.kb_synth_drag = match self.kb_synth_drag {
-                SynthDragMode::Gliss => SynthDragMode::Slide,
-                SynthDragMode::Slide => SynthDragMode::Gliss,
-            };
-        }
-        ui.add_space(6.0);
-        strip[3] = self.kb_vel_slider(ui, 84.0);
-        if let Some(t) = target {
-            let mains: Vec<(String, f32)> = self.units[t].knobs.iter()
-                .filter(|k| k.source != KnobSource::BuiltIn)
-                .take(4)
-                .map(|k| (k.label.clone(), k.display_value))
-                .collect();
-            for (label, v) in mains {
-                if ui.available_width() < 40.0 { break; }
-                ui.add_space(4.0);
-                let dest = self.kb_main_dest(Some(t), &label);
-                if let Some(nv) = self.kb_mini_knob(ui, 34.0, deck_h - 4.0, &label, v, dest) {
-                    if let Some(k) = self.units[t].knobs.iter_mut().find(|k| k.label == label && k.source != KnobSource::BuiltIn) {
-                        k.set_immediate(nv);
-                    }
-                }
-            }
-        }
-    }
-
     /// Drums deck: HIT-VEL toggle (pad hit position sets velocity), VEL slider,
     /// and the kit's main controls.
     fn kb_deck_drums(&mut self, ui: &mut egui::Ui, target: Option<usize>, deck_h: f32, strip: &mut [Rect; 4]) {
@@ -22765,6 +22233,7 @@ impl DemoApp {
             "open": self.dock == DockView::Keyboard,
             "auto": mark.is_none(),
             "marked": mark.is_some(),
+            "surface": self.kb_type().surface().as_str(),
             "mode": self.kb_type().as_str(),
             "detected_mode": self.kb_detected().as_str(),
             "rigs": rigs,
@@ -22773,14 +22242,8 @@ impl DemoApp {
             "rig": self.active_rig,
             "octave": self.octave,
             "damper": self.kb_sustain,
-            "soft": self.kb_soft,
-            "swell": self.kb_swell,
-            "breath": self.kb_breath,
-            "breath_target": self.kb_breath_target.as_str(),
-            "y_breath": self.kb_y_breath,
             "pad_vel": self.kb_pad_vel,
             "scale_fold": self.kb_scale_fold,
-            "y_touch": self.kb_y_touch,
             "synth_drag": self.kb_synth_drag.as_str(),
             "chord": crate::keyboard::detect_chord(&self.held_note_list()),
         })
@@ -22830,7 +22293,6 @@ impl DemoApp {
             }
         }
         if let Some(v) = args.get("scale_fold").and_then(|v| v.as_bool()) { self.kb_scale_fold = v; }
-        if let Some(v) = args.get("y_touch").and_then(|v| v.as_bool()) { self.kb_y_touch = v; }
         Ok(self.keyboard_state_json())
     }
 
@@ -22851,29 +22313,6 @@ impl DemoApp {
                 b.send(Command::Cc { source: SourceId::Keys, channel: 0, cc, value })
             });
         }
-    }
-
-    /// One keyboard-strip channel pressure (aftertouch) message, out as the Keys source.
-    fn kb_pressure(&mut self, value: u8) {
-        if let Some(bus) = &self.bus {
-            let _ = bus.lock().map(|mut b| {
-                b.send(Command::Pressure { source: SourceId::Keys, channel: 0, note: None, value })
-            });
-        }
-    }
-
-    /// Update the Wind breath controller (`0.0..=1.0`) and send CC 2, CC 11, or
-    /// Channel Pressure according to `kb_breath_target`.
-    fn kb_send_breath(&mut self, v: f32) {
-        let v = v.clamp(0.0, 1.0);
-        self.kb_breath = v;
-        let midi = (v * 127.0).round() as u8;
-        match self.kb_breath_target {
-            crate::keyboard::BreathTarget::Cc2 => self.kb_cc(2, midi),
-            crate::keyboard::BreathTarget::Cc11 => self.kb_cc(11, midi),
-            crate::keyboard::BreathTarget::Aftertouch => self.kb_pressure(midi),
-        }
-        self.kb_strip_pulse(0.25 + v * 0.55);
     }
 
     /// Whether the primary button went down on `resp` this frame (a pad or
@@ -43670,33 +43109,33 @@ mod instrument_midi_learn_tests {
     }
 
     #[test]
-    fn dock_swell_learns_and_syncs_from_hardware() {
+    fn dock_mod_wheel_learns_and_syncs_from_hardware() {
         let (mut app, ctx, mut drain, inst) = swell_dock_app();
         while drain.pop().is_some() {}
 
-        let swell_dest = (inst, 11, CcTarget::MidiCc);
-        let swell_r = rect_for(&app, swell_dest);
-        rclick(&mut app, &ctx, swell_r.center());
-        assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == swell_dest),
-            "right-click on SWELL arms MIDI learn: {:?}", app.cc_learn.as_ref().map(|l| (l.dest, l.param, l.target)));
+        let mod_dest = (inst, 1, CcTarget::MidiCc);
+        let mod_r = rect_for(&app, mod_dest);
+        rclick(&mut app, &ctx, mod_r.center());
+        assert!(app.cc_learn.as_ref().is_some_and(|l| (l.dest, l.param, l.target) == mod_dest),
+            "right-click on MOD arms MIDI learn: {:?}", app.cc_learn.as_ref().map(|l| (l.dest, l.param, l.target)));
 
         cc(&mut app, &ctx, 1, 74, 32);
         settle_learn(&mut app, &ctx);
-        assert!((app.kb_swell - 32.0 / 127.0).abs() < 1e-4, "kb_swell synced immediately: {}", app.kb_swell);
+        assert!((app.kb_mod - 32.0 / 127.0).abs() < 1e-4, "kb_mod synced immediately: {}", app.kb_mod);
         let mut cmds = Vec::new();
         while let Some(c) = drain.pop() { cmds.push(c); }
-        assert!(cmds.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(1), dest, cc: 74, param: Some(11), target: CcTarget::MidiCc, .. } if *dest == inst)),
-            "sent MatrixCcMap for SWELL: {cmds:?}");
+        assert!(cmds.iter().any(|c| matches!(c, Command::MatrixCcMap { source: SourceId::Hardware(1), dest, cc: 74, param: Some(1), target: CcTarget::MidiCc, .. } if *dest == inst)),
+            "sent MatrixCcMap for MOD: {cmds:?}");
         assert!(cmds.iter().any(|c| matches!(c, Command::Cc { source: SourceId::Hardware(1), cc: 74, value: 32, .. })),
             "rule 51 catch-up CC sent: {cmds:?}");
 
         cc(&mut app, &ctx, 1, 74, 127);
-        assert!((app.kb_swell - 1.0).abs() < 1e-4, "kb_swell followed CC 74 to 1.0");
+        assert!((app.kb_mod - 1.0).abs() < 1e-4, "kb_mod followed CC 74 to 1.0");
 
-        rclick(&mut app, &ctx, swell_r.center());
-        assert!(app.knob_menu.as_ref().is_some_and(|m| m.from_dock && m.target == CcTarget::MidiCc && m.param == 11),
+        rclick(&mut app, &ctx, mod_r.center());
+        assert!(app.knob_menu.as_ref().is_some_and(|m| m.from_dock && m.target == CcTarget::MidiCc && m.param == 1),
             "KnobMenu opened on dock");
-        assert_eq!(app.cc_dest_title(swell_dest).as_deref(), Some("Organ · Swell"));
+        assert_eq!(app.cc_dest_title(mod_dest).as_deref(), Some("Organ · Mod Wheel"));
 
         frame(&mut app, &ctx, vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
         assert!(app.knob_menu.is_none(), "Esc closed menu");
@@ -43730,25 +43169,23 @@ mod instrument_midi_learn_tests {
     #[test]
     fn unmapped_hardware_pedals_and_wheels_sync_to_interface() {
         let (mut app, ctx, _drain, _inst) = swell_dock_app();
-        cc(&mut app, &ctx, 0, 11, 0);
-        assert!(app.kb_swell.abs() < 1e-4, "passthrough CC 11 closed swell: {}", app.kb_swell);
+        cc(&mut app, &ctx, 0, 1, 64);
+        assert!((app.kb_mod - 64.0 / 127.0).abs() < 1e-4, "passthrough CC 1 moved mod wheel: {}", app.kb_mod);
         cc(&mut app, &ctx, 0, 64, 127);
         assert!(app.kb_sustain, "passthrough CC 64 engaged sustain");
         cc(&mut app, &ctx, 0, 64, 0);
         assert!(!app.kb_sustain, "passthrough CC 64 released sustain");
-        cc(&mut app, &ctx, 0, 67, 127);
-        assert!(app.kb_soft, "passthrough CC 67 engaged soft pedal");
     }
 
     #[test]
     fn dock_midi_learn_works_via_agent_tools() {
         let (mut app, ctx, _drain, inst) = swell_dock_app();
-        let out = app.exec_tool("set_cc_map", &serde_json::json!({"node": inst, "source": "hw:2", "cc": 4, "knob": "swell", "min": 0.25, "max": 0.75}));
-        assert!(out.contains("\"target\":\"cc\"") && out.contains("\"param\":11"), "{out}");
+        let out = app.exec_tool("set_cc_map", &serde_json::json!({"node": inst, "source": "hw:2", "cc": 4, "knob": "mod", "min": 0.25, "max": 0.75}));
+        assert!(out.contains("\"target\":\"cc\"") && out.contains("\"param\":1"), "{out}");
         cc(&mut app, &ctx, 2, 4, 127);
-        assert!((app.kb_swell - 95.0 / 127.0).abs() < 1e-3, "max=0.75 caps swell: {}", app.kb_swell);
+        assert!((app.kb_mod - 95.0 / 127.0).abs() < 1e-3, "max=0.75 caps mod: {}", app.kb_mod);
         let listed = app.exec_tool("list_cc_maps", &serde_json::json!({}));
-        assert!(listed.contains("Swell (MIDI CC)"), "{listed}");
+        assert!(listed.contains("Mod Wheel (MIDI CC)"), "{listed}");
     }
 }
 
@@ -45225,11 +44662,11 @@ mod instrument_keyboard_tests {
     #[test]
     fn the_dock_follows_the_rigs_instrument_type() {
         for (plugin, want, surface) in [
-            (None, KeyboardType::Synth, Surface::Synth), // the default rig plays Surge XT
-            (Some(("test.piano", "Grand Piano")), KeyboardType::Piano, Surface::Piano),
-            (Some(("test.bass", "Bass Station")), KeyboardType::Bass, Surface::Bass),
-            (Some(("test.wind", "Flute")), KeyboardType::Wind, Surface::Wind),
-            (Some(("test.drums", "Drum Machine")), KeyboardType::Drums, Surface::Drums),
+            (None, KeyboardType::Synth, Surface::Keys), // the default rig plays Surge XT
+            (Some(("test.piano", "Grand Piano")), KeyboardType::Piano, Surface::Keys),
+            (Some(("test.bass", "Bass Station")), KeyboardType::Bass, Surface::Keys),
+            (Some(("test.wind", "Flute")), KeyboardType::Wind, Surface::Keys),
+            (Some(("test.drums", "Drum Machine")), KeyboardType::Drums, Surface::Pads),
         ] {
             let kind = plugin;
             let (app, _) = match plugin {
@@ -45238,34 +44675,48 @@ mod instrument_keyboard_tests {
             };
             assert_eq!(app.rig_mark(0), None);
             assert_eq!(app.kb_type(), want, "{kind:?}");
-            assert_eq!(app.kb_type().surface(), surface, "{kind:?}: each type has its own surface");
+            assert_eq!(app.kb_type().surface(), surface, "{kind:?}: drums use Pads, tonal types use Keys");
             assert_eq!(app.rig_type(0), Some(want), "the rail names the same type");
         }
     }
 
-    /// A chip marks the active rig, a second click returns it to AUTO; every
-    /// type has its chip in a wide window.
+    /// The `Keys | Pads` chips toggle the dock surface and return to auto
+    /// (unmarked) when switching back to the instrument's natural surface.
     #[test]
-    fn a_type_chip_marks_the_rig_and_a_second_click_returns_to_auto() {
+    fn keys_and_pads_chips_toggle_the_dock_surface() {
         let (mut app, _) = rack_with(None);
         let ctx = egui::Context::default();
         for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        assert!(app.kb_mode_rects.iter().all(|r| r.is_positive()), "a chip per type: {:?}", app.kb_mode_rects);
-        for (i, t) in KeyboardType::ALL.into_iter().enumerate() {
-            let chip = app.kb_mode_rects[i].center();
-            click(&mut app, &ctx, chip);
-            assert_eq!(app.rig_mark(0), Some(t), "chip {i} marks the rack");
-            assert_eq!(app.kb_type(), t);
-            frame(&mut app, &ctx, vec![]);
-        }
-        let drums = app.kb_mode_rects[7];
-        click(&mut app, &ctx, drums.center());
-        assert_eq!(app.rig_mark(0), None, "a second click returns to AUTO");
-        assert_eq!(app.kb_type(), KeyboardType::Synth, "back to what the rack plays");
+        assert!(app.kb_mode_rects.iter().all(|r| r.is_positive()), "Keys and Pads chips laid out: {:?}", app.kb_mode_rects);
+        assert_eq!(app.kb_type().surface(), Surface::Keys);
+        assert_eq!(app.rig_mark(0), None);
+        // Click Pads on a synth rack: switches to Pads (marks Drums).
+        let pads_pos = app.kb_mode_rects[1].center();
+        click(&mut app, &ctx, pads_pos);
+        assert_eq!(app.kb_type().surface(), Surface::Pads);
+        assert_eq!(app.rig_mark(0), Some(KeyboardType::Drums));
         frame(&mut app, &ctx, vec![]);
-        let ep = app.kb_mode_rects[1].center();
-        click(&mut app, &ctx, ep);
-        assert_eq!(app.rig_mark(0), Some(KeyboardType::ElectricPiano));
+        // Click Keys again: clears the mark back to auto (Synth).
+        let keys_pos = app.kb_mode_rects[0].center();
+        click(&mut app, &ctx, keys_pos);
+        assert_eq!(app.kb_type().surface(), Surface::Keys);
+        assert_eq!(app.rig_mark(0), None);
+        assert_eq!(app.kb_type(), KeyboardType::Synth);
+
+        // On a drum rack, clicking Keys pins Synth and clicking Pads clears the mark.
+        let (mut drums_app, _) = rack_with_plugin("test.drums", "Drum Machine");
+        for _ in 0..3 { frame(&mut drums_app, &ctx, vec![]); }
+        assert_eq!(drums_app.kb_type().surface(), Surface::Pads);
+        assert_eq!(drums_app.rig_mark(0), None);
+        let keys_pos = drums_app.kb_mode_rects[0].center();
+        click(&mut drums_app, &ctx, keys_pos);
+        assert_eq!(drums_app.kb_type().surface(), Surface::Keys);
+        assert_eq!(drums_app.rig_mark(0), Some(KeyboardType::Synth));
+        frame(&mut drums_app, &ctx, vec![]);
+        let pads_pos = drums_app.kb_mode_rects[1].center();
+        click(&mut drums_app, &ctx, pads_pos);
+        assert_eq!(drums_app.kb_type().surface(), Surface::Pads);
+        assert_eq!(drums_app.rig_mark(0), None);
     }
 
     /// #198: a drum pad sounds on the press, as a drum does, not after the
@@ -45290,40 +44741,17 @@ mod instrument_keyboard_tests {
         assert_eq!(log.lock().unwrap().iter().filter(|e| **e == (36, true)).count(), 1, "one hit, not a second on the release");
     }
 
-    /// #198: the bass neck plays the note of the string and fret pressed,
-    /// and lets it go on release.
+    /// Even in a narrow window the two `Keys | Pads` chips stay directly
+    /// clickable in the header (no overflow dropdown needed).
     #[test]
-    fn the_bass_neck_plays_the_string_and_fret_pressed() {
-        let (mut app, log) = rack_with_plugin("test.bass", "Bass Station");
-        let ctx = egui::Context::default();
-        for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-        assert_eq!(app.kb_type(), KeyboardType::Bass);
-        let neck = app.kb_fret_rect;
-        assert!(neck.is_positive(), "the dock draws a neck: {neck:?}");
-        // The dock's neck: a 20 pt nut, 12 frets, the four strings G D A E
-        // top to bottom. Fret 3 of the A string is C2 (MIDI 36).
-        let fw = (neck.width() - 20.0) / 12.0;
-        let at = Pos2::new(neck.left() + 20.0 + 2.5 * fw, neck.top() + neck.height() * 2.5 / 4.0);
-        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-        frame(&mut app, &ctx, vec![button(at, true)]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(log.lock().unwrap().contains(&(36, true)), "A string, fret 3: {:?}", log.lock().unwrap());
-        frame(&mut app, &ctx, vec![button(at, false)]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(log.lock().unwrap().contains(&(36, false)), "released with the button: {:?}", log.lock().unwrap());
-    }
-
-    /// In a narrow window the eight chips give way to one menu that marks
-    /// the rig the same way.
-    #[test]
-    fn a_narrow_window_marks_the_rig_from_the_type_menu() {
+    fn narrow_window_keeps_keys_and_pads_chips_clickable() {
         let (mut app, _) = rack_with(None);
         let ctx = egui::Context::default();
-        let size = Vec2::new(781.0, 950.0);
+        let size = Vec2::new(760.0, 520.0);
         let run = |app: &mut DemoApp, ctx: &egui::Context, events: Vec<egui::Event>, t: f64| {
             let mut raw = egui::RawInput::default();
             raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
-            raw.time = Some(t); // popups past their fade-in (rule 101)
+            raw.time = Some(t);
             raw.events = events;
             eframe::App::raw_input_hook(app, ctx, &mut raw);
             let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
@@ -45332,30 +44760,15 @@ mod instrument_keyboard_tests {
         };
         let mut t = 0.0;
         for _ in 0..3 { t += 1.0; run(&mut app, &ctx, vec![], t); }
-        assert!(app.kb_mode_rects.iter().all(|r| *r == Rect::NOTHING), "no chips: {:?}", app.kb_mode_rects);
-        let menu = app.kb_type_menu_rect;
-        assert!(menu.is_positive() && app.dock_rect.contains_rect(menu), "the menu sits in the header: {menu:?}");
-        // A click is a short press: egui drops one held past its click time.
-        for ev in [egui::Event::PointerMoved(menu.center()), button(menu.center(), true), button(menu.center(), false)] {
-            t += 0.1;
-            run(&mut app, &ctx, vec![ev], t);
-        }
-        assert!(egui::Popup::is_any_open(&ctx), "the menu opened");
-        // Find the "Drums" row in what the popup painted, and click it.
-        t += 1.0;
-        let out = run(&mut app, &ctx, vec![], t);
-        let mut row = None;
-        for cs in &out.shapes {
-            if let Shape::Text(tx) = &cs.shape {
-                if tx.galley.text() == "Drums" { row = Some(tx.galley.rect.translate(tx.pos.to_vec2()).center()); }
-            }
-        }
-        let row = row.expect("the menu lists Drums");
-        for ev in [egui::Event::PointerMoved(row), button(row, true), button(row, false)] {
+        assert!(app.kb_mode_rects.iter().all(|r| r.is_positive() && app.dock_rect.contains_rect(*r)),
+            "both chips fit in a narrow header: {:?}", app.kb_mode_rects);
+        let pads = app.kb_mode_rects[1].center();
+        for ev in [egui::Event::PointerMoved(pads), button(pads, true), button(pads, false)] {
             t += 0.1;
             run(&mut app, &ctx, vec![ev], t);
         }
         assert_eq!(app.rig_mark(0), Some(KeyboardType::Drums));
+        assert_eq!(app.kb_type().surface(), Surface::Pads);
     }
 
     /// #198: the type belongs to the rig. Marking rig A leaves rig B on
@@ -45739,14 +45152,8 @@ mod offline_shots {
         let mains = |a: &mut DemoApp| super::main_control_tests::give_clap_units_main_knobs(a);
         let clap = |id: &str| NodeKind::Clap { plugin_id: crate::control::ClapId::new(id) };
         let views: &[(&str, &dyn Fn(&mut DemoApp))] = &[
-            ("electric-piano", &|a| a.rig_types = vec![Some(KeyboardType::ElectricPiano)]),
-            ("bass", &|a| { rig(a, clap("test.bass"), "BASS"); mains(a); a.rig_types = vec![Some(KeyboardType::Bass)]; a.octave = 2 }),
-            ("wind", &|a| { rig(a, clap("test.wind"), "FLUTE"); mains(a); a.rig_types = vec![Some(KeyboardType::Wind)] }),
-            ("drums", &|a| { rig(a, clap("test.drums"), "DRUMS"); mains(a); a.rig_types = vec![Some(KeyboardType::Drums)] }),
-            ("synth", &|a| mains(a)),
-            ("piano", &|a| a.rig_types = vec![Some(KeyboardType::Piano)]),
-            ("jazz-organ", &|a| a.rig_types = vec![Some(KeyboardType::JazzOrgan)]),
-            ("pipe-organ", &|a| a.rig_types = vec![Some(KeyboardType::PipeOrgan)]),
+            ("keys", &|a| mains(a)),
+            ("pads", &|a| { rig(a, clap("test.drums"), "DRUMS"); mains(a); a.rig_types = vec![Some(KeyboardType::Drums)] }),
         ];
         let only = std::env::var("KABELSALAT_SHOTS_ONLY").ok();
         // KABELSALAT_SHOTS_SIZES=781x950,1576x468 renders other window sizes.
@@ -45759,8 +45166,17 @@ mod offline_shots {
                 let mut app = DemoApp::new_with_sink(None); // rule 148: fresh per image
                 setup(&mut app);
                 app.dock = DockView::Keyboard;
-                let base = 12 * (app.octave as usize + 1);
-                for n in [base, base + 4, base + 7] {
+                let notes: &[usize] = if *name == "pads" {
+                    &[36, 42]
+                } else {
+                    let base = 12 * (app.octave as usize + 1);
+                    for n in [base, base + 4, base + 7] {
+                        app.note_leds[n] = 1.0;
+                        app.notes_down[n] = 1;
+                    }
+                    &[]
+                };
+                for &n in notes {
                     app.note_leds[n] = 1.0;
                     app.notes_down[n] = 1;
                 }

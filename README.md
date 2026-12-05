@@ -67,7 +67,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 </p>
 
 **Play & build racks**
-- **Factory sounds & adaptive keyboard (`V`):** built-in piano, FM electric piano, and drum kit, plus an on-screen keyboard dock adapting to piano, e-piano, organ, synth, bass, wind, or drums. → [Factory sounds and the on-screen keyboard](docs/GUIDE.md#factory-sounds-and-the-on-screen-keyboard)
+- **Factory sounds & on-screen keyboard (`V`):** built-in piano, FM electric piano, and drum kit, plus a docked **Keys | Pads** on-screen surface with pitch/mod wheels, macros, X/Y pad, scale fold, sustain, and 16 General MIDI drum pads. → [Factory sounds and the on-screen keyboard](docs/GUIDE.md#factory-sounds-and-the-on-screen-keyboard)
 - **Live audio inputs & tuner (`Ctrl+T`):** wire microphones or guitars through **Audio In** nodes with gain, monitoring, and a built-in pitch tuner. → [Audio inputs and the tuner](docs/GUIDE.md#audio-inputs-and-the-tuner)
 - **Two-sided rack & physics cables (`Tab`):** patch audio and MIDI cables on the back, trace paths on hover, edit-lock the rack (`Ctrl+L`), zoom (`Ctrl+scroll`), and arrange units into stacks and a shared joint row. → [Patch with real cables](docs/GUIDE.md#patch-with-real-cables), [Arrange a rack in stacks](docs/GUIDE.md#arrange-a-rack-in-stacks)
 - **Up to 32 simultaneous racks & saved racks:** run independent racks per keyboard, enable *Only the shown rack plays* so hidden racks ring out cleanly and sleep at zero CPU, save/load racks from the gallery, and automatically reopen your last opened rack on startup (**Settings → Session**). → [Run several racks at once](docs/GUIDE.md#run-several-racks-at-once), [Permanent settings](docs/GUIDE.md#permanent-settings-and-show-controls)

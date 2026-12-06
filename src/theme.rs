@@ -39,6 +39,19 @@ pub const DARK_PANEL: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C); // rack cha
 pub const DARK_PANEL_HI: Color32 = Color32::from_rgb(0x23, 0x21, 0x20); // plates, plugs
 pub const RAIL_SLOT: Color32 = Color32::from_rgb(0x14, 0x13, 0x12); // rail channel, one step below the chassis
 pub const RAIL_EDGE: Color32 = Color32::from_rgb(0x2E, 0x2C, 0x2A); // 1px edge of the rail channel
+// Stepped Hurricane hardware & console tonal hierarchy (Stage 3 craft).
+pub const RACK_BAY: Color32 = Color32::from_rgb(0x14, 0x13, 0x12); // recessed rack bay behind units
+pub const UNIT_FACE: Color32 = Color32::from_rgb(0x1F, 0x1E, 0x1C); // active unit faceplate
+pub const UNIT_FACE_HOVER: Color32 = Color32::from_rgb(0x25, 0x24, 0x21); // hovered faceplate
+pub const UNIT_TOP_EDGE: Color32 = Color32::from_rgb(0x2F, 0x2D, 0x2A); // 1px top bezel highlight
+pub const KNOB_WELL: Color32 = Color32::from_rgb(0x14, 0x13, 0x12); // recessed knob/jack/meter trough
+pub const KNOB_CAP: Color32 = Color32::from_rgb(0x26, 0x24, 0x22); // raised machined knob cap
+pub const KNOB_RIM: Color32 = Color32::from_rgb(0x3E, 0x3B, 0x37); // subtle metallic bushing/rim
+pub const CAT_INSTRUMENT: Color32 = Color32::from_rgb(0xD8, 0xB5, 0x89); // warm brass instrument spine
+pub const CAT_FX: Color32 = Color32::from_rgb(0xA6, 0x9F, 0x95); // matte pewter FX spine
+pub const STRIP_BG: Color32 = Color32::from_rgb(0x1A, 0x19, 0x17); // mixer source strip bay
+pub const STRIP_BUS_BG: Color32 = Color32::from_rgb(0x1D, 0x1B, 0x19); // mixer rig-bus bay
+pub const STRIP_MASTER_BG: Color32 = Color32::from_rgb(0x22, 0x20, 0x1D); // mixer master strip bay
 pub const SCRIM: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C); // help backdrop (α 0.62)
 pub const CREAM: Color32 = Color32::from_rgb(0xEF, 0xEE, 0xE9); // primary text on dark
 pub const CREAM_META: Color32 = Color32::from_rgb(0xCC, 0xCB, 0xC6); // secondary metadata on dark (11.5:1 on PAPER, dimmer than CREAM)
@@ -349,6 +362,27 @@ pub fn value_arc(
     value_arc_sized(painter, map, center, r, 4.5, 2.2, 2.0, 2.4, value, accent);
 }
 
+/// Precomputed 17-point unit circle LUT from 135° to 405° (step 16.875°).
+const ARC_LUT: [(f32, f32); 17] = [
+    (-0.7071068, 0.7071068),
+    (-0.8819213, 0.4713967),
+    (-0.9807853, 0.1950903),
+    (-0.9951847, -0.0980171),
+    (-0.9238795, -0.3826834),
+    (-0.7730105, -0.6343933),
+    (-0.5555702, -0.8314696),
+    (-0.2902847, -0.9569403),
+    (0.0, -1.0),
+    (0.2902847, -0.9569403),
+    (0.5555702, -0.8314696),
+    (0.7730105, -0.6343933),
+    (0.9238795, -0.3826834),
+    (0.9951847, -0.0980171),
+    (0.9807853, 0.1950903),
+    (0.8819213, 0.4713967),
+    (0.7071068, 0.7071068),
+];
+
 /// Scaled variant of [`value_arc`] for smaller knobs (e.g. mixer quick knobs).
 #[allow(clippy::too_many_arguments)]
 pub fn value_arc_sized(
@@ -363,31 +397,30 @@ pub fn value_arc_sized(
     value: f32,
     accent: Color32,
 ) {
-    let a0 = 135.0f32.to_radians();
-    let sweep = 270.0f32.to_radians();
+    const A0: f32 = 135.0 * std::f32::consts::PI / 180.0;
+    const SWEEP: f32 = 270.0 * std::f32::consts::PI / 180.0;
     let arc_r = r + arc_gap;
-    let segs = 20;
     let v = value.clamp(0.0, 1.0);
-    let mut prev_track: Option<Pos2> = None;
-    let mut prev_val: Option<Pos2> = None;
-    for i in 0..=segs {
-        let f = i as f32 / segs as f32;
-        let ang = a0 + sweep * f;
-        let p = map(center + Vec2::new(ang.cos(), ang.sin()) * arc_r);
-        if let Some(pp) = prev_track {
-            painter.line_segment([pp, p], Stroke::new(track_w, alpha(HAIRLINE_DARK, 0.35)));
-        }
-        prev_track = Some(p);
+    let mut track_pts = Vec::with_capacity(ARC_LUT.len());
+    let mut val_pts = Vec::with_capacity(ARC_LUT.len() + 1);
+    let last = (ARC_LUT.len() - 1) as f32;
+    for (i, &(cx, cy)) in ARC_LUT.iter().enumerate() {
+        let f = i as f32 / last;
+        let p = map(center + Vec2::new(cx, cy) * arc_r);
+        track_pts.push(p);
         if f <= v {
-            if let Some(pp) = prev_val {
-                painter.line_segment([pp, p], Stroke::new(arc_w, accent));
-            }
-            prev_val = Some(p);
+            val_pts.push(p);
         }
     }
-    // Flat indicator dot at the value angle.
-    let ang = a0 + sweep * v;
+    let ang = A0 + SWEEP * v;
     let dot = map(center + Vec2::new(ang.cos(), ang.sin()) * arc_r);
+    if v > 0.001 && (val_pts.last().is_none_or(|p| p.distance_sq(dot) > 0.25)) {
+        val_pts.push(dot);
+    }
+    painter.add(egui::Shape::line(track_pts, Stroke::new(track_w, alpha(HAIRLINE_DARK, 0.35))));
+    if val_pts.len() >= 2 {
+        painter.add(egui::Shape::line(val_pts, Stroke::new(arc_w, accent)));
+    }
     painter.circle_filled(dot, dot_r, accent);
 }
 
@@ -401,78 +434,64 @@ pub fn meter_color(pos: f32) -> Color32 {
 }
 
 // ---------------------------------------------------------------------------
-// Typography: tracked micro-caps (§4.5). egui has no letter-spacing API, so
-// tracked labels are laid out per character: advance = char_width + em·size.
-// Per-char galleys use delayed color (cached once, painted in any color).
+// Typography: tracked micro-caps (§4.5) via single LayoutJob/Galley using
+// epaint's native extra_letter_spacing. Color is delayed so cached labels can
+// be painted in any tint in a single draw call.
 // ---------------------------------------------------------------------------
 
-/// A cached tracked label: per-character galleys + their x offsets.
+/// A cached tracked label laid out as a single [`egui::Galley`].
 /// Built once (in `ensure_galleys` for rack labels); painting is RT-safe.
 pub struct TrackedLabel {
-    /// (galley, x offset of the character origin).
-    pub chars: Vec<(Arc<egui::Galley>, f32)>,
+    pub galley: Arc<egui::Galley>,
     pub size: Vec2,
 }
 
+fn tracked_job(text: &str, font: FontId, tracking_em: f32) -> egui::text::LayoutJob {
+    let tracking = if tracking_em < 0.0 {
+        (tracking_em * font.size).max(-0.08 * font.size)
+    } else {
+        tracking_em * font.size
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            extra_letter_spacing: tracking,
+            color: Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job
+}
+
 /// Lay out `text` with letter-spacing `tracking_em` (em fractions; negative
-/// for display type, clamped so advance ≥ 0.9·char_width). Color is applied
-/// at paint time via [`paint_tracked`].
+/// clamped to -0.08em so glyphs stay legible). Color is applied at paint time
+/// via [`paint_tracked`].
 pub fn layout_tracked(fonts: &mut egui::epaint::FontsView<'_>, text: &str, font: FontId, tracking_em: f32) -> TrackedLabel {
-    let tracking = tracking_em * font.size;
-    let mut x = 0.0f32;
-    let mut h = 0.0f32;
-    let mut chars = Vec::with_capacity(text.chars().count());
-    for ch in text.chars() {
-        let g = fonts.layout_delayed_color(ch.to_string(), font.clone(), f32::INFINITY);
-        h = h.max(g.size().y);
-        let gw = g.size().x;
-        chars.push((g, x));
-        // The laid-out glyph is the fallback: glyph_width answered 0 for
-        // every letter in a busy test run, stacking the wordmark on one spot.
-        let w = Some(fonts.glyph_width(&font, ch)).filter(|w| *w > 0.0).unwrap_or(gw);
-        let adv = if tracking_em < 0.0 { (w + tracking).max(w * 0.9) } else { w + tracking };
-        x += adv;
-    }
-    TrackedLabel { chars, size: Vec2::new(x, h) }
+    let galley = fonts.layout_job(tracked_job(text, font, tracking_em));
+    let size = galley.size();
+    TrackedLabel { galley, size }
 }
 
-/// Paint a cached tracked label at `pos` (top-left of the first character).
+/// Paint a cached tracked label at `pos` (top-left).
 pub fn paint_tracked(painter: &egui::Painter, pos: Pos2, label: &TrackedLabel, color: Color32) {
-    for (g, dx) in &label.chars {
-        painter.galley(pos + Vec2::new(*dx, 0.0), g.clone(), color);
-    }
+    painter.galley(pos, label.galley.clone(), color);
 }
 
-/// Tracked label as an egui widget (paper-side chrome). Per-character galleys
-/// hit egui's galley cache, so this stays allocation-light per frame.
+/// Tracked label as an egui widget (paper-side chrome). Hits egui's single
+/// galley layout cache and emits one draw call.
 /// IMPORTANT: layout happens under the fonts lock, painting AFTER it is
 /// released — egui 0.37's Context is one RwLock, and Painter::add takes the
 /// same write lock (painting inside fonts_mut deadlocks).
 pub fn tracked_label(ui: &mut egui::Ui, text: &str, size: f32, tracking_em: f32, color: Color32) -> egui::Response {
-    let font = FontId::proportional(size);
-    let tracking = tracking_em * size;
-    let advance = |f: &mut egui::epaint::FontsView<'_>, ch: char| {
-        let w = f.glyph_width(&font, ch);
-        if tracking_em < 0.0 { (w + tracking).max(w * 0.9) } else { w + tracking }
-    };
-    let (width, height, galleys) = ui.fonts_mut(|f| {
-        let mut x = 0.0f32;
-        let mut h = 0.0f32;
-        let mut gs = Vec::with_capacity(text.chars().count());
-        for ch in text.chars() {
-            let g = f.layout_delayed_color(ch.to_string(), font.clone(), f32::INFINITY);
-            h = h.max(g.size().y);
-            gs.push((g, x));
-            x += advance(f, ch);
-        }
-        (x, h, gs)
-    });
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let job = tracked_job(text, FontId::proportional(size), tracking_em);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let sz = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        for (g, dx) in galleys {
-            painter.galley(Pos2::new(rect.left() + dx, rect.top()), g, color);
-        }
+        ui.painter().galley(rect.min, galley, color);
     }
     resp
 }

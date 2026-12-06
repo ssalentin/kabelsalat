@@ -106,19 +106,48 @@ fn flush(x: f32) -> f32 {
     }
 }
 
+/// Rational Padé `[7/6]` approximation of `tanh(x)` on `|x| <= 2.5`.
+#[inline(always)]
+fn pade76(x: f32) -> f32 {
+    let u = x * x;
+    let num = x * (((u + 378.0) * u + 17_325.0) * u + 135_135.0);
+    let den = ((28.0 * u + 3_150.0) * u + 62_370.0) * u + 135_135.0;
+    num / den
+}
+
+/// Fast `tanh(x)` accurate to `< 1e-6` everywhere (including NaN pass-through).
+#[inline]
+pub(crate) fn fast_tanh(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 2.5 {
+        pade76(x)
+    } else if ax <= 5.0 {
+        let t = pade76(0.5 * x);
+        (2.0 * t) / (1.0 + t * t)
+    } else if ax <= 9.0 {
+        let t = pade76(0.25 * x);
+        let t2 = (2.0 * t) / (1.0 + t * t);
+        (2.0 * t2) / (1.0 + t2 * t2)
+    } else if x.is_nan() {
+        x
+    } else {
+        x.signum()
+    }
+}
+
 /// One-pole parameter smoother. `next()` is a few flops, no allocation.
 /// State is f64: an f32 slew stalls a fraction of a unit away from large
 /// targets (e.g. delay times in frames) once the increment rounds to zero.
 struct Slew {
     value: f64,
     target: f64,
-    coeff: f64,
+    one_minus_coeff: f64,
 }
 
 impl Slew {
     fn new(sample_rate: f64, tau_ms: f64, initial: f32) -> Self {
         let coeff = (-1.0 / (sample_rate * tau_ms * 0.001)).exp();
-        Self { value: initial as f64, target: initial as f64, coeff }
+        Self { value: initial as f64, target: initial as f64, one_minus_coeff: 1.0 - coeff }
     }
 
     #[inline]
@@ -127,8 +156,18 @@ impl Slew {
     }
 
     #[inline]
+    fn is_settled(&mut self) -> bool {
+        if (self.target - self.value).abs() <= 1e-9 {
+            self.value = self.target;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn next(&mut self) -> f32 {
-        self.value += (1.0 - self.coeff) * (self.target - self.value);
+        self.value += self.one_minus_coeff * (self.target - self.value);
         self.value as f32
     }
 }
@@ -158,10 +197,20 @@ impl Gain {
 impl Processor for Gain {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
-        for f in 0..n {
+        if self.amp.is_settled() {
+            let g = self.amp.value as f32;
+            if g == 1.0 {
+                return;
+            }
+            for s in &mut io[..2 * n] {
+                *s *= g;
+            }
+            return;
+        }
+        for pair in io[..2 * n].chunks_exact_mut(2) {
             let g = self.amp.next();
-            io[2 * f] *= g;
-            io[2 * f + 1] *= g;
+            pair[0] *= g;
+            pair[1] *= g;
         }
     }
 
@@ -203,10 +252,20 @@ impl BusFader {
 impl Processor for BusFader {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
-        for f in 0..n {
+        if self.amp.is_settled() {
+            let g = self.amp.value as f32;
+            if g == 1.0 {
+                return;
+            }
+            for s in &mut io[..2 * n] {
+                *s *= g;
+            }
+            return;
+        }
+        for pair in io[..2 * n].chunks_exact_mut(2) {
             let g = self.amp.next();
-            io[2 * f] *= g;
-            io[2 * f + 1] *= g;
+            pair[0] *= g;
+            pair[1] *= g;
         }
     }
 
@@ -249,11 +308,23 @@ impl Pan {
 impl Processor for Pan {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
-        for f in 0..n {
+        if self.l.is_settled() && self.r.is_settled() {
+            let l = self.l.value as f32;
+            let r = self.r.value as f32;
+            if l == 1.0 && r == 1.0 {
+                return;
+            }
+            for pair in io[..2 * n].chunks_exact_mut(2) {
+                pair[0] *= l;
+                pair[1] *= r;
+            }
+            return;
+        }
+        for pair in io[..2 * n].chunks_exact_mut(2) {
             let l = self.l.next();
             let r = self.r.next();
-            io[2 * f] *= l;
-            io[2 * f + 1] *= r;
+            pair[0] *= l;
+            pair[1] *= r;
         }
     }
 
@@ -406,14 +477,38 @@ impl Eq3 {
 impl Processor for Eq3 {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
-        for f in 0..n {
-            for ch in 0..2 {
-                let mut x = io[2 * f + ch];
-                for b in 0..3 {
-                    x = self.state[ch][b].process(&self.bands[b], x);
-                }
-                io[2 * f + ch] = x;
+        let slice = &mut io[..2 * n];
+        for b in 0..3 {
+            let c = self.bands[b];
+            if c.b0 == 1.0
+                && c.b1 == c.a1
+                && c.b2 == c.a2
+                && self.state[0][b].z1 == 0.0
+                && self.state[0][b].z2 == 0.0
+                && self.state[1][b].z1 == 0.0
+                && self.state[1][b].z2 == 0.0
+            {
+                continue;
             }
+            let mut zl1 = self.state[0][b].z1;
+            let mut zl2 = self.state[0][b].z2;
+            let mut zr1 = self.state[1][b].z1;
+            let mut zr2 = self.state[1][b].z2;
+            for pair in slice.chunks_exact_mut(2) {
+                let xl = pair[0];
+                let yl = c.b0 * xl + zl1;
+                zl1 = flush(c.b1 * xl - c.a1 * yl + zl2);
+                zl2 = flush(c.b2 * xl - c.a2 * yl);
+                pair[0] = yl;
+
+                let xr = pair[1];
+                let yr = c.b0 * xr + zr1;
+                zr1 = flush(c.b1 * xr - c.a1 * yr + zr2);
+                zr2 = flush(c.b2 * xr - c.a2 * yr);
+                pair[1] = yr;
+            }
+            self.state[0][b] = BiquadState { z1: zl1, z2: zl2 };
+            self.state[1][b] = BiquadState { z1: zr1, z2: zr2 };
         }
     }
 
@@ -514,34 +609,59 @@ impl Filter {
 impl Processor for Filter {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
-        for f in 0..n {
-            let g = self.g.next();
-            let k = self.k.next();
+        let hp = self.mode == 1 || (self.mode == 2 && self.cutoff_norm < 0.5);
+        let [mut l1, mut l2] = self.ic[0];
+        let [mut r1, mut r2] = self.ic[1];
+        if self.g.is_settled() && self.k.is_settled() {
+            let g = self.g.value as f32;
+            let k = self.k.value as f32;
             let a1 = 1.0 / (1.0 + g * (g + k));
             let a2 = g * a1;
             let a3 = g * a2;
-            for ch in 0..2 {
-                let x = io[2 * f + ch];
-                let [ic1, ic2] = self.ic[ch];
-                let v3 = x - ic2;
-                let v1 = a1 * ic1 + a2 * v3;
-                let v2 = ic2 + a2 * ic1 + a3 * v3;
-                self.ic[ch] = [flush(2.0 * v1 - ic1), flush(2.0 * v2 - ic2)];
-                let lp = v2;
-                let hp = x - k * v1 - v2;
-                io[2 * f + ch] = match self.mode {
-                    1 => hp,
-                    2 => {
-                        if self.cutoff_norm < 0.5 {
-                            hp
-                        } else {
-                            lp
-                        }
-                    }
-                    _ => lp,
-                };
+            for pair in io[..2 * n].chunks_exact_mut(2) {
+                let xl = pair[0];
+                let vl3 = xl - l2;
+                let vl1 = a1 * l1 + a2 * vl3;
+                let vl2 = l2 + a2 * l1 + a3 * vl3;
+                l1 = flush(2.0 * vl1 - l1);
+                l2 = flush(2.0 * vl2 - l2);
+                pair[0] = if hp { xl - k * vl1 - vl2 } else { vl2 };
+
+                let xr = pair[1];
+                let vr3 = xr - r2;
+                let vr1 = a1 * r1 + a2 * vr3;
+                let vr2 = r2 + a2 * r1 + a3 * vr3;
+                r1 = flush(2.0 * vr1 - r1);
+                r2 = flush(2.0 * vr2 - r2);
+                pair[1] = if hp { xr - k * vr1 - vr2 } else { vr2 };
+            }
+        } else {
+            for pair in io[..2 * n].chunks_exact_mut(2) {
+                let g = self.g.next();
+                let k = self.k.next();
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                let a3 = g * a2;
+
+                let xl = pair[0];
+                let vl3 = xl - l2;
+                let vl1 = a1 * l1 + a2 * vl3;
+                let vl2 = l2 + a2 * l1 + a3 * vl3;
+                l1 = flush(2.0 * vl1 - l1);
+                l2 = flush(2.0 * vl2 - l2);
+                pair[0] = if hp { xl - k * vl1 - vl2 } else { vl2 };
+
+                let xr = pair[1];
+                let vr3 = xr - r2;
+                let vr1 = a1 * r1 + a2 * vr3;
+                let vr2 = r2 + a2 * r1 + a3 * vr3;
+                r1 = flush(2.0 * vr1 - r1);
+                r2 = flush(2.0 * vr2 - r2);
+                pair[1] = if hp { xr - k * vr1 - vr2 } else { vr2 };
             }
         }
+        self.ic[0] = [l1, l2];
+        self.ic[1] = [r1, r2];
     }
 
     fn set_param(&mut self, id: u32, value: f32) {
@@ -635,32 +755,71 @@ impl Limiter {
 impl Processor for Limiter {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
-        for f in 0..n {
-            let l = io[2 * f];
-            let r = io[2 * f + 1];
-            let drive = self.drive.next();
-            let ceiling = self.ceiling.next();
+        let ring_frames = self.ring_frames;
+        let mut write = self.write;
+        let mut rd = if write >= self.lookahead {
+            write - self.lookahead
+        } else {
+            write + ring_frames - self.lookahead
+        };
+        let mut env = self.env;
+        let mut gain = self.gain;
+        let rel_coef = self.rel_coef;
+        let atk_coef = self.atk_coef;
+        let up_coef = self.up_coef;
+        let one_minus_atk = 1.0 - atk_coef;
+        let one_minus_up = 1.0 - up_coef;
+        let settled = self.drive.is_settled() && self.ceiling.is_settled();
+        let mut drive = self.drive.value as f32;
+        let mut ceiling = self.ceiling.value as f32;
+
+        for pair in io[..2 * n].chunks_exact_mut(2) {
+            let l = pair[0];
+            let r = pair[1];
+            if !settled {
+                drive = self.drive.next();
+                ceiling = self.ceiling.next();
+            }
 
             // Peak envelope over the driven input: instant attack, exp release.
             let peak = l.abs().max(r.abs()) * drive;
-            self.env = (self.env * self.rel_coef).max(peak);
-            let target = if self.env > ceiling {
-                ceiling / self.env.max(1e-9)
+            env = (env * rel_coef).max(peak);
+            if env > ceiling {
+                let target = ceiling / env.max(1e-9);
+                let (c, omc) = if target < gain {
+                    (atk_coef, one_minus_atk)
+                } else {
+                    (up_coef, one_minus_up)
+                };
+                gain = c * gain + omc * target;
             } else {
-                1.0
-            };
-            // Fast attack (lookahead covers the rest), knob-controlled release.
-            let coef = if target < self.gain { self.atk_coef } else { self.up_coef };
-            self.gain = coef * self.gain + (1.0 - coef) * target;
+                let (c, omc) = if 1.0 < gain {
+                    (atk_coef, one_minus_atk)
+                } else {
+                    (up_coef, one_minus_up)
+                };
+                gain = c * gain + omc;
+            }
 
             // Output the sample from `lookahead` frames ago, gained down.
-            let rd = (self.write + self.ring_frames - self.lookahead) % self.ring_frames;
-            io[2 * f] = self.ring[2 * rd] * self.gain;
-            io[2 * f + 1] = self.ring[2 * rd + 1] * self.gain;
-            self.ring[2 * self.write] = l;
-            self.ring[2 * self.write + 1] = r;
-            self.write = (self.write + 1) % self.ring_frames;
+            let rd2 = rd * 2;
+            pair[0] = self.ring[rd2] * gain;
+            pair[1] = self.ring[rd2 + 1] * gain;
+            let wr2 = write * 2;
+            self.ring[wr2] = l;
+            self.ring[wr2 + 1] = r;
+            rd += 1;
+            if rd == ring_frames {
+                rd = 0;
+            }
+            write += 1;
+            if write == ring_frames {
+                write = 0;
+            }
         }
+        self.write = write;
+        self.env = env;
+        self.gain = gain;
     }
 
     fn set_param(&mut self, id: u32, value: f32) {
@@ -731,14 +890,35 @@ impl Saturation {
 impl Processor for Saturation {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
-        for f in 0..n {
+        if self.drive.is_settled() && self.mix.is_settled() && self.trim.is_settled() {
+            let d = self.drive.value as f32;
+            let m = self.mix.value as f32;
+            let t = self.trim.value as f32;
+            let dry = 1.0 - m;
+            if m == 0.0 {
+                if t != 1.0 {
+                    for s in &mut io[..2 * n] {
+                        *s *= t;
+                    }
+                }
+                return;
+            }
+            for s in &mut io[..2 * n] {
+                let x = *s;
+                let wet = fast_tanh(x * d);
+                *s = (x * dry + wet * m) * t;
+            }
+            return;
+        }
+        for pair in io[..2 * n].chunks_exact_mut(2) {
             let d = self.drive.next();
             let m = self.mix.next();
             let t = self.trim.next();
-            for ch in 0..2 {
-                let x = io[2 * f + ch];
-                let wet = (x * d).tanh();
-                io[2 * f + ch] = (x * (1.0 - m) + wet * m) * t;
+            let dry = 1.0 - m;
+            for x in pair.iter_mut() {
+                let s = *x;
+                let wet = fast_tanh(s * d);
+                *x = (s * dry + wet * m) * t;
             }
         }
     }
@@ -788,8 +968,9 @@ pub const DELAY_MAX_S: f32 = 2.0;
 
 pub struct Delay {
     sr: f32,
-    buf: Vec<f32>, // stereo interleaved
-    frames: usize,
+    buf: Vec<f32>, // stereo interleaved (power-of-two frames)
+    frames: usize, // max usable frames (2 s at sample rate)
+    mask: usize,   // cap - 1
     write: usize,
     delay: Slew, // in frames
     fb: Slew,
@@ -802,13 +983,16 @@ pub struct Delay {
 impl Delay {
     pub fn new(sample_rate: f64) -> Self {
         let frames = (sample_rate * 2.0).round().max(4.0) as usize;
+        let cap = frames.next_power_of_two();
+        let mask = cap - 1;
         let sr = sample_rate as f32;
         // Default damping knob 0 = bright (20 kHz feedback lowpass).
         let dc0 = 1.0 - (-2.0 * std::f32::consts::PI * 20000.0 / sr).exp();
         Self {
             sr,
-            buf: vec![0.0; frames * 2],
+            buf: vec![0.0; cap * 2],
             frames,
+            mask,
             write: 0,
             delay: Slew::new(sample_rate, 30.0, sr * 0.300),
             fb: Slew::new(sample_rate, 10.0, 0.35 * 0.95),
@@ -823,46 +1007,94 @@ impl Delay {
         let fc = log_map(v, 20000.0, 500.0);
         1.0 - (-2.0 * std::f32::consts::PI * fc / self.sr).exp()
     }
-
-    /// Read the delayed stereo pair at fractional distance `d` frames back.
-    #[inline]
-    fn read(&self, d: f32) -> (f32, f32) {
-        let pos = (self.write as f32 - d).rem_euclid(self.frames as f32);
-        let i0 = pos.floor() as usize % self.frames;
-        let i1 = (i0 + 1) % self.frames;
-        let fr = pos - pos.floor();
-        let l = self.buf[2 * i0] * (1.0 - fr) + self.buf[2 * i1] * fr;
-        let r = self.buf[2 * i0 + 1] * (1.0 - fr) + self.buf[2 * i1 + 1] * fr;
-        (l, r)
-    }
 }
 
 impl Processor for Delay {
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
         let max_d = (self.frames - 2) as f32;
-        for f in 0..n {
-            let d = self.delay.next().clamp(1.0, max_d);
-            let fb = self.fb.next();
-            let mix = self.mix.next();
-            let dc = self.damp.next();
+        let mask = self.mask;
+        let pingpong = self.pingpong;
+        let mut write = self.write;
+        let mut ds0 = self.damp_state[0];
+        let mut ds1 = self.damp_state[1];
 
-            let (dl, dr) = self.read(d);
-            // Damped feedback (one-pole lowpass per channel).
-            self.damp_state[0] = flush(self.damp_state[0] + dc * (dl - self.damp_state[0]));
-            self.damp_state[1] = flush(self.damp_state[1] + dc * (dr - self.damp_state[1]));
-            let (fl, fr) = (self.damp_state[0] * fb, self.damp_state[1] * fb);
+        if self.delay.is_settled()
+            && self.fb.is_settled()
+            && self.mix.is_settled()
+            && self.damp.is_settled()
+        {
+            let d = (self.delay.value as f32).clamp(1.0, max_d);
+            let d_int = d as usize;
+            let fr_d = d - (d_int as f32);
+            let om_fr = 1.0 - fr_d;
+            let fb = self.fb.value as f32;
+            let mix = self.mix.value as f32;
+            let om_mix = 1.0 - mix;
+            let dc = self.damp.value as f32;
+            let buf = &mut self.buf;
+            for pair in io[..2 * n].chunks_exact_mut(2) {
+                let i1 = write.wrapping_sub(d_int) & mask;
+                let i0 = i1.wrapping_sub(1) & mask;
+                let b0 = i0 * 2;
+                let b1 = i1 * 2;
+                let dl = buf[b1] * om_fr + buf[b0] * fr_d;
+                let dr = buf[b1 + 1] * om_fr + buf[b0 + 1] * fr_d;
 
-            let li = io[2 * f];
-            let ri = io[2 * f + 1];
-            let (wl, wr) = if self.pingpong { (li + fr, ri + fl) } else { (li + fl, ri + fr) };
-            self.buf[2 * self.write] = wl;
-            self.buf[2 * self.write + 1] = wr;
-            self.write = (self.write + 1) % self.frames;
+                ds0 = flush(ds0 + dc * (dl - ds0));
+                ds1 = flush(ds1 + dc * (dr - ds1));
+                let fl = ds0 * fb;
+                let fr = ds1 * fb;
 
-            io[2 * f] = li * (1.0 - mix) + dl * mix;
-            io[2 * f + 1] = ri * (1.0 - mix) + dr * mix;
+                let li = pair[0];
+                let ri = pair[1];
+                let (wl, wr) = if pingpong { (li + fr, ri + fl) } else { (li + fl, ri + fr) };
+                let wr2 = write * 2;
+                buf[wr2] = wl;
+                buf[wr2 + 1] = wr;
+                write = (write + 1) & mask;
+
+                pair[0] = li * om_mix + dl * mix;
+                pair[1] = ri * om_mix + dr * mix;
+            }
+        } else {
+            let buf = &mut self.buf;
+            for pair in io[..2 * n].chunks_exact_mut(2) {
+                let d = self.delay.next().clamp(1.0, max_d);
+                let d_int = d as usize;
+                let fr_d = d - (d_int as f32);
+                let om_fr = 1.0 - fr_d;
+                let fb = self.fb.next();
+                let mix = self.mix.next();
+                let om_mix = 1.0 - mix;
+                let dc = self.damp.next();
+
+                let i1 = write.wrapping_sub(d_int) & mask;
+                let i0 = i1.wrapping_sub(1) & mask;
+                let b0 = i0 * 2;
+                let b1 = i1 * 2;
+                let dl = buf[b1] * om_fr + buf[b0] * fr_d;
+                let dr = buf[b1 + 1] * om_fr + buf[b0 + 1] * fr_d;
+
+                ds0 = flush(ds0 + dc * (dl - ds0));
+                ds1 = flush(ds1 + dc * (dr - ds1));
+                let fl = ds0 * fb;
+                let fr = ds1 * fb;
+
+                let li = pair[0];
+                let ri = pair[1];
+                let (wl, wr) = if pingpong { (li + fr, ri + fl) } else { (li + fl, ri + fr) };
+                let wr2 = write * 2;
+                buf[wr2] = wl;
+                buf[wr2 + 1] = wr;
+                write = (write + 1) & mask;
+
+                pair[0] = li * om_mix + dl * mix;
+                pair[1] = ri * om_mix + dr * mix;
+            }
         }
+        self.write = write;
+        self.damp_state = [ds0, ds1];
     }
 
     fn set_param(&mut self, id: u32, value: f32) {
@@ -940,20 +1172,113 @@ fn run_combs(combs: [&mut Comb; 4], input: &[f32], fb: &[f32], damp: &[f32], wl:
     let [a, b, c, d] = combs;
     let mut idx = [a.idx, b.idx, c.idx, d.idx];
     let mut store = [a.store, b.store, c.store, d.store];
-    let bufs = [&mut a.buf[..], &mut b.buf[..], &mut c.buf[..], &mut d.buf[..]];
-    for f in 0..n {
-        let mut out = [0.0f32; 4];
-        for k in 0..4 {
-            out[k] = bufs[k][idx[k]];
-            store[k] = flush(out[k] * (1.0 - damp[f]) + store[k] * damp[f]);
-            bufs[k][idx[k]] = input[f] + store[k] * fb[f];
-            idx[k] += 1;
-            if idx[k] == bufs[k].len() {
-                idx[k] = 0;
-            }
+    let (la, lb, lc, ld) = (a.buf.len(), b.buf.len(), c.buf.len(), d.buf.len());
+    let mut pos = 0;
+    while pos < n {
+        let step = (n - pos).min(la - idx[0]).min(lb - idx[1]).min(lc - idx[2]).min(ld - idx[3]);
+        let inp = &input[pos..pos + step];
+        let fb_s = &fb[pos..pos + step];
+        let dm_s = &damp[pos..pos + step];
+        let wl_s = &mut wl[pos..pos + step];
+        let wr_s = &mut wr[pos..pos + step];
+        let ba = &mut a.buf[idx[0]..idx[0] + step];
+        let bb = &mut b.buf[idx[1]..idx[1] + step];
+        let bc = &mut c.buf[idx[2]..idx[2] + step];
+        let bd = &mut d.buf[idx[3]..idx[3] + step];
+        for f in 0..step {
+            let (oa, ob, oc, od) = (ba[f], bb[f], bc[f], bd[f]);
+            let dm = dm_s[f];
+            let omd = 1.0 - dm;
+            let fbf = fb_s[f];
+            let x = inp[f];
+            store[0] = flush(oa * omd + store[0] * dm);
+            store[1] = flush(ob * omd + store[1] * dm);
+            store[2] = flush(oc * omd + store[2] * dm);
+            store[3] = flush(od * omd + store[3] * dm);
+            ba[f] = x + store[0] * fbf;
+            bb[f] = x + store[1] * fbf;
+            bc[f] = x + store[2] * fbf;
+            bd[f] = x + store[3] * fbf;
+            wl_s[f] = (wl_s[f] + oa) + oc;
+            wr_s[f] = (wr_s[f] + ob) + od;
         }
-        wl[f] = (wl[f] + out[0]) + out[2];
-        wr[f] = (wr[f] + out[1]) + out[3];
+        pos += step;
+        for k in 0..4 {
+            idx[k] += step;
+        }
+        if idx[0] == la {
+            idx[0] = 0;
+        }
+        if idx[1] == lb {
+            idx[1] = 0;
+        }
+        if idx[2] == lc {
+            idx[2] = 0;
+        }
+        if idx[3] == ld {
+            idx[3] = 0;
+        }
+    }
+    (a.idx, b.idx, c.idx, d.idx) = (idx[0], idx[1], idx[2], idx[3]);
+    (a.store, b.store, c.store, d.store) = (store[0], store[1], store[2], store[3]);
+}
+
+#[inline]
+fn run_combs_const(
+    combs: [&mut Comb; 4],
+    input: &[f32],
+    fb: f32,
+    damp: f32,
+    wl: &mut [f32],
+    wr: &mut [f32],
+) {
+    let n = input.len();
+    let omd = 1.0 - damp;
+    let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
+    let [a, b, c, d] = combs;
+    let mut idx = [a.idx, b.idx, c.idx, d.idx];
+    let mut store = [a.store, b.store, c.store, d.store];
+    let (la, lb, lc, ld) = (a.buf.len(), b.buf.len(), c.buf.len(), d.buf.len());
+    let mut pos = 0;
+    while pos < n {
+        let step = (n - pos).min(la - idx[0]).min(lb - idx[1]).min(lc - idx[2]).min(ld - idx[3]);
+        let inp = &input[pos..pos + step];
+        let wl_s = &mut wl[pos..pos + step];
+        let wr_s = &mut wr[pos..pos + step];
+        let ba = &mut a.buf[idx[0]..idx[0] + step];
+        let bb = &mut b.buf[idx[1]..idx[1] + step];
+        let bc = &mut c.buf[idx[2]..idx[2] + step];
+        let bd = &mut d.buf[idx[3]..idx[3] + step];
+        for f in 0..step {
+            let (oa, ob, oc, od) = (ba[f], bb[f], bc[f], bd[f]);
+            let x = inp[f];
+            store[0] = flush(oa * omd + store[0] * damp);
+            store[1] = flush(ob * omd + store[1] * damp);
+            store[2] = flush(oc * omd + store[2] * damp);
+            store[3] = flush(od * omd + store[3] * damp);
+            ba[f] = x + store[0] * fb;
+            bb[f] = x + store[1] * fb;
+            bc[f] = x + store[2] * fb;
+            bd[f] = x + store[3] * fb;
+            wl_s[f] = (wl_s[f] + oa) + oc;
+            wr_s[f] = (wr_s[f] + ob) + od;
+        }
+        pos += step;
+        for k in 0..4 {
+            idx[k] += step;
+        }
+        if idx[0] == la {
+            idx[0] = 0;
+        }
+        if idx[1] == lb {
+            idx[1] = 0;
+        }
+        if idx[2] == lc {
+            idx[2] = 0;
+        }
+        if idx[3] == ld {
+            idx[3] = 0;
+        }
     }
     (a.idx, b.idx, c.idx, d.idx) = (idx[0], idx[1], idx[2], idx[3]);
     (a.store, b.store, c.store, d.store) = (store[0], store[1], store[2], store[3]);
@@ -969,20 +1294,33 @@ impl Allpass {
         Self { buf: vec![0.0; len.max(4)], idx: 0 }
     }
 
-    /// One chunk in place.
+    /// One chunk in place without per-sample ring wraps.
     #[inline]
     fn run(&mut self, w: &mut [f32]) {
+        let len = self.buf.len();
         let mut idx = self.idx;
-        let buf = &mut self.buf[..];
-        for x in w.iter_mut() {
-            let bufout = buf[idx];
-            let out = bufout - *x;
-            buf[idx] = *x + bufout * 0.5;
-            idx += 1;
-            if idx == buf.len() {
+        for sub in w.chunks_mut(len) {
+            let first = (len - idx).min(sub.len());
+            let (head, tail) = sub.split_at_mut(first);
+            for (b, x) in self.buf[idx..idx + first].iter_mut().zip(head.iter_mut()) {
+                let bufout = *b;
+                let out = bufout - *x;
+                *b = *x + bufout * 0.5;
+                *x = out;
+            }
+            idx += first;
+            if idx == len {
                 idx = 0;
             }
-            *x = out;
+            if !tail.is_empty() {
+                for (b, x) in self.buf[..tail.len()].iter_mut().zip(tail.iter_mut()) {
+                    let bufout = *b;
+                    let out = bufout - *x;
+                    *b = *x + bufout * 0.5;
+                    *x = out;
+                }
+                idx = tail.len();
+            }
         }
         self.idx = idx;
     }
@@ -1029,8 +1367,50 @@ impl Processor for Reverb {
         /// stay on the stack.
         const CHUNK: usize = 64;
         let n = frame_count(io, frames);
-        let (mut fb, mut damp, mut mix, mut width) = ([0.0f32; CHUNK], [0.0f32; CHUNK], [0.0f32; CHUNK], [0.0f32; CHUNK]);
         let (mut input, mut wl, mut wr) = ([0.0f32; CHUNK], [0.0f32; CHUNK], [0.0f32; CHUNK]);
+        if self.fb.is_settled()
+            && self.damp.is_settled()
+            && self.mix.is_settled()
+            && self.width.is_settled()
+        {
+            let fb_c = self.fb.value as f32;
+            let damp_c = self.damp.value as f32;
+            let mix_c = self.mix.value as f32;
+            let om_mix = 1.0 - mix_c;
+            let width_c = self.width.value as f32;
+            let w1 = width_c * 0.5 + 0.5;
+            let w2 = (1.0 - width_c) * 0.5;
+            for io in io[..2 * n].chunks_mut(2 * CHUNK) {
+                let m = io.len() / 2;
+                for (f, fr) in io.chunks_exact(2).enumerate() {
+                    input[f] = (fr[0] + fr[1]) * 0.01;
+                }
+                wl[..m].fill(0.0);
+                wr[..m].fill(0.0);
+                let (mut cl, mut cr) = (self.combs_l.iter_mut(), self.combs_r.iter_mut());
+                while let (Some(l0), Some(r0), Some(l1), Some(r1)) =
+                    (cl.next(), cr.next(), cl.next(), cr.next())
+                {
+                    run_combs_const([l0, r0, l1, r1], &input[..m], fb_c, damp_c, &mut wl, &mut wr);
+                }
+                for ap in self.aps_l.iter_mut() {
+                    ap.run(&mut wl[..m]);
+                }
+                for ap in self.aps_r.iter_mut() {
+                    ap.run(&mut wr[..m]);
+                }
+                for (f, fr) in io.chunks_exact_mut(2).enumerate() {
+                    let (l, r) = (fr[0], fr[1]);
+                    let wet_l = (wl[f] * w1 + wr[f] * w2) * 2.0;
+                    let wet_r = (wr[f] * w1 + wl[f] * w2) * 2.0;
+                    fr[0] = l * om_mix + wet_l * mix_c;
+                    fr[1] = r * om_mix + wet_r * mix_c;
+                }
+            }
+            return;
+        }
+        let (mut fb, mut damp, mut mix, mut width) =
+            ([0.0f32; CHUNK], [0.0f32; CHUNK], [0.0f32; CHUNK], [0.0f32; CHUNK]);
         for io in io[..2 * n].chunks_mut(2 * CHUNK) {
             let m = io.len() / 2;
             for (f, fr) in io.chunks_exact(2).enumerate() {
@@ -2647,5 +3027,19 @@ pub(crate) mod tests {
         assert_eq!(low.name, "low_gain");
         let plus_6 = parse_dsp_text_value(&DspKind::Eq3, low.native_param, "+6 dB").unwrap();
         assert_eq!(format_dsp_value(&DspKind::Eq3, low.native_param, plus_6), "+6.0 dB");
+    }
+
+    #[test]
+    fn fast_tanh_matches_std_tanh_within_1e6() {
+        let mut max_err = 0.0f32;
+        for i in -1200..=1200 {
+            let x = i as f32 * 0.01;
+            let err = (fast_tanh(x) - x.tanh()).abs();
+            max_err = max_err.max(err);
+        }
+        assert!(max_err < 1e-6, "fast_tanh max_err={max_err}");
+        assert!(fast_tanh(f32::NAN).is_nan());
+        assert_eq!(fast_tanh(f32::INFINITY), 1.0);
+        assert_eq!(fast_tanh(f32::NEG_INFINITY), -1.0);
     }
 }

@@ -593,26 +593,6 @@ fn dsp_slot(node: &crate::control::Node, kind: &DspKind, sample_rate: f64) -> Ds
 }
 
 impl DspSlot {
-    /// What `dest` hears of this unit: its one output, or for a splitter
-    /// (#308) the output its cable into `dest` leaves from (port 0, port 1,
-    /// or the sum when both are cabled there). Allocation-free.
-    fn out_to(&self, graph: &Graph, dest: NodeId) -> &[f32] {
-        if !self.kind.two_outputs() {
-            return &self.buf;
-        }
-        let (mut first, mut second) = (false, false);
-        for e in &graph.edges {
-            if e.kind == PortKind::Audio && e.from.node == self.node && e.to.node == dest {
-                if e.from.port == 0 { first = true } else { second = true }
-            }
-        }
-        match (first, second) {
-            (true, true) => &self.both,
-            (false, true) => &self.aux,
-            _ => &self.buf,
-        }
-    }
-
     /// The output a cable from `port` carries.
     fn out_port(&self, port: u8) -> &[f32] {
         if self.kind.two_outputs() && port >= 1 { &self.aux } else { &self.buf }
@@ -1371,6 +1351,7 @@ fn block_peak(buf: &[f32]) -> f32 {
 /// field references: the render loops hold a mutable borrow of the slot while
 /// the strip table and graph are read. Constant-power pan like the rig bus:
 /// gl = sqrt(1-pan), gr = sqrt(1+pan).
+#[cfg(test)]
 fn strip_gains_of(
     strips: &[(NodeId, StripMix)],
     graph: &Graph,
@@ -1383,6 +1364,20 @@ fn strip_gains_of(
     let rig = graph.node(node).map(|n| n.rig as usize).unwrap_or(0).min(MAX_RIGS - 1);
     if m.is_default() && !solo_rigs[rig] { return None; }
     let g = if m.mute || (solo_rigs[rig] && !m.solo) { 0.0 } else { 1.0 };
+    Some((g * (1.0 - m.pan).sqrt(), g * (1.0 + m.pan).sqrt()))
+}
+
+#[inline]
+fn strip_gains_rig(
+    strips: &[(NodeId, StripMix)],
+    node: NodeId,
+    rig: usize,
+    solo_rigs: &[bool; MAX_RIGS],
+) -> Option<(f32, f32)> {
+    let m = strips.iter().find(|(n, _)| *n == node).map(|(_, m)| *m).unwrap_or(StripMix::DEFAULT);
+    let r = rig.min(MAX_RIGS - 1);
+    if m.is_default() && !solo_rigs[r] { return None; }
+    let g = if m.mute || (solo_rigs[r] && !m.solo) { 0.0 } else { 1.0 };
     Some((g * (1.0 - m.pan).sqrt(), g * (1.0 + m.pan).sqrt()))
 }
 
@@ -1491,28 +1486,24 @@ struct SendFade {
     tapped: bool,
 }
 
-/// One source's output stage: the pre-fader send tap, its level, the strip
-/// mix (mute/solo/pan, #73) and the post-fader send tap, in that order. A
-/// muted or soloed-out source sends nothing, pre or post; `muted` mutes it
-/// the same way (a generator whose rig is not live, #204).
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn source_out(
+fn source_out_planned(
     strips: &[(NodeId, StripMix)],
-    graph: &Graph,
+    rig: usize,
     solo_rigs: &[bool; MAX_RIGS],
     sends: &mut [SendFade],
     taps: &mut BusTaps,
     pdc: &mut pdc::Pdc,
     node: NodeId,
+    delays_from: bool,
     level: Option<&mut gain_ramp::GainRamp>,
     muted: bool,
     buf: &mut [f32],
 ) {
-    let gains = if muted { Some((0.0, 0.0)) } else { strip_gains_of(strips, graph, node, solo_rigs) };
+    let gains = if muted { Some((0.0, 0.0)) } else { strip_gains_rig(strips, node, rig, solo_rigs) };
     let silenced = gains == Some((0.0, 0.0));
-    // A silenced source sends nothing; a delayed send still runs, at zero,
-    // or its delay line would replay stale audio when the source returns.
-    let tapped = !sends.is_empty() && (!silenced || pdc.delays_from(node));
+    let tapped = !sends.is_empty() && (!silenced || delays_from);
     let send_gain = if silenced { 0.0 } else { 1.0 };
     if tapped {
         taps.tap(pdc, sends, SendSource::Node(node), true, send_gain, buf);
@@ -1537,14 +1528,80 @@ fn source_out(
     }
 }
 
-/// Add `src` into `out` the way its cables into `dest` say: a cable into
-/// port 2 (a master's MONO input) centres the left channel, any other is
-/// stereo; through its compensation delay when the plan has one. Nothing
-/// without a route.
-fn add_routed(graph: &Graph, pdc: &mut pdc::Pdc, node: NodeId, dest: NodeId, src: &[f32], out: &mut [f32]) {
-    if !graph.has_route(node, dest, PortKind::Audio) { return; }
-    let mono = graph.has_route_port(node, dest, 2, PortKind::Audio);
-    pdc.mix(node, dest, src, mono, (1.0, 1.0), out);
+#[inline]
+fn slot_ref_buf<'a>(
+    voices: &'a [VoiceSlot],
+    dsp: &'a [DspSlot],
+    lv2: &'a [Lv2Slot],
+    audio_in: &'a [AudioInSlot],
+    inp: &SumInput,
+    n: usize,
+) -> &'a [f32] {
+    match inp.src {
+        SlotRef::Voice(i) => &voices[i].scratch[..n],
+        SlotRef::AudioIn(i) => &audio_in[i].buf[..n],
+        SlotRef::Dsp(i) => match inp.dsp_out {
+            DspOutSel::Buf => &dsp[i].buf[..n],
+            DspOutSel::Aux => &dsp[i].aux[..n],
+            DspOutSel::Both => &dsp[i].both[..n],
+        },
+        SlotRef::Lv2(i) => &lv2[i].buf[..n],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sum_planned_inputs(
+    voices: &[VoiceSlot],
+    dsp: &[DspSlot],
+    lv2: &[Lv2Slot],
+    audio_in: &[AudioInSlot],
+    pdc: &mut pdc::Pdc,
+    scratch: &mut [f32],
+    inputs: &[SumInput],
+    click_away: bool,
+    out: &mut [f32],
+    mut second: Option<&mut [f32]>,
+) {
+    let n = out.len();
+    if inputs.len() == 1 && second.is_none() {
+        let inp = &inputs[0];
+        if click_away && inp.is_metronome {
+            out.fill(0.0);
+            return;
+        }
+        if !inp.mono && !pdc.line_is_active(inp.pdc_line) {
+            let buf = slot_ref_buf(voices, dsp, lv2, audio_in, inp, n);
+            out.copy_from_slice(buf);
+            return;
+        }
+    }
+    out.fill(0.0);
+    if let Some(b) = second.as_deref_mut() {
+        b.fill(0.0);
+    }
+    for inp in inputs {
+        if click_away && inp.is_metronome {
+            continue;
+        }
+        let buf = slot_ref_buf(voices, dsp, lv2, audio_in, inp, n);
+        let Some(b) = second.as_deref_mut() else {
+            pdc.mix_by_idx(inp.pdc_line, buf, inp.mono, (1.0, 1.0), out);
+            continue;
+        };
+        match (inp.to_port0, inp.to_port1) {
+            (true, false) => pdc.mix_by_idx(inp.pdc_line, buf, false, (1.0, 1.0), out),
+            (false, true) => pdc.mix_by_idx(inp.pdc_line, buf, false, (1.0, 1.0), b),
+            _ => {
+                let s = &mut scratch[..n];
+                s.fill(0.0);
+                pdc.mix_by_idx(inp.pdc_line, buf, false, (1.0, 1.0), s);
+                for i in 0..n {
+                    out[i] += s[i];
+                    b[i] += s[i];
+                }
+            }
+        }
+    }
 }
 
 /// The sources with an audio cable into one node, from one pass over the
@@ -1577,13 +1634,6 @@ impl WiredInto {
         } else {
             graph.has_route(src, self.dest, PortKind::Audio)
         }
-    }
-
-    /// `add_routed` into this destination.
-    fn add(&self, graph: &Graph, pdc: &mut pdc::Pdc, node: NodeId, src: &[f32], out: &mut [f32]) {
-        if !self.has(graph, node) { return; }
-        let mono = graph.has_route_port(node, self.dest, 2, PortKind::Audio);
-        pdc.mix(node, self.dest, src, mono, (1.0, 1.0), out);
     }
 }
 
@@ -1987,6 +2037,195 @@ fn player_start_now(p: &mut PlayerFile, cfg: PlayerCfg, song_beats: f64) -> f64 
     pos
 }
 
+/// Precompiled audio-block execution schedule rebuilt only on structural
+/// graph/slot/route changes; PDC flags update in place allocation-free.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotRef {
+    Voice(usize),
+    Dsp(usize),
+    Lv2(usize),
+    AudioIn(usize),
+}
+
+#[derive(Clone, Copy)]
+enum EffectSlot {
+    Dsp(usize),
+    Lv2(usize),
+    Voice(usize),
+}
+
+#[derive(Clone, Copy)]
+enum DspOutSel {
+    Buf,
+    Aux,
+    Both,
+}
+
+#[derive(Clone, Copy)]
+struct SumInput {
+    src: SlotRef,
+    is_metronome: bool,
+    dsp_out: DspOutSel,
+    mono: bool,
+    to_port0: bool,
+    to_port1: bool,
+    pdc_line: Option<usize>,
+}
+
+struct PlannedVoice {
+    idx: usize,
+    node: NodeId,
+    rig: u8,
+    rig_clamped: usize,
+    always_hosted: bool,
+    delays_from: bool,
+}
+
+struct PlannedAudioIn {
+    idx: usize,
+    node: NodeId,
+    rig: u8,
+    rig_clamped: usize,
+    always_hosted: bool,
+    delays_from: bool,
+}
+
+struct PlannedMetronome {
+    idx: usize,
+    node: NodeId,
+    rig: u8,
+    rig_clamped: usize,
+    always_hosted: bool,
+    delays_from: bool,
+    routes_to_master: bool,
+    has_any_audio_out: bool,
+}
+
+struct PlannedEffect {
+    kind: EffectSlot,
+    node: NodeId,
+    rig_clamped: usize,
+    sleep_rig: Option<usize>,
+    two_inputs: bool,
+    two_outputs: bool,
+    lv2_is_inst: bool,
+    delays_from: bool,
+    bypass_line: Option<usize>,
+    in_start: usize,
+    in_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedReturn {
+    src: SlotRef,
+    dsp_out: DspOutSel,
+    mono: bool,
+    pdc_line: Option<usize>,
+    return_route_slot: Option<usize>,
+}
+
+struct PlannedMaster {
+    node: NodeId,
+    rig_clamped: usize,
+    rig_out_line: Option<usize>,
+    feeds_master: bool,
+    out_route_slot: Option<usize>,
+    dry_start: usize,
+    dry_len: usize,
+    ret_start: usize,
+    ret_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedBus {
+    dsp_idx: usize,
+    node: NodeId,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedMasterInsert {
+    kind: EffectSlot,
+    node: NodeId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeLevelSrc {
+    Voice(usize),
+    DspPort(usize, u8),
+    Lv2(usize),
+    AudioIn(usize),
+    SystemAudio,
+    None,
+}
+
+#[derive(Clone, Copy)]
+struct PlannedEdgeLevel {
+    edge_id: crate::control::EdgeId,
+    src: EdgeLevelSrc,
+    sleep_rig: Option<usize>,
+}
+
+#[derive(Default)]
+struct RenderPlan {
+    voices_inst: Vec<PlannedVoice>,
+    audio_ins: Vec<PlannedAudioIn>,
+    metronomes: Vec<PlannedMetronome>,
+    buses: Vec<PlannedBus>,
+    has_bus: bool,
+    pre_fx: Vec<PlannedEffect>,
+    post_bus_fx: Vec<PlannedEffect>,
+    fx_inputs: Vec<SumInput>,
+    masters: Vec<PlannedMaster>,
+    master_dry_inputs: Vec<SumInput>,
+    master_return_inputs: Vec<PlannedReturn>,
+    master_inserts: Vec<PlannedMasterInsert>,
+    edge_levels: Vec<PlannedEdgeLevel>,
+    present_rigs_mask: u64,
+    rig_has_lv2_mask: u64,
+    sleep_voices: Vec<(usize, usize)>,
+    sleep_lv2: Vec<(usize, usize)>,
+    sleep_dsp: Vec<(usize, usize, bool)>,
+    rig_pdc_max: [u64; MAX_RIGS],
+    scratch_fx_node: Vec<NodeId>,
+    scratch_fx_is_bus: Vec<bool>,
+    scratch_fx_after_bus: Vec<bool>,
+    scratch_fx_done: Vec<bool>,
+    scratch_fx_is_ins: Vec<bool>,
+    scratch_voice_is_fx: Vec<bool>,
+}
+
+impl RenderPlan {
+    fn with_capacities() -> Self {
+        Self {
+            voices_inst: Vec::with_capacity(8),
+            audio_ins: Vec::with_capacity(4),
+            metronomes: Vec::with_capacity(4),
+            buses: Vec::with_capacity(MAX_BUSES),
+            has_bus: false,
+            pre_fx: Vec::with_capacity(32),
+            post_bus_fx: Vec::with_capacity(16),
+            fx_inputs: Vec::with_capacity(64),
+            masters: Vec::with_capacity(8),
+            master_dry_inputs: Vec::with_capacity(64),
+            master_return_inputs: Vec::with_capacity(16),
+            master_inserts: Vec::with_capacity(MAX_MASTER_INSERTS),
+            edge_levels: Vec::with_capacity(64),
+            present_rigs_mask: 0,
+            rig_has_lv2_mask: 0,
+            sleep_voices: Vec::with_capacity(8),
+            sleep_lv2: Vec::with_capacity(8),
+            sleep_dsp: Vec::with_capacity(32),
+            rig_pdc_max: [0; MAX_RIGS],
+            scratch_fx_node: Vec::with_capacity(32),
+            scratch_fx_is_bus: Vec::with_capacity(32),
+            scratch_fx_after_bus: Vec::with_capacity(32),
+            scratch_fx_done: Vec::with_capacity(32),
+            scratch_fx_is_ins: Vec::with_capacity(32),
+            scratch_voice_is_fx: Vec::with_capacity(8),
+        }
+    }
+}
+
 pub struct GraphEngine {
     graph: Graph,
     drain: CommandDrain,
@@ -1995,8 +2234,6 @@ pub struct GraphEngine {
     dsp: Vec<DspSlot>,
     lv2: Vec<Lv2Slot>,
     lv2_in: Vec<f32>,
-    /// Per-block scratch: which effects already ran (render step 2b).
-    fx_done: Vec<bool>,
     /// One block of scratch for a source cabled into both inputs of a
     /// crossfader (#308): it passes its compensation delay once.
     port_scratch: Vec<f32>,
@@ -2212,6 +2449,9 @@ pub struct GraphEngine {
     /// Delay lines that keep parallel paths in phase (`pdc`), replanned on
     /// graph edits.
     pdc: pdc::Pdc,
+    plan: RenderPlan,
+    plan_dirty: bool,
+    plan_pdc_dirty: bool,
 }
 
 impl GraphEngine {
@@ -2277,8 +2517,6 @@ impl GraphEngine {
             dsp,
             lv2,
             lv2_in: vec![0.0; 8192 * 2],
-            // Sixteen effect units per rig before a push would allocate.
-            fx_done: Vec::with_capacity(16 * MAX_RIGS),
             port_scratch: vec![0.0; 8192 * 2],
             fx_after_bus: Vec::with_capacity(16 * MAX_RIGS),
             sends: Vec::with_capacity(MAX_SENDS),
@@ -2381,9 +2619,13 @@ impl GraphEngine {
             rig_pre_audio_mask: 0,
             rig_buf: vec![0.0; 8192 * 2],
             pdc: pdc::Pdc::default(),
+            plan: RenderPlan::with_capacities(),
+            plan_dirty: true,
+            plan_pdc_dirty: false,
         };
         engine.refresh_always_hosted();
         engine.replan_delays(true);
+        engine.compile_render_plan();
         engine
     }
 
@@ -2527,6 +2769,7 @@ impl GraphEngine {
         }
         let inst = slot.plugin.is_instrument();
         self.lv2.push(slot);
+        self.plan_dirty = true;
         // Control values any still-loading LV2 node was sent (rule 113).
         if let Some(i) = self.lv2_pending.iter().position(|p| p.is_some_and(|p| p.node == node)) {
             let p = self.lv2_pending[i].take().unwrap();
@@ -2573,6 +2816,7 @@ impl GraphEngine {
                 }
                 self.retire_lv2(old);
                 self.lv2_dirty = true;
+                self.plan_dirty = true;
                 self.wake_node(node);
             }
             None if live && self.lv2.len() < self.lv2.capacity() => {
@@ -2830,6 +3074,7 @@ impl GraphEngine {
             self.bind_free_voices();
             // Another voice may report another latency for its strip.
             self.latency_dirty = true;
+            self.plan_dirty = true;
         }
     }
 
@@ -3259,6 +3504,7 @@ impl GraphEngine {
         self.pdc.replan(&self.graph, &self.sends, latency_of, varies, allocate);
         self.latency_dirty = false;
         self.latency_unpublished = true;
+        self.plan_pdc_dirty = true;
     }
 
     /// Hand the strips' latency to the frontends (rule 33). Non-blocking,
@@ -3505,7 +3751,595 @@ impl GraphEngine {
 
     /// Compute per-rig activity masks (#207) and transition idle rigs that have
     /// completely rung out into CPU sleep (#206, allocation-free).
-    fn update_rig_sleep_and_busy(&mut self, frames: usize, n2: usize) {
+    fn compile_render_plan(&mut self) {
+        let mut plan = std::mem::take(&mut self.plan);
+        let p = &mut plan;
+        p.voices_inst.clear();
+        p.audio_ins.clear();
+        p.metronomes.clear();
+        p.buses.clear();
+        p.pre_fx.clear();
+        p.post_bus_fx.clear();
+        p.fx_inputs.clear();
+        p.masters.clear();
+        p.master_dry_inputs.clear();
+        p.master_return_inputs.clear();
+        p.master_inserts.clear();
+        p.edge_levels.clear();
+        p.sleep_voices.clear();
+        p.sleep_lv2.clear();
+        p.sleep_dsp.clear();
+        p.present_rigs_mask = 0;
+        p.rig_has_lv2_mask = 0;
+        p.rig_pdc_max = [0; MAX_RIGS];
+
+        for n in &self.graph.nodes {
+            let r = n.rig as usize;
+            if r < MAX_RIGS {
+                p.present_rigs_mask |= 1u64 << r;
+            }
+        }
+
+        let n_dsp = self.dsp.len();
+        let n_lv2 = self.lv2.len();
+        let n_voices = self.voices.len();
+        let n_fx = n_dsp + n_lv2 + n_voices;
+
+        p.scratch_voice_is_fx.clear();
+        for i in 0..n_voices {
+            p.scratch_voice_is_fx.push(self.voice_is_effect(i));
+        }
+
+        let always = &self.always_hosted_nodes;
+        let graph = &self.graph;
+        let pdc = &self.pdc;
+        let rig_of = |id: NodeId| -> (u8, usize) {
+            let raw = graph.node(id).map(|n| n.rig).unwrap_or(0);
+            (raw, (raw as usize).min(MAX_RIGS - 1))
+        };
+
+        for (i, v) in self.voices.iter().enumerate() {
+            if v.node == NodeId::MAX {
+                continue;
+            }
+            let (raw_rig, rig_c) = rig_of(v.node);
+            let ah = always.contains(&v.node);
+            if !p.scratch_voice_is_fx[i] {
+                p.voices_inst.push(PlannedVoice {
+                    idx: i,
+                    node: v.node,
+                    rig: raw_rig,
+                    rig_clamped: rig_c,
+                    always_hosted: ah,
+                    delays_from: pdc.delays_from(v.node),
+                });
+            }
+            if !ah && (raw_rig as usize) < MAX_RIGS {
+                p.sleep_voices.push((i, rig_c));
+            }
+        }
+
+        for (i, a) in self.audio_in.iter().enumerate() {
+            let (raw_rig, rig_c) = rig_of(a.node);
+            let ah = always.contains(&a.node);
+            p.audio_ins.push(PlannedAudioIn {
+                idx: i,
+                node: a.node,
+                rig: raw_rig,
+                rig_clamped: rig_c,
+                always_hosted: ah,
+                delays_from: pdc.delays_from(a.node),
+            });
+        }
+
+        let mut master_ids = [0u32; MAX_RIGS];
+        let mut n_masters = 0usize;
+        for n in &graph.nodes {
+            if matches!(n.kind, NodeKind::MasterOut) && n_masters < master_ids.len() {
+                master_ids[n_masters] = n.id;
+                n_masters += 1;
+            }
+        }
+
+        for (i, d) in self.dsp.iter().enumerate() {
+            let (raw_rig, rig_c) = rig_of(d.node);
+            let ah = always.contains(&d.node);
+            if d.kind == DspKind::Metronome {
+                let routes_to_master =
+                    master_ids[..n_masters].iter().any(|&m| graph.has_route(d.node, m, PortKind::Audio));
+                let has_any_audio_out =
+                    graph.edges.iter().any(|e| e.kind == PortKind::Audio && e.from.node == d.node);
+                p.metronomes.push(PlannedMetronome {
+                    idx: i,
+                    node: d.node,
+                    rig: raw_rig,
+                    rig_clamped: rig_c,
+                    always_hosted: ah,
+                    delays_from: pdc.delays_from(d.node),
+                    routes_to_master,
+                    has_any_audio_out,
+                });
+            }
+            if d.kind == DspKind::Bus {
+                if p.buses.len() < MAX_BUSES {
+                    p.buses.push(PlannedBus { dsp_idx: i, node: d.node });
+                }
+            } else if !ah && (raw_rig as usize) < MAX_RIGS {
+                p.sleep_dsp.push((i, rig_c, d.kind.two_outputs()));
+            }
+        }
+
+        for (i, s) in self.lv2.iter().enumerate() {
+            let (raw_rig, rig_c) = rig_of(s.node);
+            let ah = always.contains(&s.node);
+            if !ah && (raw_rig as usize) < MAX_RIGS {
+                p.rig_has_lv2_mask |= 1u64 << rig_c;
+                p.sleep_lv2.push((i, rig_c));
+            }
+        }
+
+        p.scratch_fx_node.clear();
+        p.scratch_fx_is_bus.clear();
+        p.scratch_fx_after_bus.clear();
+        let mut any_bus = false;
+        for f in 0..n_fx {
+            let node = if f < n_dsp {
+                self.dsp[f].node
+            } else if f < n_dsp + n_lv2 {
+                self.lv2[f - n_dsp].node
+            } else {
+                self.voices[f - n_dsp - n_lv2].node
+            };
+            let is_bus = f < n_dsp && self.dsp[f].kind == DspKind::Bus;
+            if is_bus {
+                any_bus = true;
+            }
+            p.scratch_fx_node.push(node);
+            p.scratch_fx_is_bus.push(is_bus);
+            p.scratch_fx_after_bus.push(false);
+        }
+        p.has_bus = any_bus;
+        if any_bus {
+            loop {
+                let mut changed = false;
+                for f in 0..n_fx {
+                    if p.scratch_fx_after_bus[f] || p.scratch_fx_is_bus[f] {
+                        continue;
+                    }
+                    let to = p.scratch_fx_node[f];
+                    if to == NodeId::MAX {
+                        continue;
+                    }
+                    let fed = graph.edges.iter().any(|e| {
+                        e.kind == PortKind::Audio
+                            && e.to.node == to
+                            && (0..n_fx).any(|g| {
+                                g != f
+                                    && p.scratch_fx_node[g] == e.from.node
+                                    && (p.scratch_fx_after_bus[g] || p.scratch_fx_is_bus[g])
+                            })
+                    });
+                    if fed {
+                        p.scratch_fx_after_bus[f] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        // Master insert chain (`master_inserts`).
+        p.scratch_fx_is_ins.clear();
+        p.scratch_fx_is_ins.extend(std::iter::repeat(false).take(n_fx));
+        let mut ins_chain = [usize::MAX; MAX_MASTER_INSERTS];
+        let mut n_ins = 0usize;
+        while n_ins < MAX_MASTER_INSERTS {
+            let next = (0..n_fx).find(|&f| {
+                let node = p.scratch_fx_node[f];
+                node != NodeId::MAX
+                    && !ins_chain[..n_ins].contains(&f)
+                    && if n_ins == 0 {
+                        graph.nodes.iter().any(|m| {
+                            matches!(m.kind, NodeKind::MasterOut) && graph.has_route(m.id, node, PortKind::Audio)
+                        })
+                    } else {
+                        graph.has_route(p.scratch_fx_node[ins_chain[n_ins - 1]], node, PortKind::Audio)
+                    }
+            });
+            let Some(f) = next else { break };
+            ins_chain[n_ins] = f;
+            p.scratch_fx_is_ins[f] = true;
+            n_ins += 1;
+            let kind = if f < n_dsp {
+                EffectSlot::Dsp(f)
+            } else if f < n_dsp + n_lv2 {
+                EffectSlot::Lv2(f - n_dsp)
+            } else {
+                EffectSlot::Voice(f - n_dsp - n_lv2)
+            };
+            p.master_inserts.push(PlannedMasterInsert { kind, node: p.scratch_fx_node[f] });
+        }
+
+        let sel_dsp_out = |d_idx: usize, dest: NodeId| -> DspOutSel {
+            let d = &self.dsp[d_idx];
+            if !d.kind.two_outputs() {
+                return DspOutSel::Buf;
+            }
+            let (mut first, mut second) = (false, false);
+            for e in &graph.edges {
+                if e.kind == PortKind::Audio && e.from.node == d.node && e.to.node == dest {
+                    if e.from.port == 0 {
+                        first = true;
+                    } else {
+                        second = true;
+                    }
+                }
+            }
+            match (first, second) {
+                (true, true) => DspOutSel::Both,
+                (false, true) => DspOutSel::Aux,
+                _ => DspOutSel::Buf,
+            }
+        };
+
+        let next_eff = |done: &[bool], fx_nodes: &[NodeId]| -> Option<usize> {
+            let mut first = None;
+            for f in 0..n_fx {
+                if done[f] {
+                    continue;
+                }
+                first.get_or_insert(f);
+                let to = fx_nodes[f];
+                let waits = graph.edges.iter().any(|e| {
+                    e.kind == PortKind::Audio
+                        && e.to.node == to
+                        && e.from.node != to
+                        && (0..n_fx).any(|g| !done[g] && fx_nodes[g] == e.from.node)
+                });
+                if !waits {
+                    return Some(f);
+                }
+            }
+            first
+        };
+
+        let collect_fx_inputs = |dest: NodeId, two_inputs: bool, out_inputs: &mut Vec<SumInput>| -> (usize, usize) {
+            let start = out_inputs.len();
+            let wired = WiredInto::of(graph, dest);
+            let mut push_src = |src: SlotRef, src_node: NodeId, is_metro: bool, dsp_out: DspOutSel| {
+                if src_node == dest || !wired.has(graph, src_node) {
+                    return;
+                }
+                let (to_port0, to_port1) = if two_inputs {
+                    let (mut p0, mut p1) = (false, false);
+                    for e in &graph.edges {
+                        if e.kind == PortKind::Audio && e.from.node == src_node && e.to.node == dest {
+                            if e.to.port == 0 {
+                                p0 = true;
+                            } else {
+                                p1 = true;
+                            }
+                        }
+                    }
+                    (p0, p1)
+                } else {
+                    (false, false)
+                };
+                out_inputs.push(SumInput {
+                    src,
+                    is_metronome: is_metro,
+                    dsp_out,
+                    mono: false,
+                    to_port0,
+                    to_port1,
+                    pdc_line: pdc.find_line(src_node, dest),
+                });
+            };
+            for (i, v) in self.voices.iter().enumerate() {
+                if v.node != NodeId::MAX {
+                    push_src(SlotRef::Voice(i), v.node, false, DspOutSel::Buf);
+                }
+            }
+            for (i, a) in self.audio_in.iter().enumerate() {
+                push_src(SlotRef::AudioIn(i), a.node, false, DspOutSel::Buf);
+            }
+            for (i, d) in self.dsp.iter().enumerate() {
+                push_src(
+                    SlotRef::Dsp(i),
+                    d.node,
+                    d.kind == DspKind::Metronome,
+                    sel_dsp_out(i, dest),
+                );
+            }
+            for (i, l) in self.lv2.iter().enumerate() {
+                push_src(SlotRef::Lv2(i), l.node, false, DspOutSel::Buf);
+            }
+            (start, out_inputs.len() - start)
+        };
+
+        let make_effect = |f: usize, inputs: &mut Vec<SumInput>| -> PlannedEffect {
+            let node = p.scratch_fx_node[f];
+            let (raw_rig, rig_c) = rig_of(node);
+            let ah = always.contains(&node);
+            let sleep_rig = if ah || (raw_rig as usize) >= MAX_RIGS {
+                None
+            } else {
+                Some(rig_c)
+            };
+            let (kind, two_inputs, two_outputs, lv2_is_inst) = if f < n_dsp {
+                (
+                    EffectSlot::Dsp(f),
+                    self.dsp[f].kind.two_inputs(),
+                    self.dsp[f].kind.two_outputs(),
+                    false,
+                )
+            } else if f < n_dsp + n_lv2 {
+                let li = f - n_dsp;
+                (EffectSlot::Lv2(li), false, false, self.lv2[li].plugin.is_instrument())
+            } else {
+                (EffectSlot::Voice(f - n_dsp - n_lv2), false, false, false)
+            };
+            let (in_start, in_len) = collect_fx_inputs(node, two_inputs, inputs);
+            PlannedEffect {
+                kind,
+                node,
+                rig_clamped: rig_c,
+                sleep_rig,
+                two_inputs,
+                two_outputs,
+                lv2_is_inst,
+                delays_from: pdc.delays_from(node),
+                bypass_line: pdc.find_bypass(node),
+                in_start,
+                in_len,
+            }
+        };
+
+        // Pre-bus effects in exact `next_effect` order.
+        p.scratch_fx_done.clear();
+        for f in 0..n_fx {
+            let later = p.scratch_fx_is_bus[f] || p.scratch_fx_after_bus[f] || p.scratch_fx_is_ins[f];
+            let skip = (f < n_dsp && self.dsp[f].kind == DspKind::Metronome)
+                || (f >= n_dsp + n_lv2 && !p.scratch_voice_is_fx[f - n_dsp - n_lv2]);
+            p.scratch_fx_done.push(later || skip);
+        }
+        while let Some(f) = next_eff(&p.scratch_fx_done, &p.scratch_fx_node) {
+            p.scratch_fx_done[f] = true;
+            let pe = make_effect(f, &mut p.fx_inputs);
+            p.pre_fx.push(pe);
+        }
+
+        // Post-bus effects in exact `next_effect` order.
+        if p.has_bus {
+            p.scratch_fx_done.clear();
+            for f in 0..n_fx {
+                p.scratch_fx_done.push(!p.scratch_fx_after_bus[f]);
+            }
+            while let Some(f) = next_eff(&p.scratch_fx_done, &p.scratch_fx_node) {
+                p.scratch_fx_done[f] = true;
+                let pe = make_effect(f, &mut p.fx_inputs);
+                p.post_bus_fx.push(pe);
+            }
+        }
+
+        // Master rigs and returns.
+        for &master in &master_ids[..n_masters] {
+            let (_, rig_c) = rig_of(master);
+            let dry_start = p.master_dry_inputs.len();
+            let wired = WiredInto::of(graph, master);
+            let mut push_dry = |src: SlotRef, src_node: NodeId, is_metro: bool, dsp_out: DspOutSel, check_mono: bool| {
+                if src_node == master || !wired.has(graph, src_node) {
+                    return;
+                }
+                let mono = check_mono && graph.has_route_port(src_node, master, 2, PortKind::Audio);
+                p.master_dry_inputs.push(SumInput {
+                    src,
+                    is_metronome: is_metro,
+                    dsp_out,
+                    mono,
+                    to_port0: false,
+                    to_port1: false,
+                    pdc_line: pdc.find_line(src_node, master),
+                });
+            };
+            for (i, v) in self.voices.iter().enumerate() {
+                if v.node != NodeId::MAX && !p.scratch_fx_after_bus[n_dsp + n_lv2 + i] {
+                    push_dry(SlotRef::Voice(i), v.node, false, DspOutSel::Buf, true);
+                }
+            }
+            for (i, d) in self.dsp.iter().enumerate() {
+                if d.kind != DspKind::Bus && !p.scratch_fx_after_bus[i] {
+                    push_dry(
+                        SlotRef::Dsp(i),
+                        d.node,
+                        d.kind == DspKind::Metronome,
+                        sel_dsp_out(i, master),
+                        true,
+                    );
+                }
+            }
+            for (i, slot) in self.lv2.iter().enumerate() {
+                if !p.scratch_fx_after_bus[n_dsp + i] {
+                    push_dry(SlotRef::Lv2(i), slot.node, false, DspOutSel::Buf, true);
+                }
+            }
+            for (i, a) in self.audio_in.iter().enumerate() {
+                push_dry(SlotRef::AudioIn(i), a.node, false, DspOutSel::Buf, false);
+            }
+            let dry_len = p.master_dry_inputs.len() - dry_start;
+
+            let ret_start = p.master_return_inputs.len();
+            if p.has_bus {
+                let find_ret_slot = |f_idx: usize| -> Option<usize> {
+                    let mut cur = f_idx;
+                    for _ in 0..=n_fx {
+                        if p.scratch_fx_is_bus[cur] {
+                            return self.out_slot_of(SendSource::Node(p.scratch_fx_node[cur]));
+                        }
+                        let to = p.scratch_fx_node[cur];
+                        cur = (0..n_fx).find(|&g| {
+                            g != cur
+                                && (p.scratch_fx_after_bus[g] || p.scratch_fx_is_bus[g])
+                                && graph.has_route(p.scratch_fx_node[g], to, PortKind::Audio)
+                        })?;
+                    }
+                    None
+                };
+                for (i, d) in self.dsp.iter().enumerate() {
+                    if (d.kind == DspKind::Bus || p.scratch_fx_after_bus[i])
+                        && graph.has_route(d.node, master, PortKind::Audio)
+                    {
+                        p.master_return_inputs.push(PlannedReturn {
+                            src: SlotRef::Dsp(i),
+                            dsp_out: sel_dsp_out(i, master),
+                            mono: graph.has_route_port(d.node, master, 2, PortKind::Audio),
+                            pdc_line: pdc.find_line(d.node, master),
+                            return_route_slot: find_ret_slot(i),
+                        });
+                    }
+                }
+                for (i, slot) in self.lv2.iter().enumerate() {
+                    if p.scratch_fx_after_bus[n_dsp + i]
+                        && graph.has_route(slot.node, master, PortKind::Audio)
+                    {
+                        p.master_return_inputs.push(PlannedReturn {
+                            src: SlotRef::Lv2(i),
+                            dsp_out: DspOutSel::Buf,
+                            mono: graph.has_route_port(slot.node, master, 2, PortKind::Audio),
+                            pdc_line: pdc.find_line(slot.node, master),
+                            return_route_slot: find_ret_slot(n_dsp + i),
+                        });
+                    }
+                }
+                for (i, v) in self.voices.iter().enumerate() {
+                    if v.node != NodeId::MAX
+                        && p.scratch_fx_after_bus[n_dsp + n_lv2 + i]
+                        && graph.has_route(v.node, master, PortKind::Audio)
+                    {
+                        p.master_return_inputs.push(PlannedReturn {
+                            src: SlotRef::Voice(i),
+                            dsp_out: DspOutSel::Buf,
+                            mono: graph.has_route_port(v.node, master, 2, PortKind::Audio),
+                            pdc_line: pdc.find_line(v.node, master),
+                            return_route_slot: find_ret_slot(n_dsp + n_lv2 + i),
+                        });
+                    }
+                }
+            }
+            let ret_len = p.master_return_inputs.len() - ret_start;
+            p.masters.push(PlannedMaster {
+                node: master,
+                rig_clamped: rig_c,
+                rig_out_line: pdc.find_line(master, master),
+                feeds_master: pdc.feeds(master),
+                out_route_slot: self.out_slot_of(SendSource::Rig(rig_c as u8)),
+                dry_start,
+                dry_len,
+                ret_start,
+                ret_len,
+            });
+        }
+
+        // Edge levels publication plan.
+        for e in &graph.edges {
+            if e.kind != PortKind::Audio {
+                continue;
+            }
+            let src = e.from.node;
+            if graph.node(src).is_some_and(|n| matches!(n.kind, NodeKind::MasterOut)) {
+                let target = if let Some(di) = self.dsp.iter().position(|d| d.node == e.to.node) {
+                    Some(EdgeLevelSrc::DspPort(di, 0))
+                } else {
+                    self.lv2.iter().position(|l| l.node == e.to.node).map(EdgeLevelSrc::Lv2)
+                };
+                if let Some(target) = target {
+                    p.edge_levels.push(PlannedEdgeLevel {
+                        edge_id: e.id,
+                        src: target,
+                        sleep_rig: None,
+                    });
+                }
+                continue;
+            }
+            let sleep_rig = if always.contains(&src) {
+                None
+            } else {
+                graph.node(src).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS)
+            };
+            let lvl_src = if let Some(vi) = self.voices.iter().position(|v| v.node == src) {
+                EdgeLevelSrc::Voice(vi)
+            } else if let Some(di) = self.dsp.iter().position(|d| d.node == src) {
+                EdgeLevelSrc::DspPort(di, e.from.port)
+            } else if let Some(li) = self.lv2.iter().position(|l| l.node == src) {
+                EdgeLevelSrc::Lv2(li)
+            } else if let Some(ai) = self.audio_in.iter().position(|a| a.node == src) {
+                EdgeLevelSrc::AudioIn(ai)
+            } else if graph.node(src).is_some_and(|n| matches!(n.kind, NodeKind::SystemAudio)) {
+                EdgeLevelSrc::SystemAudio
+            } else {
+                EdgeLevelSrc::None
+            };
+            p.edge_levels.push(PlannedEdgeLevel { edge_id: e.id, src: lvl_src, sleep_rig });
+        }
+
+        if pdc.has_active_lines() {
+            let mut mask = p.present_rigs_mask;
+            while mask != 0 {
+                let r = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                p.rig_pdc_max[r] = pdc.max_frames_for(|id| {
+                    !always.contains(&id) && graph.node(id).is_some_and(|n| n.rig as usize == r)
+                }) as u64;
+            }
+        }
+        self.plan = plan;
+        self.plan_dirty = false;
+        self.plan_pdc_dirty = false;
+    }
+
+    /// Allocation-free update of PDC flags (`feeds_master`, `delays_from`, `rig_pdc_max`)
+    /// after an in-place `replan_delays(false)` (latency or send start/stop change).
+    fn refresh_render_plan_pdc(&mut self) {
+        let pdc = &self.pdc;
+        let graph = &self.graph;
+        let always = &self.always_hosted_nodes;
+        let p = &mut self.plan;
+        for v in &mut p.voices_inst {
+            v.delays_from = pdc.delays_from(v.node);
+        }
+        for a in &mut p.audio_ins {
+            a.delays_from = pdc.delays_from(a.node);
+        }
+        for m in &mut p.metronomes {
+            m.delays_from = pdc.delays_from(m.node);
+        }
+        for e in &mut p.pre_fx {
+            e.delays_from = pdc.delays_from(e.node);
+        }
+        for e in &mut p.post_bus_fx {
+            e.delays_from = pdc.delays_from(e.node);
+        }
+        for m in &mut p.masters {
+            m.feeds_master = pdc.feeds(m.node);
+        }
+        p.rig_pdc_max = [0; MAX_RIGS];
+        if pdc.has_active_lines() {
+            let mut mask = p.present_rigs_mask;
+            while mask != 0 {
+                let r = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                p.rig_pdc_max[r] = pdc.max_frames_for(|id| {
+                    !always.contains(&id) && graph.node(id).is_some_and(|n| n.rig as usize == r)
+                }) as u64;
+            }
+        }
+        self.plan_pdc_dirty = false;
+    }
+
+    /// Idle CPU sleep & activity masks over precompiled `RenderPlan` slots.
+    fn update_rig_sleep_and_busy(&mut self, plan: &RenderPlan, frames: usize, n2: usize) {
         use clack_extensions::tail::TailLength;
         use clack_host::process::ProcessStatus;
 
@@ -3520,45 +4354,32 @@ impl GraphEngine {
                 held |= 1u64 << r;
             }
         }
+        let skip = held | self.rig_sleeping_mask | self.rig_pre_audio_mask;
         let mut audio = 0u64;
-        for s in &self.voices {
-            if s.node == NodeId::MAX {
+        for &(vi, r) in &plan.sleep_voices {
+            if ((skip | audio) & (1u64 << r)) != 0 {
                 continue;
             }
-            let Some(r) = self.graph.node(s.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) else { continue };
-            if (audio & (1u64 << r)) != 0
-                || (self.rig_sleeping_mask & (1u64 << r)) != 0
-                || self.always_hosted_nodes.contains(&s.node)
-            {
-                continue;
-            }
+            let s = &self.voices[vi];
             if s.scratch[..n2.min(s.scratch.len())].iter().any(|x| x.abs() > IDLE_SILENCE_FLOOR) {
                 audio |= 1u64 << r;
             }
         }
-        for s in &self.lv2 {
-            let Some(r) = self.graph.node(s.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) else { continue };
-            if (audio & (1u64 << r)) != 0
-                || (self.rig_sleeping_mask & (1u64 << r)) != 0
-                || self.always_hosted_nodes.contains(&s.node)
-            {
+        for &(li, r) in &plan.sleep_lv2 {
+            if ((skip | audio) & (1u64 << r)) != 0 {
                 continue;
             }
+            let s = &self.lv2[li];
             if s.buf[..n2.min(s.buf.len())].iter().any(|x| x.abs() > IDLE_SILENCE_FLOOR) {
                 audio |= 1u64 << r;
             }
         }
-        for s in &self.dsp {
-            if s.kind == DspKind::Bus || self.always_hosted_nodes.contains(&s.node) {
+        for &(di, r, two_out) in &plan.sleep_dsp {
+            if ((skip | audio) & (1u64 << r)) != 0 {
                 continue;
             }
-            let Some(r) = self.graph.node(s.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) else { continue };
-            if (audio & (1u64 << r)) != 0 || (self.rig_sleeping_mask & (1u64 << r)) != 0 {
-                continue;
-            }
-            // A splitter's second output can sound while its first is silent
-            // (a pure side signal, a tone above the crossover).
-            let second = if s.kind.two_outputs() { &s.aux[..n2.min(s.aux.len())] } else { &[][..] };
+            let s = &self.dsp[di];
+            let second = if two_out { &s.aux[..n2.min(s.aux.len())] } else { &[][..] };
             if s.buf[..n2.min(s.buf.len())].iter().chain(second).any(|x| x.abs() > IDLE_SILENCE_FLOOR) {
                 audio |= 1u64 << r;
             }
@@ -3566,14 +4387,7 @@ impl GraphEngine {
         self.rig_held_mask = held;
         self.rig_busy_mask = held | audio | self.rig_pre_audio_mask;
 
-        let mut present_rigs = 0u64;
-        for n in &self.graph.nodes {
-            let r = n.rig as usize;
-            if r < MAX_RIGS {
-                present_rigs |= 1u64 << r;
-            }
-        }
-
+        let present_rigs = plan.present_rigs_mask;
         let mut active_rigs = held | audio | self.rig_pre_audio_mask | self.rig_wake_mask;
         for r in 0..MAX_RIGS {
             if self.rig_zones[r].live
@@ -3607,36 +4421,28 @@ impl GraphEngine {
                 }
             }
         }
-        for s in &self.voices {
-            if s.node != NodeId::MAX
-                && !self.always_hosted_nodes.contains(&s.node)
-                && (s.gain.is_ramping() || s.wet.is_ramping() || s.voice.has_pending_work())
-            {
-                if let Some(r) = self.graph.node(s.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
-                    active_rigs |= 1u64 << r;
-                }
+        for &(vi, r) in &plan.sleep_voices {
+            let s = &self.voices[vi];
+            if s.gain.is_ramping() || s.wet.is_ramping() || s.voice.has_pending_work() {
+                active_rigs |= 1u64 << r;
             }
         }
-        for s in &self.lv2 {
-            if !self.always_hosted_nodes.contains(&s.node)
-                && (s.wet.is_ramping() || s.plugin.has_pending_work())
-            {
-                if let Some(r) = self.graph.node(s.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
-                    active_rigs |= 1u64 << r;
-                }
+        for &(li, r) in &plan.sleep_lv2 {
+            let s = &self.lv2[li];
+            if s.wet.is_ramping() || s.plugin.has_pending_work() {
+                active_rigs |= 1u64 << r;
             }
         }
-        for d in &self.dsp {
-            if d.kind != DspKind::Bus && !self.always_hosted_nodes.contains(&d.node) && d.wet.is_ramping() {
-                if let Some(r) = self.graph.node(d.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
-                    active_rigs |= 1u64 << r;
-                }
+        for &(di, r, _) in &plan.sleep_dsp {
+            if self.dsp[di].wet.is_ramping() {
+                active_rigs |= 1u64 << r;
             }
         }
-        for a in &self.audio_in {
-            if a.monitor && a.consumer.is_some() && !self.always_hosted_nodes.contains(&a.node) {
-                if let Some(r) = self.graph.node(a.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
-                    active_rigs |= 1u64 << r;
+        for a in &plan.audio_ins {
+            if !a.always_hosted && (a.rig as usize) < MAX_RIGS {
+                let slot = &self.audio_in[a.idx];
+                if slot.monitor && slot.consumer.is_some() {
+                    active_rigs |= 1u64 << a.rig_clamped;
                 }
             }
         }
@@ -3660,18 +4466,16 @@ impl GraphEngine {
 
             let mut has_clap = false;
             let mut all_clap_sleep = true;
-            let mut has_lv2 = false;
+            let has_lv2 = (plan.rig_has_lv2_mask & bit) != 0;
             let mut clap_tail_frames = 0u64;
             let mut dsp_tail_frames = 0u64;
 
-            for s in &self.voices {
-                if s.node == NodeId::MAX
-                    || self.always_hosted_nodes.contains(&s.node)
-                    || !self.graph.node(s.node).is_some_and(|n| n.rig as usize == r)
-                {
+            for &(vi, vr) in &plan.sleep_voices {
+                if vr != r {
                     continue;
                 }
                 has_clap = true;
+                let s = &self.voices[vi];
                 if s.voice.last_process_status() != ProcessStatus::Sleep {
                     all_clap_sleep = false;
                     if let Some(TailLength::Finite(t)) = s.voice.tail_length() {
@@ -3679,26 +4483,13 @@ impl GraphEngine {
                     }
                 }
             }
-            for s in &self.lv2 {
-                if !self.always_hosted_nodes.contains(&s.node)
-                    && self.graph.node(s.node).is_some_and(|n| n.rig as usize == r)
-                {
-                    has_lv2 = true;
-                    break;
+            for &(di, dr, _) in &plan.sleep_dsp {
+                if dr == r {
+                    dsp_tail_frames =
+                        dsp_tail_frames.saturating_add(self.dsp[di].proc.tail_hint_frames() as u64);
                 }
             }
-            for d in &self.dsp {
-                if d.kind != DspKind::Bus
-                    && !self.always_hosted_nodes.contains(&d.node)
-                    && self.graph.node(d.node).is_some_and(|n| n.rig as usize == r)
-                {
-                    dsp_tail_frames = dsp_tail_frames.saturating_add(d.proc.tail_hint_frames() as u64);
-                }
-            }
-            let pdc_frames = self.pdc.max_frames_for(|id| {
-                !self.always_hosted_nodes.contains(&id)
-                    && self.graph.node(id).is_some_and(|n| n.rig as usize == r)
-            }) as u64;
+            let pdc_frames = plan.rig_pdc_max[r];
             let base_settle = if has_clap && all_clap_sleep && !has_lv2 {
                 (IDLE_CLAP_SLEEP_SETTLE_SECS * self.sample_rate).ceil() as u64
             } else {
@@ -3750,77 +4541,38 @@ impl GraphEngine {
     /// block (voices post-level, DSP/LV2 post-process, system capture
     /// post-gain). Block rate, allocation-free: linear scans over reserved
     /// graph storage, like the rest of the render path.
-    fn publish_edge_levels(&self, n2: usize, sys: bool) {
-        // A source's cables follow one another (L and R, or one per unit it
-        // feeds): its peak is taken once for the run, not once per cable.
-        // Keyed by output port too: a splitter's two outputs differ (#308).
-        let mut last: Option<(NodeId, u8, f32)> = None;
-        for e in &self.graph.edges {
-            if e.kind != PortKind::Audio {
-                continue;
-            }
-            let src = e.from.node;
-            // A master-insert cable (Master OUT → FX) carries the mix bus the
-            // FX ran on: its level is the FX's own output peak, so the cable
-            // glows with what actually flows through it.
-            if self.graph.node(src).is_some_and(|n| matches!(n.kind, NodeKind::MasterOut)) {
-                let peak = self.dsp.iter().find(|d| d.node == e.to.node).map(|d| block_peak(&d.buf[..n2]))
-                    .or_else(|| self.lv2.iter().find(|l| l.node == e.to.node).map(|l| block_peak(&l.buf[..n2])));
-                if let Some(p) = peak {
-                    self.edge_levels.store(e.id, p);
-                }
-                continue;
-            }
-            if self.node_is_sleeping(src) {
-                self.edge_levels.store(e.id, 0.0);
-                continue;
-            }
-            if let Some((n, port, p)) = last {
-                if n == src && port == e.from.port {
-                    self.edge_levels.store(e.id, p);
+    fn publish_edge_levels(&self, plan: &RenderPlan, n2: usize, sys: bool) {
+        let mut last: Option<(EdgeLevelSrc, f32)> = None;
+        for &pe in &plan.edge_levels {
+            if let Some(r) = pe.sleep_rig {
+                if (self.rig_sleeping_mask & (1u64 << r)) != 0 {
+                    self.edge_levels.store(pe.edge_id, 0.0);
                     continue;
                 }
             }
-            let peak = if let Some(v) = self.voices.iter().find(|v| v.node == src) {
-                block_peak(&v.scratch[..n2])
-            } else if let Some(d) = self.dsp.iter().find(|d| d.node == src) {
-                block_peak(&d.out_port(e.from.port)[..n2])
-            } else if let Some(l) = self.lv2.iter().find(|l| l.node == src) {
-                block_peak(&l.buf[..n2])
-            } else if let Some(a) = self.audio_in.iter().find(|a| a.node == src) {
-                block_peak(&a.buf[..n2])
-            } else if sys
-                && self.graph.node(src).map_or(false, |n| matches!(n.kind, NodeKind::SystemAudio))
-            {
-                block_peak(&self.system_buf[..n2]) * self.system_gain
-            } else {
-                0.0
+            if let Some((prev, p)) = last {
+                if prev == pe.src {
+                    self.edge_levels.store(pe.edge_id, p);
+                    continue;
+                }
+            }
+            let peak = match pe.src {
+                EdgeLevelSrc::Voice(vi) => block_peak(&self.voices[vi].scratch[..n2]),
+                EdgeLevelSrc::DspPort(di, port) => block_peak(&self.dsp[di].out_port(port)[..n2]),
+                EdgeLevelSrc::Lv2(li) => block_peak(&self.lv2[li].buf[..n2]),
+                EdgeLevelSrc::AudioIn(ai) => block_peak(&self.audio_in[ai].buf[..n2]),
+                EdgeLevelSrc::SystemAudio => {
+                    if sys {
+                        block_peak(&self.system_buf[..n2]) * self.system_gain
+                    } else {
+                        0.0
+                    }
+                }
+                EdgeLevelSrc::None => 0.0,
             };
-            last = Some((src, e.from.port, peak));
-            self.edge_levels.store(e.id, peak);
+            last = Some((pe.src, peak));
+            self.edge_levels.store(pe.edge_id, peak);
         }
-    }
-
-    /// The next effect to run: the first not-yet-run one whose wired effect
-    /// inputs have all run; in a feedback loop, the first not-yet-run one.
-    /// Allocation-free (linear scans over a handful of nodes).
-    fn next_effect(&self, n_fx: usize) -> Option<usize> {
-        let mut first = None;
-        for f in 0..n_fx {
-            if self.fx_done[f] { continue; }
-            first.get_or_insert(f);
-            // Waits for an effect wired into it that has not run: one pass
-            // over the cables, then the few that end here are looked up
-            // (asking every other effect for a route walked all cables for
-            // each of them, for each effect, every block).
-            let to = self.fx_node(f);
-            let waits = self.graph.edges.iter().any(|e| {
-                e.kind == PortKind::Audio && e.to.node == to && e.from.node != to
-                    && (0..n_fx).any(|g| !self.fx_done[g] && self.fx_node(g) == e.from.node)
-            });
-            if !waits { return Some(f); }
-        }
-        first
     }
 
     /// Whether `self.voices[i]` runs in the effect stage (#181): its CLAP
@@ -3855,9 +4607,6 @@ impl GraphEngine {
                 if self.fx_after_bus[f] || self.fx_is_bus(f) { continue; }
                 let to = self.fx_node(f);
                 if to == NodeId::MAX { continue; }
-                // One pass over the cables into `to`, then the few effects
-                // they come from: asking `has_route` per effect pair walked
-                // every cable for each of them, every block.
                 let fed = self.graph.edges.iter().any(|e| {
                     e.kind == PortKind::Audio && e.to.node == to
                         && (0..n_fx).any(|g| {
@@ -3872,34 +4621,6 @@ impl GraphEngine {
             }
             if !changed { return true; }
         }
-    }
-
-    /// The master insert chain (#77), in signal order, as effect indices
-    /// (`fx_node`): the effect a MasterOut's OUT cable feeds, then the one
-    /// that effect feeds, and so on. These run in the master stage on the
-    /// mix and nowhere else. Allocation-free.
-    fn master_inserts(&self) -> ([usize; MAX_MASTER_INSERTS], usize) {
-        let mut chain = [usize::MAX; MAX_MASTER_INSERTS];
-        let mut n = 0usize;
-        let n_fx = self.fx_count();
-        while n < MAX_MASTER_INSERTS {
-            let next = (0..n_fx).find(|f| {
-                let node = self.fx_node(*f);
-                node != NodeId::MAX
-                    && !chain[..n].contains(f)
-                    && if n == 0 {
-                        self.graph.nodes.iter().any(|m| {
-                            matches!(m.kind, NodeKind::MasterOut) && self.graph.has_route(m.id, node, PortKind::Audio)
-                        })
-                    } else {
-                        self.graph.has_route(self.fx_node(chain[n - 1]), node, PortKind::Audio)
-                    }
-            });
-            let Some(f) = next else { break };
-            chain[n] = f;
-            n += 1;
-        }
-        (chain, n)
     }
 
     /// Node of effect `f` (DSP slots first, then LV2 slots, then CLAP voices).
@@ -3925,232 +4646,306 @@ impl GraphEngine {
             && (0..self.fx_after_bus.len()).any(|f| self.fx_after_bus[f] && self.fx_node(f) == node)
     }
 
-    /// Run every effect `fx_done` leaves open — built-in DSP, LV2 and CLAP
-    /// audio effects alike — in signal-flow order, each summing EVERY audio
-    /// source wired into it: instruments (CLAP and LV2), audio inputs,
-    /// metronomes, buses and other effects. A feedback loop reads the
-    /// previous block's output of the effect not yet run. `taps` = the send
-    /// taps of this pass (None for a bus's own chain, which cannot send).
-    fn run_effects(&mut self, bus: &mut [f32], frames: usize, solo_rigs: &[bool; MAX_RIGS], mut taps: Option<&mut BusTaps>) {
+    /// Execute precompiled effects in topological signal order.
+    fn run_planned_effects(
+        &mut self,
+        effects: &[PlannedEffect],
+        all_inputs: &[SumInput],
+        bus: &mut [f32],
+        frames: usize,
+        check_sleep: bool,
+        click_away: bool,
+        solo_rigs: &[bool; MAX_RIGS],
+        mut taps: Option<&mut BusTaps>,
+    ) {
         let n2 = frames * 2;
         let ramp = (gain_ramp::RAMP_S * self.sample_rate) as u32;
-        let n_dsp = self.dsp.len();
-        let n_lv2 = self.lv2.len();
-        let n_fx = n_dsp + n_lv2 + self.voices.len();
-        while let Some(f) = self.next_effect(n_fx) {
-            let node_t0 = std::time::Instant::now();
-            self.fx_done[f] = true;
-            let node = self.fx_node(f);
-            if f < n_dsp && self.dsp[f].kind.two_inputs() {
-                // A crossfader (#308): IN A into the bus, IN B into its
-                // second buffer (taken out while the others are read).
-                let mut aux = std::mem::take(&mut self.dsp[f].aux);
-                self.sum_audio_ports(node, &mut bus[..n2], Some(&mut aux[..n2]));
-                self.dsp[f].aux = aux;
-            } else {
-                self.sum_audio_into(node, &mut bus[..n2]);
+        let sleeping_mask = self.rig_sleeping_mask;
+        let mut node_t0 = std::time::Instant::now();
+        let mut prev_skipped = false;
+        for eff in effects {
+            let node = eff.node;
+            if check_sleep {
+                if let Some(r) = eff.sleep_rig {
+                    if (sleeping_mask & (1u64 << r)) != 0 {
+                        if let EffectSlot::Voice(vi) = eff.kind {
+                            self.voices[vi].voice.sleep_skip(frames);
+                        }
+                        self.node_timer.record(node, std::time::Duration::ZERO);
+                        prev_skipped = true;
+                        continue;
+                    }
+                }
             }
-            // Bypass (#74): the slot passes its summed input through
-            // unchanged; its knobs keep their values for when it returns.
-            // Zero-latency effect slots crossfade dry↔wet over 5 ms (#275) so
-            // a per-part effect-chain switch never clicks under a held note.
+            if prev_skipped {
+                node_t0 = std::time::Instant::now();
+                prev_skipped = false;
+            }
+            let inputs = &all_inputs[eff.in_start..eff.in_start + eff.in_len];
             let bypassed = strip_bypassed(&self.strips, node);
+            let direct_dsp = if let EffectSlot::Dsp(di) = eff.kind {
+                !eff.two_inputs
+                    && !bypassed
+                    && eff.bypass_line.is_none()
+                    && self.dsp[di].aux.is_empty()
+                    && self.dsp[di].wet_init
+                    && self.dsp[di].wet.is_unity()
+                    && inputs.len() == 1
+                    && {
+                        let inp = &inputs[0];
+                        !(click_away && inp.is_metronome)
+                            && !inp.mono
+                            && !self.pdc.line_is_active(inp.pdc_line)
+                            && !matches!(inp.src, SlotRef::Dsp(si) if si == di)
+                    }
+            } else {
+                false
+            };
+
             let mut pdc_bypass = bypassed;
-            if f < n_dsp {
-                let d = &mut self.dsp[f];
-                sync_wet(&mut d.wet, &mut d.wet_init, bypassed, ramp);
-                d.buf[..n2].copy_from_slice(&bus[..n2]);
-                if d.aux.is_empty() {
-                    if !d.wet.is_silent() {
-                        d.proc.process(&mut d.buf[..n2], frames);
-                        if !d.wet.is_unity() {
-                            d.wet.mix_dry_wet(&bus[..n2], &mut d.buf[..n2]);
+            if direct_dsp {
+                if let EffectSlot::Dsp(di) = eff.kind {
+                    let inp = &inputs[0];
+                    match inp.src {
+                        SlotRef::Voice(vi) => self.dsp[di].buf[..n2].copy_from_slice(&self.voices[vi].scratch[..n2]),
+                        SlotRef::AudioIn(ai) => self.dsp[di].buf[..n2].copy_from_slice(&self.audio_in[ai].buf[..n2]),
+                        SlotRef::Lv2(li) => self.dsp[di].buf[..n2].copy_from_slice(&self.lv2[li].buf[..n2]),
+                        SlotRef::Dsp(si) if si < di => {
+                            let (left, right) = self.dsp.split_at_mut(di);
+                            let src_buf = match inp.dsp_out {
+                                DspOutSel::Buf => &left[si].buf[..n2],
+                                DspOutSel::Aux => &left[si].aux[..n2],
+                                DspOutSel::Both => &left[si].both[..n2],
+                            };
+                            right[0].buf[..n2].copy_from_slice(src_buf);
+                        }
+                        SlotRef::Dsp(si) => {
+                            let (left, right) = self.dsp.split_at_mut(si);
+                            let src_buf = match inp.dsp_out {
+                                DspOutSel::Buf => &right[0].buf[..n2],
+                                DspOutSel::Aux => &right[0].aux[..n2],
+                                DspOutSel::Both => &right[0].both[..n2],
+                            };
+                            left[di].buf[..n2].copy_from_slice(src_buf);
                         }
                     }
-                } else {
-                    // A routing unit (#308). Bypassed, a crossfader passes
-                    // IN A and a splitter its whole input on its first
-                    // output (the second is silent), so what is summed after
-                    // either stays the dry sound.
-                    let split = d.kind.two_outputs();
-                    if d.wet.is_silent() {
-                        if split { d.aux[..n2].fill(0.0); }
-                    } else {
-                        let mut same = d.wet;
-                        d.proc.process_aux(&mut d.buf[..n2], &mut d.aux[..n2], frames);
-                        if !d.wet.is_unity() {
-                            d.wet.mix_dry_wet(&bus[..n2], &mut d.buf[..n2]);
-                            if split { same.apply(&mut d.aux[..n2]); }
-                        }
-                    }
-                }
-                pdc_bypass = d.wet.is_silent();
-            } else if f < n_dsp + n_lv2 {
-                let slot = &mut self.lv2[f - n_dsp];
-                if slot.latency > 0 {
-                    slot.wet = if bypassed { gain_ramp::GainRamp::at(0.0) } else { gain_ramp::GainRamp::UNITY };
-                    slot.wet_init = true;
-                    if bypassed {
-                        slot.buf[..n2].copy_from_slice(&bus[..n2]);
-                    } else {
-                        slot.plugin.process(&bus[..n2], &mut slot.buf[..n2], frames);
-                        let latency = slot.plugin.latency_frames();
-                        if latency != slot.latency {
-                            slot.latency = latency;
-                            self.latency_dirty = true;
-                        }
-                    }
-                } else {
-                    sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, ramp);
-                    if slot.wet.is_silent() {
-                        slot.buf[..n2].copy_from_slice(&bus[..n2]);
-                    } else {
-                        slot.plugin.process(&bus[..n2], &mut slot.buf[..n2], frames);
-                        let latency = slot.plugin.latency_frames();
-                        if latency != slot.latency {
-                            slot.latency = latency;
-                            self.latency_dirty = true;
-                        }
-                        if !slot.wet.is_unity() {
-                            slot.wet.mix_dry_wet(&bus[..n2], &mut slot.buf[..n2]);
-                        }
-                    }
-                    pdc_bypass = slot.wet.is_silent();
+                    let d = &mut self.dsp[di];
+                    d.proc.process(&mut d.buf[..n2], frames);
+                    pdc_bypass = false;
                 }
             } else {
-                let slot = &mut self.voices[f - n_dsp - n_lv2];
-                if slot.latency > 0 {
-                    slot.wet = if bypassed { gain_ramp::GainRamp::at(0.0) } else { gain_ramp::GainRamp::UNITY };
-                    slot.wet_init = true;
-                    if bypassed {
-                        slot.scratch[..n2].copy_from_slice(&bus[..n2]);
+                if let EffectSlot::Dsp(di) = eff.kind {
+                    if eff.two_inputs {
+                        let mut aux = std::mem::take(&mut self.dsp[di].aux);
+                        sum_planned_inputs(
+                            &self.voices,
+                            &self.dsp,
+                            &self.lv2,
+                            &self.audio_in,
+                            &mut self.pdc,
+                            &mut self.port_scratch,
+                            inputs,
+                            click_away,
+                            &mut bus[..n2],
+                            Some(&mut aux[..n2]),
+                        );
+                        self.dsp[di].aux = aux;
                     } else {
-                        slot.voice.process(&bus[..n2], &mut slot.scratch[..n2], self.transport);
-                        let latency = slot.voice.latency();
-                        if latency != slot.latency {
-                            slot.latency = latency;
-                            self.latency_dirty = true;
-                        }
+                        sum_planned_inputs(
+                            &self.voices,
+                            &self.dsp,
+                            &self.lv2,
+                            &self.audio_in,
+                            &mut self.pdc,
+                            &mut self.port_scratch,
+                            inputs,
+                            click_away,
+                            &mut bus[..n2],
+                            None,
+                        );
                     }
                 } else {
-                    sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, ramp);
-                    if slot.wet.is_silent() {
-                        slot.scratch[..n2].copy_from_slice(&bus[..n2]);
-                    } else {
-                        slot.voice.process(&bus[..n2], &mut slot.scratch[..n2], self.transport);
-                        let latency = slot.voice.latency();
-                        if latency != slot.latency {
-                            slot.latency = latency;
-                            self.latency_dirty = true;
+                    sum_planned_inputs(
+                        &self.voices,
+                        &self.dsp,
+                        &self.lv2,
+                        &self.audio_in,
+                        &mut self.pdc,
+                        &mut self.port_scratch,
+                        inputs,
+                        click_away,
+                        &mut bus[..n2],
+                        None,
+                    );
+                }
+
+                match eff.kind {
+                    EffectSlot::Dsp(di) => {
+                        let d = &mut self.dsp[di];
+                        sync_wet(&mut d.wet, &mut d.wet_init, bypassed, ramp);
+                        d.buf[..n2].copy_from_slice(&bus[..n2]);
+                        if d.aux.is_empty() {
+                            if !d.wet.is_silent() {
+                                d.proc.process(&mut d.buf[..n2], frames);
+                                if !d.wet.is_unity() {
+                                    d.wet.mix_dry_wet(&bus[..n2], &mut d.buf[..n2]);
+                                }
+                            }
+                        } else {
+                            let split = eff.two_outputs;
+                            if d.wet.is_silent() {
+                                if split {
+                                    d.aux[..n2].fill(0.0);
+                                }
+                            } else {
+                                let mut same = d.wet;
+                                d.proc.process_aux(&mut d.buf[..n2], &mut d.aux[..n2], frames);
+                                if !d.wet.is_unity() {
+                                    d.wet.mix_dry_wet(&bus[..n2], &mut d.buf[..n2]);
+                                    if split {
+                                        same.apply(&mut d.aux[..n2]);
+                                    }
+                                }
+                            }
                         }
-                        if !slot.wet.is_unity() {
-                            slot.wet.mix_dry_wet(&bus[..n2], &mut slot.scratch[..n2]);
+                        pdc_bypass = d.wet.is_silent();
+                    }
+                    EffectSlot::Lv2(li) => {
+                        let slot = &mut self.lv2[li];
+                        if slot.latency > 0 {
+                            slot.wet = if bypassed {
+                                gain_ramp::GainRamp::at(0.0)
+                            } else {
+                                gain_ramp::GainRamp::UNITY
+                            };
+                            slot.wet_init = true;
+                            if bypassed {
+                                slot.buf[..n2].copy_from_slice(&bus[..n2]);
+                            } else {
+                                slot.plugin.process(&bus[..n2], &mut slot.buf[..n2], frames);
+                                let latency = slot.plugin.latency_frames();
+                                if latency != slot.latency {
+                                    slot.latency = latency;
+                                    self.latency_dirty = true;
+                                }
+                            }
+                        } else {
+                            sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, ramp);
+                            if slot.wet.is_silent() {
+                                slot.buf[..n2].copy_from_slice(&bus[..n2]);
+                            } else {
+                                slot.plugin.process(&bus[..n2], &mut slot.buf[..n2], frames);
+                                let latency = slot.plugin.latency_frames();
+                                if latency != slot.latency {
+                                    slot.latency = latency;
+                                    self.latency_dirty = true;
+                                }
+                                if !slot.wet.is_unity() {
+                                    slot.wet.mix_dry_wet(&bus[..n2], &mut slot.buf[..n2]);
+                                }
+                            }
+                            pdc_bypass = slot.wet.is_silent();
                         }
                     }
-                    pdc_bypass = slot.wet.is_silent();
+                    EffectSlot::Voice(vi) => {
+                        let slot = &mut self.voices[vi];
+                        if slot.latency > 0 {
+                            slot.wet = if bypassed {
+                                gain_ramp::GainRamp::at(0.0)
+                            } else {
+                                gain_ramp::GainRamp::UNITY
+                            };
+                            slot.wet_init = true;
+                            if bypassed {
+                                slot.scratch[..n2].copy_from_slice(&bus[..n2]);
+                            } else {
+                                slot.voice.process(&bus[..n2], &mut slot.scratch[..n2], self.transport);
+                                let latency = slot.voice.latency();
+                                if latency != slot.latency {
+                                    slot.latency = latency;
+                                    self.latency_dirty = true;
+                                }
+                            }
+                        } else {
+                            sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, ramp);
+                            if slot.wet.is_silent() {
+                                slot.scratch[..n2].copy_from_slice(&bus[..n2]);
+                            } else {
+                                slot.voice.process(&bus[..n2], &mut slot.scratch[..n2], self.transport);
+                                let latency = slot.voice.latency();
+                                if latency != slot.latency {
+                                    slot.latency = latency;
+                                    self.latency_dirty = true;
+                                }
+                                if !slot.wet.is_unity() {
+                                    slot.wet.mix_dry_wet(&bus[..n2], &mut slot.scratch[..n2]);
+                                }
+                            }
+                            pdc_bypass = slot.wet.is_silent();
+                        }
+                    }
                 }
             }
-            // A bypassed unit with a lookahead still delays by it, so the
-            // paths it meets stay in phase.
-            let source = f >= n_dsp && f < n_dsp + n_lv2 && self.lv2[f - n_dsp].plugin.is_instrument();
-            let buf = if f < n_dsp {
-                &mut self.dsp[f].buf
-            } else if f < n_dsp + n_lv2 {
-                &mut self.lv2[f - n_dsp].buf
-            } else {
-                &mut self.voices[f - n_dsp - n_lv2].scratch
+
+            let buf = match eff.kind {
+                EffectSlot::Dsp(di) => &mut self.dsp[di].buf,
+                EffectSlot::Lv2(li) => &mut self.lv2[li].buf,
+                EffectSlot::Voice(vi) => &mut self.voices[vi].scratch,
             };
-            self.pdc.bypass(node, &bus[..n2], &mut buf[..n2], pdc_bypass);
-            // Another source's solo silences sources, never effects: it took
-            // the soloed source's own chain with it. An LV2 instrument is a
-            // source; an effect keeps only what its own strip entry says.
-            let solo = if source { solo_rigs } else { &[false; MAX_RIGS] };
-            let strips = &self.strips;
+            self.pdc.bypass_by_idx(eff.bypass_line, &bus[..n2], &mut buf[..n2], pdc_bypass);
+            let solo = if eff.lv2_is_inst { solo_rigs } else { &[false; MAX_RIGS] };
             match taps.as_deref_mut() {
-                Some(t) => source_out(strips, &self.graph, solo, &mut self.send_fades, t, &mut self.pdc, node, None, false, &mut buf[..n2]),
+                Some(t) => source_out_planned(
+                    &self.strips,
+                    eff.rig_clamped,
+                    solo,
+                    &mut self.send_fades,
+                    t,
+                    &mut self.pdc,
+                    node,
+                    eff.delays_from,
+                    None,
+                    false,
+                    &mut buf[..n2],
+                ),
                 None => {
-                    let mut none = BusTaps { nodes: [NodeId::MAX; MAX_BUSES], n: 0, acc: &mut [], span: 0 };
-                    source_out(strips, &self.graph, solo, &mut [], &mut none, &mut self.pdc, node, None, false, &mut buf[..n2]);
+                    let mut none =
+                        BusTaps { nodes: [NodeId::MAX; MAX_BUSES], n: 0, acc: &mut [], span: 0 };
+                    source_out_planned(
+                        &self.strips,
+                        eff.rig_clamped,
+                        solo,
+                        &mut [],
+                        &mut none,
+                        &mut self.pdc,
+                        node,
+                        false,
+                        None,
+                        false,
+                        &mut buf[..n2],
+                    );
                 }
             }
-            if f < n_dsp && self.dsp[f].kind.two_outputs() {
-                // A splitter's second output takes the unit's own mute and
-                // pan like its first, and both are kept summed for a
-                // destination that hears both.
-                let d = &mut self.dsp[f];
-                if let Some((gl, gr)) = strip_gains_of(&self.strips, &self.graph, node, &[false; MAX_RIGS]) {
-                    for x in d.aux[..n2].chunks_exact_mut(2) {
-                        x[0] *= gl;
-                        x[1] *= gr;
+            if eff.two_outputs {
+                if let EffectSlot::Dsp(di) = eff.kind {
+                    let d = &mut self.dsp[di];
+                    if let Some((gl, gr)) =
+                        strip_gains_rig(&self.strips, node, eff.rig_clamped, &[false; MAX_RIGS])
+                    {
+                        for x in d.aux[..n2].chunks_exact_mut(2) {
+                            x[0] *= gl;
+                            x[1] *= gr;
+                        }
                     }
-                }
-                for i in 0..n2 {
-                    d.both[i] = d.buf[i] + d.aux[i];
-                }
-            }
-            self.node_timer.record(node, node_t0.elapsed());
-        }
-    }
-
-    /// Sum every audio source wired into `dest` into `out` (stereo
-    /// interleaved), each through its compensation delay when the plan has
-    /// one. Allocation-free.
-    fn sum_audio_into(&mut self, dest: NodeId, out: &mut [f32]) {
-        self.sum_audio_ports(dest, out, None);
-    }
-
-    /// `sum_audio_into` by input port (#308): with `second`, a source cabled
-    /// into port 0 of `dest` sums into `out`, one cabled into port 1 into
-    /// `second` (a crossfader's IN A and IN B), one cabled into both into
-    /// both. Each source still passes its compensation delay once.
-    fn sum_audio_ports(&mut self, dest: NodeId, out: &mut [f32], mut second: Option<&mut [f32]>) {
-        out.fill(0.0);
-        if let Some(b) = second.as_deref_mut() {
-            b.fill(0.0);
-        }
-        let n = out.len();
-        let scratch = &mut self.port_scratch;
-        let (graph, pdc) = (&self.graph, &mut self.pdc);
-        // Who is wired into `dest`, from one pass over the cables: asking
-        // the graph per source walked all of them for every unit.
-        let wired = WiredInto::of(graph, dest);
-        let mut add = |src: NodeId, buf: &[f32]| {
-            if src == dest || !wired.has(graph, src) {
-                return;
-            }
-            let Some(b) = second.as_deref_mut() else {
-                pdc.mix(src, dest, buf, false, (1.0, 1.0), out);
-                return;
-            };
-            let (mut first, mut other) = (false, false);
-            for e in &graph.edges {
-                if e.kind == PortKind::Audio && e.from.node == src && e.to.node == dest {
-                    if e.to.port == 0 { first = true } else { other = true }
-                }
-            }
-            match (first, other) {
-                (true, false) => pdc.mix(src, dest, buf, false, (1.0, 1.0), out),
-                (false, true) => pdc.mix(src, dest, buf, false, (1.0, 1.0), b),
-                _ => {
-                    let s = &mut scratch[..n];
-                    s.fill(0.0);
-                    pdc.mix(src, dest, buf, false, (1.0, 1.0), s);
-                    for i in 0..n {
-                        out[i] += s[i];
-                        b[i] += s[i];
+                    for i in 0..n2 {
+                        d.both[i] = d.buf[i] + d.aux[i];
                     }
                 }
             }
-        };
-        for v in &self.voices { if v.node != NodeId::MAX { add(v.node, &v.scratch); } }
-        for a in &self.audio_in { add(a.node, &a.buf); }
-        // A click on channels of its own (#399) feeds no cable.
-        let click_away = self.click_out.is_some();
-        for d in &self.dsp {
-            if click_away && d.kind == DspKind::Metronome { continue; }
-            add(d.node, d.out_to(graph, dest));
+            let now = std::time::Instant::now();
+            self.node_timer.record(node, now - node_t0);
+            node_t0 = now;
         }
-        for l in &self.lv2 { add(l.node, &l.buf); }
     }
 
     /// Which rigs have a soloed source (#73): solo scope is WITHIN a rig — a
@@ -4959,7 +5754,10 @@ impl GraphEngine {
         let Some(to) = to.map(OutChannels::clamped) else {
             let before = self.out_routes.len();
             self.out_routes.retain(|(r, _)| r.source != source);
-            if self.out_routes.len() != before { self.mix_dirty = true; }
+            if self.out_routes.len() != before {
+                self.mix_dirty = true;
+                self.plan_dirty = true;
+            }
             return true;
         };
         if !to.fits(MAX_OUT_CH) { return false; }
@@ -4976,6 +5774,7 @@ impl GraphEngine {
             self.wake_rig(r as usize);
         }
         self.mix_dirty = true;
+        self.plan_dirty = true;
         true
     }
 
@@ -5572,6 +6371,7 @@ impl GraphEngine {
                     }
                     _ => {}
                 }
+                self.plan_dirty = true;
                 self.wake_rig(rig as usize);
                 self.publish_graph();
             }
@@ -5619,6 +6419,7 @@ impl GraphEngine {
                         s.bind(NodeId::MAX);
                     }
                 }
+                self.plan_dirty = true;
                 self.refresh_always_hosted();
                 self.wake_all_rigs();
                 self.publish_graph();
@@ -5637,6 +6438,7 @@ impl GraphEngine {
                     if kind == PortKind::Midi && self.is_midi_fx(from.node) {
                         self.route_midi_fx_outputs(from.node);
                     }
+                    self.plan_dirty = true;
                     self.refresh_always_hosted();
                     self.wake_all_rigs();
                     self.publish_graph();
@@ -5659,6 +6461,7 @@ impl GraphEngine {
                 let had = self.graph.edges.iter().any(|e| e.id == id);
                 self.graph.disconnect(id);
                 if had {
+                    self.plan_dirty = true;
                     self.refresh_always_hosted();
                     self.wake_all_rigs();
                     self.publish_graph();
@@ -5845,6 +6648,7 @@ impl GraphEngine {
                     self.last_count_in_beat = 0;
                     self.transport_dirty = true;
                 }
+                self.plan_dirty = true;
                 self.publish_rig_snapshot();
                 self.publish_graph();
             }
@@ -5912,6 +6716,7 @@ impl GraphEngine {
                     .map(|r| RigMeta { name: r.name.clone(), midi_device: r.midi_device })
                     .collect();
                 self.active_rig = active.min(rigs.len().saturating_sub(1));
+                self.plan_dirty = true;
                 self.publish_rig_snapshot();
             }
             Command::NoteOn { note, velocity, source, channel } => {
@@ -6773,6 +7578,12 @@ impl GraphEngine {
         if self.out_ch != ch {
             self.out_ch = ch;
             self.mix_dirty = true;
+            self.plan_dirty = true;
+        }
+        if self.plan_dirty {
+            self.compile_render_plan();
+        } else if self.plan_pdc_dirty {
+            self.refresh_render_plan_pdc();
         }
         self.click_out = self.route_slot(OutSource::Click);
         self.hw_active = self.out_routes.iter().any(|(r, _)| r.to.fits(ch));
@@ -6786,16 +7597,18 @@ impl GraphEngine {
         }
         let n2 = frames * 2;
         let ramp = (gain_ramp::RAMP_S * self.sample_rate) as u32;
+        let click_away = self.click_out.is_some();
+        let plan = std::mem::take(&mut self.plan);
         // Per-source strip state (#73), once per block: which rigs have a
         // soloed source decides every source's mute/solo gain below.
         let solo_rigs = self.rigs_with_solo_source();
         // Aux buses (issue #5): this block's send accumulators, cleared.
-        let has_bus = self.mark_after_bus();
+        let has_bus = plan.has_bus;
         let mut bus_acc = std::mem::take(&mut self.bus_acc);
         let mut taps = BusTaps { nodes: [NodeId::MAX; MAX_BUSES], n: 0, acc: &mut bus_acc, span: BUS_SPAN };
-        for d in &self.dsp {
-            if d.kind == DspKind::Bus && taps.n < MAX_BUSES {
-                taps.nodes[taps.n] = d.node;
+        for pb in &plan.buses {
+            if taps.n < MAX_BUSES {
+                taps.nodes[taps.n] = pb.node;
                 taps.n += 1;
             }
         }
@@ -6810,15 +7623,14 @@ impl GraphEngine {
         self.node_timer.begin_block();
         let mut node_t0 = std::time::Instant::now();
         let mut prev_skipped = false;
-        for i in 0..self.voices.len() {
-            // A free voice (no Clap node bound) or a CLAP audio effect (runs
-            // in step 2b / bus chain / master insert): skip here.
-            if self.voices[i].node == NodeId::MAX || self.voice_is_effect(i) {
-                continue;
-            }
-            let node = self.voices[i].node;
-            if self.node_is_sleeping(node) {
-                self.voices[i].voice.sleep_skip(frames);
+        let sleeping_mask = self.rig_sleeping_mask;
+        for pv in &plan.voices_inst {
+            let node = pv.node;
+            if !pv.always_hosted
+                && (pv.rig as usize) < MAX_RIGS
+                && (sleeping_mask & (1u64 << pv.rig_clamped)) != 0
+            {
+                self.voices[pv.idx].voice.sleep_skip(frames);
                 self.node_timer.record(node, std::time::Duration::ZERO);
                 prev_skipped = true;
                 continue;
@@ -6827,12 +7639,11 @@ impl GraphEngine {
                 node_t0 = std::time::Instant::now();
                 prev_skipped = false;
             }
-            let pre_check_rig = self
-                .graph
-                .node(node)
-                .map(|n| n.rig as usize)
-                .filter(|&r| r < MAX_RIGS && !self.rig_zones[r].live && !self.always_hosted_nodes.contains(&node));
-            let s = &mut self.voices[i];
+            let pre_check_rig = (!pv.always_hosted
+                && (pv.rig as usize) < MAX_RIGS
+                && !self.rig_zones[pv.rig_clamped].live)
+                .then_some(pv.rig_clamped);
+            let s = &mut self.voices[pv.idx];
             let bypassed = strip_bypassed(&self.strips, s.node);
             if bypassed {
                 s.scratch[..n2].fill(0.0);
@@ -6849,13 +7660,20 @@ impl GraphEngine {
                     }
                 }
             }
-            // Level and strip mix (mute/solo/pan) at the source's own output:
-            // the edge levels published from this buffer stay post-fader
-            // (rule 53). Sends tap on either side of it; PDC keeps running
-            // while bypassed so parallel paths stay aligned.
             s.gain.set((s.level, s.level), ramp);
-            source_out(&self.strips, &self.graph, &solo_rigs, &mut self.send_fades, &mut taps, &mut self.pdc, s.node, Some(&mut s.gain), bypassed, &mut s.scratch[..n2]);
-            // One clock read per voice: each ends where the next begins.
+            source_out_planned(
+                &self.strips,
+                pv.rig_clamped,
+                &solo_rigs,
+                &mut self.send_fades,
+                &mut taps,
+                &mut self.pdc,
+                s.node,
+                pv.delays_from,
+                Some(&mut s.gain),
+                bypassed,
+                &mut s.scratch[..n2],
+            );
             let now = std::time::Instant::now();
             self.node_timer.record(s.node, now - node_t0);
             node_t0 = now;
@@ -6864,25 +7682,36 @@ impl GraphEngine {
         // 1a. Audio In nodes: pull the input ring into each node's stereo
         // buffer, map the chosen channel, apply gain. Allocation- and lock-free.
         self.fill_audio_in(frames);
-        // A generator plays no notes, so a rig that is not live (#204) mutes
-        // it here, at its own output: its effects ring out.
-        for i in 0..self.audio_in.len() {
-            let node = self.audio_in[i].node;
-            if self.node_is_sleeping(node) {
-                self.audio_in[i].buf[..n2].fill(0.0);
+        for pa in &plan.audio_ins {
+            let node = pa.node;
+            if !pa.always_hosted
+                && (pa.rig as usize) < MAX_RIGS
+                && (sleeping_mask & (1u64 << pa.rig_clamped)) != 0
+            {
+                self.audio_in[pa.idx].buf[..n2].fill(0.0);
                 continue;
             }
-            let muted = !zone_of(&self.rig_zones, &self.graph, node).live
-                || strip_bypassed(&self.strips, node);
-            source_out(&self.strips, &self.graph, &solo_rigs, &mut self.send_fades, &mut taps, &mut self.pdc, node, None, muted, &mut self.audio_in[i].buf[..n2]);
+            let live = (pa.rig as usize) >= MAX_RIGS || self.rig_zones[pa.rig_clamped].live;
+            let muted = !live || strip_bypassed(&self.strips, node);
+            source_out_planned(
+                &self.strips,
+                pa.rig_clamped,
+                &solo_rigs,
+                &mut self.send_fades,
+                &mut taps,
+                &mut self.pdc,
+                node,
+                pa.delays_from,
+                None,
+                muted,
+                &mut self.audio_in[pa.idx].buf[..n2],
+            );
         }
 
         // 2a. Metronome nodes: click generators gated by their OWN playing
         // flag (per-instrument transport). Output reaches the master via
         // normal audio routing like any DSP node.
         let (sr, bpm, sig) = (self.sample_rate, self.transport.bpm, self.transport.sig);
-        // MIDI clock send: the song position as of THIS block's first frame,
-        // stamped with the monotonic clock (one vDSO read, no allocation).
         let block_wall_ns = match &self.clock_pos {
             Some(cp) => {
                 let wall = crate::alsaseq::mono_ns();
@@ -6898,9 +7727,6 @@ impl GraphEngine {
             None => 0,
         };
         let beat_inc = Transport::beats_per_frame(bpm, sr);
-        // Song position of THIS block's first frame — the file player and
-        // the metronome both count beats from it with the same factor
-        // (rule 43). Snapped before the clock advances below.
         let block_start_beats = self.transport.beats;
         let block_beats = frames as f64 * beat_inc;
         let counting_in_this_block = self.master_clock.is_counting_in();
@@ -6908,40 +7734,47 @@ impl GraphEngine {
             self.master_clock,
             MasterClock::CountingIn { remaining_beats, .. } if remaining_beats <= block_beats + 1e-9
         );
-        for i in 0..self.dsp.len() {
-            if self.dsp[i].kind == DspKind::Metronome {
-                let node = self.dsp[i].node;
-                if self.node_is_sleeping(node) {
-                    let t = &mut self.dsp[i].transport;
-                    if t.playing {
-                        let metro_inc = Transport::beats_per_frame(bpm, sr) / sig.beat_len();
-                        let total = t.phase + frames as f64 * metro_inc;
-                        let wraps = total.floor() as u64;
-                        t.phase = total - wraps as f64;
-                        t.beat = ((t.beat as u64 + wraps) % sig.num as u64) as u8;
-                        t.click_remaining = 0;
-                    }
-                    continue;
+        for pm in &plan.metronomes {
+            let node = pm.node;
+            if !pm.always_hosted
+                && (pm.rig as usize) < MAX_RIGS
+                && (sleeping_mask & (1u64 << pm.rig_clamped)) != 0
+            {
+                let t = &mut self.dsp[pm.idx].transport;
+                if t.playing {
+                    let metro_inc = Transport::beats_per_frame(bpm, sr) / sig.beat_len();
+                    let total = t.phase + frames as f64 * metro_inc;
+                    let wraps = total.floor() as u64;
+                    t.phase = total - wraps as f64;
+                    t.beat = ((t.beat as u64 + wraps) % sig.num as u64) as u8;
+                    t.click_remaining = 0;
                 }
-                {
-                    let d = &mut self.dsp[i];
-                    render_metronome(&mut d.transport, &mut d.buf[..n2], frames, sr, bpm, sig, suppress_wrap_click);
-                }
-                let muted = !zone_of(&self.rig_zones, &self.graph, node).live
-                    || strip_bypassed(&self.strips, node);
-                source_out(&self.strips, &self.graph, &solo_rigs, &mut self.send_fades, &mut taps, &mut self.pdc, node, None, muted, &mut self.dsp[i].buf[..n2]);
+                continue;
             }
+            {
+                let d = &mut self.dsp[pm.idx];
+                render_metronome(&mut d.transport, &mut d.buf[..n2], frames, sr, bpm, sig, suppress_wrap_click);
+            }
+            let live = (pm.rig as usize) >= MAX_RIGS || self.rig_zones[pm.rig_clamped].live;
+            let muted = !live || strip_bypassed(&self.strips, node);
+            source_out_planned(
+                &self.strips,
+                pm.rig_clamped,
+                &solo_rigs,
+                &mut self.send_fades,
+                &mut taps,
+                &mut self.pdc,
+                node,
+                pm.delays_from,
+                None,
+                muted,
+                &mut self.dsp[pm.idx].buf[..n2],
+            );
         }
         if counting_in_this_block {
             render_metronome(&mut self.count_in_slot, &mut self.count_in_buf[..n2], frames, sr, bpm, sig, suppress_wrap_click);
         }
-        // 2a-arp. Arpeggiator units step on the SONG CLOCK while the master
-        // transport plays (rule 43: the pattern sits on the music's grid, and
-        // a tempo change retempoes it mid-beat), and on their own free-run
-        // beat phase at the same BPM when it does not — a live arp keeps
-        // arping between songs. Mirroring the song position into the phase
-        // while playing makes the stop seamless; a rewind (Play) is caught
-        // by the tick's retime instead of machine-gunning missed steps.
+        // 2a-arp. Arpeggiator units step on the SONG CLOCK.
         {
             let mut arps = std::mem::take(&mut self.arp);
             for a in &mut arps {
@@ -6971,7 +7804,6 @@ impl GraphEngine {
                     self.transport.set_playing(true);
                     self.count_in_slot.set_playing(false);
                     if let Some(cp) = &self.clock_pos {
-                        // Beat 0 starts with the NEXT block: anchor it there.
                         let next_wall = block_wall_ns + (frames as f64 / sr * 1e9) as u64;
                         cp.publish_block(0.0, bpm, true, false, next_wall);
                         cp.publish_start(0.0);
@@ -7018,73 +7850,30 @@ impl GraphEngine {
             }
         }
 
-        // 2b. Effects in signal-flow order (`run_effects`). Built-in effects
-        // used to hear only CLAP voices and audio inputs, and LV2 ran after
-        // them, so setBfree → Drive and Delay → Reverb were silent. A bus and
-        // its insert chain wait for the rig sums below, and a master insert
-        // for the mix: run here too, on the silence a MasterOut is as a
-        // source, a Delay or Limiter advanced its state twice a block (#154).
+        // 2b. Effects in precompiled topological signal-flow order.
         let mut bus = std::mem::take(&mut self.lv2_in);
-        let (n_dsp, n_lv2) = (self.dsp.len(), self.lv2.len());
-        let (inserts, n_ins) = self.master_inserts();
-        self.fx_done.clear();
-        let mut sleeping_fx = [NodeId::MAX; crate::engine_info::NODE_TIME_SLOTS];
-        let mut n_sleeping_fx = 0usize;
-        for f in 0..self.fx_count() {
-            let later = self.fx_is_bus(f) || self.fx_after_bus[f] || inserts[..n_ins].contains(&f);
-            let skip = (f < n_dsp && self.dsp[f].kind == DspKind::Metronome)
-                || (f >= n_dsp + n_lv2 && !self.voice_is_effect(f - n_dsp - n_lv2));
-            if !later && !skip {
-                let node = self.fx_node(f);
-                if self.node_is_sleeping(node) {
-                    if f >= n_dsp + n_lv2 {
-                        self.voices[f - n_dsp - n_lv2].voice.sleep_skip(frames);
-                    }
-                    if n_sleeping_fx < sleeping_fx.len() {
-                        sleeping_fx[n_sleeping_fx] = node;
-                        n_sleeping_fx += 1;
-                    }
-                    self.fx_done.push(true);
-                    continue;
-                }
-            }
-            self.fx_done.push(later || skip);
-        }
-        self.run_effects(&mut bus, frames, &solo_rigs, Some(&mut taps));
-        for &node in &sleeping_fx[..n_sleeping_fx] {
-            self.node_timer.record(node, std::time::Duration::ZERO);
-        }
+        self.run_planned_effects(
+            &plan.pre_fx,
+            &plan.fx_inputs,
+            &mut bus,
+            frames,
+            true,
+            click_away,
+            &solo_rigs,
+            Some(&mut taps),
+        );
         self.lv2_in = bus;
 
         // 3. Master sums everything wired to it.
-        // Pull system-audio capture once per block (RT-safe ring pop).
-        // Read also while muted: what a reader still delivers must not wait
-        // in its ring for the gain to come up.
         let sys = self.system_gain > 0.0 && self.system_capture.is_some();
         if let Some(cap) = &mut self.system_capture {
             cap.read(&mut self.system_buf[..n2]);
         }
-        // File player: read the decoded buffer at the clock's position
-        // (loop/sync/beat-offset all live in the engine, issue #84). Runs
-        // even without a master node so the clock stays true.
         self.fill_player(frames, block_start_beats, beat_inc);
         let ply = self.player.is_some() && self.player_gain > 0.0;
         let mut peak = 0.0f32;
-        // Multi-rig: sum every rig's MasterOut to the physical output. Fixed
-        // stack array — no allocation on the audio thread (at most MAX_RIGS).
-        let mut masters = [0u32; MAX_RIGS];
-        let mut n_masters = 0usize;
-        for n in &self.graph.nodes {
-            if matches!(n.kind, NodeKind::MasterOut) && n_masters < masters.len() {
-                masters[n_masters] = n.id;
-                n_masters += 1;
-            }
-        }
-        // The mix bus (`lv2_in`, unused after step 2b) and the per-rig
-        // scratch leave `self` for the stage, so the bus chains can run.
         let mut acc_v = std::mem::take(&mut self.lv2_in);
         let mut rig_v = std::mem::take(&mut self.rig_buf);
-        // Stage output matrix mixes (#399) when channels on the interface are active.
         let routed = self.hw_active;
         let mut outs_v = std::mem::take(&mut self.out_mix);
         if routed {
@@ -7094,35 +7883,24 @@ impl GraphEngine {
         }
         let click_out = self.click_out;
         let mut hw_ready = false;
-        if n_masters > 0 {
-            // Per-rig mix gains, once per block (rig_mix changes only via
-            // commands drained at block start), which each rig's fader ramps
-            // to (`rig_gain`). Constant-power pan, unity center:
-            // gl = sqrt(1-pan), gr = sqrt(1+pan).
+        if !plan.masters.is_empty() {
             let any_solo = self.rig_mix.iter().any(|m| m.solo);
             let ramp_from = self.rig_gain;
-            // (sounds at all, gain L, gain R): a muted or soloed-out rig
-            // sends nothing either.
-            let mut gains = [(true, 1.0f32, 1.0f32); MAX_RIGS];
-            for mi in 0..n_masters {
-                let rig = self.graph.node(masters[mi]).map(|n| n.rig as usize).unwrap_or(0).min(MAX_RIGS - 1);
+            let bus_solo = has_bus
+                && plan
+                    .buses
+                    .iter()
+                    .any(|b| self.strips.iter().any(|(n, m)| *n == b.node && m.solo));
+            let acc = &mut acc_v[..n2];
+            acc.fill(0.0);
+            for pm in &plan.masters {
+                let rig = pm.rig_clamped;
                 let m = self.rig_mix[rig];
                 let open = !(m.mute || (any_solo && !m.solo));
-                gains[mi] = (open, m.vol * (1.0 - m.pan).sqrt(), m.vol * (1.0 + m.pan).sqrt());
-            }
-            // A soloed bus leaves only the returns in the mix.
-            let bus_solo = has_bus && self.strips.iter().any(|(n, m)| m.solo && self.graph.is_bus(*n));
-            let (n_dsp, n_lv2) = (self.dsp.len(), self.lv2.len());
-            let acc = &mut acc_v[..n2];
-            for x in acc.iter_mut() {
-                *x = 0.0;
-            }
-            for mi in 0..n_masters {
-                let master = masters[mi];
-                let rig = self.graph.node(master).map(|n| n.rig as usize).unwrap_or(0).min(MAX_RIGS - 1);
-                let (open, gl, gr) = gains[mi];
+                let (gl, gr) = (m.vol * (1.0 - m.pan).sqrt(), m.vol * (1.0 + m.pan).sqrt());
                 let from = SendSource::Rig(rig as u8);
-                let sends = self.sends.iter().any(|s| s.from == from) || self.send_fades.iter().any(|s| s.from == from);
+                let sends =
+                    self.sends.iter().any(|s| s.from == from) || self.send_fades.iter().any(|s| s.from == from);
                 let live = open && (gl != 0.0 || gr != 0.0 || sends);
                 if self.rig_is_sleeping(rig) {
                     let target = if live { (gl, gr) } else { (0.0, 0.0) };
@@ -7130,79 +7908,57 @@ impl GraphEngine {
                     continue;
                 }
                 let rig_buf = &mut rig_v[..n2];
-                for x in rig_buf.iter_mut() {
-                    *x = 0.0;
-                }
-                // A rig that goes quiet (fader down, mute, another rig's solo)
-                // sums until its fader has faded out. Several masters of one
-                // rig each start from the same ramp.
                 let mut fader = ramp_from[rig];
                 fader.set(if live { (gl, gr) } else { (0.0, 0.0) }, ramp);
                 let heard = live || !fader.is_silent();
-                // A rig with compensation delays sums while silent too, or
-                // its delay lines would replay stale audio when it returns.
-                if heard || self.pdc.feeds(master) {
-                    // The rig's dry sum at unity: everything wired into its
-                    // master except the buses and their chains (the returns),
-                    // each through its compensation delay when the plan has
-                    // one.
-                    let wired = WiredInto::of(&self.graph, master);
-                    for (i, v) in self.voices.iter().enumerate() {
-                        if v.node != NodeId::MAX && !self.fx_after_bus[n_dsp + n_lv2 + i] {
-                            wired.add(&self.graph, &mut self.pdc, v.node, &v.scratch[..n2], rig_buf);
-                        }
-                    }
-                    for (i, d) in self.dsp.iter().enumerate() {
-                        // A click on channels of its own is in no rig.
-                        if click_out.is_some() && d.kind == DspKind::Metronome { continue; }
-                        if d.kind != DspKind::Bus && !self.fx_after_bus[i] {
-                            wired.add(&self.graph, &mut self.pdc, d.node, &d.out_to(&self.graph, master)[..n2], rig_buf);
-                        }
-                    }
-                    for (i, slot) in self.lv2.iter().enumerate() {
-                        if !self.fx_after_bus[n_dsp + i] {
-                            wired.add(&self.graph, &mut self.pdc, slot.node, &slot.buf[..n2], rig_buf);
-                        }
-                    }
-                    // Audio In wired into this master (OUT jack → graph
-                    // routing) always sums stereo.
-                    for a in &self.audio_in {
-                        if wired.has(&self.graph, a.node) {
-                            self.pdc.mix(a.node, master, &a.buf[..n2], false, (1.0, 1.0), rig_buf);
-                        }
-                    }
+                if heard || pm.feeds_master {
+                    let inputs = &plan.master_dry_inputs[pm.dry_start..pm.dry_start + pm.dry_len];
+                    sum_planned_inputs(
+                        &self.voices,
+                        &self.dsp,
+                        &self.lv2,
+                        &self.audio_in,
+                        &mut self.pdc,
+                        &mut self.port_scratch,
+                        inputs,
+                        click_away,
+                        rig_buf,
+                        None,
+                    );
                 }
                 if !heard {
-                    rig_buf.fill(0.0);
+                    if pm.rig_out_line.is_some() {
+                        rig_buf.fill(0.0);
+                    }
                 } else {
-                    // Sends tap the rig bus on either side of its fader.
-                    if live && sends { taps.tap(&mut self.pdc, &mut self.send_fades, from, true, 1.0, rig_buf); }
+                    if live && sends {
+                        taps.tap(&mut self.pdc, &mut self.send_fades, from, true, 1.0, rig_buf);
+                    }
                     fader.apply(rig_buf);
-                    if live && sends { taps.tap(&mut self.pdc, &mut self.send_fades, from, false, 1.0, rig_buf); }
+                    if live && sends {
+                        taps.tap(&mut self.pdc, &mut self.send_fades, from, false, 1.0, rig_buf);
+                    }
                 }
                 self.rig_gain[rig] = fader;
-                self.pdc.rig_out(master, rig_buf);
+                self.pdc.rig_out_by_idx(pm.rig_out_line, rig_buf);
                 if heard && !bus_solo {
-                    let slot = if routed { self.out_slot_of(from) } else { None };
+                    let slot = if routed { pm.out_route_slot } else { None };
                     let dest = match slot {
                         Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
                         None => &mut acc[..],
                     };
-                    for i in 0..n2 {
-                        dest[i] += rig_buf[i];
+                    for (d, s) in dest.iter_mut().zip(rig_buf.iter()) {
+                        *d += *s;
                     }
                 }
             }
-            // Aux buses (issue #5): each bus is what was sent to it, through
-            // its fader and strip mix; its insert chain runs now, and what
-            // reaches a master from there returns past the rig faders.
             if has_bus {
-                for b in 0..taps.n {
-                    let node = taps.nodes[b];
+                for (b, pb) in plan.buses.iter().enumerate() {
+                    let node = pb.node;
                     let m = self.strips.iter().find(|(n, _)| *n == node).map(|(_, m)| *m).unwrap_or(StripMix::DEFAULT);
                     let g = if m.mute || (bus_solo && !m.solo) { 0.0 } else { 1.0 };
                     let (gl, gr) = (g * (1.0 - m.pan).sqrt(), g * (1.0 + m.pan).sqrt());
-                    let Some(d) = self.dsp.iter_mut().find(|d| d.node == node) else { continue };
+                    let d = &mut self.dsp[pb.dsp_idx];
                     d.buf[..n2].copy_from_slice(taps.buf(b, n2));
                     d.proc.process(&mut d.buf[..n2], frames);
                     if gl != 1.0 || gr != 1.0 {
@@ -7212,88 +7968,80 @@ impl GraphEngine {
                         }
                     }
                 }
-                self.fx_done.clear();
-                for f in 0..self.fx_after_bus.len() {
-                    self.fx_done.push(!self.fx_after_bus[f]);
-                }
-                // A source's solo is its rig's business, not the returns'.
-                self.run_effects(&mut rig_v, frames, &[false; MAX_RIGS], None);
-                for &master in &masters[..n_masters] {
-                    for (i, d) in self.dsp.iter().enumerate() {
-                        if d.kind == DspKind::Bus || self.fx_after_bus[i] {
-                            let dest = match if routed { self.return_slot(i) } else { None } {
-                                Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
-                                None => &mut acc[..],
-                            };
-                            add_routed(&self.graph, &mut self.pdc, d.node, master, &d.out_to(&self.graph, master)[..n2], dest);
-                        }
-                    }
-                    for (i, slot) in self.lv2.iter().enumerate() {
-                        if self.fx_after_bus[n_dsp + i] {
-                            let dest = match if routed { self.return_slot(n_dsp + i) } else { None } {
-                                Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
-                                None => &mut acc[..],
-                            };
-                            add_routed(&self.graph, &mut self.pdc, slot.node, master, &slot.buf[..n2], dest);
-                        }
-                    }
-                    for (i, v) in self.voices.iter().enumerate() {
-                        if v.node != NodeId::MAX && self.fx_after_bus[n_dsp + n_lv2 + i] {
-                            let dest = match if routed { self.return_slot(n_dsp + n_lv2 + i) } else { None } {
-                                Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
-                                None => &mut acc[..],
-                            };
-                            add_routed(&self.graph, &mut self.pdc, v.node, master, &v.scratch[..n2], dest);
-                        }
+                self.run_planned_effects(
+                    &plan.post_bus_fx,
+                    &plan.fx_inputs,
+                    &mut rig_v,
+                    frames,
+                    false,
+                    click_away,
+                    &[false; MAX_RIGS],
+                    None,
+                );
+                for pm in &plan.masters {
+                    for ret in &plan.master_return_inputs[pm.ret_start..pm.ret_start + pm.ret_len] {
+                        let buf = match ret.src {
+                            SlotRef::Dsp(di) => match ret.dsp_out {
+                                DspOutSel::Buf => &self.dsp[di].buf[..n2],
+                                DspOutSel::Aux => &self.dsp[di].aux[..n2],
+                                DspOutSel::Both => &self.dsp[di].both[..n2],
+                            },
+                            SlotRef::Lv2(li) => &self.lv2[li].buf[..n2],
+                            SlotRef::Voice(vi) => &self.voices[vi].scratch[..n2],
+                            SlotRef::AudioIn(ai) => &self.audio_in[ai].buf[..n2],
+                        };
+                        let dest = match if routed { ret.return_route_slot } else { None } {
+                            Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
+                            None => &mut acc[..],
+                        };
+                        self.pdc.mix_by_idx(ret.pdc_line, buf, ret.mono, (1.0, 1.0), dest);
                     }
                 }
             }
-            // Audio In monitoring: a monitor-ON node is added dry (post-gain) to
-            // the mixed master so the performer hears it before wiring it.
-            for a in &self.audio_in {
+            for pa in &plan.audio_ins {
+                let a = &self.audio_in[pa.idx];
                 if a.monitor {
-                    for i in 0..n2 {
-                        acc[i] += a.buf[i];
+                    for (d, s) in acc.iter_mut().zip(a.buf[..n2].iter()) {
+                        *d += *s;
                     }
                 }
             }
             if counting_in_this_block {
-                let mut has_routed_metro = false;
-                for d in &self.dsp {
-                    if d.kind == DspKind::Metronome
-                        && d.transport.playing
-                        && masters[..n_masters].iter().any(|&m| self.graph.has_route(d.node, m, PortKind::Audio))
-                    {
-                        has_routed_metro = true;
-                        break;
-                    }
-                }
+                let has_routed_metro = plan
+                    .metronomes
+                    .iter()
+                    .any(|m| m.routes_to_master && self.dsp[m.idx].transport.playing);
                 if !has_routed_metro {
                     let dest = match click_out {
                         Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
                         None => &mut acc[..],
                     };
-                    for i in 0..n2 {
-                        dest[i] += self.count_in_buf[i];
+                    for (d, s) in dest.iter_mut().zip(self.count_in_buf[..n2].iter()) {
+                        *d += *s;
                     }
                 }
             }
-            // The click on channels of its own (#399): every metronome that
-            // is cabled somewhere, past the rigs, the master and its limiter.
             if let Some(k) = click_out {
                 let dest = &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2];
-                for d in &self.dsp {
-                    if d.kind != DspKind::Metronome || self.node_is_sleeping(d.node) { continue; }
-                    if !self.graph.edges.iter().any(|e| e.kind == PortKind::Audio && e.from.node == d.node) { continue; }
-                    for i in 0..n2 {
-                        dest[i] += d.buf[i];
+                for m in &plan.metronomes {
+                    if !m.has_any_audio_out {
+                        continue;
+                    }
+                    if !m.always_hosted
+                        && (m.rig as usize) < MAX_RIGS
+                        && (self.rig_sleeping_mask & (1u64 << m.rig_clamped)) != 0
+                    {
+                        continue;
+                    }
+                    for (d, s) in dest.iter_mut().zip(self.dsp[m.idx].buf[..n2].iter()) {
+                        *d += *s;
                     }
                 }
             }
             if sys {
                 let g = self.system_gain;
-                for i in 0..n2 {
-                    acc[i] += self.system_buf[i] * g;
+                for (d, s) in acc.iter_mut().zip(self.system_buf[..n2].iter()) {
+                    *d += *s * g;
                 }
             }
             if ply {
@@ -7302,86 +8050,70 @@ impl GraphEngine {
                     Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
                     None => &mut acc[..],
                 };
-                for i in 0..n2 {
-                    dest[i] += self.player_buf[i] * g;
+                for (d, s) in dest.iter_mut().zip(self.player_buf[..n2].iter()) {
+                    *d += *s * g;
                 }
             }
-            // Master inserts (#77): FX nodes wired FROM a MasterOut node
-            // (Master OUT → FX → FX → …) run on the summed mix bus, in chain
-            // order, BEFORE the fixed limiter + warmth. The cables stay the
-            // truth — an insert is exactly an audio edge out of a master.
-            // Allocation-free: a fixed stack table, linear scans.
             let insert_ramp = (gain_ramp::RAMP_S * self.sample_rate) as u32;
-            for &f in &inserts[..n_ins] {
+            for ins in &plan.master_inserts {
                 let node_t0 = std::time::Instant::now();
-                let node = self.fx_node(f);
-                // A bypassed insert passes the mix on unchanged; its buffer
-                // still carries it, which is what its cable shows.
+                let node = ins.node;
                 let bypassed = strip_bypassed(&self.strips, node);
-                if f < n_dsp {
-                    let d = &mut self.dsp[f];
-                    sync_wet(&mut d.wet, &mut d.wet_init, bypassed, insert_ramp);
-                    d.buf[..n2].copy_from_slice(&acc[..n2]);
-                    if !d.wet.is_silent() {
-                        d.proc.process(&mut d.buf[..n2], frames);
-                        if !d.wet.is_unity() {
-                            d.wet.mix_dry_wet(&acc[..n2], &mut d.buf[..n2]);
+                match ins.kind {
+                    EffectSlot::Dsp(di) => {
+                        let d = &mut self.dsp[di];
+                        sync_wet(&mut d.wet, &mut d.wet_init, bypassed, insert_ramp);
+                        d.buf[..n2].copy_from_slice(&acc[..n2]);
+                        if !d.wet.is_silent() {
+                            d.proc.process(&mut d.buf[..n2], frames);
+                            if !d.wet.is_unity() {
+                                d.wet.mix_dry_wet(&acc[..n2], &mut d.buf[..n2]);
+                            }
+                            acc.copy_from_slice(&d.buf[..n2]);
                         }
-                        acc.copy_from_slice(&d.buf[..n2]);
                     }
-                } else if f < n_dsp + n_lv2 {
-                    let slot = &mut self.lv2[f - n_dsp];
-                    sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, insert_ramp);
-                    if slot.wet.is_silent() {
-                        slot.buf[..n2].copy_from_slice(&acc[..n2]);
-                    } else {
-                        slot.plugin.process(&acc[..n2], &mut slot.buf[..n2], frames);
-                        if !slot.wet.is_unity() {
-                            slot.wet.mix_dry_wet(&acc[..n2], &mut slot.buf[..n2]);
+                    EffectSlot::Lv2(li) => {
+                        let slot = &mut self.lv2[li];
+                        sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, insert_ramp);
+                        if slot.wet.is_silent() {
+                            slot.buf[..n2].copy_from_slice(&acc[..n2]);
+                        } else {
+                            slot.plugin.process(&acc[..n2], &mut slot.buf[..n2], frames);
+                            if !slot.wet.is_unity() {
+                                slot.wet.mix_dry_wet(&acc[..n2], &mut slot.buf[..n2]);
+                            }
+                            acc.copy_from_slice(&slot.buf[..n2]);
                         }
-                        acc.copy_from_slice(&slot.buf[..n2]);
                     }
-                } else {
-                    let slot = &mut self.voices[f - n_dsp - n_lv2];
-                    sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, insert_ramp);
-                    if slot.wet.is_silent() {
-                        slot.scratch[..n2].copy_from_slice(&acc[..n2]);
-                    } else {
-                        slot.voice.process(&acc[..n2], &mut slot.scratch[..n2], self.transport);
-                        let latency = slot.voice.latency();
-                        if latency != slot.latency {
-                            slot.latency = latency;
-                            self.latency_dirty = true;
+                    EffectSlot::Voice(vi) => {
+                        let slot = &mut self.voices[vi];
+                        sync_wet(&mut slot.wet, &mut slot.wet_init, bypassed, insert_ramp);
+                        if slot.wet.is_silent() {
+                            slot.scratch[..n2].copy_from_slice(&acc[..n2]);
+                        } else {
+                            slot.voice.process(&acc[..n2], &mut slot.scratch[..n2], self.transport);
+                            let latency = slot.voice.latency();
+                            if latency != slot.latency {
+                                slot.latency = latency;
+                                self.latency_dirty = true;
+                            }
+                            if !slot.wet.is_unity() {
+                                slot.wet.mix_dry_wet(&acc[..n2], &mut slot.scratch[..n2]);
+                            }
+                            acc.copy_from_slice(&slot.scratch[..n2]);
                         }
-                        if !slot.wet.is_unity() {
-                            slot.wet.mix_dry_wet(&acc[..n2], &mut slot.scratch[..n2]);
-                        }
-                        acc.copy_from_slice(&slot.scratch[..n2]);
                     }
                 }
                 self.node_timer.record(node, node_t0.elapsed());
             }
             let drive = 1.0 + self.master_warm * 3.0;
             let vol = if self.master_mute { 0.0 } else { self.master_vol };
-            let lim = &mut self.master_lim;
-            for (i, frame) in data.chunks_mut(ch).enumerate() {
-                let (l, r) = lim.process(acc[i * 2], acc[i * 2 + 1], drive, vol);
-                peak = peak.max(l.abs()).max(r.abs());
-                frame[0] = l;
-                if ch > 1 {
-                    frame[1] = r;
-                }
-                for s in frame.iter_mut().skip(2) {
-                    *s = 0.0;
-                }
-            }
+            peak = self.master_lim.process_block(acc, data, ch, drive, vol);
             hw_ready = true;
         }
         // The stage output matrix (#399), last: the taps above heard the
         // master on the first two channels, wherever it plays.
         if hw_ready && self.hw_active {
-            // The master leaves outputs 1-2 first, so that whatever is
-            // assigned there lands on empty channels.
             for (i, (r, _)) in self.out_routes.iter().enumerate() {
                 if r.source != OutSource::Master || !r.to.fits(ch) { continue; }
                 let mix = &mut outs_v[i * BUS_SPAN..i * BUS_SPAN + n2];
@@ -7395,15 +8127,12 @@ impl GraphEngine {
             for (i, (r, gain)) in self.out_routes.iter_mut().enumerate() {
                 let (gl, gr) = r.to.gains();
                 if !r.to.fits(ch) {
-                    // Not playing here: no ramp to run when it returns.
                     *gain = gain_ramp::GainRamp::at_stereo(gl, gr);
                     continue;
                 }
                 let mix = &mut outs_v[i * BUS_SPAN..i * BUS_SPAN + n2];
                 gain.set((gl, gr), ramp);
                 gain.apply(mix);
-                // What passed no limiter is bounded like the master's last
-                // stage (rule 62).
                 let bound = r.source != OutSource::Master;
                 let first = r.to.first as usize;
                 for (f, m) in data.chunks_mut(ch).zip(mix.chunks_exact(2)) {
@@ -7420,7 +8149,6 @@ impl GraphEngine {
                     }
                 }
             }
-            // Channels that several assignments share stay inside full scale.
             for x in data.iter_mut() {
                 *x = x.clamp(-1.0, 1.0);
             }
@@ -7430,10 +8158,11 @@ impl GraphEngine {
         self.rig_buf = rig_v;
         self.bus_acc = bus_acc;
         self.out_mix = outs_v;
-        self.update_rig_sleep_and_busy(frames, n2);
+        self.update_rig_sleep_and_busy(&plan, frames, n2);
         self.publish_rig_activity();
         self.out_peak.store(peak.to_bits(), Ordering::Relaxed);
-        self.publish_edge_levels(n2, sys);
+        self.publish_edge_levels(&plan, n2, sys);
+        self.plan = plan;
     }
 }
 
@@ -7510,7 +8239,7 @@ impl MasterLimiter {
         let a = y.abs();
         if a <= Self::KNEE { return y; }
         let room = Self::OUT_PEAK - Self::KNEE;
-        (Self::KNEE + room * ((a - Self::KNEE) / room).tanh()).copysign(y)
+        (Self::KNEE + room * crate::dsp::fast_tanh((a - Self::KNEE) / room)).copysign(y)
     }
 
     /// Drive at the default WARM (0.15): the loudness every WARM setting keeps.
@@ -7559,22 +8288,134 @@ impl MasterLimiter {
         let (l, r) = (self.block_dc(0, l), self.block_dc(1, r));
         let g = self.gain_for(l, r);
         let (l, r) = (l * g, r * g);
-        let (yl, yr) = ((l * drive).tanh(), (r * drive).tanh());
+        let (yl, yr) = (crate::dsp::fast_tanh(l * drive), crate::dsp::fast_tanh(r * drive));
         let m = self.makeup_ref;
+        let m2 = m * m;
         // At the default WARM the reference chain is the chain itself.
         let (rl, rr) = if drive == Self::DRIVE_REF {
             (yl * m, yr * m)
         } else {
-            ((l * Self::DRIVE_REF).tanh() * m, (r * Self::DRIVE_REF).tanh() * m)
+            (crate::dsp::fast_tanh(l * Self::DRIVE_REF) * m, crate::dsp::fast_tanh(r * Self::DRIVE_REF) * m)
         };
         let c = self.ms_coef;
         self.ms_ref = c * self.ms_ref + (1.0 - c) * (rl * rl + rr * rr);
         self.ms_cur = c * self.ms_cur + (1.0 - c) * (yl * yl + yr * yr);
         // Both means follow the same input, so their ratio is right from a
         // note's first samples; the floor only keeps silence finite.
-        let auto = ((self.ms_ref + 1e-12) / (self.ms_cur + 1e-12)).sqrt();
+        let auto = if drive == Self::DRIVE_REF
+            && (self.ms_ref - m2 * self.ms_cur).abs() <= 1e-7 * (self.ms_ref + 1e-12)
+            && (self.ms_cur > 1e-6 || self.ms_cur == 0.0)
+        {
+            m
+        } else {
+            ((self.ms_ref + 1e-12) / (self.ms_cur + 1e-12)).sqrt()
+        };
         let k = auto * vol;
         (Self::knee(yl * k), Self::knee(yr * k))
+    }
+
+    fn process_block(&mut self, acc: &[f32], out: &mut [f32], ch: usize, drive: f32, vol: f32) -> f32 {
+        let frames = acc.len() / 2;
+        let (mut px0, mut py0) = self.dc[0];
+        let (mut px1, mut py1) = self.dc[1];
+        let mut env = self.env;
+        let mut gain = self.gain;
+        let mut ms_ref = self.ms_ref;
+        let mut ms_cur = self.ms_cur;
+        let pole = self.dc_pole;
+        let rel = self.rel;
+        let om_rel = 1.0 - rel;
+        let c = self.ms_coef;
+        let om_c = 1.0 - c;
+        let m = self.makeup_ref;
+        let m2 = m * m;
+        let ref_drive = drive == Self::DRIVE_REF;
+        let mut peak = 0.0f32;
+
+        macro_rules! step_frame {
+            ($al:expr, $ar:expr, $ref_drive:expr) => {{
+                let xl = $al;
+                let yl0 = xl - px0 + pole * py0;
+                px0 = xl;
+                py0 = if yl0.abs() < 1e-20 { 0.0 } else { yl0 };
+
+                let xr = $ar;
+                let yr0 = xr - px1 + pole * py1;
+                px1 = xr;
+                py1 = if yr0.abs() < 1e-20 { 0.0 } else { yr0 };
+
+                let f_peak = yl0.abs().max(yr0.abs());
+                env = f_peak.max(env * rel);
+                if env > Self::CEILING {
+                    let target = Self::CEILING / env;
+                    gain = if target < gain { target } else { rel * gain + om_rel * target };
+                } else {
+                    gain = if 1.0 < gain { 1.0 } else { rel * gain + om_rel };
+                }
+                let bl = yl0 * gain;
+                let br = yr0 * gain;
+                let yl = crate::dsp::fast_tanh(bl * drive);
+                let yr = crate::dsp::fast_tanh(br * drive);
+                let (rl, rr) = if $ref_drive {
+                    (yl * m, yr * m)
+                } else {
+                    (
+                        crate::dsp::fast_tanh(bl * Self::DRIVE_REF) * m,
+                        crate::dsp::fast_tanh(br * Self::DRIVE_REF) * m,
+                    )
+                };
+                ms_ref = c * ms_ref + om_c * (rl * rl + rr * rr);
+                ms_cur = c * ms_cur + om_c * (yl * yl + yr * yr);
+                let auto = if $ref_drive
+                    && (ms_ref - m2 * ms_cur).abs() <= 1e-7 * (ms_ref + 1e-12)
+                    && (ms_cur > 1e-6 || ms_cur == 0.0)
+                {
+                    m
+                } else {
+                    ((ms_ref + 1e-12) / (ms_cur + 1e-12)).sqrt()
+                };
+                let k = auto * vol;
+                let ol = Self::knee(yl * k);
+                let or = Self::knee(yr * k);
+                peak = peak.max(ol.abs()).max(or.abs());
+                (ol, or)
+            }};
+        }
+
+        if ch == 2 {
+            if ref_drive {
+                for (ap, op) in acc[..frames * 2].chunks_exact(2).zip(out[..frames * 2].chunks_exact_mut(2)) {
+                    let (ol, or) = step_frame!(ap[0], ap[1], true);
+                    op[0] = ol;
+                    op[1] = or;
+                }
+            } else {
+                for (ap, op) in acc[..frames * 2].chunks_exact(2).zip(out[..frames * 2].chunks_exact_mut(2)) {
+                    let (ol, or) = step_frame!(ap[0], ap[1], false);
+                    op[0] = ol;
+                    op[1] = or;
+                }
+            }
+        } else {
+            for (ap, frame) in acc[..frames * 2].chunks_exact(2).zip(out.chunks_mut(ch)) {
+                let (ol, or) = step_frame!(ap[0], ap[1], ref_drive);
+                frame[0] = ol;
+                if ch > 1 {
+                    frame[1] = or;
+                }
+                for s in frame.iter_mut().skip(2) {
+                    *s = 0.0;
+                }
+            }
+        }
+
+        self.dc[0] = (px0, py0);
+        self.dc[1] = (px1, py1);
+        self.env = env;
+        self.gain = gain;
+        self.ms_ref = ms_ref;
+        self.ms_cur = ms_cur;
+        peak
     }
 
     fn gain_for(&mut self, l: f32, r: f32) -> f32 {

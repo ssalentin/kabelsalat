@@ -322,18 +322,47 @@ impl Processor for Split {
         }
         match self.mode {
             SplitMode::Band => {
-                for f in 0..n {
-                    let hz = self.hz.next();
-                    // The coefficients follow the knob while it moves and
-                    // rest once it has arrived (a `tan` per sample otherwise).
+                if self.hz.is_settled() {
+                    let hz = self.hz.value as f32;
                     if (hz - self.coef_hz).abs() > 0.01 {
                         self.coef = SvfCoef::at(hz, self.sample_rate);
                         self.coef_hz = hz;
                     }
-                    for ch in 0..2 {
-                        let (lo, hi) = self.bands[ch].tick(&self.coef, io[2 * f + ch]);
-                        io[2 * f + ch] = lo;
-                        aux[2 * f + ch] = hi;
+                    let c = self.coef;
+                    let (mut l0, mut l1, mut l2) =
+                        (self.bands[0].first, self.bands[0].low, self.bands[0].high);
+                    let (mut r0, mut r1, mut r2) =
+                        (self.bands[1].first, self.bands[1].low, self.bands[1].high);
+                    for (io_p, aux_p) in
+                        io[..2 * n].chunks_exact_mut(2).zip(aux[..2 * n].chunks_exact_mut(2))
+                    {
+                        let (lp_l, hp_l) = l0.tick(&c, io_p[0]);
+                        io_p[0] = l1.tick(&c, lp_l).0;
+                        aux_p[0] = l2.tick(&c, hp_l).1;
+
+                        let (lp_r, hp_r) = r0.tick(&c, io_p[1]);
+                        io_p[1] = r1.tick(&c, lp_r).0;
+                        aux_p[1] = r2.tick(&c, hp_r).1;
+                    }
+                    self.bands[0] = Crossover { first: l0, low: l1, high: l2 };
+                    self.bands[1] = Crossover { first: r0, low: r1, high: r2 };
+                } else {
+                    for (io_p, aux_p) in
+                        io[..2 * n].chunks_exact_mut(2).zip(aux[..2 * n].chunks_exact_mut(2))
+                    {
+                        let hz = self.hz.next();
+                        // The coefficients follow the knob while it moves and
+                        // rest once it has arrived (a `tan` per sample otherwise).
+                        if (hz - self.coef_hz).abs() > 0.01 {
+                            self.coef = SvfCoef::at(hz, self.sample_rate);
+                            self.coef_hz = hz;
+                        }
+                        let (lp_l, hp_l) = self.bands[0].tick(&self.coef, io_p[0]);
+                        io_p[0] = lp_l;
+                        aux_p[0] = hp_l;
+                        let (lp_r, hp_r) = self.bands[1].tick(&self.coef, io_p[1]);
+                        io_p[1] = lp_r;
+                        aux_p[1] = hp_r;
                     }
                 }
             }

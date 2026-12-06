@@ -85,6 +85,7 @@ impl DemoApp {
         let preset = self.capture_fx_chain(source, name)?;
         let path = crate::session::fx_chain_path(dir, name)?;
         preset.save(&path)?;
+        self.fx_chains_count = None;
         Ok(path)
     }
 
@@ -341,7 +342,10 @@ impl DemoApp {
         if let Some(n) = delete {
             self.fx_chain_delete_armed = None;
             let msg = match crate::session::delete_fx_chain(&self.fx_chains_dir, &n) {
-                Ok(()) => format!("Deleted FX chain '{n}'"),
+                Ok(()) => {
+                    self.fx_chains_count = None;
+                    format!("Deleted FX chain '{n}'")
+                }
                 Err(e) => format!("Delete failed: {e}"),
             };
             self.plugin_msg = msg;

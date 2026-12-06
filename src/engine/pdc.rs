@@ -562,6 +562,105 @@ impl Pdc {
     /// paths it sums with stay aligned and a bypass toggle moves nothing in
     /// time. Bypassed: `out` becomes `input` that many frames late. Running:
     /// the line only keeps up with `input`, so a later bypass is seamless.
+    /// Find the slot index in `lines` matching `(src, dest)`, regardless of
+    /// whether the line is currently active (`frames > 0`).
+    #[inline]
+    pub fn find_line(&self, src: NodeId, dest: NodeId) -> Option<usize> {
+        self.lines.iter().position(|l| l.src == src && l.dest == dest)
+    }
+
+    /// Find the slot index in `bypass` matching `node`, regardless of
+    /// whether the bypass line is currently active (`frames > 0`).
+    #[inline]
+    pub fn find_bypass(&self, node: NodeId) -> Option<usize> {
+        self.bypass.iter().position(|l| l.src == node)
+    }
+
+    #[inline]
+    pub fn line_is_active(&self, idx: Option<usize>) -> bool {
+        idx.and_then(|i| self.lines.get(i)).is_some_and(|l| l.frames > 0)
+    }
+
+    #[inline]
+    pub fn has_active_lines(&self) -> bool {
+        self.lines.iter().chain(self.bypass.iter()).any(|l| l.frames > 0)
+    }
+
+    /// Add `src`'s block into `out` using a pre-resolved `lines` index.
+    #[inline]
+    pub fn mix_by_idx(
+        &mut self,
+        idx: Option<usize>,
+        buf: &[f32],
+        mono: bool,
+        (gl, gr): (f32, f32),
+        out: &mut [f32],
+    ) {
+        let line = idx.and_then(|i| self.lines.get_mut(i)).filter(|l| l.frames > 0);
+        match line {
+            None if mono => {
+                if gl == 1.0 && gr == 1.0 {
+                    for (o, b) in out.chunks_exact_mut(2).zip(buf.chunks_exact(2)) {
+                        o[0] += b[0];
+                        o[1] += b[0];
+                    }
+                } else {
+                    for (o, b) in out.chunks_exact_mut(2).zip(buf.chunks_exact(2)) {
+                        let m = b[0];
+                        o[0] += m * gl;
+                        o[1] += m * gr;
+                    }
+                }
+            }
+            None => {
+                if gl == 1.0 && gr == 1.0 {
+                    for (o, b) in out.iter_mut().zip(buf.iter()) {
+                        *o += *b;
+                    }
+                } else {
+                    for (o, b) in out.chunks_exact_mut(2).zip(buf.chunks_exact(2)) {
+                        o[0] += b[0] * gl;
+                        o[1] += b[1] * gr;
+                    }
+                }
+            }
+            Some(line) => {
+                for (o, b) in out.chunks_exact_mut(2).zip(buf.chunks_exact(2)) {
+                    let l = b[0];
+                    let (dl, dr) = line.push(l, if mono { l } else { b[1] });
+                    o[0] += dl * gl;
+                    o[1] += dr * gr;
+                }
+            }
+        }
+    }
+
+    /// A rig's sum on its way into the mix using a pre-resolved `lines` index.
+    #[inline]
+    pub fn rig_out_by_idx(&mut self, idx: Option<usize>, rig_buf: &mut [f32]) {
+        let Some(line) = idx.and_then(|i| self.lines.get_mut(i)).filter(|l| l.frames > 0) else {
+            return;
+        };
+        for f in rig_buf.chunks_exact_mut(2) {
+            (f[0], f[1]) = line.push(f[0], f[1]);
+        }
+    }
+
+    /// Keep a latent unit's bypass delay line aligned using a pre-resolved `bypass` index.
+    #[inline]
+    pub fn bypass_by_idx(&mut self, idx: Option<usize>, input: &[f32], out: &mut [f32], bypassed: bool) {
+        let Some(line) = idx.and_then(|i| self.bypass.get_mut(i)).filter(|l| l.frames > 0) else {
+            return;
+        };
+        for (i_pair, o_pair) in input.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+            let (l, r) = line.push(i_pair[0], i_pair[1]);
+            if bypassed {
+                o_pair[0] = l;
+                o_pair[1] = r;
+            }
+        }
+    }
+
     /// A unit without latency has no line. Allocation-free.
     pub fn bypass(&mut self, node: NodeId, input: &[f32], out: &mut [f32], bypassed: bool) {
         let Some(line) = self.bypass.iter_mut().find(|l| l.src == node && l.frames > 0) else { return };

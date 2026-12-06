@@ -35,7 +35,7 @@ pub fn slack_scale(tension: f32) -> f32 {
 }
 
 /// Smoothed polyline samples per rope segment (see [`Rope::sample`]).
-pub const SAMPLES_PER_SEG: usize = 4;
+pub const SAMPLES_PER_SEG: usize = 2;
 pub const MAX_SAMPLES: usize = (POINTS - 2) * SAMPLES_PER_SEG + 2;
 
 #[derive(Clone, Copy)]
@@ -104,10 +104,12 @@ impl Rope {
         if let (Some(a), Some(b)) = (a, b) {
             self.rest = Self::rest_for_tension(a, b, tension) * slack_mul;
         }
-        let keep = DAMPING.powf(STEP * 60.0);
+        // 0.985_f32.powf(STEP * 60.0) for DAMPING = 0.985, STEP = 1/120.
+        const KEEP: f32 = 0.99247166;
+        let _ = DAMPING;
         let fall = Vec2::new(0.0, GRAVITY * STEP * STEP);
         for (p, prev) in self.p.iter_mut().zip(self.prev.iter_mut()) {
-            let v = (*p - *prev) * keep;
+            let v = (*p - *prev) * KEEP;
             *prev = *p;
             *p += v + fall;
         }

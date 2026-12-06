@@ -68,7 +68,6 @@ const ORANGE: Color32 = theme::ACCENT; // cable warming
 
 const CHASSIS: Color32 = theme::DARK_PANEL;
 const BORDER: Color32 = theme::HAIRLINE_DARK;
-const RING: Color32 = theme::CREAM_DIM;
 const PLUG: Color32 = theme::DARK_PANEL_HI;
 const TEXT: Color32 = theme::CREAM;
 const SUBTEXT: Color32 = theme::CREAM_MID;
@@ -854,6 +853,8 @@ struct Unit {
     channels: AudioInChannel,
     name_g: Option<Arc<Galley>>,
     sub_g: Option<Arc<theme::TrackedLabel>>,
+    natural_title_w: f32,
+    natural_sub_w: f32,
     /// Unit width the name/subtitle galleys were fitted to (C4 shrink-to-
     /// fit); INFINITY = natural size (rects not laid out yet).
     label_fit_w: f32,
@@ -2463,7 +2464,7 @@ fn make_unit(node: &Node) -> Unit {
         split: if matches!(node.kind, NodeKind::Keys) { node.split } else { None },
         device,
         channels,
-        name_g: None, sub_g: None, back_g: None, label_fit_w: f32::INFINITY, bypassed_fit: false,
+        name_g: None, sub_g: None, natural_title_w: 0.0, natural_sub_w: 0.0, back_g: None, label_fit_w: f32::INFINITY, bypassed_fit: false,
     }
 }
 
@@ -2478,6 +2479,7 @@ fn set_unit_clap_fx(u: &mut Unit, fx: bool) {
     if fx {
         u.sub = "clap effect".into();
         u.sub_g = None;
+        u.natural_sub_w = 0.0;
         u.ins = [PortKind::Audio; 3];
         u.jacks = [
             (Dir::In, 0, 0.30, "IN"),
@@ -2584,16 +2586,18 @@ impl Cable {
         let (i, f) = self.arc_seg(frac);
         self.pts[i] + (self.pts[i + 1] - self.pts[i]) * f
     }
+}
 
-    /// The stretch of cable between arc-length fractions `f0..f1`.
-    fn arc_slice(&self, f0: f32, f1: f32) -> Vec<Pos2> {
-        let (i0, _) = self.arc_seg(f0);
-        let (i1, _) = self.arc_seg(f1);
-        let mut out = Vec::with_capacity(i1 - i0 + 2);
-        out.push(self.point_at_arc(f0));
-        out.extend_from_slice(&self.pts[i0 + 1..=i1]);
-        out.push(self.point_at_arc(f1));
-        out
+/// Subtle category tint for each rack unit's left spine rule.
+fn unit_category_color(u: &Unit) -> Color32 {
+    match &u.node_kind {
+        UnitKind::Keys | UnitKind::Arp | UnitKind::MidiFx => theme::MIDI_BLUE,
+        UnitKind::Clap if !u.clap_fx => theme::CAT_INSTRUMENT,
+        UnitKind::AudioIn => theme::CAT_INSTRUMENT,
+        _ if u.lv2_inst => theme::CAT_INSTRUMENT,
+        UnitKind::Dsp(DspKind::Bus) => theme::CABLE_SAND,
+        UnitKind::Master => theme::CREAM,
+        _ => theme::CAT_FX,
     }
 }
 
@@ -4314,6 +4318,13 @@ struct DemoApp {
     last_player_rev: u64,
     /// Signature of the living cable set behind `shared_graph` (change detect).
     graph_sig: Vec<(u32, u32, u8, u32, u8, CPortKind)>,
+    /// Structural cable patch change flags so `publish_patch` skips redundant Connect/mirror work on steady frames.
+    patch_dirty: bool,
+    shared_dirty: bool,
+    published_bus_ptr: usize,
+    fx_chains_count: Option<usize>,
+    prev_stage_view: StageView,
+    rack_meta_g: Option<(usize, usize, usize, u8, String, Arc<theme::TrackedLabel>)>,
 
     // --- Native egui parameter editor (task-26): NO X11 child window. Opens
     // on double-click of a Clap unit; a scrollable, searchable, module-grouped
@@ -4787,6 +4798,12 @@ impl DemoApp {
             player: crate::engine::PlayerPub::default(),
             last_player_rev: 0,
             graph_sig: Vec::new(),
+            patch_dirty: true,
+            shared_dirty: true,
+            published_bus_ptr: 0,
+            fx_chains_count: None,
+            prev_stage_view: StageView::Rack,
+            rack_meta_g: None,
             editor_open: false,
             editor_rig: 0,
             editor_params: Vec::new(),
@@ -4913,6 +4930,8 @@ impl DemoApp {
         let live_nodes: std::collections::HashSet<u32> = self.units.iter().map(|u| u.node_id).collect();
         self.nav_folded.retain(|id| live_nodes.contains(id));
         self.graph_sig.clear(); // force shared-graph re-mirror
+        self.patch_dirty = true;
+        self.shared_dirty = true;
         // No load_fade reset here: build_rack also serves sync adoptions
         // (agent/MCP add_node/connect), which must appear without a flash.
         // Explicit loads call begin_load_fade().
@@ -5394,13 +5413,33 @@ impl DemoApp {
             let fit_w = if w.is_finite() && w > 0.0 { w } else { f32::INFINITY };
             let is_bypassed = self.strips.iter().any(|s| s.node == u.node_id && s.bypass);
             let reserve_bypass = is_bypassed && !matches!(u.node_kind, UnitKind::Keys | UnitKind::Arp) && !u.transport;
-            let refit = u.name_g.is_none() || u.sub_g.is_none() || (fit_w - u.label_fit_w).abs() > 0.5 || u.bypassed_fit != reserve_bypass;
+            let extra = if reserve_bypass && fit_w > 150.0 { BYPASS_BADGE_W + 10.0 } else { 0.0 };
+            if u.natural_title_w <= 0.0 {
+                let nat = layout(&sentence_case(&u.name), theme::medium_font(16.0), TEXT, f32::INFINITY);
+                u.natural_title_w = nat.size().x;
+                if fit_w.is_infinite() {
+                    u.name_g = Some(nat);
+                }
+            }
+            if u.natural_sub_w <= 0.0 {
+                let nat_sub = tracked(&u.sub.to_uppercase(), 10.0, 0.14);
+                u.natural_sub_w = nat_sub.size.x;
+                if fit_w.is_infinite() {
+                    u.sub_g = Some(nat_sub);
+                }
+            }
+            let both_natural = u.name_g.as_ref().is_some_and(|g| (g.size().x - u.natural_title_w).abs() < 0.5)
+                && u.sub_g.as_ref().is_some_and(|g| (g.size.x - u.natural_sub_w).abs() < 0.5)
+                && u.natural_title_w <= fit_w - UNIT_NAME_INSET - extra
+                && u.natural_sub_w <= fit_w - UNIT_SUB_INSET;
+            let refit = u.name_g.is_none()
+                || u.sub_g.is_none()
+                || (!both_natural && ((fit_w - u.label_fit_w).abs() > 0.5 || u.bypassed_fit != reserve_bypass));
             if refit {
                 // Name: Medium 16px, sentence case (§4.3), beside the LED.
                 // Subtitle: tracked micro-caps 10px (+0.14em), below it.
                 // When bypassed, leave room on the header row for the BYPASSED chip.
                 let name = sentence_case(&u.name);
-                let extra = if reserve_bypass && fit_w > 150.0 { BYPASS_BADGE_W + 10.0 } else { 0.0 };
                 let (name, size) = fit_label(&name, 16.0, 8.0, fit_w - UNIT_NAME_INSET - extra, |t, sz| {
                     layout(t, theme::medium_font(sz), TEXT, f32::INFINITY).size().x
                 });
@@ -5459,6 +5498,18 @@ impl DemoApp {
         self.hint_wire_g = Some(layout(
             "now click a highlighted jack to connect · esc or right-click cancels",
             FontId::proportional(12.5), theme::ACCENT_BRIGHT, f32::INFINITY));
+    }
+
+    /// Help modal galleys, built lazily the first time `?` / `F1` is opened.
+    fn ensure_help_galleys(&mut self, ctx: &egui::Context) {
+        if !self.help_cols.is_empty() { return; }
+        let layout = |text: &str, font: FontId, color: Color32, wrap: f32| -> Arc<Galley> {
+            ctx.fonts_mut(|f| f.layout(text.to_owned(), font, color, wrap))
+        };
+        let tracked = |text: &str, size: f32, tracking_em: f32| -> Arc<theme::TrackedLabel> {
+            let font = FontId::proportional(size);
+            Arc::new(ctx.fonts_mut(|f| theme::layout_tracked(f, text, font, tracking_em)))
+        };
         // Help card (§4.16): Medium 22px title, two columns of key chips +
         // captions under tracked section labels, tracked micro-caps footer.
         self.help_title_g = Some(Arc::new(ctx.fonts_mut(|f| {
@@ -5881,6 +5932,8 @@ impl DemoApp {
         self.cables.remove(ci);
         let new_id = self.add_cable(ns, nsp, nd, ndp, kind, 0);
         if was_selected { self.selected = new_id; }
+        self.patch_dirty = true;
+        self.shared_dirty = true;
         Replug::Moved
     }
 
@@ -5915,6 +5968,8 @@ impl DemoApp {
         self.units[src].led = 1.0;
         self.units[dst].led = 1.0;
         self.cables.push(c);
+        self.patch_dirty = true;
+        self.shared_dirty = true;
     }
 
     fn unplug_cable(&mut self, idx: usize, detach_dst: bool) {
@@ -5934,6 +5989,8 @@ impl DemoApp {
                 r.kick_all(Vec2::new(drift, -160.0), |t| if detach_dst { t } else { 1.0 - t });
             }
             self.cable_colors.remove(&cid);
+            self.patch_dirty = true;
+            self.shared_dirty = true;
         }
     }
 
@@ -6753,6 +6810,7 @@ impl DemoApp {
                 u.channels = *channels;
                 u.sub = audio_in_sub(u.device.as_deref(), *channels);
                 u.sub_g = None;
+                u.natural_sub_w = 0.0;
             }
             audio_resync.push(n.id);
         }
@@ -12073,8 +12131,20 @@ impl DemoApp {
         let no_wrap = |ui: &mut egui::Ui, text: egui::RichText| {
             ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
         };
-        egui::Grid::new("midi_matrix_grid").num_columns(sinks.len() + 1).spacing([20.0, 10.0])
-            .min_col_width(120.0).show(ui, |ui| {
+        egui::Frame::new()
+            .fill(theme::PAPER_SINK)
+            .stroke(Stroke::new(1.0, theme::RAIL_EDGE))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.scope(|ui| {
+                    ui.visuals_mut().faint_bg_color = theme::alpha(theme::UNIT_FACE, 0.35);
+                    egui::Grid::new("midi_matrix_grid")
+                        .num_columns(sinks.len() + 1)
+                        .spacing([20.0, 7.0])
+                        .min_col_width(120.0)
+                        .striped(true)
+                        .show(ui, |ui| {
             // Header: sink names + rig tags + cable state.
             theme::section_label(ui, "Source");
             for &s in &sinks {
@@ -12184,16 +12254,25 @@ impl DemoApp {
                 ui.end_row();
             }
         });
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("ALL = every note passes · +12 / ch 2 / keys / vel / off = a shaped rule (right-click a cell) · empty = not routed")
-            .size(12.5).color(theme::INK_2));
-        ui.label(egui::RichText::new(self.split_footer()).size(12.5).color(theme::INK_2));
-        if !self.hw_devices.is_empty() {
-            ui.label(egui::RichText::new("Hardware rows are a radio group per rack: one device, all devices, or off.")
-                .size(11.0).color(theme::INK_2));
-        }
-        ui.add_space(18.0);
-        self.midi_clock_ui(ui);
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("ALL = every note passes · +12 / ch 2 / keys / vel / off = a shaped rule (right-click a cell) · empty = not routed")
+                    .size(12.5).color(theme::INK_2));
+                ui.label(egui::RichText::new(self.split_footer()).size(12.5).color(theme::INK_2));
+                if !self.hw_devices.is_empty() {
+                    ui.label(egui::RichText::new("Hardware rows are a radio group per rack: one device, all devices, or off.")
+                        .size(11.0).color(theme::INK_2));
+                }
+            });
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(theme::PAPER_SINK)
+            .stroke(Stroke::new(1.0, theme::RAIL_EDGE))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                self.midi_clock_ui(ui);
+            });
         if !toggles.is_empty() || !edit_requests.is_empty() || !profile_picks.is_empty() || !cc_ignore_edits.is_empty() {
             if self.rack_locked {
                 self.notify_rack_locked();
@@ -17467,8 +17546,8 @@ impl DemoApp {
                         } else if let Some(g) = self.topbar_word_g.clone() {
                             let (r, _) = ui.allocate_exact_size(g.size, egui::Sense::hover());
                             theme::paint_tracked(ui.painter(), r.min, &g, theme::INK);
-                            let base = g.chars.first()
-                                .and_then(|(c, _)| c.rows.first().and_then(|row| row.glyphs.first().map(|gl| row.pos.y + gl.pos.y)))
+                            let base = g.galley.rows.first()
+                                .and_then(|row| row.glyphs.first().map(|gl| row.pos.y + gl.pos.y))
                                 .unwrap_or(g.size.y * 0.8);
                             let body_mid = r.top() + base - 20.0 * 0.36;
                             theme::crossed_wires(ui.painter(), Pos2::new(mark.center().x, body_mid), 16.0, theme::PAPER, theme::MarkStyle::Mono);
@@ -19419,6 +19498,7 @@ impl DemoApp {
                     if let Some(p) = inst {
                         u.sub = p.name.clone();
                         u.sub_g = None;
+                        u.natural_sub_w = 0.0;
                     }
                 }
                 Some(NodeKind::Clap { plugin_id }) => {
@@ -19437,6 +19517,7 @@ impl DemoApp {
                     if fx && u.sub == "clap effect" {
                         u.sub = "vst3 effect".into();
                         u.sub_g = None;
+                        u.natural_sub_w = 0.0;
                     }
                 }
                 _ => {}
@@ -19912,14 +19993,14 @@ impl DemoApp {
                 // Counts on the chips follow the format filter; the
                 // subcategory chips belong to the type in view.
                 use crate::plugins::ShelfView;
+                let all_plugins = crate::plugins::entries(&self.plugins_clap, &self.plugins_lv2, &self.plugins_vst3);
                 let (type_counts, sub_counts, shelf_counts) = {
-                    let all = crate::plugins::entries(&self.plugins_clap, &self.plugins_lv2, &self.plugins_vst3);
                     // What is on a shelf and installed (a starred plugin
                     // that was removed from disk is not counted).
                     let shelf_counts = [ShelfView::Favorites, ShelfView::Recent]
-                        .map(|v| all.iter().filter(|e| self.plugin_shelf.keys(v).iter().any(|k| e.has_key(k))).count());
+                        .map(|v| all_plugins.iter().filter(|e| self.plugin_shelf.keys(v).iter().any(|k| e.has_key(k))).count());
                     let shown: Vec<&crate::plugins::Entry> =
-                        all.iter().filter(|e| self.plugin_format.is_none_or(|f| f == e.format())).collect();
+                        all_plugins.iter().filter(|e| self.plugin_format.is_none_or(|f| f == e.format())).collect();
                     let type_counts = PluginType::ALL.map(|ty| shown.iter().filter(|e| e.ty() == ty).count());
                     let sub_counts: Vec<(PluginSubtype, usize)> = self
                         .plugin_category
@@ -19970,7 +20051,8 @@ impl DemoApp {
                             self.plugin_shelf_view = if on { None } else { Some(view) };
                         }
                     }
-                    let n_chains = crate::session::list_fx_chains(&self.fx_chains_dir).len();
+                    let dir = &self.fx_chains_dir;
+                    let n_chains = *self.fx_chains_count.get_or_insert_with(|| crate::session::list_fx_chains(dir).len());
                     if theme::wrapped_live_toggle_chip(ui, &format!("FX chains ({n_chains})"), self.plugin_chains_view)
                         .on_hover_text("saved chains of connected effects: insert one into the rack in view")
                         .clicked()
@@ -19984,9 +20066,6 @@ impl DemoApp {
                         do_refresh = true;
                     }
                 });
-                if do_refresh {
-                    self.refresh_plugins_with(true);
-                }
 
                 ui.add_space(4.0);
                 if sub_counts.len() > 1 {
@@ -20027,6 +20106,17 @@ impl DemoApp {
                 let list_h = ui.available_height().max(1.0);
                 let mut action: Option<(BrowserAction, Option<String>)> = None;
 
+                if self.plugin_chains_view {
+                    drop(all_plugins);
+                    egui::ScrollArea::vertical()
+                        .id_salt("plugins_scroll")
+                        .min_scrolled_height(list_h)
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.fx_chain_rows(ui, &filter);
+                        });
+                } else {
                 egui::ScrollArea::vertical()
                     .id_salt("plugins_scroll")
                     .min_scrolled_height(list_h)
@@ -20037,11 +20127,6 @@ impl DemoApp {
                         let gap = 12.0;
                         let cols = ((avail_w + gap) / 340.0).floor().clamp(1.0, 3.0) as usize;
                         let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
-
-                        if self.plugin_chains_view {
-                            self.fx_chain_rows(ui, &filter);
-                            return;
-                        }
 
                         let wanted = crate::plugins::PluginListFilter {
                             plugin_type: self.plugin_category.plugin_type(),
@@ -20054,7 +20139,7 @@ impl DemoApp {
                         }
                         .on_shelf(&self.plugin_shelf);
                         let mut entries: Vec<crate::plugins::Entry> =
-                            crate::plugins::entries(&self.plugins_clap, &self.plugins_lv2, &self.plugins_vst3)
+                            all_plugins
                                 .into_iter()
                                 .filter(|e| wanted.matches(e))
                                 .collect();
@@ -20218,7 +20303,11 @@ impl DemoApp {
                             }
                         }
                     });
+                }
 
+                if do_refresh {
+                    self.refresh_plugins_with(true);
+                }
                 if let Some((act, key)) = action {
                     self.run_browser_action(act, key);
                 }
@@ -22476,6 +22565,7 @@ impl DemoApp {
                 if u.sub != sub {
                     u.sub = sub;
                     u.sub_g = None;
+                    u.natural_sub_w = 0.0;
                 }
             }
         }
@@ -23107,23 +23197,34 @@ impl DemoApp {
     /// once per frame after input, so a re-plug's Disconnect precedes it.
     fn publish_patch(&mut self) {
         if let Some(bus) = &self.bus {
+            let bus_ptr = Arc::as_ptr(bus) as usize;
+            let need_connect = self.patch_dirty || self.published_bus_ptr != bus_ptr;
             let mut b = bus.lock().unwrap();
-            for c in &self.cables {
-                if c.dying >= 0.0 { continue; }
-                let (Some(sn), Some(dn)) = (
-                    self.units.get(c.src).map(|u| u.node_id),
-                    self.units.get(c.dst).map(|u| u.node_id),
-                ) else { continue };
-                let kind = match c.kind {
-                    PortKind::Midi => CPortKind::Midi,
-                    PortKind::Audio => CPortKind::Audio,
-                };
-                let _ = b.send(Command::Connect {
-                    id: c.id,
-                    from: PortRef { node: sn, port: c.src_port as u8 },
-                    to: PortRef { node: dn, port: c.dst_port as u8 },
-                    kind,
-                });
+            if need_connect {
+                let mut all_sent = true;
+                for c in &self.cables {
+                    if c.dying >= 0.0 { continue; }
+                    let (Some(sn), Some(dn)) = (
+                        self.units.get(c.src).map(|u| u.node_id),
+                        self.units.get(c.dst).map(|u| u.node_id),
+                    ) else { continue };
+                    let kind = match c.kind {
+                        PortKind::Midi => CPortKind::Midi,
+                        PortKind::Audio => CPortKind::Audio,
+                    };
+                    if !b.send(Command::Connect {
+                        id: c.id,
+                        from: PortRef { node: sn, port: c.src_port as u8 },
+                        to: PortRef { node: dn, port: c.dst_port as u8 },
+                        kind,
+                    }) {
+                        all_sent = false;
+                    }
+                }
+                if all_sent {
+                    self.patch_dirty = false;
+                    self.published_bus_ptr = bus_ptr;
+                }
             }
             for u in &mut self.units {
                 for k in &mut u.knobs {
@@ -23143,45 +23244,48 @@ impl DemoApp {
 
         // Mirror the live patch into the shared graph for bridge queries
         // (task-16): loaded-graph nodes + living cables as edges. Rebuild only
-        // when the cable set changes — cheap per frame.
-        let sig: Vec<(u32, u32, u8, u32, u8, CPortKind)> = self
-            .cables
-            .iter()
-            .filter(|c| c.dying < 0.0)
-            .map(|c| {
-                let kind = match c.kind {
-                    PortKind::Midi => CPortKind::Midi,
-                    PortKind::Audio => CPortKind::Audio,
-                };
-                let sn = self.units.get(c.src).map(|u| u.node_id).unwrap_or(c.src as u32);
-                let dn = self.units.get(c.dst).map(|u| u.node_id).unwrap_or(c.dst as u32);
-                (c.id, sn, c.src_port as u8, dn, c.dst_port as u8, kind)
-            })
-            .collect();
-        if sig != self.graph_sig {
-            let mut g = self.base_graph.clone();
-            g.edges.clear();
-            for c in &self.cables {
-                if c.dying >= 0.0 { continue; }
-                let (Some(sn), Some(dn)) = (
-                    self.units.get(c.src).map(|u| u.node_id),
-                    self.units.get(c.dst).map(|u| u.node_id),
-                ) else { continue };
-                let kind = match c.kind {
-                    PortKind::Midi => CPortKind::Midi,
-                    PortKind::Audio => CPortKind::Audio,
-                };
-                g.connect_with_id(
-                    c.id,
-                    PortRef { node: sn, port: c.src_port as u8 },
-                    PortRef { node: dn, port: c.dst_port as u8 },
-                    kind,
-                );
+        // when the cable set changed — skipped completely on steady frames.
+        if self.shared_dirty || self.graph_sig.is_empty() {
+            let sig: Vec<(u32, u32, u8, u32, u8, CPortKind)> = self
+                .cables
+                .iter()
+                .filter(|c| c.dying < 0.0)
+                .map(|c| {
+                    let kind = match c.kind {
+                        PortKind::Midi => CPortKind::Midi,
+                        PortKind::Audio => CPortKind::Audio,
+                    };
+                    let sn = self.units.get(c.src).map(|u| u.node_id).unwrap_or(c.src as u32);
+                    let dn = self.units.get(c.dst).map(|u| u.node_id).unwrap_or(c.dst as u32);
+                    (c.id, sn, c.src_port as u8, dn, c.dst_port as u8, kind)
+                })
+                .collect();
+            if sig != self.graph_sig {
+                let mut g = self.base_graph.clone();
+                g.edges.clear();
+                for c in &self.cables {
+                    if c.dying >= 0.0 { continue; }
+                    let (Some(sn), Some(dn)) = (
+                        self.units.get(c.src).map(|u| u.node_id),
+                        self.units.get(c.dst).map(|u| u.node_id),
+                    ) else { continue };
+                    let kind = match c.kind {
+                        PortKind::Midi => CPortKind::Midi,
+                        PortKind::Audio => CPortKind::Audio,
+                    };
+                    g.connect_with_id(
+                        c.id,
+                        PortRef { node: sn, port: c.src_port as u8 },
+                        PortRef { node: dn, port: c.dst_port as u8 },
+                        kind,
+                    );
+                }
+                if let Ok(mut shared) = self.shared_graph.lock() {
+                    *shared = g;
+                }
+                self.graph_sig = sig;
             }
-            if let Ok(mut shared) = self.shared_graph.lock() {
-                *shared = g;
-            }
-            self.graph_sig = sig;
+            self.shared_dirty = false;
         }
     }
 
@@ -23953,12 +24057,19 @@ impl DemoApp {
         let rope_steps = (self.rope_acc / rope::STEP) as usize;
         self.rope_acc -= rope_steps as f32 * rope::STEP;
         let bounds = rope::Bounds { min_x: 4.0, max_x: self.rack_w - 4.0, floor: self.rack_h - 6.0 };
+        let step_ropes = self.stage_view == StageView::Rack
+            && (self.side == Side::Back || self.flipping || self.pending.is_some());
 
         let mut n_arrivals = 0usize;
         let edge_levels = self.edge_levels.clone();
         for ci in 0..self.cables.len() {
-            let ea = self.endpoint(&self.cables[ci], Dir::Out);
-            let eb = self.endpoint(&self.cables[ci], Dir::In);
+            let cable_vis = self.visible(self.cables[ci].src) && self.visible(self.cables[ci].dst);
+            let need_endpoints = cable_vis && (step_ropes || self.cables[ci].rope.is_none());
+            let (ea, eb) = if need_endpoints {
+                (self.endpoint(&self.cables[ci], Dir::Out), self.endpoint(&self.cables[ci], Dir::In))
+            } else {
+                (Vec2::ZERO, Vec2::ZERO)
+            };
             let rm = self.reduce_motion;
             let c = &mut self.cables[ci];
             c.age += dt;
@@ -23966,31 +24077,30 @@ impl DemoApp {
                 c.draw_in = if rm { 1.0 } else { (c.draw_in + dt / CABLE_DRAW_IN_SECS).min(1.0) };
             }
             if c.dying >= 0.0 { c.dying += dt; }
-            // Endpoints without a laid-out rect (a hidden rig's units, or a
-            // rack rebuilt by a key handler AFTER this frame's layout) are
-            // infinite: simulating them seeds NaN control points, and NaN
-            // never recovers — every cable of a keyboard-loaded rig was
-            // invisible on the back. Skip until laid out; heal any NaN.
-            if !(ea.x.is_finite() && ea.y.is_finite() && eb.x.is_finite() && eb.y.is_finite()) { continue; }
-            if c.rope.as_ref().is_some_and(|r| !r.is_finite()) { c.rope = None; }
+            if need_endpoints {
+                if !(ea.x.is_finite() && ea.y.is_finite() && eb.x.is_finite() && eb.y.is_finite()) { continue; }
+                if c.rope.as_ref().is_some_and(|r| !r.is_finite()) { c.rope = None; }
 
-            // Pinned ends: the jack, or the cursor while a plug is dragged.
-            // An unplugged cable lets its detached end fall.
-            let a = (c.dying < 0.0 || c.detach_dst).then(|| c.over_a.unwrap_or(ea));
-            let b = (c.dying < 0.0 || !c.detach_dst).then(|| c.over_b.unwrap_or(eb));
-            // Unit rects are Rect::NOTHING until the first layout, so the jacks
-            // can still be NaN here.
-            if c.rope.is_none() {
-                let mid_x = (ea.x + eb.x) * 0.5;
-                let side = if (mid_x - self.rack_w / 2.0).abs() < 26.0 {
-                    if c.id % 2 == 0 { 1.0 } else { -1.0 }
-                } else if mid_x < self.rack_w / 2.0 { -1.0 } else { 1.0 };
-                c.rope = Some(Rope::new_with_tension(ea, eb, side, self.cable_tension));
-            }
-            let breathe = if c.kind == PortKind::Audio { 1.0 + 0.04 * c.level } else { 1.0 };
-            let tension = self.cable_tension;
-            if let Some(rope) = &mut c.rope {
-                for _ in 0..rope_steps { rope.step_with_tension(a, b, breathe, tension, bounds); }
+                // Pinned ends: the jack, or the cursor while a plug is dragged.
+                // An unplugged cable lets its detached end fall.
+                let a = (c.dying < 0.0 || c.detach_dst).then(|| c.over_a.unwrap_or(ea));
+                let b = (c.dying < 0.0 || !c.detach_dst).then(|| c.over_b.unwrap_or(eb));
+                // Unit rects are Rect::NOTHING until the first layout, so the jacks
+                // can still be NaN here.
+                if c.rope.is_none() {
+                    let mid_x = (ea.x + eb.x) * 0.5;
+                    let side = if (mid_x - self.rack_w / 2.0).abs() < 26.0 {
+                        if c.id % 2 == 0 { 1.0 } else { -1.0 }
+                    } else if mid_x < self.rack_w / 2.0 { -1.0 } else { 1.0 };
+                    c.rope = Some(Rope::new_with_tension(ea, eb, side, self.cable_tension));
+                }
+                if step_ropes {
+                    let breathe = if c.kind == PortKind::Audio { 1.0 + 0.04 * c.level } else { 1.0 };
+                    let tension = self.cable_tension;
+                    if let Some(rope) = &mut c.rope {
+                        for _ in 0..rope_steps { rope.step_with_tension(a, b, breathe, tension, bounds); }
+                    }
+                }
             }
 
             // No simulated band: pulses are fired ONLY by real key presses
@@ -24074,7 +24184,7 @@ impl DemoApp {
         }
 
         // Ghost wire.
-        if self.pending.is_some() {
+        if step_ropes && self.pending.is_some() {
             let (pu, pj) = { let p = self.pending.as_ref().unwrap(); (p.unit, p.jack) };
             let origin = self.jack_pos(pu, pj);
             let tension = self.cable_tension;
@@ -24086,7 +24196,14 @@ impl DemoApp {
 
     /// Rebuild local-space samples + arc-length LUT from each rope.
     fn tessellate(&mut self) {
+        let active_back = self.stage_view == StageView::Rack
+            && (self.side == Side::Back || self.flipping || self.pending.is_some());
+        let active_rig = self.active_rig as u8;
+        let units = &self.units;
         for c in &mut self.cables {
+            let visible = units.get(c.src).is_some_and(|u| u.rig == active_rig)
+                && units.get(c.dst).is_some_and(|u| u.rig == active_rig);
+            if c.n >= 2 && !(active_back && visible) { continue; }
             let Some(r) = &c.rope else { continue };
             let n = r.sample(&mut c.pts);
             c.n = n;
@@ -24132,23 +24249,27 @@ impl DemoApp {
             let node_id = self.units[ui].node_id;
             let own = self.units[ui].knobs.iter().filter(|k| k.source == KnobSource::BuiltIn && !k.hidden).count();
             let mut room = Self::knobs_that_fit(w).saturating_sub(own);
-            let midi_bound: Vec<bool> = self.units[ui]
-                .knobs
-                .iter()
-                .map(|k| {
-                    k.source != KnobSource::BuiltIn
-                        && k.cc_target().is_some_and(|(p, t)| self.knob_cc_binding(node_id, p, t).is_some())
-                })
-                .collect();
-            for (k, &is_midi) in self.units[ui].knobs.iter_mut().zip(&midi_bound) {
+            let n_knobs = self.units[ui].knobs.len();
+            let mut bound_mask: u128 = 0;
+            for ki in 0..n_knobs.min(128) {
+                let k = &self.units[ui].knobs[ki];
+                if k.source != KnobSource::BuiltIn
+                    && k.cc_target().is_some_and(|(p, t)| self.knob_cc_binding(node_id, p, t).is_some())
+                {
+                    bound_mask |= 1u128 << ki;
+                }
+            }
+            for (ki, k) in self.units[ui].knobs.iter_mut().enumerate() {
                 if k.source == KnobSource::BuiltIn { continue; }
+                let is_midi = ki < 128 && (bound_mask & (1u128 << ki)) != 0;
                 k.hidden = true;
                 if is_midi && room > 0 {
                     k.hidden = false;
                     room -= 1;
                 }
             }
-            for (k, &is_midi) in self.units[ui].knobs.iter_mut().zip(&midi_bound) {
+            for (ki, k) in self.units[ui].knobs.iter_mut().enumerate() {
+                let is_midi = ki < 128 && (bound_mask & (1u128 << ki)) != 0;
                 if k.source == KnobSource::BuiltIn || is_midi { continue; }
                 if room > 0 {
                     k.hidden = false;
@@ -24172,8 +24293,10 @@ impl DemoApp {
         // The title clears the LED (top right); the subtitle row runs under it.
         // Keys: the SCALE control (chip + readout) on its own row when narrow.
         let keys_ctl = if matches!(u.node_kind, UnitKind::Keys) { FACE_X + SPLIT_CHIP_W + 1.0 + SCALE_READOUT_W + FACE_PAD_R } else { 0.0 };
-        let title = FACE_X + u.name_g.as_ref().map_or(0.0, |g| g.size().x) + 30.0;
-        let sub = FACE_X + u.sub_g.as_ref().map_or(0.0, |g| g.size.x) + 10.5;
+        let title_w = if u.natural_title_w > 0.0 { u.natural_title_w } else { u.name_g.as_ref().map_or(0.0, |g| g.size().x) };
+        let sub_w = if u.natural_sub_w > 0.0 { u.natural_sub_w } else { u.sub_g.as_ref().map_or(0.0, |g| g.size.x) };
+        let title = FACE_X + title_w + 30.0;
+        let sub = FACE_X + sub_w + 10.5;
         knobs.max(title).max(sub).max(FACE_MIN_W).ceil()
     }
 
@@ -25290,7 +25413,8 @@ impl DemoApp {
         if zoomed { rp.set_clip_rect(view_t.inverse() * rp.clip_rect()); }
         let first_shape = rp.add(Shape::Noop);
         rp.set_opacity(self.load_fade);
-        rp.rect_filled(rack, self.rack_chrome.radius, CHASSIS);
+        rp.rect_filled(rack, self.rack_chrome.radius, theme::RACK_BAY);
+        rp.rect_stroke(rack, self.rack_chrome.radius, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside);
 
         if self.xf.sy > 0.04 {
             self.draw_rails(&rp);
@@ -25309,6 +25433,11 @@ impl DemoApp {
             self.back_controls_rect = Rect::NOTHING;
         }
         self.draw_rack_file_buttons(ui, rect, rack);
+        let mut header_right_limit = if self.rack_file_rect.is_positive() && self.rack_file_rect.bottom() <= rack.top() {
+            self.rack_file_rect.left() - 16.0
+        } else {
+            rack.right() - 16.0
+        };
         if self.rack_locked && !self.show_help && (rack.top() - rect.top()) >= 24.0 {
             let label = painter.layout_no_wrap(
                 "LOCKED · CTRL+L TO UNLOCK".to_owned(),
@@ -25327,6 +25456,7 @@ impl DemoApp {
                 Pos2::new((right - pill_w).max(rect.left() + 12.0), rect.top() + ((rack.top() - rect.top() - pill_h) * 0.5).max(4.0)),
                 Vec2::new(pill_w, pill_h),
             );
+            header_right_limit = header_right_limit.min(pill.left() - 16.0);
             painter.rect_filled(pill, 2.0, theme::PAPER_SINK);
             painter.rect_stroke(pill, 2.0, Stroke::new(1.0, theme::alpha(theme::CABLE_AMBER, 0.55)), egui::StrokeKind::Inside);
             // Tiny closed padlock icon inside the left of the badge.
@@ -25345,6 +25475,30 @@ impl DemoApp {
                 label,
                 theme::CABLE_AMBER,
             );
+        }
+        let above = rack.top() - rect.top();
+        if above >= 32.0 && !self.show_help && !self.flipping {
+            let rig_idx = self.active_rig.min(self.rig_count().saturating_sub(1));
+            let n_units = self.units.iter().enumerate().filter(|(i, _)| self.visible(*i)).count();
+            let n_cables = self.cables.iter().filter(|c| c.dying < 0.0 && self.visible(c.src) && self.visible(c.dst)).count();
+            let side_id = match self.side { Side::Front => 0u8, Side::Back => 1u8 };
+            let rname = self.rig_name(rig_idx);
+            let stale = self.rack_meta_g.as_ref().is_none_or(|(ri, nu, nc, sid, nm, _)| {
+                *ri != rig_idx || *nu != n_units || *nc != n_cables || *sid != side_id || *nm != rname
+            });
+            if stale {
+                let side_lbl = if side_id == 0 { "FRONT" } else { "BACK" };
+                let meta = format!("{} · {} UNITS · {} CABLES · {}", rname.to_uppercase(), n_units, n_cables, side_lbl);
+                let g = Arc::new(ui.fonts_mut(|f| theme::layout_tracked(f, &meta, FontId::proportional(9.5), 0.12)));
+                self.rack_meta_g = Some((rig_idx, n_units, n_cables, side_id, rname, g));
+            }
+            if let Some((_, _, _, _, _, g)) = &self.rack_meta_g {
+                let meta_left = rack.left().max(rect.left() + 12.0);
+                if meta_left + g.size.x <= header_right_limit {
+                    let y = rect.top() + ((above - g.size.y) * 0.5).max(6.0);
+                    theme::paint_tracked(&painter, Pos2::new(meta_left, y), g, theme::CREAM_DIM);
+                }
+            }
         }
         self.draw_hint(&painter, rect);
         if self.show_help { self.draw_help(ui, rect); }
@@ -25697,7 +25851,8 @@ impl DemoApp {
                 // readout + bus controls. A short sheet keeps a usable fader
                 // and scrolls the rest.
                 let view_h = ui.available_height().max(1.0);
-                let max_inserts = (0..n).flat_map(|r| self.rig_strip_sources(r as u8))
+                let rig_sources: Vec<Vec<usize>> = (0..n).map(|r| self.rig_strip_sources(r as u8)).collect();
+                let max_inserts = rig_sources.iter().flatten().copied()
                     .filter(|&u| !self.strip_row(self.units[u].node_id).collapsed)
                     .map(|u| self.strip_chain(u).map_or(0, |c| c.len()))
                     .max().unwrap_or(0)
@@ -25716,8 +25871,8 @@ impl DemoApp {
                         // Center the strips in the sheet while they fit (a left-
                         // huddled mixer left most of the sheet empty — review).
                         let gap = ui.spacing().item_spacing.x;
-                        let sources_w: f32 = (0..n).map(|r| {
-                            let s_w: f32 = self.rig_strip_sources(r as u8).iter().map(|&u| {
+                        let sources_w: f32 = rig_sources.iter().map(|sources| {
+                            let s_w: f32 = sources.iter().map(|&u| {
                                 let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
                                 w + gap
                             }).sum();
@@ -25740,7 +25895,7 @@ impl DemoApp {
                         egui::ScrollArea::both().id_salt("mixer_scroll").max_width(left_max_w).auto_shrink([false, false]).max_height(view_h).show(ui, |ui| {
                             ui.horizontal_top(|ui| {
                                 ui.add_space(pad);
-                                for rig in 0..n {
+                                for (rig, sources) in rig_sources.iter().enumerate() {
                                     if rig > 0 {
                                         let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
                                         ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE));
@@ -25750,7 +25905,6 @@ impl DemoApp {
                                         // A group HEADING, not a chip: a filled chip read as a
                                         // filter/tab while every rig is shown (vision review).
                                         // The rig in the rack view gets an "IN VIEW" tag.
-                                        let sources = self.rig_strip_sources(rig as u8);
                                         let group_w: f32 = sources.iter().map(|&u| {
                                             let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
                                             w + ui.spacing().item_spacing.x
@@ -25775,7 +25929,7 @@ impl DemoApp {
                                         ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, theme::HAIRLINE));
                                         ui.add_space(4.0);
                                         ui.horizontal_top(|ui| {
-                                            for unit in sources {
+                                            for &unit in sources {
                                                 self.source_strip_ui(ui, unit, fader_h, &mut edits);
                                             }
                                             // The rig bus: engine per-rig mix.
@@ -25902,6 +26056,7 @@ impl DemoApp {
         let source_patch = self.clap_rigs().into_iter()
             .find(|(_, nid)| *nid == node)
             .and_then(|(slot, _)| self.patch_names.get(slot).and_then(|p| p.clone()));
+        let bg_idx = ui.painter().add(Shape::Noop);
         let strip = ui.allocate_ui_with_layout(egui::vec2(w, 10.0), egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(w);
             // Name: click renames, drag reorders (#77). A coloured strip
@@ -26092,6 +26247,14 @@ impl DemoApp {
             }
         });
         let rect = strip.response.rect;
+        let bay = rect.expand2(Vec2::new(2.0, 4.0));
+        ui.painter().set(
+            bg_idx,
+            Shape::Vec(vec![
+                Shape::rect_filled(bay, 3.0, theme::STRIP_BG),
+                Shape::rect_stroke(bay, 3.0, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside),
+            ]),
+        );
         if self.mixer_scroll_target == Some(NavJumpTarget::Node(node)) {
             ui.scroll_to_rect_animation(rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
             self.mixer_scroll_target = None;
@@ -26124,6 +26287,7 @@ impl DemoApp {
         // What MIDI learn binds on this bus (#75), keyed by the rig's Master node.
         let dest = |app: &Self, c: MixControl| app.rig_bus_node(rig).map(|n| (n, c.param(), CcTarget::Mix));
         let [vol_dest, pan_dest, mute_dest, solo_dest] = MixControl::ALL.map(|c| dest(self, c));
+        let bg_idx = ui.painter().add(Shape::Noop);
         let bus_resp = ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 10.0), egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(STRIP_W);
             ui.label(egui::RichText::new("Rack bus").size(13.0).strong().color(theme::INK));
@@ -26171,6 +26335,14 @@ impl DemoApp {
             });
             self.send_rows_ui(ui, SendSource::Rig(rig as u8));
         });
+        let bus_bay = bus_resp.response.rect.expand2(Vec2::new(2.0, 4.0));
+        ui.painter().set(
+            bg_idx,
+            Shape::Vec(vec![
+                Shape::rect_filled(bus_bay, 3.0, theme::STRIP_BUS_BG),
+                Shape::rect_stroke(bus_bay, 3.0, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside),
+            ]),
+        );
         if self.mixer_scroll_target == Some(NavJumpTarget::Rig(rig as u8)) {
             ui.scroll_to_rect_animation(bus_resp.response.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
             self.mixer_scroll_target = None;
@@ -26205,7 +26377,8 @@ impl DemoApp {
             let on_master = (0..n).filter(|&r| self.out_route_of(OutSource::Bus(SendSource::Rig(r as u8))).is_none()).count();
             if on_master == n { format!("sum of {n} racks") } else { format!("{on_master} of {n} racks") }
         };
-        ui.vertical(|ui| {
+        let bg_idx = ui.painter().add(Shape::Noop);
+        let master_resp = ui.vertical(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new("Kabelsalat").font(theme::medium_font(14.0)).color(theme::INK));
                 theme::tracked_label(ui, "→ MASTER OUT", 9.0, 0.14, theme::CREAM_DIM);
@@ -26232,6 +26405,14 @@ impl DemoApp {
                 }
             });
         });
+        let master_bay = master_resp.response.rect.expand2(Vec2::new(2.0, 4.0));
+        ui.painter().set(
+            bg_idx,
+            Shape::Vec(vec![
+                Shape::rect_filled(master_bay, 3.0, theme::STRIP_MASTER_BG),
+                Shape::rect_stroke(master_bay, 3.0, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside),
+            ]),
+        );
         if let Some((mu, vk)) = master_knob {
             if (gain - old_gain).abs() > 1e-6 {
                 self.set_unit_knob(mu, vk, gain);
@@ -26999,6 +27180,7 @@ impl DemoApp {
         for u in self.units.iter_mut().filter(|u| u.node_id == node) {
             u.name = n.clone();
             u.name_g = None;
+            u.natural_title_w = 0.0;
             u.label_fit_w = f32::INFINITY;
         }
         if let Some(bus) = &self.bus {
@@ -27026,11 +27208,21 @@ impl DemoApp {
         let RackChrome { pad, rail: w, .. } = self.rack_chrome;
         let ppp = painter.pixels_per_point();
         let edge = Stroke::new(1.0 / ppp, theme::RAIL_EDGE);
+        let tick_stroke = Stroke::new(1.0 / ppp, theme::HAIRLINE);
         let inset = pad * 0.4;
         for side_x in [inset, self.rack_w - inset - w] {
             let local = Rect::from_x_y_ranges(side_x..=side_x + w, pad..=self.rack_h - pad);
             let slot = egui::emath::GuiRounding::round_to_pixels(self.xf.rect(local), ppp);
             painter.rect(slot, 2.0, theme::RAIL_SLOT, edge, egui::StrokeKind::Inside);
+            for (ui, _) in self.units.iter().enumerate() {
+                if !self.visible(ui) { continue; }
+                let ur = self.unit_rects[ui];
+                for y in [ur.top(), ur.bottom()] {
+                    let a = self.xf.p(Vec2::new(side_x + 2.0, y));
+                    let b = self.xf.p(Vec2::new(side_x + w - 2.0, y));
+                    painter.line_segment([a, b], tick_stroke);
+                }
+            }
         }
     }
 
@@ -27043,19 +27235,21 @@ impl DemoApp {
         tp.galley(self.xf.p(local), g.clone(), color);
     }
 
-    /// Tracked micro-caps through the flip transform: each cached per-char
-    /// galley is mapped individually, so letter spacing squashes with the rack.
+    /// Tracked micro-caps through the flip transform, laid out as a single
+    /// galley via `extra_letter_spacing`.
     fn text_tracked(&self, painter: &egui::Painter, local: Vec2, g: &Option<Arc<theme::TrackedLabel>>, color: Color32) {
         if self.text_alpha <= 0.01 { return; }
         let Some(g) = g else { return };
         let mut tp = painter.clone();
         tp.set_opacity(self.text_alpha);
-        for (cg, dx) in &g.chars {
-            tp.galley(self.xf.p(local + Vec2::new(*dx, 0.0)), cg.clone(), color);
-        }
+        tp.galley(self.xf.p(local), g.galley.clone(), color);
     }
 
     fn ell(&self, painter: &egui::Painter, center: Vec2, r: f32, fill: Color32, stroke: Stroke) {
+        if (self.xf.sx - self.xf.sy).abs() < 1e-3 {
+            painter.circle(self.xf.p(center), r * self.xf.sx, fill, stroke);
+            return;
+        }
         painter.add(Shape::Ellipse(egui::epaint::EllipseShape {
             center: self.xf.p(center),
             radius: Vec2::new(r * self.xf.sx, r * self.xf.sy),
@@ -27230,23 +27424,30 @@ impl DemoApp {
             // (recessed to PAPER_SINK while bypassed); zones are drawn with
             // 1px hairline rules that brighten on hover (~120ms ease).
             // Drag/selected = 2px accent inset keyline; Agent = teal keyline.
-            painter.rect_filled(sr, 2.0, if bypassed { theme::PAPER_SINK } else { CHASSIS });
             let ht = self.unit_hover.get(ui).copied().unwrap_or(0.0);
+            let face_col = if bypassed { theme::PAPER_SINK } else { mix(theme::UNIT_FACE, theme::UNIT_FACE_HOVER, ht) };
+            painter.rect_filled(sr, 2.0, face_col);
+            if !bypassed {
+                let top_a = self.xf.p(r.left_top().to_vec2() + Vec2::new(2.0, 1.0));
+                let top_b = self.xf.p(r.right_top().to_vec2() + Vec2::new(-2.0, 1.0));
+                painter.line_segment([top_a, top_b], Stroke::new(1.0, alpha(theme::UNIT_TOP_EDGE, 0.75)));
+            }
 
-            // Label strip: 2px rule, accent while dragged/selected (§4.3),
-            // dimmed when bypassed, teal when touched by an agent.
-            let strip = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(2.0, r.height() - 24.0));
+            // Label strip: 2.5px rule coded by unit category, accent while
+            // dragged/selected (§4.3), dimmed when bypassed, teal when touched by an agent.
+            let base_col = unit_category_color(u);
+            let strip = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(2.5, r.height() - 24.0));
             let strip_col = if dragging || unit_selected {
                 theme::ACCENT
             } else if bypassed {
                 alpha(BORDER, 0.35)
             } else if agent_t > 0.01 {
-                mix(BORDER, theme::AGENT_COLOR, agent_t)
+                mix(base_col, theme::AGENT_COLOR, agent_t)
             } else {
-                BORDER
+                base_col
             };
             let joint = self.joint_units.contains(&ui);
-            self.draw_label_rule(painter, strip, strip_col, joint && strip_col == BORDER);
+            self.draw_label_rule(painter, strip, strip_col, joint && !(dragging || unit_selected || bypassed || agent_t > 0.01));
 
             // Labels are fitted to the unit (ensure_galleys) AND clipped to
             // it: no label pixel may leave its box into a neighbor (C4).
@@ -27258,12 +27459,14 @@ impl DemoApp {
                 self.text_tracked(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 60.0), &self.caption_joint_g, theme::CABLE_SAND);
             }
 
-            // Activity LED: flat teal disc (+ optional flat halo), accent
-            // while dragged, dimmed dark dot when bypassed. No glow stack.
+            // Activity LED in a recessed bezel ring (+ optional flat halo), accent
+            // while dragged, dimmed dark dot when bypassed.
             let led = (r.right_top() + Vec2::new(-20.0, 20.0)).to_vec2();
             if bypassed {
+                self.ell(painter, led, 5.2, theme::PAPER_SINK, Stroke::new(1.0, alpha(theme::RAIL_EDGE, 0.55)));
                 self.ell(painter, led, 3.2, alpha(BORDER, 0.35), Stroke::NONE);
             } else {
+                self.ell(painter, led, 5.2, theme::KNOB_WELL, Stroke::new(1.0, theme::KNOB_RIM));
                 let led_col = if dragging { theme::ACCENT } else { GREEN };
                 if u.led > 0.03 { self.ell(painter, led, 7.5, alpha(led_col, 0.15 * u.led), Stroke::NONE); }
                 self.ell(painter, led, 3.2, alpha(led_col, 0.25 + 0.75 * u.led), Stroke::NONE);
@@ -27802,6 +28005,14 @@ impl DemoApp {
     fn draw_meter(&self, painter: &egui::Painter, unit: usize) {
         let (x, bottom, pitch) = self.meter_geom(unit);
         let n = METER_SEGS;
+        let top = bottom - n as f32 * pitch;
+        let trough = self.xf.rect(Rect::from_min_max(
+            Pos2::new(x - 2.0, top - 2.0),
+            Pos2::new(x + METER_SEG_W + 2.0, bottom + 2.0),
+        ));
+        painter.rect_filled(trough, 2.0, theme::KNOB_WELL);
+        painter.rect_stroke(trough, 2.0, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Outside);
+
         let lit = lit_segments(meter_db_pos(self.meter), n);
         for i in 0..n {
             let seg = Rect::from_min_size(
@@ -27810,24 +28021,56 @@ impl DemoApp {
             );
             let col = theme::meter_color(i as f32 / (n - 1) as f32);
             let fill = if i < lit { col } else { theme::METER_TRACK };
-            painter.rect_filled(self.xf.rect(seg), 1.0, fill);
+            painter.rect_filled(self.xf.rect(seg), 0.0, fill);
+        }
+        // Subtle dB calibration ticks (0, -6, -12, -24 dBFS) in the gutter right of the trough.
+        let h = bottom - top;
+        if h >= 36.0 {
+            let tx0 = x + METER_SEG_W + 3.0;
+            let tx1 = x + METER_SEG_W + 6.0;
+            for (pos, col) in [
+                (1.0_f32, theme::CLIP_RED),
+                (0.9, theme::ACCENT),
+                (0.8, theme::CREAM_DIM),
+                (0.6, theme::CREAM_DIM),
+            ] {
+                let y = bottom - h * pos;
+                painter.line_segment(
+                    [self.xf.p(Vec2::new(tx0, y)), self.xf.p(Vec2::new(tx1, y))],
+                    Stroke::new(1.0, alpha(col, 0.75)),
+                );
+            }
         }
         // Peak-hold tick: 2px, accent — clip red once the peak hits ≥ 0.9.
         if meter_db_pos(self.meter_peak) > 0.02 {
             let i = ((meter_db_pos(self.meter_peak) * n as f32).ceil() as usize).clamp(1, n) - 1;
             let tick = Rect::from_min_size(
                 Pos2::new(x, bottom - (i + 1) as f32 * pitch - 2.0),
-                Vec2::new(22.0, 2.0),
+                Vec2::new(METER_SEG_W, 2.0),
             );
             let col = if self.meter_peak >= 0.9 { theme::CLIP_RED } else { theme::ACCENT };
             painter.rect_filled(self.xf.rect(tick), 0.8, col);
         }
         // Caption ON the meter column (above its top segment): attached to
         // the meter, not floating on the knob-label row (vision review).
-        let top = bottom - n as f32 * pitch;
-        // Left-aligned with the meter column and the title (face grid).
         if self.meter_caption_shown(unit) {
             self.text_tracked(painter, Vec2::new(x, top - 18.0), &self.caption_output_g, SUBTEXT);
+            if self.text_alpha > 0.01 {
+                let r = self.unit_rects[unit];
+                if r.width() >= 180.0 {
+                    let cap_w = self.caption_output_g.as_ref().map_or(44.0, |g| g.size.x);
+                    let db_g = painter.layout_no_wrap(
+                        db_readout(self.meter_peak),
+                        FontId::monospace(9.5),
+                        if self.meter_peak >= 0.9 { theme::CLIP_BRIGHT } else { theme::CREAM_DIM },
+                    );
+                    if x + cap_w + 8.0 + db_g.size().x <= r.right() - 40.0 {
+                        let mut tp = painter.clone();
+                        tp.set_opacity(self.text_alpha);
+                        tp.galley(self.xf.p(Vec2::new(x + cap_w + 8.0, top - 18.0)), db_g, theme::CREAM_DIM);
+                    }
+                }
+            }
         }
     }
 
@@ -28432,6 +28675,25 @@ impl DemoApp {
             let p = ui.painter();
             p.rect_filled(rect, theme::RADIUS_CONTROL, fill);
             p.rect_stroke(rect, theme::RADIUS_CONTROL, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+            if self.engine_stats.audio_live {
+                let bar_w = (rect.width() - 8.0).max(4.0);
+                let track = Rect::from_min_size(
+                    Pos2::new(rect.left() + 4.0, rect.bottom() - 3.0),
+                    Vec2::new(bar_w, 2.0),
+                );
+                p.rect_filled(track, 0.0, theme::METER_TRACK);
+                let frac = (self.engine_stats.dsp_percent as f32 / 100.0).clamp(0.0, 1.0);
+                if frac > 0.005 {
+                    use crate::engine_info::LoadLevel;
+                    let load_col = match LoadLevel::of(self.engine_stats.dsp_percent) {
+                        LoadLevel::Normal => theme::LIVE_TEAL,
+                        LoadLevel::High => theme::CABLE_AMBER,
+                        LoadLevel::Critical => theme::CLIP_RED,
+                    };
+                    let load_rect = Rect::from_min_size(track.min, Vec2::new((bar_w * frac).max(2.0), 2.0));
+                    p.rect_filled(load_rect, 0.0, load_col);
+                }
+            }
             let mid = |g: &Arc<egui::Galley>| rect.center().y - g.size().y * 0.5;
             let mut x = rect.left() + DspChip::PAD_X;
             p.galley(Pos2::new(x, mid(&chip.label)), chip.label.clone(), theme::CREAM_DIM);
@@ -28879,6 +29141,7 @@ impl DemoApp {
             u.channels = ch;
             u.sub = audio_in_sub(u.device.as_deref(), ch);
             u.sub_g = None;
+            u.natural_sub_w = 0.0;
         }
         if let Some(bus) = &self.bus {
             let _ = bus.lock().unwrap().send(Command::SetAudioIn { node, device: dev, channels: Some(ch) });
@@ -29271,10 +29534,11 @@ impl DemoApp {
         let has_bound = target.is_some_and(|(p, t)| self.knob_cc_mapping(u.node_id, p, t).is_some());
         let has_tag = (is_learning || has_bound) && self.text_alpha > 0.01;
         let text = self.knob_value_text(ui, ki);
+        let label_text = format!("{} · {}", k.label, text);
         let bounds = painter.clip_rect().shrink(4.0);
 
         if dragging {
-            let g = painter.layout_no_wrap(text, theme::medium_font(13.0), theme::INK);
+            let g = painter.layout_no_wrap(label_text, theme::medium_font(12.5), theme::INK);
             let pad = Vec2::new(8.0, 5.0);
             let sz = g.size() + pad * 2.0;
             let top_y = if has_tag { -r - 32.0 - sz.y } else { -r - 10.0 - sz.y };
@@ -29291,13 +29555,13 @@ impl DemoApp {
             let stroke = if fine {
                 Stroke::new(1.2, theme::ACCENT)
             } else {
-                Stroke::new(1.0, theme::HAIRLINE)
+                Stroke::new(1.0, theme::KNOB_RIM)
             };
             painter.rect_stroke(chip, 6.0, stroke, egui::StrokeKind::Inside);
             painter.galley(chip.min + pad, g, theme::INK);
         } else {
             // Subtle hover readout: quiet flat plate, rule 7 padding (8x4), no shadow.
-            let g = painter.layout_no_wrap(text, theme::medium_font(10.5), theme::CREAM_MID);
+            let g = painter.layout_no_wrap(label_text, theme::medium_font(10.5), theme::CREAM_MID);
             let pad = Vec2::new(8.0, 4.0);
             let sz = g.size() + pad * 2.0;
             let top_y = if has_tag { -r - 30.0 - sz.y } else { -r - 9.0 - sz.y };
@@ -29310,7 +29574,7 @@ impl DemoApp {
             }
             let chip = Rect::from_min_size(pos, sz);
             painter.rect_filled(chip, 3.0, theme::PAPER_SINK);
-            painter.rect_stroke(chip, 3.0, Stroke::new(1.0, theme::HAIRLINE), egui::StrokeKind::Inside);
+            painter.rect_stroke(chip, 3.0, Stroke::new(1.0, theme::KNOB_RIM), egui::StrokeKind::Inside);
             let mut tp = painter.clone();
             tp.set_opacity(self.text_alpha);
             tp.galley(chip.min + pad, g, theme::CREAM_MID);
@@ -29923,9 +30187,13 @@ impl DemoApp {
             let sr = xf.rect(r);
             let agent_t = self.agent_activity.node_alpha(u.node_id, self.ui_time);
             let pulse = self.agent_activity.node_pulse(u.node_id, self.ui_time, self.reduce_motion);
-            // Same flat plate treatment as the front (§4.4), dimmed when bypassed (#305).
-            painter.rect_filled(sr, 2.0, if bypassed { theme::PAPER_SINK } else { CHASSIS });
             let ht = self.unit_hover.get(ui).copied().unwrap_or(0.0);
+            painter.rect_filled(sr, 2.0, if bypassed { theme::PAPER_SINK } else { mix(theme::UNIT_FACE, theme::UNIT_FACE_HOVER, ht) });
+            if !bypassed {
+                let top_a = self.xf.p(r.left_top().to_vec2() + Vec2::new(2.0, 1.0));
+                let top_b = self.xf.p(r.right_top().to_vec2() + Vec2::new(-2.0, 1.0));
+                painter.line_segment([top_a, top_b], Stroke::new(1.0, alpha(theme::UNIT_TOP_EDGE, 0.75)));
+            }
             if dragging || unit_selected {
                 theme::inset_keyline(painter, sr, 2.0, theme::ACCENT, 2.0, 2.5);
             } else if agent_t > 0.01 {
@@ -29939,18 +30207,21 @@ impl DemoApp {
                 let base_a = if bypassed { 0.22 } else { 0.3 };
                 painter.rect_stroke(sr, 2.0, Stroke::new(1.0, alpha(rule, base_a + (1.0 - base_a) * ht)), egui::StrokeKind::Inside);
             }
-            let active = (!bypassed && u.led > 0.05) || dragging || unit_selected;
-            let strip = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(2.0, r.height() - 24.0));
+            let active = dragging || unit_selected;
+            let base_col = unit_category_color(u);
+            let strip = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(2.5, r.height() - 24.0));
             let strip_col = if active {
                 theme::ACCENT
             } else if bypassed {
                 alpha(BORDER, 0.35)
             } else if agent_t > 0.01 {
-                mix(BORDER, theme::AGENT_COLOR, agent_t)
+                mix(base_col, theme::AGENT_COLOR, agent_t)
+            } else if u.led > 0.05 {
+                mix(base_col, theme::LIVE_TEAL, (u.led * 0.5).min(0.6))
             } else {
-                BORDER
+                base_col
             };
-            self.draw_label_rule(painter, strip, strip_col, self.joint_units.contains(&ui) && strip_col == BORDER);
+            self.draw_label_rule(painter, strip, strip_col, self.joint_units.contains(&ui) && !active && !bypassed && agent_t <= 0.01);
         }
 
         let (hl, has_focus, is_selection) = self.back_cable_highlights();
@@ -29981,7 +30252,7 @@ impl DemoApp {
             }
             let label_painter = painter.with_clip_rect(sr.intersect(painter.clip_rect()));
             self.draw_cpu_badge(&label_painter, ui, Side::Back);
-            let plate_bg = if bypassed { theme::PAPER_SINK } else { CHASSIS };
+            let plate_bg = if bypassed { theme::PAPER_SINK } else { theme::UNIT_FACE };
             for (ji, j) in u.jacks.iter().enumerate() {
                 let c = self.jack_pos(ui, ji);
                 let (jw, jh) = j.label_g.as_ref().map_or((0.0, 0.0), |g| (g.size.x, g.size.y));
@@ -30066,6 +30337,11 @@ impl DemoApp {
     }
 
     fn cable_color(&self, c: &Cable) -> Color32 {
+        let warm = self.master_idx().map(|m| knob_val(&self.units[m], P_WARM, 0.15)).unwrap_or(0.15);
+        self.cable_color_with_warm(c, warm)
+    }
+
+    fn cable_color_with_warm(&self, c: &Cable, warm: f32) -> Color32 {
         let mut col = c.color;
         if c.kind == PortKind::Audio && c.color == theme::AUDIO_CREAM {
             // Subtle flat warm shift toward the accent (§4.10), ONLY for the
@@ -30077,7 +30353,6 @@ impl DemoApp {
                     t += INSTRUMENT_CABLE_WARMTH;
                 }
             }
-            let warm = self.master_idx().map(|m| knob_val(&self.units[m], P_WARM, 0.15)).unwrap_or(0.15);
             t += warm * 0.15;
             col = mix(col, ORANGE, t);
         }
@@ -30086,9 +30361,14 @@ impl DemoApp {
 
     fn draw_cables(&self, painter: &egui::Painter, hl: &[bool; MAX_CABLES], has_focus: bool, is_selection: bool) {
         let xf = &self.xf;
-        let volume = self.master_idx()
+        let master = self.master_idx();
+        let volume = master
             .map(|m| 0.15 + knob_val(&self.units[m], P_VOL, 0.75) * 0.85)
             .unwrap_or(0.83);
+        let warm = master
+            .map(|m| knob_val(&self.units[m], P_WARM, 0.15))
+            .unwrap_or(0.15);
+        let mut pts: Vec<Pos2> = Vec::with_capacity(rope::MAX_SAMPLES);
         for (ci, c) in self.cables.iter().enumerate() {
             if !self.visible(c.src) || !self.visible(c.dst) { continue; }
             let hovered = matches!(self.hover, Some(Hit::Cable(id, _)) if id == c.id);
@@ -30112,14 +30392,19 @@ impl DemoApp {
                 1.0 - (1.0 - t).powi(3)
             };
             if draw_t <= 0.01 { continue; }
-            let pts: Vec<Pos2> = if draw_t >= 0.999 {
-                c.pts[..c.n].iter().map(|p| xf.p(p.to_vec2())).collect()
+            pts.clear();
+            pts.reserve(c.n);
+            if draw_t >= 0.999 {
+                pts.extend(c.pts[..c.n].iter().map(|p| xf.p(p.to_vec2())));
             } else {
-                c.arc_slice(0.0, draw_t).into_iter().map(|p| xf.p(p.to_vec2())).collect()
-            };
-            let mut col = self.cable_color(c);
+                let (i0, _) = c.arc_seg(0.0);
+                let (i1, _) = c.arc_seg(draw_t);
+                pts.push(xf.p(c.point_at_arc(0.0).to_vec2()));
+                pts.extend(c.pts[i0 + 1..=i1].iter().map(|p| xf.p(p.to_vec2())));
+                pts.push(xf.p(c.point_at_arc(draw_t).to_vec2()));
+            }
+            let mut col = self.cable_color_with_warm(c, warm);
             let edge_at = self.agent_activity.edge_alpha(c.id, self.ui_time);
-            let cable_shape = |w: f32, col: Color32| Shape::line(pts.clone(), Stroke::new(w, col));
 
             // One flat stroke per cable, round caps (§4.10). Selection = the
             // accent color swap + dimming the rest (cable_alpha) — no glow,
@@ -30133,10 +30418,10 @@ impl DemoApp {
                     width += 0.8;
                 }
             } else if edge_at > 0.01 {
-                painter.add(cable_shape(width + 3.0, alpha(theme::AGENT_COLOR, a * edge_at * 0.45)));
+                painter.add(Shape::line(pts.clone(), Stroke::new(width + 3.0, alpha(theme::AGENT_COLOR, a * edge_at * 0.45))));
                 col = mix(col, theme::AGENT_COLOR, edge_at * 0.85);
             }
-            painter.add(cable_shape(width, alpha(col, a)));
+            painter.add(Shape::line(std::mem::take(&mut pts), Stroke::new(width, alpha(col, a))));
         }
         for f in &self.fading_cables {
             let a = f.alpha.clamp(0.0, 1.0);
@@ -30163,14 +30448,14 @@ impl DemoApp {
                             || (j.dir == Dir::In && cb.dst == ui && cb.dst_port == j.port))
                 });
                 let compat = self.compatible(ui, ji);
-                // Flat socket (§4.12): DARK_PANEL fill + 1.2px hairline.
+                // Machined socket plate: recessed well + 1.2px hairline.
                 let socket = Rect::from_center_size(c.to_pos2(), Vec2::splat(24.0));
-                painter.rect_filled(xf.rect(socket), 2.0, CHASSIS);
+                painter.rect_filled(xf.rect(socket), 2.0, theme::KNOB_WELL);
                 let sock_stroke = if hovered || traced_end {
                     let ring_col = if is_selection && traced_end { theme::ACCENT } else { kind.color() };
                     Stroke::new(1.5, alpha(ring_col, if hovered { 0.9 } else { 0.65 }))
                 } else {
-                    Stroke::new(1.2, BORDER)
+                    Stroke::new(1.2, theme::RAIL_EDGE)
                 };
                 painter.rect_stroke(xf.rect(socket), 2.0, sock_stroke, egui::StrokeKind::Inside);
                 if compat {
@@ -30182,8 +30467,8 @@ impl DemoApp {
                     let disc_a = if hovered || compat { 0.16 } else { 0.10 };
                     self.ell(painter, c, 16.0, alpha(kind.color(), disc_a), Stroke::NONE);
                 }
-                self.ell(painter, c, 6.5, Color32::from_rgb(0x10, 0x10, 0x10),
-                    Stroke::new(1.4, if hovered { mix(RING, WHITE, 0.35) } else { RING }));
+                self.ell(painter, c, 7.2, Color32::from_rgb(0x0D, 0x0C, 0x0B),
+                    Stroke::new(1.6, if hovered { mix(theme::KNOB_RIM, WHITE, 0.35) } else { theme::KNOB_RIM }));
                 // Center terminal: audio round, MIDI square (§3 separability).
                 let ta = alpha(kind.color(), if compat || hovered || traced_end { 1.0 } else { 0.8 });
                 match kind {
@@ -30709,6 +30994,7 @@ impl DemoApp {
     }
 
     fn draw_help(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        self.ensure_help_galleys(ui.ctx());
         // Help modal (§4.16): ink scrim over paper, a second appearance of
         // the hero-panel motif — flat near-black card, radius 28, no border.
         let painter = ui.painter().clone();
@@ -31381,6 +31667,14 @@ fn paint_switch_button(painter: &egui::Painter, rect: Rect, on: bool, hovered: b
     }
 }
 
+const DETENT_LUT: [(f32, f32); 5] = [
+    (-0.7071068, 0.7071068),
+    (-0.9238795, -0.3826834),
+    (0.0, -1.0),
+    (0.9238795, -0.3826834),
+    (0.7071068, 0.7071068),
+];
+
 fn paint_knob_dial(
     painter: &egui::Painter,
     map: impl Fn(Vec2) -> Pos2,
@@ -31396,25 +31690,52 @@ fn paint_knob_dial(
 ) {
     let sc = map(center);
     let r = radii.x.min(radii.y);
-    let ring = Stroke::new(if r < 12.0 { 1.2 } else { 1.5 }, border_col);
-    if (radii.x - radii.y).abs() < 0.05 {
-        painter.circle_stroke(sc, radii.x, ring);
+    let cap_col = if hovered || dragging {
+        mix(theme::KNOB_CAP, theme::CREAM, 0.05)
     } else {
-        painter.add(egui::Shape::ellipse_stroke(sc, radii, ring));
+        theme::KNOB_CAP
+    };
+    let rim_col = if hovered || dragging || border_col != BORDER {
+        border_col
+    } else {
+        theme::KNOB_RIM
+    };
+    let ring = Stroke::new(if r < 12.0 { 1.1 } else { 1.3 }, rim_col);
+    let well_w = (r * 0.14).max(1.6);
+    if (radii.x - radii.y).abs() < 0.05 {
+        painter.circle(sc, radii.x * 0.93, cap_col, Stroke::new(well_w, theme::KNOB_WELL));
+        painter.circle_stroke(sc, radii.x * 0.86, ring);
+    } else {
+        painter.add(egui::Shape::ellipse_filled(sc, radii, theme::KNOB_WELL));
+        painter.add(egui::Shape::ellipse_filled(sc, radii * 0.86, cap_col));
+        painter.add(egui::Shape::ellipse_stroke(sc, radii * 0.86, ring));
+    }
+    if r >= 12.0 {
+        for (i, &(cx, cy)) in DETENT_LUT.iter().enumerate() {
+            let dir = Vec2::new(cx, cy);
+            let p0 = map(center + dir * (r + 1.2));
+            let p1 = map(center + dir * (r + if i == 2 { 3.2 } else { 2.5 }));
+            let tick_col = if i == 2 { theme::alpha(theme::CREAM_MID, 0.55) } else { theme::KNOB_RIM };
+            painter.line_segment([p0, p1], Stroke::new(1.0, tick_col));
+        }
     }
     let track_w = if r < 12.0 { 1.5 } else { 2.0 };
     let arc_w = if r < 12.0 { 1.8 } else { 2.4 };
     theme::value_arc_sized(painter, &map, center, r, arc_gap, dot_r, track_w, arc_w, value, accent);
     if dragging {
-        let disc = Rect::from_center_size(sc, Vec2::splat(2.0 * r));
-        theme::inset_keyline(painter, disc, r, accent, if r < 12.0 { 1.5 } else { 2.0 }, if r < 12.0 { 1.8 } else { 2.5 });
+        let disc = Rect::from_center_size(sc, Vec2::splat(2.0 * r * 0.86));
+        theme::inset_keyline(painter, disc, r * 0.86, accent, if r < 12.0 { 1.5 } else { 2.0 }, if r < 12.0 { 1.8 } else { 2.5 });
     }
     let a0 = 135.0f32.to_radians();
     let sweep = 270.0f32.to_radians();
     let ang = a0 + sweep * value;
-    let tip = map(center + Vec2::new(ang.cos(), ang.sin()) * (r * 0.62));
-    let _ = hovered;
-    painter.line_segment([sc, tip], Stroke::new(if r < 12.0 { 1.6 } else { 2.0 }, TEXT));
+    let dir = Vec2::new(ang.cos(), ang.sin());
+    let inner = map(center + dir * (r * 0.26));
+    let tip = map(center + dir * (r * 0.78));
+    painter.line_segment([inner, tip], Stroke::new(if r < 12.0 { 1.6 } else { 2.0 }, TEXT));
+    if (radii.x - radii.y).abs() < 0.05 && r >= 12.0 {
+        painter.circle_filled(sc, r * 0.14, theme::KNOB_WELL);
+    }
 }
 
 /// Grid rects of one mixer slot row: (quick-knob box at the right edge,
@@ -31634,7 +31955,7 @@ fn paint_fader_meter(p: &egui::Painter, r: Rect, level: f32) {
         let sr = Rect::from_min_size(Pos2::new(r.left(), y + 1.0), egui::vec2(r.width(), seg_h - 2.0));
         let t = (i as f32 + 0.5) / segs as f32;
         let colour = theme::meter_color(meter_db_pos(fader_gain(t)));
-        p.rect_filled(sr, 1.0, if i < lit { colour } else { theme::METER_TRACK });
+        p.rect_filled(sr, 0.0, if i < lit { colour } else { theme::METER_TRACK });
     }
 }
 
@@ -31852,7 +32173,7 @@ fn paint_meter(p: &egui::Painter, r: Rect, level: f32, peak: f32) {
         let sr = Rect::from_min_size(Pos2::new(r.left(), y + 1.0), egui::vec2(r.width(), seg_h - 2.0));
         let t = (i as f32 + 0.5) / segs as f32;
         let on = i < lit || (peak_i > 0 && i + 1 == peak_i);
-        p.rect_filled(sr, 1.0, if on { theme::meter_color(t) } else { theme::METER_TRACK });
+        p.rect_filled(sr, 0.0, if on { theme::meter_color(t) } else { theme::METER_TRACK });
     }
 }
 
@@ -31888,6 +32209,9 @@ impl DemoApp {
         // Subtitles first: a changed instrument name is laid out this frame.
         self.refresh_instrument_subs();
         self.ensure_galleys(&ctx);
+        if self.show_help {
+            self.ensure_help_galleys(&ctx);
+        }
 
         // eframe applies the window's scale after the app creator runs, so an
         // override lives here, on the frame path.
@@ -31992,7 +32316,12 @@ impl DemoApp {
         self.sync_main_knobs();
         self.sync_midi_knobs();
         if self.step_rack_zoom(dt) { ctx.request_repaint(); }
-        self.layout(rect);
+        let need_rack_layout = self.stage_view == StageView::Rack
+            || self.unit_rects.len() != self.units.len()
+            || self.unit_rects.first().is_some_and(|r| !r.is_positive());
+        if need_rack_layout {
+            self.layout(rect);
+        }
         if let Some(node) = self.nav_pan_target.take() {
             let old_pan = self.rack_pan;
             self.pan_rack_to_unit(node);
@@ -32001,7 +32330,9 @@ impl DemoApp {
         if self.mixer_flash.is_some_and(|(_, exp)| self.ui_time >= exp) {
             self.mixer_flash = None;
         }
-        self.fit_plugin_knobs();
+        if need_rack_layout {
+            self.fit_plugin_knobs();
+        }
         // The Enter that leaves a text field belongs to the field: the Enter
         // that submits the chat must not also open quick-add. Only in the
         // frame the focus left a field; one that keeps it (quick-add's search,
@@ -32022,10 +32353,18 @@ impl DemoApp {
         self.publish_pins();
         self.refresh_knob_readouts();
 
-        self.tessellate();
+        if (self.stage_view == StageView::Rack && (self.side == Side::Back || self.flipping || self.pending.is_some()))
+            || self.cables.iter().any(|c| c.n < 2 && c.rope.is_some())
+        {
+            self.tessellate();
+        }
         if !self.show_help {
             self.help_card_rect = Rect::NOTHING;
         }
+        if self.stage_view == StageView::Plugins && self.prev_stage_view != StageView::Plugins {
+            self.fx_chains_count = None;
+        }
+        self.prev_stage_view = self.stage_view;
         if self.stage_view != StageView::Rack {
             self.back_controls_rect = Rect::NOTHING;
             self.rack_file_rect = Rect::NOTHING;
@@ -33640,7 +33979,7 @@ mod matrix_ui_tests {
         // User 2026-11-15: no RIG INPUTS chips in the top bar — the brand sits there.
         let bar_chips = texts.iter().filter(|(s, r)| (s == "K" || s == "H") && r.top() < 60.0).count();
         assert_eq!(bar_chips, 0, "no K/H chips in the top bar: {texts:?}");
-        assert!(texts.iter().any(|(s, _)| s == "k"), "wordmark painted (tracked per-char): {texts:?}");
+        assert!(texts.iter().any(|(s, _)| s == "kabelsalat"), "wordmark painted: {texts:?}");
         assert!(texts.iter().all(|(s, _)| !s.contains("Laptop") && !s.contains("laptop")));
         // The matrix keeps ONE Keyboard row (its rig-A cell is the old K chip);
         // the top bar adds a "Keyboard" toggle for the bottom software keyboard.
@@ -35458,7 +35797,11 @@ mod rig_switch_tests {
         let header_rect = |texts: &[(String, Rect, bool)], label: &str| -> Rect {
             let mut r = Rect::NOTHING;
             let chars: Vec<String> = label.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_string()).collect();
+            let flat: String = chars.concat();
             let modal: Vec<&(String, Rect, bool)> = texts.iter().filter(|(_, _, m)| *m).collect();
+            if let Some((_, tr, _)) = modal.iter().find(|(t, _, _)| t == label || t.split_whitespace().collect::<String>() == flat) {
+                return *tr;
+            }
             for win in modal.windows(chars.len()) {
                 if win.iter().zip(&chars).all(|((t, _, _), ch)| t == ch)
                     && win.iter().all(|(_, cr, _)| (cr.top() - win[0].1.top()).abs() < 4.0)
@@ -36055,7 +36398,7 @@ mod audio_viz_tests {
             let sub_w = u.sub_g.as_ref().unwrap().size.x;
             assert!(name_w <= (w - UNIT_NAME_INSET).max(0.0) + 1.0 || u.name_g.as_ref().unwrap().text() == "…",
                 "unit {} name {name_w}px overflows {w}px", u.name);
-            assert!(sub_w <= (w - UNIT_SUB_INSET).max(0.0) + 1.0 || u.sub_g.as_ref().unwrap().chars.len() == 1,
+            assert!(sub_w <= (w - UNIT_SUB_INSET).max(0.0) + 1.0 || u.sub_g.as_ref().unwrap().galley.text().chars().count() == 1,
                 "unit {} subtitle {sub_w}px overflows {w}px", u.name);
             if u.label_fit_w.is_finite() { shrunk += 1; }
         }
@@ -47453,15 +47796,15 @@ mod precision_knob_tests {
         // Hover over Delay TIME (default 0.4 -> "219 ms").
         t += 0.1;
         let hover_texts = run_at(&mut app, &ctx, size, t, vec![egui::Event::PointerMoved(pos)]);
-        assert!(hover_texts.iter().any(|s| s == "219 ms"), "hover readout should show '219 ms': {hover_texts:?}");
-        assert!(!hover_texts.iter().any(|s| s == "0.40"), "raw normalized 0.40 must not be shown: {hover_texts:?}");
+        assert!(hover_texts.iter().any(|s| s == "TIME · 219 ms"), "hover readout should show 'TIME · 219 ms': {hover_texts:?}");
+        assert!(!hover_texts.iter().any(|s| s.contains("0.40")), "raw normalized 0.40 must not be shown: {hover_texts:?}");
 
         // Drag Delay TIME -> drag chip shows formatted ms/s.
         t += 0.1;
         let drag_texts = run_at(&mut app, &ctx, size, t, vec![
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
         ]);
-        assert!(drag_texts.iter().any(|s| s == "219 ms"), "drag chip should show '219 ms': {drag_texts:?}");
+        assert!(drag_texts.iter().any(|s| s == "TIME · 219 ms"), "drag chip should show 'TIME · 219 ms': {drag_texts:?}");
         t += 0.1;
         run_at(&mut app, &ctx, size, t, vec![
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },

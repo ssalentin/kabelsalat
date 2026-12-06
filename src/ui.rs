@@ -47796,15 +47796,15 @@ mod precision_knob_tests {
         // Hover over Delay TIME (default 0.4 -> "219 ms").
         t += 0.1;
         let hover_texts = run_at(&mut app, &ctx, size, t, vec![egui::Event::PointerMoved(pos)]);
-        assert!(hover_texts.iter().any(|s| s == "219 ms"), "hover readout should show '219 ms': {hover_texts:?}");
-        assert!(!hover_texts.iter().any(|s| s == "0.40"), "raw normalized 0.40 must not be shown: {hover_texts:?}");
+        assert!(hover_texts.iter().any(|s| s == "TIME · 219 ms"), "hover readout should show 'TIME · 219 ms': {hover_texts:?}");
+        assert!(!hover_texts.iter().any(|s| s.contains("0.40")), "raw normalized 0.40 must not be shown: {hover_texts:?}");
 
         // Drag Delay TIME -> drag chip shows formatted ms/s.
         t += 0.1;
         let drag_texts = run_at(&mut app, &ctx, size, t, vec![
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
         ]);
-        assert!(drag_texts.iter().any(|s| s == "219 ms"), "drag chip should show '219 ms': {drag_texts:?}");
+        assert!(drag_texts.iter().any(|s| s == "TIME · 219 ms"), "drag chip should show 'TIME · 219 ms': {drag_texts:?}");
         t += 0.1;
         run_at(&mut app, &ctx, size, t, vec![
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },

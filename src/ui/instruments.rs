@@ -132,6 +132,8 @@ impl DemoApp {
 
     fn history(&self, p: &egui::Painter, r: Rect, signal: &Signal, ink: Color32) {
         let mut mesh = egui::Mesh::default();
+        mesh.reserve_vertices((BINS + 8) * 4);
+        mesh.reserve_triangles((BINS + 8) * 2);
         let center = r.center().y;
         let pitch = r.width() / BINS as f32;
         let base = Rect::from_center_size(r.center(), Vec2::new(r.width(), 1.0));
@@ -154,9 +156,24 @@ impl DemoApp {
         p.add(Shape::mesh(mesh));
     }
 
-    /// Return false for the dense layout, which keeps the original knob-row readouts.
+    /// The dense variant occupies the existing readout beside the knob row.
+    fn compact_display(&self, i: usize) -> Option<Rect> {
+        let u = &self.units[i];
+        if u.transport
+            || !matches!(
+                u.node_kind,
+                UnitKind::Clap | UnitKind::Dsp(DspKind::Eq3 | DspKind::Filter | DspKind::Saturation | DspKind::Reverb)
+            )
+        {
+            return None;
+        }
+        let (left, w) = self.display_area(i);
+        (w >= 100.0).then(|| Rect::from_min_size(Pos2::new(left, self.knob_row_y(i) - 20.0), Vec2::new(w, 40.0)))
+    }
+
     pub(super) fn instrument_panel(&self, p: &egui::Painter, i: usize) -> bool {
-        let Some(panel) = self.panel_rect(i) else {
+        let full = self.panel_rect(i);
+        let Some(panel) = full.or_else(|| self.compact_display(i)) else {
             return false;
         };
         let u = &self.units[i];
@@ -166,12 +183,16 @@ impl DemoApp {
         }
         p.rect_filled(screen, 5.0, theme::KNOB_WELL);
         p.rect_stroke(screen, 5.0, Stroke::new(1.0, theme::KNOB_RIM), egui::StrokeKind::Inside);
-        let r = panel.shrink2(Vec2::new(12.0, 10.0));
+        let r = panel.shrink2(if full.is_some() {
+            Vec2::new(12.0, 10.0)
+        } else {
+            Vec2::new(7.0, 5.0)
+        });
         let ink = unit_category_color(u);
         let (left, w) = self.display_area(i);
         let value = Rect::from_min_size(Pos2::new(left, self.knob_row_y(i) - 17.0), Vec2::new(w, 34.0));
         let readout = |s: &str, col| {
-            if w >= 64.0 {
+            if full.is_some() && w >= 64.0 {
                 self.panel_label(p, value, s, 18.0, col);
             }
         };
@@ -236,6 +257,7 @@ impl DemoApp {
             UnitKind::Dsp(DspKind::Reverb) => {
                 let size = knob_val(u, 1, 0.5);
                 let wet = knob_val(u, 0, 0.35);
+                let mut tail = egui::Mesh::default();
                 for i in 0..48 {
                     let f = i as f32 / 48.0;
                     let h = r.height() * wet.sqrt() * (-f * (7.0 - 5.0 * size)).exp();
@@ -243,8 +265,9 @@ impl DemoApp {
                         Pos2::new(r.left() + (f + 0.01) * r.width(), r.center().y),
                         Vec2::new(r.width() / 80.0, h.max(1.0)),
                     );
-                    p.rect_filled(self.xf.rect(bar), 0.0, theme::CABLE_CYAN);
+                    tail.add_colored_rect(self.xf.rect(bar), theme::CABLE_CYAN);
                 }
+                p.add(Shape::mesh(tail));
                 readout(&format!("{:.0}% wet", wet * 100.0), theme::CABLE_CYAN);
             }
             UnitKind::Dsp(DspKind::Eq3 | DspKind::Filter | DspKind::Saturation) => {
@@ -253,6 +276,9 @@ impl DemoApp {
             }
             _ => {
                 self.history(p, r, &u.signal, ink);
+                if full.is_none() {
+                    return true;
+                }
                 let patch = self
                     .voice_slot_of_node(u.node_id)
                     .and_then(|slot| self.patch_names.get(slot))
@@ -284,6 +310,9 @@ impl DemoApp {
         let first = ((anchor / 12).saturating_sub(2)).min(6) * 12;
         let area = Rect::from_center_size(r.center(), Vec2::new(r.width(), (r.width() * 0.32).min(r.height() - 16.0)));
         let pitch = area.width() / 29.0;
+        let mut keys = egui::Mesh::default();
+        keys.reserve_vertices(49 * 4);
+        keys.reserve_triangles(49 * 2);
         let mut whites = 0;
         for n in first..=first + 48 {
             if matches!(n % 12, 1 | 3 | 6 | 8 | 10) {
@@ -303,7 +332,7 @@ impl DemoApp {
             } else {
                 theme::CREAM_META
             };
-            p.rect_filled(self.xf.rect(key), 1.0, mix(base, tint, self.note_leds[n]));
+            keys.add_colored_rect(self.xf.rect(key), mix(base, tint, self.note_leds[n]));
             if n % 12 == 0 && pitch >= 6.0 && n != first + 48 {
                 self.face_text(
                     p,
@@ -325,9 +354,8 @@ impl DemoApp {
                 area.min + Vec2::new((whites as f32 - 0.35) * pitch, 0.0),
                 Vec2::new(pitch * 0.62, area.height() * 0.59),
             );
-            p.rect_filled(
+            keys.add_colored_rect(
                 self.xf.rect(key),
-                1.0,
                 mix(
                     theme::PAPER_SINK,
                     if u.split.is_some_and(|s| n >= s as usize) {
@@ -339,6 +367,7 @@ impl DemoApp {
                 ),
             );
         }
+        p.add(Shape::mesh(keys));
         if area.top() - r.top() >= 32.0 {
             let held = self.held_note_list();
             let title = if held.is_empty() {
@@ -440,6 +469,8 @@ impl DemoApp {
         }
         let bars = (((r.width() - 22.0) / 6.0) as usize).clamp(10, 48);
         let mut mesh = egui::Mesh::default();
+        mesh.reserve_vertices(bars * 8);
+        mesh.reserve_triangles(bars * 4);
         for (i, label) in ["L", "R"].into_iter().enumerate() {
             let y = r.top() + h + header + (i as f32 + 0.5) * row;
             self.face_text(
@@ -658,7 +689,7 @@ impl DemoApp {
         ) {
             return None;
         }
-        let panel = self.panel_rect(i)?;
+        let panel = self.panel_rect(i).or_else(|| self.compact_display(i))?;
         if !panel.contains(at) {
             return None;
         }
@@ -700,5 +731,10 @@ mod tests {
             assert_eq!(app.units[i].knobs[k].param, Some(param));
         }
         assert_eq!(app.curve_control(i, Pos2::ZERO), None);
+        app.unit_rects[i].set_height(154.0);
+        assert!(app.panel_rect(i).is_none());
+        let compact = app.compact_display(i).unwrap();
+        assert_eq!(app.curve_control(i, compact.left_center()), Some(0));
+        assert_eq!(app.curve_control(i, compact.right_center()), Some(1));
     }
 }

@@ -30502,7 +30502,22 @@ impl DemoApp {
             pts.clear();
             pts.reserve(c.n);
             if draw_t >= 0.999 {
-                pts.extend(c.pts[..c.n].iter().map(|p| xf.p(p.to_vec2())));
+                // Keep both ends and every bend. On long straight spans skip
+                // alternate samples only when their deviation is subpixel.
+                // Physics, picking and pulse travel retain the full path.
+                let tolerance = 0.32 / self.rack_zoom.max(1.0);
+                for (i, &p) in c.pts[..c.n].iter().enumerate() {
+                    if i % 2 == 1 && i + 1 < c.n {
+                        let a = c.pts[i - 1];
+                        let ab = c.pts[i + 1] - a;
+                        let ap = p - a;
+                        let along = ap.dot(ab);
+                        let len2 = ab.length_sq();
+                        let cross = ab.x * ap.y - ab.y * ap.x;
+                        if along > 0.0 && along < len2 && cross * cross <= tolerance * tolerance * len2 { continue; }
+                    }
+                    pts.push(xf.p(p.to_vec2()));
+                }
             } else {
                 let (i0, _) = c.arc_seg(0.0);
                 let (i1, _) = c.arc_seg(draw_t);
@@ -31889,15 +31904,11 @@ fn fit_galley(painter: &egui::Painter, text: &str, font: fn(f32) -> egui::FontId
             return g;
         }
     }
-    let chars: Vec<char> = text.chars().collect();
-    for n in (1..chars.len()).rev() {
-        let t = format!("{}\u{2026}", chars[..n].iter().collect::<String>());
-        let g = painter.layout_no_wrap(t, font(last), color);
-        if g.size().x <= max_w {
-            return g;
-        }
-    }
-    painter.layout_no_wrap("\u{2026}".into(), font(last), color)
+    // A long patch name in a narrow insert used to lay out every suffix
+    // on every frame. Ask the shaper to truncate in a single pass.
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font(last), color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    painter.layout_job(job)
 }
 
 const SLOT_NAME_SIZES: [f32; 2] = [11.0, 10.5];
@@ -31923,7 +31934,7 @@ fn paint_slot_texts(
     let cap_g = caption.map(|c| {
         let name_w = fit_galley(painter, name, name_font, &SLOT_NAME_SIZES, f32::INFINITY, name_col).size().x;
         let beside_whole_name = fit_galley(painter, c, theme::medium_font, &SLOT_CAPTION_SIZES, avail - name_w - GAP, cap_col);
-        if beside_whole_name.text() == c {
+        if !beside_whole_name.elided && beside_whole_name.text() == c {
             beside_whole_name
         } else {
             fit_galley(painter, c, theme::medium_font, &SLOT_CAPTION_SIZES, (avail - name_w - GAP).max(avail * 0.45), cap_col)
@@ -32068,13 +32079,16 @@ fn paint_fader_meter(p: &egui::Painter, r: Rect, level: f32) {
     let segs = ((r.height() / 6.0) as usize).max(4);
     let seg_h = r.height() / segs as f32;
     let lit = if level < 0.001 { 0 } else { lit_segments(fader_pos(level).max(0.001), segs) };
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(segs * 4);
+    mesh.reserve_triangles(segs * 2);
     for i in 0..segs {
         let y = r.bottom() - (i + 1) as f32 * seg_h;
         let sr = Rect::from_min_size(Pos2::new(r.left(), y + 1.0), egui::vec2(r.width(), seg_h - 2.0));
         let t = (i as f32 + 0.5) / segs as f32;
-        let colour = theme::meter_color(meter_db_pos(fader_gain(t)));
-        p.rect_filled(sr, 0.0, if i < lit { colour } else { theme::METER_TRACK });
+        mesh.add_colored_rect(sr, if i < lit { theme::meter_color(meter_db_pos(fader_gain(t))) } else { theme::METER_TRACK });
     }
+    p.add(Shape::mesh(mesh));
 }
 
 /// Unity (0 dB) sits at the top of the travel; dragging within this distance
@@ -32291,13 +32305,17 @@ fn paint_meter(p: &egui::Painter, r: Rect, level: f32, peak: f32) {
     let seg_h = r.height() / segs as f32;
     let lit = lit_segments(level, segs);
     let peak_i = (peak.clamp(0.0, 1.0) * segs as f32).round() as usize;
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(segs * 4);
+    mesh.reserve_triangles(segs * 2);
     for i in 0..segs {
         let y = r.bottom() - (i + 1) as f32 * seg_h;
         let sr = Rect::from_min_size(Pos2::new(r.left(), y + 1.0), egui::vec2(r.width(), seg_h - 2.0));
         let t = (i as f32 + 0.5) / segs as f32;
         let on = i < lit || (peak_i > 0 && i + 1 == peak_i);
-        p.rect_filled(sr, 0.0, if on { theme::meter_color(t) } else { theme::METER_TRACK });
+        mesh.add_colored_rect(sr, if on { theme::meter_color(t) } else { theme::METER_TRACK });
     }
+    p.add(Shape::mesh(mesh));
 }
 
 fn drag_only(r: egui::Response) -> egui::Response {

@@ -5,7 +5,8 @@
 //! dropped file reaches the patch, the mix or the setlist. Its own keyboard
 //! controls are `←` / `→` and `PageUp` / `PageDown` for parts (`Shift` for
 //! songs), `↑` / `↓` to scroll song notes, `Space` for master transport /
-//! click, `J` to preview a song, `N` for large notes, `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
+//! click, `J` to preview a song, `P` / `N` / `C` to switch layouts,
+//! `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
 //! it), the Panic button, and `Esc` held until its line fills and then let go
 //! to leave. Hardware MIDI, the engine and agents keep running: a foot switch
 //! still steps the part, and the screen follows.
@@ -175,12 +176,16 @@ fn paint_bar(p: &egui::Painter, r: Rect, pos: f32, peak: Option<f32>, floor_db: 
     let seg_w = r.width() / segs as f32;
     let lit = lit_segments(pos, segs);
     let peak_i = peak.map(|v| ((v.clamp(0.0, 1.0) * segs as f32).ceil() as usize).min(segs));
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(segs * 4);
+    mesh.reserve_triangles(segs * 2);
     for i in 0..segs {
         let sr = Rect::from_min_size(Pos2::new(r.left() + i as f32 * seg_w + 1.0, r.top()), Vec2::new(seg_w - 2.0, r.height()));
         let db = floor_db * (1.0 - (i as f32 + 0.5) / segs as f32);
         let on = i < lit || peak_i.is_some_and(|k| k > 0 && i + 1 == k);
-        p.rect_filled(sr, 1.0, if on { theme::meter_color((db - MASTER_FLOOR_DB) / -MASTER_FLOOR_DB) } else { theme::METER_TRACK });
+        mesh.add_colored_rect(sr, if on { theme::meter_color((db - MASTER_FLOOR_DB) / -MASTER_FLOOR_DB) } else { theme::METER_TRACK });
     }
+    p.add(Shape::mesh(mesh));
 }
 
 /// A sliding window over the song form, including previous and upcoming

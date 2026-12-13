@@ -222,6 +222,9 @@ fn hero_block(p: &egui::Painter, board: &Board, hero: Rect, scale: f32) -> HeroB
 }
 
 fn paint_title(p: &egui::Painter, board: &Board, hero: Rect) {
+    // A zoom change can leave no space between the fixed bars for one frame.
+    // Never pass that transient negative height to the font rasterizer.
+    if hero.height() < 20.0 || hero.width() < 64.0 { return; }
     // When the chart takes centre stage, keep the live song, part and
     // tempo readable in one row instead of shrinking the whole title card.
     if hero.height() < 132.0 {
@@ -355,6 +358,7 @@ impl DemoApp {
             ]
             .into_iter()
             .find(|&(m, k, _)| i.consume_key(m, k))
+            .filter(|_| self.show_mode.as_ref().is_none_or(|show| show.jump.is_none()))
             .map(|(_, _, a)| a);
             let play = !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Space);
             let tap = i.consume_key(Modifiers::SHIFT, Key::T);
@@ -369,7 +373,6 @@ impl DemoApp {
             (step, play, tap, tuner, scroll)
         });
         if let Some(action) = step {
-            if let Some(show) = &mut self.show_mode { show.jump = None; }
             let _ = self.step_setlist(action);
         }
         if toggle_play {
@@ -1048,7 +1051,7 @@ pub(super) mod tests {
         settle(&mut app, &ctx, WIDE);
         let initial = app.setlist.active;
         let before = protected(&mut app);
-        for k in [Key::J, Key::ArrowDown, Key::ArrowUp, Key::Num9, Key::Enter] {
+        for k in [Key::J, Key::ArrowDown, Key::ArrowUp, Key::ArrowRight, Key::PageDown, Key::Num9, Key::Enter] {
             tap(&mut app, &ctx, k, Modifiers::NONE);
             assert_eq!(app.setlist.active, initial);
         }

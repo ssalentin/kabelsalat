@@ -43,6 +43,10 @@ impl Jump {
     }
 
     pub(super) fn paint(&mut self, p: &egui::Painter, rect: Rect, sl: &Setlist) {
+        if rect.height() < 88.0 || rect.width() < 180.0 {
+            self.preview = None;
+            return;
+        }
         p.rect_filled(rect, 24.0, theme::DARK_PANEL);
         let r = rect.shrink(if rect.height() < 240.0 { 12.0 } else { 22.0 });
         let target = self.target(sl);

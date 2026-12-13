@@ -278,7 +278,7 @@ Spatial**, **Multi-FX**), **MIDI FX**, and **Utilities**, plus format filters
 or layered into the active rack, or insert effects onto a rack or **Master FX**.
 MCP uses `inspect` (`what: "plugins"`).
 
-<p align="center"><img src="shots/plugins.png" width="85%" alt="The Plugins view organized by type (Instruments, Effects, MIDI FX, Utilities) with effect subcategory and format filters"/></p>
+<p align="center"><img src="shots/plugins.png" width="85%" alt="The Plugins view with Surge XT, setBfree and effects grouped by type, plus format and shelf filters"/></p>
 
 ### Search your own plugin folders
 

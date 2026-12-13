@@ -7453,10 +7453,10 @@ impl GraphEngine {
             s.refilling = false;
             let drift = crate::audio_in::Drift::new(n2.max(2));
             let action = drift.action(available.saturating_sub(n2));
-            // One clock correction at a time. When running low, stretch
-            // the last frame instead of draining the safety margin to zero.
-            let stretch = drift.action(available) == DriftAction::InsertOne && frames > 1
-                && available >= n2 - 2 && consumer.buffer().capacity() >= 3 * n2;
+            // Stretch only an actual one-frame shortfall. Inserting a
+            // sample whenever a perfectly synchronous source has no spare
+            // block detunes it by one frame per block.
+            let stretch = frames > 1 && available == n2 - 2;
             let k = available.min(n2 - if stretch { 2 } else { 0 });
             consumer.pop_entire_slice(&mut s.raw[..k]).expect("k <= slots");
             if stretch {
@@ -10066,9 +10066,13 @@ mod tests {
         let slot = &engine.audio_in[0];
         assert_eq!(&slot.raw[..16], &pair.repeat(8));
         assert_eq!(slot.consumer.as_ref().unwrap().slots(), 16, "one full spare block");
-        engine.fill_audio_in(8);
-        assert_eq!(engine.audio_in[0].consumer.as_ref().unwrap().slots(), 2, "low water saved one frame");
         assert_eq!(slot.starved, 10);
+        engine.fill_audio_in(8);
+        assert_eq!(engine.audio_in[0].consumer.as_ref().unwrap().slots(), 0, "a complete block is never stretched");
+        tx.push_entire_slice(&pair.repeat(7)).unwrap();
+        engine.fill_audio_in(8);
+        assert_eq!(&engine.audio_in[0].raw[..16], &pair.repeat(8), "one missing frame is held");
+        assert_eq!(engine.audio_in[0].starved, 10);
     }
 
     #[test]

@@ -1302,12 +1302,31 @@ pub const EDGE_LEVEL_SLOTS: usize = 16 * MAX_RIGS;
 /// collision the losing edge just reads silence. Written once per block by
 /// the render path (allocation-free, lock-free); smoothing happens in the UI.
 pub struct EdgeLevels {
+    // Master mix before physical output remapping. Both peaks belong to
+    // the same render block even if the UI reads while audio is running.
+    stereo: AtomicU64,
+    limiter_gain: AtomicU32,
     slots: [AtomicU64; EDGE_LEVEL_SLOTS],
 }
 
 impl EdgeLevels {
     pub fn new() -> Self {
-        Self { slots: std::array::from_fn(|_| AtomicU64::new(0)) }
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            stereo: AtomicU64::new(0),
+            limiter_gain: AtomicU32::new(1.0f32.to_bits()),
+        }
+    }
+
+    fn publish_master(&self, [l, r]: [f32; 2], gain: f32) {
+        self.stereo.store((l.to_bits() as u64) << 32 | r.to_bits() as u64, Ordering::Relaxed);
+        self.limiter_gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn master(&self) -> ([f32; 2], f32) {
+        let v = self.stereo.load(Ordering::Relaxed);
+        ([f32::from_bits((v >> 32) as u32), f32::from_bits(v as u32)],
+            f32::from_bits(self.limiter_gain.load(Ordering::Relaxed)))
     }
 
     /// Publish `edge`'s block peak (linear, ≥ 0).
@@ -8158,6 +8177,11 @@ impl GraphEngine {
         self.update_rig_sleep_and_busy(&plan, frames, n2);
         self.publish_rig_activity();
         self.out_peak.store(peak.to_bits(), Ordering::Relaxed);
+        if hw_ready {
+            self.edge_levels.publish_master(self.master_lim.stereo_peak, self.master_lim.gain);
+        } else {
+            self.edge_levels.publish_master([0.0; 2], 1.0);
+        }
         self.publish_edge_levels(&plan, n2, sys);
         self.plan = plan;
     }
@@ -8193,6 +8217,7 @@ struct Lv2Pending {
 /// No lookahead (it would add its window to every played note); the brief
 /// attack overshoot lands in the soft `tanh` that follows.
 struct MasterLimiter {
+    stereo_peak: [f32; 2],
     env: f32,
     gain: f32,
     rel: f32,
@@ -8248,6 +8273,7 @@ impl MasterLimiter {
     fn new(sample_rate: f64) -> Self {
         let coef = |secs: f64| (-1.0 / (sample_rate * secs)).exp() as f32;
         Self {
+            stereo_peak: [0.0; 2],
             env: 0.0, gain: 1.0, rel: coef(0.120),
             ms_ref: 0.0, ms_cur: 0.0, ms_coef: coef(Self::LOUDNESS_SECS),
             dc: [(0.0, 0.0); 2],
@@ -8327,7 +8353,7 @@ impl MasterLimiter {
         let m = self.makeup_ref;
         let m2 = m * m;
         let ref_drive = drive == Self::DRIVE_REF;
-        let mut peak = 0.0f32;
+        let mut peaks = [0.0f32; 2];
 
         macro_rules! step_frame {
             ($al:expr, $ar:expr, $ref_drive:expr) => {{
@@ -8374,7 +8400,8 @@ impl MasterLimiter {
                 let k = auto * vol;
                 let ol = Self::knee(yl * k);
                 let or = Self::knee(yr * k);
-                peak = peak.max(ol.abs()).max(or.abs());
+                peaks[0] = peaks[0].max(ol.abs());
+                peaks[1] = peaks[1].max(or.abs());
                 (ol, or)
             }};
         }
@@ -8412,7 +8439,8 @@ impl MasterLimiter {
         self.gain = gain;
         self.ms_ref = ms_ref;
         self.ms_cur = ms_cur;
-        peak
+        self.stereo_peak = peaks;
+        peaks[0].max(peaks[1])
     }
 
     fn gain_for(&mut self, l: f32, r: f32) -> f32 {
@@ -8504,6 +8532,23 @@ mod macros_test;
 
 #[cfg(test)]
 mod master_limiter_tests {
+    #[test]
+    fn master_snapshot_keeps_stereo_peaks_and_limiter_gain() {
+        let mut limiter = super::MasterLimiter::new(48000.0);
+        let levels = super::EdgeLevels::new();
+        assert_eq!(levels.master(), ([0.0; 2], 1.0));
+        let mut out = [0.0; 4];
+        let peak = limiter.process_block(&[2.0, 0.0, 0.0, 0.1], &mut out, 2, 1.0, 1.0);
+        levels.publish_master(limiter.stereo_peak, limiter.gain);
+        let ([l, r], gain) = levels.master();
+        assert_eq!(l, out[0].abs().max(out[2].abs()));
+        assert_eq!(r, out[1].abs().max(out[3].abs()));
+        assert_eq!(peak, l.max(r));
+        assert!(l > r && r > 0.0 && gain < 1.0);
+        limiter.process_block(&[0.0; 4], &mut out, 2, 1.0, 0.0);
+        assert_eq!(limiter.stereo_peak, [0.0; 2]);
+    }
+
     use super::MasterLimiter;
 
     fn run(amp: f32) -> (f32, f32) {

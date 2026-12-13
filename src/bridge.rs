@@ -898,7 +898,11 @@ mod tests {
         let prev_attached = UI_ATTACHED.swap(true, Ordering::SeqCst);
         let woke = Arc::new(AtomicU32::new(0));
         let woke_cb = woke.clone();
+        // The global waker can also be called by a command from a parallel
+        // test. ui_call_within invokes it synchronously on the issuing thread.
+        let caller = std::thread::current().id();
         set_ui_waker(move || {
+            if std::thread::current().id() != caller { return; }
             woke_cb.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut inbox) = UI_INBOX.lock() {
                 for (tool, _args, reply) in inbox.drain(..) {

@@ -176,10 +176,27 @@ impl Part {
     }
 }
 
+/// Initial on-stage view. Live overrides never edit the saved song.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StageLayout {
+    #[default]
+    Split,
+    Performance,
+    Musician,
+    Controls,
+}
+
+impl StageLayout {
+    fn is_split(&self) -> bool { *self == Self::Split }
+}
+
 /// One song in the [`Setlist`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Song {
     pub name: String,
+    #[serde(default, skip_serializing_if = "StageLayout::is_split")]
+    pub stage_layout: StageLayout,
     /// Optional song tempo in BPM (20..=300). `None` leaves the transport BPM alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bpm: Option<f32>,
@@ -202,6 +219,7 @@ impl Song {
     pub fn new(name: impl Into<String>, parts: Vec<Part>) -> Self {
         Self {
             name: name.into(),
+            stage_layout: StageLayout::default(),
             bpm: None,
             time_sig: None,
             parts,
@@ -1253,6 +1271,8 @@ mod tests {
         let legacy = r#"{"name":"Old Song","parts":[{"name":"Main","rigs":[]}]}"#;
         let old: Song = serde_json::from_str(legacy).unwrap();
         assert_eq!(old.notes, "");
+        assert_eq!(old.stage_layout, StageLayout::Split);
+        assert!(serde_json::to_value(&old).unwrap().get("stage_layout").is_none());
 
         // Empty notes are omitted from serialized JSON.
         let json_empty = serde_json::to_string(&old).unwrap();
@@ -1260,6 +1280,7 @@ mod tests {
 
         // Non-empty notes round-trip verbatim.
         let mut s = Song::new("Charted", vec![Part::new("Verse", vec![PartRig::new(0)])]);
+        s.stage_layout = StageLayout::Controls;
         s.notes = "{c: Intro}\n[Am]Let's [G]go".into();
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"notes\""));

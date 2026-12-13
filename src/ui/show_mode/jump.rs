@@ -164,6 +164,8 @@ impl DemoApp {
                             | Key::T
                             | Key::J
                             | Key::N
+                            | Key::P
+                            | Key::C
                             | Key::Enter
                     )
                 {
@@ -177,14 +179,21 @@ impl DemoApp {
                     return false;
                 }
                 let Some(j) = &mut show.jump else {
-                    if *key == Key::N
-                        && self.show_mode_cfg.show_notes
-                        && sl.current().is_some_and(|(s, _, _)| !s.notes.trim().is_empty())
-                    {
-                        show.large_notes = !show.large_notes;
-                        return false;
-                    }
-                    return true;
+                    let requested = match key {
+                        Key::P => StageLayout::Performance,
+                        Key::N
+                            if self.show_mode_cfg.show_notes
+                                && sl.current().is_some_and(|(s, _, _)| !s.notes.trim().is_empty()) =>
+                        {
+                            StageLayout::Musician
+                        }
+                        Key::C => StageLayout::Controls,
+                        _ => return true,
+                    };
+                    let saved = sl.current().map(|(s, _, _)| s.stage_layout).unwrap_or_default();
+                    let current = show.layout_override.unwrap_or(saved);
+                    show.layout_override = Some(if current == requested { StageLayout::Split } else { requested });
+                    return false;
                 };
                 match key {
                     Key::Escape => {

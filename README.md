@@ -47,6 +47,7 @@ Your laptop keyboard works as a piano (**A S D F G H J K L** white keys, **W E T
 
 | Key | What happens |
 |---|---|
+| **Enter** | Find a plugin or saved FX chain and choose where it goes |
 | **Tab** | Flip the rack between front controls and back patch cables |
 | **F4 / F8** | Load the multi-rack demo (`F4`) or two-stack demo patch (`F8`) |
 | **V** | Toggle the docked on-screen keyboard |
@@ -67,6 +68,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 </p>
 
 **Play & build racks**
+- **Build a chain without leaving the rack.** Open **+ Add unit**, preview the signal path, choose a strip, and press **Ctrl+Enter** to add the next effect. → [Quick-add](docs/GUIDE.md#favorites-recents-and-quick-add)
 - **Read the signal path while you play.** Monitor notes, levels and stereo output, shape the EQ curve, or flip the rack and select a unit to trace its cables. → [Read the rack](docs/GUIDE.md#read-the-rack)
 - **Factory sounds & on-screen keyboard (`V`):** built-in piano, FM electric piano, and drum kit, plus a docked **Keys | Pads** on-screen surface with pitch/mod wheels, macros, X/Y pad, scale fold, sustain, and 16 General MIDI drum pads. → [Factory sounds and the on-screen keyboard](docs/GUIDE.md#factory-sounds-and-the-on-screen-keyboard)
 - **Live audio inputs & tuner (`Ctrl+T`):** wire microphones or guitars through **Audio In** nodes with gain, monitoring, and a built-in pitch tuner. → [Audio inputs and the tuner](docs/GUIDE.md#audio-inputs-and-the-tuner)

@@ -10,9 +10,7 @@ use super::*;
 use crate::plugins::{quick_search, Entry, ShelfView};
 
 /// One row of the picker's list is this tall.
-const ROW_H: f32 = 28.0;
-/// Rows laid out per frame; a longer list is narrowed by typing.
-const MAX_ROWS: usize = 80;
+const ROW_H: f32 = 36.0;
 
 /// The open quick-add picker.
 pub(super) struct QuickAdd {
@@ -28,20 +26,45 @@ pub(super) struct QuickAdd {
     fresh: bool,
     /// Bring the highlighted row into view on the next layout.
     reveal: bool,
+    /// Keep a strip across consecutive inserts. Never persist an absolute node id.
+    source: Option<u32>,
+    offset: f32,
+    /// Read saved presets once per opening, not on every repaint.
+    chains: Vec<(String, Vec<String>)>,
+    feedback: Option<String>,
+    /// A star changes the sort order. Keep the same plugin highlighted.
+    restore_key: Option<String>,
     /// Where it was drawn last frame.
     pub(super) rect: Rect,
 }
 
-/// Row keys of saved FX chains start with this; plugin keys never do.
-const CHAIN_KEY: &str = "chain:";
+/// Keep the result set cheap even for a large scan. Only visible rows need
+/// text layout, and only the highlighted entry needs a BrowserCard.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Plugin(Entry<'a>),
+    Chain(&'a str, &'a [String]),
+}
 
-/// What the list shows for one plugin, detached from the scan's borrow.
-struct Row {
-    key: String,
-    name: String,
-    badge: String,
-    badge_col: Color32,
-    favorite: bool,
+impl Row<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Plugin(e) => e.name(),
+            Self::Chain(name, _) => name,
+        }
+    }
+
+    fn badge(&self) -> (String, Color32) {
+        match self {
+            Self::Plugin(e) => (format!("{} · {}", format_tag(e), e.badge()), type_color(e.ty())),
+            Self::Chain(_, units) => (format!("FX CHAIN · {} units", units.len()), theme::LIVE_TEAL),
+        }
+    }
+}
+
+enum Pick {
+    Plugin(BrowserAction, String),
+    Chain(String, Option<u32>),
 }
 
 fn type_color(ty: PluginType) -> Color32 {
@@ -82,6 +105,108 @@ fn cycle_quick_add_filter(
         .unwrap_or(0);
     let next = (cur as isize + step).rem_euclid(filters.len() as isize) as usize;
     filters[next]
+}
+
+#[derive(Default)]
+struct PickerKeys {
+    up: bool, down: bool, page_up: bool, page_down: bool, home: bool, end: bool,
+    prev: bool, next: bool, star: bool, more: bool, alternate: bool, enter: bool, close: bool,
+}
+
+impl PickerKeys {
+    fn navigate(&self, sel: usize, n: usize, page: usize, reveal: &mut bool) -> usize {
+        let cur = sel.min(n - 1);
+        let next = if self.home { 0 }
+            else if self.end { n - 1 }
+            else if self.up { (cur + n - 1) % n }
+            else if self.down { (cur + 1) % n }
+            else if self.page_up { cur.saturating_sub(page) }
+            else if self.page_down { (cur + page).min(n - 1) }
+            else { cur };
+        *reveal |= next != sel || self.home || self.end;
+        next
+    }
+}
+
+impl QuickAdd {
+    fn reset_selection(&mut self) {
+        self.sel = 0;
+        self.reveal = true;
+        self.feedback = None;
+        self.restore_key = None;
+    }
+
+    fn search_controls(&mut self, ui: &mut egui::Ui) {
+        let field = DemoApp::recessed_input_with(ui, &mut self.query, ui.available_width() - 18.0,
+            "Search plugins, vendors and saved FX chains…", Some("quick_add_query"), None);
+        if !field.has_focus() { field.request_focus(); }
+        if field.changed() { self.reset_selection(); }
+        ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            let mut changed = false;
+            if theme::wrapped_quiet_filter_chip(ui, "All", self.view.is_none() && self.ty.is_none()).clicked() {
+                self.view = None;
+                self.ty = None;
+                changed = true;
+            }
+            for (view, label) in [(ShelfView::Favorites, "★ Favorites"), (ShelfView::Recent, "Recent")] {
+                let on = self.view == Some(view);
+                if theme::wrapped_quiet_filter_chip(ui, label, on).clicked() {
+                    self.view = if on { None } else { Some(view) };
+                    changed = true;
+                }
+            }
+            for ty in PluginType::ALL {
+                let on = self.ty == Some(ty);
+                if theme::wrapped_quiet_filter_chip(ui, ty.label(), on).clicked() {
+                    self.ty = if on { None } else { Some(ty) };
+                    changed = true;
+                }
+            }
+            if changed { self.reset_selection(); }
+        });
+    }
+}
+
+fn paint_result(ui: &egui::Ui, rect: Rect, row: Row<'_>, selected: bool, starred: bool) {
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), theme::RADIUS_CONTROL, theme::DARK_PANEL_HI);
+        p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 5.0), Vec2::new(3.0, rect.height() - 10.0)), 1.0, theme::ACCENT);
+    }
+    let mut x = rect.left() + 12.0;
+    if starred {
+        p.text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, "★", FontId::proportional(12.0), theme::CABLE_AMBER);
+        x += 16.0;
+    }
+    let (badge, color) = row.badge();
+    let badge = DemoApp::ellipsized(p, &badge, FontId::proportional(10.0), color, rect.width() * 0.46);
+    let at = rect.right() - 12.0 - badge.size().x;
+    p.galley(Pos2::new(at, rect.center().y - badge.size().y * 0.5), badge, color);
+    let title = DemoApp::ellipsized(p, row.name(), theme::medium_font(13.5), theme::CREAM, at - x - 8.0);
+    p.galley(Pos2::new(x, rect.center().y - title.size().y * 0.5), title, theme::CREAM);
+}
+
+fn paint_path(ui: &mut egui::Ui, before: &str, added: &str, after: &str) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 78.0), egui::Sense::hover());
+    let p = ui.painter();
+    let first = r.min + Vec2::new(8.0, 13.0);
+    p.line_segment([first, first + Vec2::new(0.0, 52.0)], Stroke::new(1.0, theme::CREAM_DIM));
+    for (i, label) in [before, added, after].into_iter().enumerate() {
+        let at = first + Vec2::new(0.0, i as f32 * 26.0);
+        let col = if i == 1 { theme::CREAM } else { theme::CREAM_MID };
+        if i == 1 {
+            let band = Rect::from_center_size(Pos2::new(r.center().x, at.y), Vec2::new(r.width(), 24.0));
+            p.rect_filled(band, theme::RADIUS_CONTROL, theme::DARK_PANEL_HI);
+            p.text(band.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER, "NEW", theme::medium_font(10.0), theme::CREAM_MID);
+        }
+        p.circle_filled(at, 4.0, if i == 1 { theme::ACCENT } else { theme::CREAM_DIM });
+        let w = r.width() - if i == 1 { 68.0 } else { 26.0 };
+        let g = DemoApp::ellipsized(p, label, theme::medium_font(13.0), col, w);
+        p.galley(at + Vec2::new(14.0, -g.size().y * 0.5), g, col);
+    }
+    resp.on_hover_text(format!("{before} → {added} → {after}"));
 }
 
 impl DemoApp {
@@ -138,12 +263,14 @@ impl DemoApp {
             self.notify_rack_locked();
             return;
         }
+        let undo = self.capture_undo();
         match act {
             BrowserAction::NewClapRig(id, name) => self.add_clap_rig(&id, &name),
             BrowserAction::NewVst3Rig(cid, name) => self.add_vst3_rig(&cid, &name),
             BrowserAction::NewLv2Rig(uri, name) => self.add_lv2_instrument_rig(&uri, &name),
             BrowserAction::AddInstrument(kind, name) => self.add_instrument_to_active_rig(kind, &name),
             BrowserAction::AddEffect(kind, name) => self.add_effect_to_active_rig(kind, &name),
+            BrowserAction::AddStripEffect(src, kind, name) => self.add_strip_effect(src, kind, &name),
             BrowserAction::AddMasterEffect(kind, name) => self.add_effect_to_master(kind, &name),
             BrowserAction::AddUnwired(kind, name) => self.add_unwired_to_active_rig(kind, &name),
             BrowserAction::AddArp => self.add_arp_to_active_rig(),
@@ -152,7 +279,11 @@ impl DemoApp {
             BrowserAction::ShowType(_) | BrowserAction::ToggleFavorite(_) => {}
         }
         let failed = self.plugin_msg.starts_with("Add failed") || self.plugin_msg.starts_with("At most");
-        if let (Some(key), false) = (key, failed) {
+        if failed { return; }
+        if let Some(snap) = undo {
+            self.record_user_undo(snap);
+        }
+        if let Some(key) = key {
             self.plugin_shelf.note_used(&key);
             if let Err(e) = self.plugin_shelf.save() {
                 eprintln!("plugin recents not saved: {e}");
@@ -211,7 +342,12 @@ impl DemoApp {
             view: None,
             ty: None,
             fresh: true,
-            reveal: false,
+            reveal: true,
+            source: None,
+            offset: 0.0,
+            chains: self.fx_chain_listing(),
+            feedback: None,
+            restore_key: None,
             rect: Rect::NOTHING,
         });
     }
@@ -226,39 +362,124 @@ impl DemoApp {
         });
     }
 
-    /// Add the plugin with shelf key `key` from the picker. Enter adds to
-    /// the rig in view (an instrument is layered into it); `alt`
-    /// (Shift+Enter) takes the card's other action: a new rig for an
-    /// instrument, a master insert for an effect.
-    fn quick_add_pick(&mut self, key: &str, alt: bool) {
-        // A saved FX chain (#429) goes into the rig in view, where one effect would.
-        if let Some(name) = key.strip_prefix(CHAIN_KEY) {
-            self.ui_insert_fx_chain(name, self.active_rig as u8, None);
-            return;
-        }
-        let act = {
-            let all = crate::plugins::entries(&self.plugins_clap, &self.plugins_lv2, &self.plugins_vst3);
-            let Some(e) = all.iter().find(|e| e.has_key(key)) else { return };
-            let mut actions: Vec<BrowserAction> = BrowserCard::of(e).actions.into_iter().map(|(_, _, a)| a).collect();
-            let elsewhere = |a: &BrowserAction| {
-                matches!(
-                    a,
-                    BrowserAction::NewClapRig(..)
-                        | BrowserAction::NewVst3Rig(..)
-                        | BrowserAction::NewLv2Rig(..)
-                        | BrowserAction::AddMasterEffect(..)
-                )
-            };
-            let at = actions.iter().position(|a| elsewhere(a) == alt).or(if actions.is_empty() { None } else { Some(0) });
-            let Some(at) = at else { return };
-            actions.swap_remove(at)
+    /// The action buttons and keyboard submit use the same card and source
+    /// shown in the preview. Only verified linear strips are offered.
+    fn quick_add_preview(
+        &self, ui: &mut egui::Ui, preview: Rect, selected: Row<'_>,
+        source: &mut Option<u32>, keys: &mut PickerKeys, hints: &mut String,
+    ) -> Option<Pick> {
+        let h = preview.height();
+        let (subtitle, mut actions) = match selected {
+            Row::Plugin(e) => {
+                let card = BrowserCard::of(&e);
+                (card.subtitle, card.actions)
+            }
+            Row::Chain(_, units) => (units.join(" → "), Vec::new()),
         };
-        self.run_browser_action(act, Some(key.to_string()));
-        // The Plugins view shows `plugin_msg`; on the rack it is a notice.
-        let msg = self.plugin_msg.clone();
-        if !self.rack_locked {
-            self.notify_patch(&msg);
+        // Browser cards lead with New rack. Here Enter layers in
+        // the current rack, and Shift+Enter takes the other action.
+        if matches!(actions.first(), Some((_, _, BrowserAction::NewClapRig(..) | BrowserAction::NewVst3Rig(..) | BrowserAction::NewLv2Rig(..)))) {
+            actions.reverse();
         }
+        let insert = matches!(selected, Row::Chain(..)) || matches!(actions.first(), Some((_, _, BrowserAction::AddEffect(..))));
+        let sources: Vec<_> = if insert {
+            self.rig_strip_sources(self.active_rig as u8).into_iter()
+                .filter_map(|u| self.strip_chain(u).map(|fx| (self.units[u].node_id, fx))).collect()
+        } else { Vec::new() };
+        let primary = match actions.first() {
+            None => "Insert chain",
+            Some((_, _, BrowserAction::AddEffect(..))) if !sources.is_empty() => "Add to strip",
+            Some((label, _, _)) => *label,
+        };
+        let secondary = actions.get(1).map(|a| a.0);
+        if sources.len() > 1 { hints.push_str("     Alt+←/→ Strip"); }
+        if let Some(label) = secondary { hints.push_str(&format!("     Shift+Enter {label}")); }
+        if matches!(selected, Row::Plugin(_)) { hints.push_str("     Ctrl+D Favorite"); }
+        if h < 288.0 { hints.push_str("     Ctrl+Enter Keep open"); }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(preview), |ui| {
+            ui.painter().rect_filled(preview, theme::RADIUS_CARD, theme::PAPER_SINK);
+            ui.shrink_clip_rect(preview);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(preview.shrink(12.0)), |ui| {
+                if h >= 216.0 {
+                    ui.horizontal(|ui| {
+                        if let Row::Plugin(e) = selected {
+                            keys.star |= Self::favorite_star(ui, self.plugin_shelf.is_favorite(&e));
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(selected.name()).font(theme::medium_font(18.0)).color(theme::INK)).truncate());
+                    });
+                    ui.add(egui::Label::new(egui::RichText::new(&subtitle).size(12.0).color(theme::INK_2)).truncate()).on_hover_text(&subtitle);
+                    ui.add_space(4.0);
+                    Self::stage_hairline(ui);
+                    ui.add_space(3.0);
+                }
+                if insert && !sources.is_empty() {
+                    let mut at = sources.iter().position(|(id, _)| Some(*id) == *source).unwrap_or(0);
+                    ui.horizontal(|ui| {
+                        if sources.len() > 1 {
+                            keys.prev |= theme::chip_button(ui, "←", false).on_hover_text("Previous strip (Alt+Left)").clicked();
+                            keys.next |= theme::chip_button(ui, "→", false).on_hover_text("Next strip (Alt+Right)").clicked();
+                            if keys.prev { at = (at + sources.len() - 1) % sources.len(); }
+                            if keys.next { at = (at + 1) % sources.len(); }
+                        }
+                        let title = format!("Strip {} · {}", at + 1, self.unit_display_name(sources[at].0));
+                        ui.add(egui::Label::new(egui::RichText::new(title).size(13.0).color(theme::INK)).truncate());
+                    });
+                    let (src, fx) = &sources[at];
+                    *source = Some(*src);
+                    if h >= 252.0 {
+                        let mut path = vec![self.unit_display_name(*src)];
+                        path.extend(fx.iter().map(|&u| sentence_case(&self.units[u].name)));
+                        paint_path(ui, &path.join(" → "), selected.name(), "Rack bus");
+                    }
+                } else {
+                    if insert { *source = None; }
+                    let route = match actions.first() {
+                        Some((_, _, BrowserAction::AddInstrument(..))) => Some(("Keys", "Rack bus")),
+                        Some((_, _, BrowserAction::AddArp | BrowserAction::AddMidiFx(..))) => Some(("Keys", "Instruments")),
+                        _ => None,
+                    };
+                    if let Some((before, after)) = route.filter(|_| h >= 252.0) {
+                        paint_path(ui, before, selected.name(), after);
+                    } else {
+                        let hint = match actions.first() {
+                            _ if insert => "Custom wiring · Add unpatched, then use Tab to connect the unit.",
+                            Some((_, _, BrowserAction::AddInstrument(..))) => "Keys → Layer → Rack bus",
+                            Some((_, _, BrowserAction::AddMetronome)) => "Metronome → Rack bus",
+                            Some((_, _, BrowserAction::AddUnwired(..))) => "Patch on the back with Tab.",
+                            _ => "Keys → MIDI FX → Instruments",
+                        };
+                        let label = egui::Label::new(egui::RichText::new(hint).size(12.5).color(theme::CREAM_MID));
+                        ui.add(if h >= 180.0 { label.wrap() } else { label.truncate() }).on_hover_text(hint);
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        keys.enter |= theme::primary_button(ui, primary).on_hover_text("Enter").clicked();
+                        if let Some(label) = secondary {
+                            keys.alternate |= theme::chip_button(ui, label, false).on_hover_text("Shift+Enter").clicked();
+                        }
+                    });
+                    if h >= 288.0 {
+                        keys.more |= theme::quiet_filter_chip(ui, "Add and keep open   Ctrl+Enter", false).clicked();
+                    }
+                });
+            });
+        });
+        if !keys.star && (keys.enter || keys.alternate || keys.more) {
+            return match selected {
+                Row::Chain(name, _) => Some(Pick::Chain(name.into(), *source)),
+                Row::Plugin(e) if !actions.is_empty() => {
+                    let at = usize::from(keys.alternate && actions.len() > 1);
+                    let act = match (actions.swap_remove(at).2, *source) {
+                        (BrowserAction::AddEffect(kind, name), Some(src)) => BrowserAction::AddStripEffect(src, kind, name),
+                        (act, _) => act,
+                    };
+                    Some(Pick::Plugin(act, e.key()))
+                }
+                _ => None,
+            };
+        }
+        None
     }
 
     /// The quick-add picker, drawn over the rack while it is open.
@@ -272,286 +493,203 @@ impl DemoApp {
 
         // Keys before the search field sees them. Shift+Enter / Shift+Tab are
         // asked before unmodified Enter / Tab (rule 143).
-        let (up, down, page_up, page_down, home, end, prev_tab, next_tab, alt_enter, enter, esc) = if fresh {
-            (false, false, false, false, false, false, false, false, false, false, false)
-        } else {
+        let mut keys = PickerKeys::default();
+        if !fresh {
             ctx.input_mut(|i| {
+                // A held Enter must not repeatedly insert the first recent.
+                i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Enter, repeat: true, .. }));
                 let prev_tab = i.consume_key(Modifiers::SHIFT, Key::Tab);
                 let next_tab = !prev_tab && i.consume_key(Modifiers::NONE, Key::Tab);
                 if prev_tab || next_tab {
                     i.events.retain(|ev| !matches!(ev, egui::Event::Text(t) if t == "\t"));
                 }
-                (
-                    i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                    i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                    i.consume_key(Modifiers::NONE, Key::PageUp),
-                    i.consume_key(Modifiers::NONE, Key::PageDown),
-                    i.consume_key(Modifiers::NONE, Key::Home),
-                    i.consume_key(Modifiers::NONE, Key::End),
-                    prev_tab,
-                    next_tab,
-                    i.consume_key(Modifiers::SHIFT, Key::Enter),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                )
-            })
-        };
-
-        if prev_tab || next_tab {
-            let step = if prev_tab { -1 } else { 1 };
-            (qa.view, qa.ty) = cycle_quick_add_filter(qa.view, qa.ty, step);
-            qa.sel = 0;
-            qa.reveal = true;
+                keys = PickerKeys {
+                    up: i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                    down: i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                    page_up: i.consume_key(Modifiers::NONE, Key::PageUp),
+                    page_down: i.consume_key(Modifiers::NONE, Key::PageDown),
+                    home: i.consume_key(Modifiers::NONE, Key::Home),
+                    end: i.consume_key(Modifiers::NONE, Key::End),
+                    prev: i.consume_key(Modifiers::ALT, Key::ArrowLeft),
+                    next: i.consume_key(Modifiers::ALT, Key::ArrowRight),
+                    star: i.consume_key(Modifiers::COMMAND, Key::D),
+                    more: i.consume_key(Modifiers::COMMAND, Key::Enter),
+                    alternate: i.consume_key(Modifiers::SHIFT, Key::Enter),
+                    enter: i.consume_key(Modifiers::NONE, Key::Enter),
+                    close: i.consume_key(Modifiers::NONE, Key::Escape),
+                };
+                if prev_tab || next_tab {
+                    (qa.view, qa.ty) = cycle_quick_add_filter(qa.view, qa.ty, if prev_tab { -1 } else { 1 });
+                    qa.reset_selection();
+                }
+            });
+        }
+        if keys.close || self.rack_locked {
+            self.close_quick_add(ctx);
+            if self.rack_locked { self.notify_rack_locked(); }
+            return;
         }
 
         let stage = self.stage_rect;
-        let width = 380.0_f32.min(stage.width() - 24.0).max(240.0);
-        let list_h = ((stage.height() - 190.0) / ROW_H).floor().clamp(3.0, 9.0) * ROW_H;
-        let page_rows = ((list_h / ROW_H).round() as usize).max(1);
-
-        let scanning = !self.plugins_loaded;
-        // Saved FX chains (#429) lead the list when they match the words typed,
-        // in the All and Effects views.
-        let chain_rows: Vec<Row> = if qa.view.is_none() && qa.ty.is_none_or(|t| t == PluginType::Effect) {
-            let words: Vec<String> = qa.query.split_whitespace().map(str::to_lowercase).collect();
-            self.fx_chain_listing().into_iter()
-                .filter(|(name, units)| {
-                    let hay = format!("{} {} fx chain", name.to_lowercase(), units.join(" ").to_lowercase());
-                    words.iter().all(|w| hay.contains(w.as_str()))
-                })
-                .map(|(name, units)| Row {
-                    key: format!("{CHAIN_KEY}{name}"),
-                    name,
-                    badge: format!("FX CHAIN · {} units", units.len()),
-                    badge_col: type_color(PluginType::Effect),
-                    favorite: false,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (rows, total): (Vec<Row>, usize) = {
-            let all = crate::plugins::entries(&self.plugins_clap, &self.plugins_lv2, &self.plugins_vst3);
-            let hits = quick_search(&all, &qa.query, &self.plugin_shelf, qa.view, qa.ty);
-            let rows = hits
-                .iter()
-                .take(MAX_ROWS)
-                .map(|e| Row {
-                    key: e.key(),
-                    name: e.name().to_string(),
-                    badge: format!("{} · {}", format_tag(e), e.badge()),
-                    badge_col: type_color(e.ty()),
-                    favorite: self.plugin_shelf.is_favorite(e),
-                })
-                .collect();
-            (rows, hits.len())
-        };
-        let total = total + chain_rows.len();
-        let rows: Vec<Row> = chain_rows.into_iter().chain(rows).collect();
-        if rows.is_empty() {
-            qa.sel = 0;
-        } else {
-            if down {
-                qa.sel = (qa.sel + 1) % rows.len();
-                qa.reveal = true;
-            }
-            if up {
-                qa.sel = (qa.sel + rows.len() - 1) % rows.len();
-                qa.reveal = true;
-            }
-            if page_down {
-                qa.sel = (qa.sel + page_rows).min(rows.len() - 1);
-                qa.reveal = true;
-            }
-            if page_up {
-                qa.sel = qa.sel.saturating_sub(page_rows);
-                qa.reveal = true;
-            }
-            if home {
-                qa.sel = 0;
-                qa.reveal = true;
-            }
-            if end {
-                qa.sel = rows.len() - 1;
-                qa.reveal = true;
-            }
-            qa.sel = qa.sel.min(rows.len() - 1);
-        }
-
+        let width = (stage.width() - 24.0).clamp(240.0, 770.0);
         let pos = match qa.pos {
             Some(p) => p + Vec2::new(6.0, 6.0),
-            None => Pos2::new(stage.center().x - width * 0.5, stage.top() + (stage.height() * 0.1).max(8.0)),
+            None => Pos2::new(stage.center().x - width * 0.5, stage.top() + ((stage.height() - 490.0) * 0.4).max(8.0)),
         };
-        let rig = self.rig_name(self.active_rig);
-        let mut picked: Option<(String, bool)> = None;
-        let pointer_moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
-        let shift = ctx.input(|i| i.modifiers.shift);
-
-        let area = egui::Area::new(egui::Id::new("quick_add"))
+        let mut picked = None;
+        let mut favorite = None;
+        let area = egui::Area::new(egui::Id::unique("quick_add"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .constrain_to(stage)
             .show(ctx, |ui| {
-                theme::dropdown_popup_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    let inner_w = width - 20.0;
-                    ui.set_width(inner_w);
-                    // The hint first, at the right edge; the title truncates
-                    // in what is left (rule 196).
+                theme::dropdown_popup_frame().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(width - 30.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal(|ui| {
-                        ui.set_min_height(18.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new("Esc closes").size(10.5).color(theme::CREAM_DIM));
+                            keys.close |= theme::quiet_filter_chip(ui, "Close  Esc", false).clicked();
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!("Add to {rig}"))
-                                            .font(theme::medium_font(12.5))
-                                            .color(theme::CREAM),
-                                    )
-                                    .truncate(),
-                                );
+                                let title = format!("Add to {}", self.rig_name(self.active_rig));
+                                ui.add(egui::Label::new(egui::RichText::new(title).font(theme::medium_font(19.0)).color(theme::INK)).truncate());
                             });
                         });
                     });
-                    ui.add_space(6.0);
-                    let field = Self::recessed_input(ui, &mut qa.query, inner_w - 18.0, "Search plugins to add…");
-                    // The field keeps the keyboard while the picker is open,
-                    // so no rack shortcut or laptop key fires under it (rule 12).
-                    if !field.has_focus() {
-                        field.request_focus();
+                    qa.search_controls(ui);
+
+                    // Resolve results *after* input so typing and Enter in one
+                    // frame can never insert the previous result.
+                    let all = crate::plugins::entries(&self.plugins_clap, &self.plugins_lv2, &self.plugins_vst3);
+                    let hits = quick_search(&all, &qa.query, &self.plugin_shelf, qa.view, qa.ty);
+                    let mut rows = Vec::new();
+                    if qa.view.is_none() && qa.ty.is_none_or(|t| t == PluginType::Effect) {
+                        let query = qa.query.to_lowercase();
+                        for (name, units) in &qa.chains {
+                            let hay = format!("{name} {} fx chain", units.join(" ")).to_lowercase();
+                            if query.split_whitespace().all(|w| hay.contains(w)) {
+                                rows.push(Row::Chain(name, units.as_slice()));
+                            }
+                        }
                     }
-                    if field.changed() {
+                    rows.extend(hits.into_iter().map(Row::Plugin));
+
+                    Self::stage_hairline(ui);
+                    let used = ui.next_widget_position().y - ui.min_rect().top();
+                    let extra = if width >= 610.0 { 0.0 } else { 106.0 };
+                    let page = ((stage.height() - used - 82.0 - extra) / ROW_H).floor().clamp(1.0, 9.0) as usize;
+                    let h = ROW_H * page as f32;
+                    let wide = width >= 610.0;
+                    let list_w = if wide { (ui.available_width() * 0.56).floor() } else { ui.available_width() };
+                    if rows.is_empty() {
                         qa.sel = 0;
-                        qa.reveal = true;
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        let mut changed = false;
-                        if theme::wrapped_quiet_filter_chip(ui, "All", qa.view.is_none() && qa.ty.is_none()).clicked() {
+                        ui.set_min_height(used + h);
+                        let msg = match (qa.query.is_empty(), qa.view) {
+                            (false, _) => "No matches. Try a shorter name or reset the filters.",
+                            (true, Some(ShelfView::Favorites)) => "No favorites here yet. Star a result in All with Ctrl+D.",
+                            (true, Some(ShelfView::Recent)) => "Plugins you add will appear here.",
+                            _ => "No units in this category.",
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(msg).color(theme::INK_2)).wrap());
+                        if theme::chip_button(ui, "Reset filters", false).clicked() {
                             qa.view = None;
                             qa.ty = None;
-                            changed = true;
+                            qa.query.clear();
+                            qa.reset_selection();
                         }
-                        for (view, label) in [(ShelfView::Favorites, "★ Favorites"), (ShelfView::Recent, "Recent")] {
-                            let on = qa.view == Some(view);
-                            if theme::wrapped_quiet_filter_chip(ui, label, on).clicked() {
-                                qa.view = if on { None } else { Some(view) };
-                                changed = true;
-                            }
-                        }
-                        for ty in PluginType::ALL {
-                            let on = qa.ty == Some(ty);
-                            if theme::wrapped_quiet_filter_chip(ui, ty.label(), on).clicked() {
-                                qa.ty = if on { None } else { Some(ty) };
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            qa.sel = 0;
-                            qa.reveal = true;
-                        }
-                    });
-                    ui.add_space(6.0);
-                    Self::stage_hairline(ui);
-                    ui.add_space(4.0);
+                        return;
+                    }
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("quick_add_scroll")
-                        .min_scrolled_height(list_h)
-                        .max_height(list_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for (i, row) in rows.iter().enumerate() {
-                                let w = ui.available_width();
-                                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click());
-                                if resp.hovered() && pointer_moved {
-                                    qa.sel = i;
-                                }
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                let selected = qa.sel == i;
-                                if selected {
-                                    ui.painter().rect_filled(r, 2.0, theme::DARK_PANEL_HI);
-                                    if std::mem::take(&mut qa.reveal) {
-                                        ui.scroll_to_rect(r, None);
-                                    }
-                                }
-                                let p = ui.painter();
-                                let badge = p.layout_no_wrap(row.badge.clone(), FontId::proportional(9.5), row.badge_col);
-                                let badge_w = badge.size().x;
-                                p.galley(
-                                    Pos2::new(r.right() - 8.0 - badge_w, r.center().y - badge.size().y * 0.5),
-                                    badge,
-                                    row.badge_col,
-                                );
-                                let mut x = r.left() + 8.0;
-                                if row.favorite {
-                                    p.text(
-                                        Pos2::new(x, r.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        "★",
-                                        FontId::proportional(11.0),
-                                        theme::CABLE_AMBER,
-                                    );
-                                    x += 16.0;
-                                }
-                                let name_w = (r.right() - 8.0 - badge_w - 12.0 - x).max(40.0);
-                                let col = if selected { theme::CREAM } else { theme::INK };
-                                let name = Self::ellipsized(p, &row.name, FontId::proportional(12.5), col, name_w);
-                                p.galley(Pos2::new(x, r.center().y - name.size().y * 0.5), name, col);
+                    if let Some(key) = qa.restore_key.take() {
+                        if let Some(at) = rows.iter().position(|row| matches!(row, Row::Plugin(e) if e.has_key(&key))) {
+                            qa.sel = at;
+                        }
+                    }
+                    let n = rows.len();
+                    qa.sel = keys.navigate(qa.sel, n, page, &mut qa.reveal);
+                    let (body, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), egui::Sense::hover());
+                    let mut list = body;
+                    list.set_width(list_w);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut scroll = egui::ScrollArea::vertical()
+                            .id_salt("quick_add_scroll")
+                            .min_scrolled_height(h)
+                            .max_height(h)
+                            .auto_shrink([false, false]);
+                        if std::mem::take(&mut qa.reveal) {
+                            let top = qa.sel as f32 * ROW_H;
+                            scroll = scroll.vertical_scroll_offset(qa.offset.clamp(top + ROW_H - h, top));
+                        }
+                        let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
+                        let output = scroll.show_rows(ui, ROW_H, n, |ui, range| {
+                            for index in range {
+                                let row = rows[index];
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), egui::Sense::click());
+                                if resp.hovered() && moved { qa.sel = index; }
                                 if resp.clicked() {
-                                    picked = Some((row.key.clone(), shift));
+                                    qa.sel = index;
+                                    keys.alternate = ctx.input(|i| i.modifiers.shift);
+                                    keys.enter = true;
                                 }
-                            }
-                            if rows.is_empty() {
-                                let query = qa.query.trim();
-                                let empty = match (query.is_empty(), qa.view) {
-                                    (false, _) => format!("No plugin matches '{query}'."),
-                                    (true, Some(ShelfView::Favorites)) => {
-                                        "No favorites yet. Star a plugin in the Plugins view (B).".to_string()
-                                    }
-                                    (true, Some(ShelfView::Recent)) => "Nothing added yet.".to_string(),
-                                    (true, None) => "Nothing to add in this category.".to_string(),
-                                };
-                                ui.add_space(6.0);
-                                ui.add(egui::Label::new(egui::RichText::new(empty).size(12.0).color(theme::INK_2)).wrap());
+                                resp.on_hover_cursor(CursorIcon::PointingHand);
+                                let starred = matches!(row, Row::Plugin(e) if self.plugin_shelf.is_favorite(&e));
+                                paint_result(ui, rect, row, qa.sel == index, starred);
                             }
                         });
-                    ui.add_space(4.0);
-                    Self::stage_hairline(ui);
-                    ui.add_space(4.0);
-                    let foot = if scanning {
-                        "Scanning installed plugins…".to_string()
-                    } else if total > rows.len() {
-                        format!("{} of {total} shown · type to narrow", rows.len())
+                        qa.offset = output.state.offset().y;
+                    });
+
+                    let selected = rows[qa.sel];
+                    let mut preview = body;
+                    if wide {
+                        preview.min.x = list.right() + 12.0;
+                        preview.max.y = preview.max.y.max(preview.min.y + 96.0);
                     } else {
-                        "↑↓ choose · Enter adds to the rack · Shift+Enter: new rack or master FX".to_string()
+                        preview = ui.allocate_exact_size(Vec2::new(ui.available_width(), 100.0), egui::Sense::hover()).0;
+                    }
+                    let mut hints = String::from("↑↓ Choose     Tab Filter     Enter Add");
+                    picked = self.quick_add_preview(ui, preview, selected, &mut qa.source, &mut keys, &mut hints);
+                    if keys.star {
+                        if let Row::Plugin(e) = selected {
+                            favorite = Some((e.key(), !self.plugin_shelf.is_favorite(&e)));
+                        }
+                    }
+                    Self::stage_hairline(ui);
+                    let status = if !self.plugins_loaded { "Scanning installed plugins…" } else {
+                        qa.feedback.as_deref().unwrap_or(&hints)
                     };
-                    ui.add(egui::Label::new(egui::RichText::new(foot).size(10.5).color(theme::CREAM_DIM)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(format!("{} / {n}     {status}", qa.sel + 1)).size(11.5).color(theme::CREAM_MID)).truncate());
                 });
             });
         qa.rect = area.response.rect;
-
-        if (enter || alt_enter) && picked.is_none() {
-            if let Some(row) = rows.get(qa.sel) {
-                picked = Some((row.key.clone(), alt_enter));
-            }
-        }
-        let outside = !fresh
-            && ctx.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked())
+        let outside = !fresh && ctx.input(|i| i.pointer.primary_clicked() || i.pointer.secondary_clicked())
             && !ctx.pointer_interact_pos().is_some_and(|p| qa.rect.contains(p));
-        if let Some((key, alt)) = picked {
+        if keys.close || outside {
             self.close_quick_add(ctx);
-            self.quick_add_pick(&key, alt);
-        } else if esc || outside {
-            self.close_quick_add(ctx);
-        } else {
-            self.quick_add = Some(qa);
+            return;
         }
+        if let Some((key, on)) = favorite {
+            self.set_plugin_favorite(&key, on);
+            qa.restore_key = Some(key);
+            qa.reveal = true;
+        }
+        if let Some(pick) = picked {
+            match pick {
+                Pick::Chain(name, source) => self.ui_insert_fx_chain(&name, self.active_rig as u8, source),
+                Pick::Plugin(act, key) => {
+                    self.run_browser_action(act, Some(key));
+                    self.notify_patch(&self.plugin_msg.clone());
+                }
+            }
+            if !keys.more {
+                self.close_quick_add(ctx);
+                return;
+            }
+            qa.query.clear();
+            qa.reset_selection();
+            qa.feedback = Some(self.plugin_msg.clone());
+        }
+        self.quick_add = Some(qa);
     }
 }
 
@@ -960,7 +1098,7 @@ mod tests {
 
     #[test]
     fn quick_add_fits_small_windows_and_keeps_its_text_inside() {
-        for size in [Vec2::new(760.0, 520.0), Vec2::new(1000.0, 700.0), SIZE] {
+        for size in [Vec2::new(560.0, 500.0), Vec2::new(760.0, 520.0), Vec2::new(1000.0, 700.0), SIZE] {
             for query in ["", "re"] {
                 let mut app = app();
                 app.plugin_shelf.set_favorite(DEXED, true);
@@ -976,12 +1114,14 @@ mod tests {
                 let window = Rect::from_min_size(Pos2::ZERO, size);
                 assert!(window.contains_rect(qa), "{size:?} '{query}': {qa:?} leaves the window");
                 assert!(app.stage_rect.expand(1.0).contains_rect(qa), "{size:?} '{query}': {qa:?} leaves the stage {:?}", app.stage_rect);
-                let inside: Vec<&(String, Rect)> = texts
-                    .iter()
-                    .filter(|(_, r)| r.left() >= qa.left() - 0.5 && r.left() <= qa.right() && qa.contains(r.center()))
-                    .collect();
+                // The rack is still painted behind the opaque popup. Only
+                // inspect text drawn from its first widget onward in paint order.
+                let start = texts.iter().position(|(t, _)| t == "Close  Esc").expect("picker header");
+                let inside = &texts[start..];
                 assert!(!query.is_empty() || inside.iter().any(|(t, _)| t == "Dexed"), "{size:?} '{query}': the favorite is listed");
-                for (t, r) in &inside {
+                for (t, r) in inside {
+                    // An empty TextEdit paints an empty galley with no ink bounds.
+                    if t.is_empty() { continue; }
                     assert!(
                         r.left() >= qa.left() - 0.5 && r.right() <= qa.right() + 0.5,
                         "{size:?} '{query}': '{t}' {r:?} runs out of the picker {qa:?}"
@@ -989,6 +1129,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_wiring_stays_intact_and_holding_enter_does_not_repeat_an_add() {
+        let mut app = app();
+        let mut b = Bench::new(SIZE);
+        b.settle(&mut app);
+        let edges = app.mirror_graph().edges;
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        b.type_text(&mut app, "reverb");
+        let preview = b.settle(&mut app);
+        assert!(preview.iter().any(|(t, _)| t.contains("Custom wiring")));
+        assert!(app.quick_add.as_ref().unwrap().source.is_none());
+        // egui derives repeat from consecutive presses without a release.
+        let enter = |pressed| egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND,
+        };
+        b.frame_with(&mut app, vec![enter(true)], Modifiers::COMMAND);
+        b.frame_with(&mut app, vec![enter(true)], Modifiers::COMMAND);
+        b.frame_with(&mut app, vec![enter(false)], Modifiers::NONE);
+        assert_eq!(count(&app, DspKind::Reverb), 1);
+        assert_eq!(app.undo_past.len(), 1);
+        let after = app.mirror_graph().edges;
+        assert_eq!(after.len(), edges.len());
+        for e in edges {
+            assert!(after.iter().any(|c| c.from == e.from && c.to == e.to && c.kind == e.kind));
+        }
+    }
+
+    #[test]
+    fn choose_a_strip_keep_adding_then_undo_one_insert_at_a_time() {
+        let mut app = app();
+        // Keep both delays but remove the two parallel dry paths so each
+        // instrument has its own linear strip.
+        let mut graph = Graph::demo_patch();
+        graph.edges.retain(|e| !matches!(e.id, 5 | 9));
+        app.build_rack(&graph, &[]);
+        let mut b = Bench::new(SIZE);
+        let texts = b.settle(&mut app);
+        let add = find(&texts, "+ Add unit").unwrap().center();
+        b.click(&mut app, add, egui::PointerButton::Primary);
+        b.settle(&mut app);
+        b.type_text(&mut app, "reverb");
+        b.key(&mut app, Key::ArrowRight, Modifiers::ALT);
+        assert_eq!(app.quick_add.as_ref().unwrap().source, Some(4));
+        let texts = b.settle(&mut app);
+        assert!(texts.iter().any(|(t, _)| t.starts_with("Strip 2 · ")));
+        b.key(&mut app, Key::Enter, Modifiers::COMMAND);
+        assert!(app.quick_add.as_ref().unwrap().query.is_empty());
+        assert!(typing(&b.ctx));
+        b.type_text(&mut app, "limiter");
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.quick_add.is_none());
+
+        let lengths = |app: &DemoApp| app.rig_strip_sources(0).into_iter()
+            .map(|u| app.strip_chain(u).unwrap().len()).collect::<Vec<_>>();
+        assert_eq!(lengths(&app), [1, 3]);
+        assert_eq!(count(&app, DspKind::Reverb), 1);
+        assert_eq!(count(&app, DspKind::Limiter), 1);
+        b.key(&mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(lengths(&app), [1, 2]);
+        assert_eq!(count(&app, DspKind::Limiter), 0);
+        b.key(&mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(lengths(&app), [1, 1]);
+        b.key(&mut app, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(lengths(&app), [1, 2]);
+    }
+
+    #[test]
+    fn virtualized_results_reach_the_last_plugin_and_favorite_it_without_inserting() {
+        let mut app = app();
+        let demo = app.plugins_clap[0].clone();
+        app.plugins_clap = (0..145).map(|i| ClapPluginInfo {
+            id: format!("test.{i}"), name: format!("ProbeXYZ {i:03}"), ..demo.clone()
+        }).collect();
+        let mut b = Bench::new(SIZE);
+        b.settle(&mut app);
+        let before = app.units.len();
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        b.type_text(&mut app, "probexyz");
+        b.key(&mut app, Key::End, Modifiers::NONE);
+        let texts = b.settle(&mut app);
+        assert_eq!(app.quick_add.as_ref().unwrap().sel, 144);
+        assert!(texts.iter().any(|(t, r)| t == "ProbeXYZ 144" && r.left() < SIZE.x * 0.5));
+        assert!(texts.iter().filter(|(t, _)| t.starts_with("ProbeXYZ ")).count() < 15);
+        b.key(&mut app, Key::D, Modifiers::COMMAND);
+        assert_eq!(app.plugin_shelf.keys(ShelfView::Favorites), ["clap:test.144"]);
+        assert_eq!(app.quick_add.as_ref().unwrap().sel, 0, "selection follows the newly starred plugin");
+        assert_eq!(app.units.len(), before);
+        assert!(app.undo_past.is_empty());
+        b.key(&mut app, Key::Tab, Modifiers::NONE);
+        assert_eq!(app.quick_add.as_ref().unwrap().sel, 0);
+        assert!(find(&b.settle(&mut app), "ProbeXYZ 144").is_some());
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.units.iter().any(|u| u.name == "PROBEXYZ 144"));
+    }
+
+    #[test]
+    fn fast_submit_uses_the_new_query_and_master_button_takes_the_alternate_action() {
+        let mut app = app();
+        let mut b = Bench::new(SIZE);
+        b.settle(&mut app);
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        b.settle(&mut app);
+        b.frame_with(&mut app, vec![
+            egui::Event::Text("limiter".into()),
+            egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        ], Modifiers::NONE);
+        assert_eq!(count(&app, DspKind::Limiter), 1);
+        b.settle(&mut app);
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        b.type_text(&mut app, "reverb");
+        let texts = b.settle(&mut app);
+        b.click(&mut app, find(&texts, "Master FX").unwrap().center(), egui::PointerButton::Primary);
+        assert_eq!(app.master_chain().len(), 1);
+        assert!(matches!(app.units[app.master_chain()[0]].node_kind, UnitKind::Dsp(DspKind::Reverb)));
+    }
+
+    #[test]
+    fn plugins_search_focus_and_reset_recover_from_an_empty_shelf() {
+        let mut app = app();
+        let mut b = Bench::new(SIZE);
+        app.stage_view = StageView::Plugins;
+        app.plugin_category = PluginCategory::Instruments;
+        app.plugin_shelf_view = Some(ShelfView::Favorites);
+        b.settle(&mut app);
+        b.key(&mut app, Key::F, Modifiers::COMMAND);
+        b.type_text(&mut app, "nothing");
+        assert_eq!(app.plugin_filter, "nothing");
+        let texts = b.settle(&mut app);
+        b.click(&mut app, find(&texts, "Reset filters").unwrap().center(), egui::PointerButton::Primary);
+        assert_eq!(app.plugin_shelf_view, None);
+        assert!(app.plugin_filter.is_empty());
+        assert!(app.plugin_category == PluginCategory::All);
+        assert!(find(&b.settle(&mut app), "Dexed").is_some());
     }
 
     #[test]

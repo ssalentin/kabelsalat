@@ -1142,10 +1142,13 @@ mod tests {
         let preview = b.settle(&mut app);
         assert!(preview.iter().any(|(t, _)| t.contains("Custom wiring")));
         assert!(app.quick_add.as_ref().unwrap().source.is_none());
-        b.key(&mut app, Key::Enter, Modifiers::COMMAND);
-        b.frame_with(&mut app, vec![egui::Event::Key {
-            key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::COMMAND,
-        }], Modifiers::COMMAND);
+        // egui derives repeat from consecutive presses without a release.
+        let enter = |pressed| egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND,
+        };
+        b.frame_with(&mut app, vec![enter(true)], Modifiers::COMMAND);
+        b.frame_with(&mut app, vec![enter(true)], Modifiers::COMMAND);
+        b.frame_with(&mut app, vec![enter(false)], Modifiers::NONE);
         assert_eq!(count(&app, DspKind::Reverb), 1);
         assert_eq!(app.undo_past.len(), 1);
         let after = app.mirror_graph().edges;

@@ -180,6 +180,7 @@ use crate::theme::{alpha, mix};
 mod show_controls;
 mod macros_ui;
 mod show_mode;
+mod instruments;
 mod stage_outputs;
 mod audio_doctor;
 mod plugin_folders;
@@ -837,6 +838,7 @@ struct Unit {
     main_from: Option<u64>,
     jacks: Vec<Jack>,
     led: f32,
+    signal: instruments::Signal,
     /// The node owns a start/stop transport (`NodeKind::supports_transport`:
     /// metronome today, the file player later) → its face gets a Play/Stop chip.
     transport: bool,
@@ -2459,6 +2461,7 @@ fn make_unit(node: &Node) -> Unit {
         main_from: None,
         jacks: jacks.iter().map(|&(dir, port, xf, label)| Jack { dir, port, xf, label, label_g: None }).collect(),
         led: 0.0,
+        signal: Default::default(),
         transport: node.kind.supports_transport(),
         playing: node.playing && node.kind.supports_transport(),
         split: if matches!(node.kind, NodeKind::Keys) { node.split } else { None },
@@ -3104,7 +3107,9 @@ const RACK_ZOOM_STEPS: [f32; 11] = [0.25, 0.33, 0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 
 /// Flooring keeps the text inside the box it fitted at 100 %.
 fn zoom_font_size(size: f32) -> f32 {
     let s = size.clamp(2.0, 96.0);
-    let step = if s < 12.0 { 0.5 } else if s < 24.0 { 1.0 } else if s < 48.0 { 2.0 } else { 4.0 };
+    // Include the common 100%, 150% and 200% title sizes while sharing
+    // larger glyphs across changing instrument readouts and both rack faces.
+    let step = if s < 12.0 { 1.0 } else if s < 24.0 { 2.0 } else if s < 48.0 { 3.0 } else { 6.0 };
     ((s / step + 1e-3).floor() * step).max(2.0)
 }
 
@@ -3650,6 +3655,7 @@ struct DemoApp {
     meter: f32,
     /// Peak-hold for the master meter (slow release).
     meter_peak: f32,
+    stereo: instruments::Stereo,
 
     show_help: bool,
     help_card_rect: Rect,
@@ -3802,6 +3808,7 @@ struct DemoApp {
     active_rig: usize,
     /// Smoothed per-rig activity for the overview strip (max unit LED).
     rig_levels: Vec<f32>,
+    rig_mix_peaks: [f32; crate::control::MAX_RIGS],
     /// Active main-stage view: Rack, Matrix, Mixer, Sessions, Plugins, or Settings.
     stage_view: StageView,
     /// Whether any dropdown popup was open at the start of this frame.
@@ -4425,6 +4432,7 @@ impl DemoApp {
             notes_down: [0; 128],
             meter: 0.0,
             meter_peak: 0.0,
+            stereo: Default::default(),
             show_help: false,
             help_card_rect: Rect::NOTHING,
             show_stats: false,
@@ -4516,6 +4524,7 @@ impl DemoApp {
             current_source: SourceId::Keys,
             active_rig: 0,
             rig_levels: Vec::new(),
+            rig_mix_peaks: [0.0; crate::control::MAX_RIGS],
             stage_view: StageView::Rack,
             popup_open_at_start: false,
             typing_at_start: false,
@@ -5417,7 +5426,7 @@ impl DemoApp {
             let reserve_bypass = is_bypassed && !matches!(u.node_kind, UnitKind::Keys | UnitKind::Arp) && !u.transport;
             let extra = if reserve_bypass && fit_w > 150.0 { BYPASS_BADGE_W + 10.0 } else { 0.0 };
             if u.natural_title_w <= 0.0 {
-                let nat = layout(&sentence_case(&u.name), theme::medium_font(16.0), TEXT, f32::INFINITY);
+                let nat = layout(&sentence_case(&u.name), theme::medium_font(18.0), TEXT, f32::INFINITY);
                 u.natural_title_w = nat.size().x;
                 if fit_w.is_infinite() {
                     u.name_g = Some(nat);
@@ -5438,11 +5447,11 @@ impl DemoApp {
                 || u.sub_g.is_none()
                 || (!both_natural && ((fit_w - u.label_fit_w).abs() > 0.5 || u.bypassed_fit != reserve_bypass));
             if refit {
-                // Name: Medium 16px, sentence case (§4.3), beside the LED.
+                // Name: Medium 18px, sentence case (§4.3), beside the LED.
                 // Subtitle: tracked micro-caps 10px (+0.14em), below it.
                 // When bypassed, leave room on the header row for the BYPASSED chip.
                 let name = sentence_case(&u.name);
-                let (name, size) = fit_label(&name, 16.0, 8.0, fit_w - UNIT_NAME_INSET - extra, |t, sz| {
+                let (name, size) = fit_label(&name, 18.0, 8.0, fit_w - UNIT_NAME_INSET - extra, |t, sz| {
                     layout(t, theme::medium_font(sz), TEXT, f32::INFINITY).size().x
                 });
                 u.name_g = Some(layout(&name, theme::medium_font(size), TEXT, f32::INFINITY));
@@ -5452,9 +5461,10 @@ impl DemoApp {
                 u.label_fit_w = fit_w;
                 u.bypassed_fit = reserve_bypass;
             }
-            if u.back_g.is_none() {
-                // Same display name as the front (rule 28), still small + tracked.
-                u.back_g = Some(tracked(&sentence_case(&u.name), 11.0, 0.06));
+            if u.back_g.is_none() || refit {
+                let (name, size) = fit_label(&sentence_case(&u.name), 15.0, 9.0,
+                    fit_w - UNIT_NAME_INSET - extra, |t, sz| tracked(t, sz, 0.04).size.x);
+                u.back_g = Some(tracked(&name, size, 0.04));
             }
             for k in &mut u.knobs {
                 if k.label_g.is_none() {
@@ -5720,9 +5730,16 @@ impl DemoApp {
                 // A shorter stack stretches its units to the full column height
                 // (one rack size for every rig, no empty rows).
                 let len = col.len().max(1);
-                let uh = (stacks_h - (len as f32 - 1.0) * gap) / len as f32;
-                for (r, &u) in col.iter().enumerate() {
-                    place(u, mk(col_xn(j, n), pad + r as f32 * (uh + gap), col_w(n), uh));
+                let available = stacks_h - (len as f32 - 1.0) * gap;
+                // Share only space above the control floor. Utility processors
+                // yield their surplus to the playable faces in the same stack.
+                let extra = (available / len as f32 - MIN_UNIT_H).max(0.0);
+                let weights: f32 = col.iter().map(|&u| instruments::weight(&self.units[u])).sum();
+                let mut y = pad;
+                for &u in col {
+                    let h = available / len as f32 - extra + extra * (len as f32 * instruments::weight(&self.units[u]) / weights);
+                    place(u, mk(col_xn(j, n), y, col_w(n), h));
+                    y += h + gap;
                 }
             }
             let k = joint.len();
@@ -8819,6 +8836,7 @@ impl DemoApp {
                 "time_signature": s.time_sig.map(|t| t.to_json()),
                 "backing": s.backing,
                 "notes": s.notes,
+                "stage_layout": s.stage_layout,
                 "parts": parts,
             })
         }).collect();
@@ -8843,6 +8861,8 @@ impl DemoApp {
     }
 
     fn exec_setlist_song_edit(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let layout = args.get("stage_layout").map(|v| serde_json::from_value::<crate::setlist::StageLayout>(v.clone()))
+            .transpose().map_err(|e| format!("stage_layout: {e}"))?;
         use crate::setlist::{Part, PartRig, Song};
         let n_rigs = self.rig_count();
         let graph = self.mirror_graph();
@@ -8967,6 +8987,7 @@ impl DemoApp {
                     return Err("notes must be a string or null".into());
                 }
             }
+            if let Some(layout) = layout { self.setlist.songs[idx].stage_layout = layout; }
             if let Some(parts) = parsed_parts {
                 self.setlist.replace_parts(idx, parts);
             }
@@ -8994,6 +9015,7 @@ impl DemoApp {
                 }
             };
             let mut song = Song::new(name, parts);
+            if let Some(layout) = layout { song.stage_layout = layout; }
             if let Some(b) = args.get("bpm").and_then(|v| v.as_f64()) {
                 let b = b as f32;
                 if !b.is_finite() || !(20.0..=300.0).contains(&b) { return Err("bpm must be 20..300".into()); }
@@ -16467,10 +16489,15 @@ impl DemoApp {
     /// the published per-edge peak of its outgoing audio cables; without an
     /// engine the MIDI activity LED stands in (demo).
     fn strip_audio_level(&self, unit: usize) -> f32 {
+        if self.edge_levels.is_some() { edge_display_level(self.strip_audio_peak(unit)) } else { self.strip_audio_peak(unit) }
+    }
+
+    /// Keep levels linear through the fader taper and peak hold.
+    fn strip_audio_peak(&self, unit: usize) -> f32 {
         if let Some(l) = &self.edge_levels {
             return self.cables.iter()
                 .filter(|c| c.kind == PortKind::Audio && c.src == unit && c.dying < 0.0)
-                .map(|c| edge_display_level(l.load(c.id)).min(1.0))
+                .map(|c| l.load(c.id))
                 .fold(0.0f32, f32::max);
         }
         self.units.get(unit).map(|u| u.led).unwrap_or(0.0)
@@ -18535,6 +18562,15 @@ impl DemoApp {
                     }
                     ui.add_space(6.0);
 
+                    ui.horizontal_wrapped(|ui| {
+                        use crate::setlist::StageLayout::*;
+                        theme::section_label(ui, "Show layout");
+                        for (layout, name) in [(Split, "Split"), (Performance, "Performance"), (Musician, "Musician"), (Controls, "Controls")] {
+                            if theme::wrapped_chip_button(ui, name, song.stage_layout == layout).clicked() {
+                                song.stage_layout = layout;
+                            }
+                        }
+                    });
                     // Notes / Chords row
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -24035,9 +24071,6 @@ impl DemoApp {
                     *peak = peak.max(levels.load(c.id));
                 }
             }
-            for peak in peaks.iter_mut().take(n_rigs) {
-                *peak = edge_display_level(*peak).min(1.0);
-            }
         } else {
             for u in &self.units {
                 if let Some(peak) = peaks.get_mut(u.rig as usize) {
@@ -24052,7 +24085,9 @@ impl DemoApp {
         for r in 0..n_rigs {
             let m = self.rig_mix[r.min(Self::MAX_RIGS - 1)];
             let bus_gain = if m.mute || (any_solo && !m.solo) { 0.0 } else { m.vol };
-            let target = bus_gain * peaks.get(r).copied().unwrap_or_default();
+            let linear = bus_gain * peaks.get(r).copied().unwrap_or_default();
+            if let Some(level) = self.rig_mix_peaks.get_mut(r) { *level = linear; }
+            let target = if self.edge_levels.is_some() { edge_display_level(linear) } else { linear };
             let cur = self.rig_levels[r];
             self.rig_levels[r] = if target > cur { target } else { cur + (target - cur) * (1.0 - (-dt / 0.25).exp()) };
         }
@@ -24182,6 +24217,7 @@ impl DemoApp {
             }
         }
 
+        self.sample_instruments(dt);
         // Master meter: the engine's real output peak, not a simulation.
         let target = self.out_level.as_ref()
             .map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
@@ -24353,6 +24389,7 @@ impl DemoApp {
             Side::Front => {
                 for (ui, u) in self.units.iter().enumerate() {
                     if !self.visible(ui) { continue; }
+                    if let Some(idx) = self.curve_control(ui, lp) { return Hit::Knob { unit: ui, idx }; }
                     for ki in 0..u.knobs.len() {
                         if u.knobs[ki].hidden { continue; }
                         if (l - self.knob_center(ui, ki)).length() < 23.0 {
@@ -25171,6 +25208,7 @@ impl DemoApp {
                         }
                         Some(Hit::Unit(ui)) => {
                             if let Some(u) = self.units.get(ui) {
+                                self.selected = None;
                                 self.selected_unit = Some(u.node_id);
                             }
                             self.ping_unit(ui);
@@ -25332,6 +25370,7 @@ impl DemoApp {
                         // Selecting a unit enables Ctrl+E/D/R shortcuts on it;
                         // double-click a CLAP or LV2 plugin unit → toggle editor.
                         if let Some(u) = self.units.get(ui) {
+                            self.selected = None;
                             self.selected_unit = Some(u.node_id);
                         }
                         let lv2_info = self.units.get(ui).and_then(|u| {
@@ -25470,7 +25509,7 @@ impl DemoApp {
                 rack.right()
             };
             let pill = Rect::from_min_size(
-                Pos2::new((right - pill_w).max(rect.left() + 12.0), rect.top() + ((rack.top() - rect.top() - pill_h) * 0.5).max(4.0)),
+                Pos2::new((right - pill_w).max(rect.left() + 12.0), (rack.top() - 27.0 - pill_h * 0.5).max(rect.top() + 4.0)),
                 Vec2::new(pill_w, pill_h),
             );
             header_right_limit = header_right_limit.min(pill.left() - 16.0);
@@ -25506,14 +25545,14 @@ impl DemoApp {
             if stale {
                 let side_lbl = if side_id == 0 { "FRONT" } else { "BACK" };
                 let meta = format!("{} · {} UNITS · {} CABLES · {}", rname.to_uppercase(), n_units, n_cables, side_lbl);
-                let g = Arc::new(ui.fonts_mut(|f| theme::layout_tracked(f, &meta, FontId::proportional(9.5), 0.12)));
+                let g = Arc::new(ui.fonts_mut(|f| theme::layout_tracked(f, &meta, FontId::proportional(11.0), 0.12)));
                 self.rack_meta_g = Some((rig_idx, n_units, n_cables, side_id, rname, g));
             }
             if let Some((_, _, _, _, _, g)) = &self.rack_meta_g {
                 let meta_left = rack.left().max(rect.left() + 12.0);
                 if meta_left + g.size.x <= header_right_limit {
-                    let y = rect.top() + ((above - g.size.y) * 0.5).max(6.0);
-                    theme::paint_tracked(&painter, Pos2::new(meta_left, y), g, theme::CREAM_DIM);
+                    let y = (rack.top() - 27.0 - g.size.y * 0.5).max(rect.top() + 6.0);
+                    theme::paint_tracked(&painter, Pos2::new(meta_left, y), g, theme::CREAM_MID);
                 }
             }
         }
@@ -25532,12 +25571,17 @@ impl DemoApp {
         }
         const SAVE: &str = "Save rack…";
         const LOAD: &str = "Load rack…";
-        let (h, gap) = (24.0, 6.0);
-        let w = theme::chip_button_width(ui, SAVE) + gap + theme::chip_button_width(ui, LOAD);
+        let (h, gap) = (26.0, 6.0);
+        let files = theme::chip_button_width(ui, SAVE) + gap + theme::chip_button_width(ui, LOAD);
+        let flip = if self.side == Side::Front { "Patch cables  ⇥" } else { "Play controls  ⇥" };
+        let buttons = files + theme::chip_button_width(ui, flip) + 2.0 * gap;
+        let space = if self.back_controls_rect.is_positive() { self.back_controls_rect.left() } else { rect.right() };
+        let with_flip = space - rect.left() >= buttons + 50.0;
+        let w = if with_flip { buttons } else { files };
         let above = rack.top() - rect.top();
         let r = if above >= h + 8.0 && rack.right() <= rect.right() {
             Rect::from_min_size(
-                Pos2::new((rack.right() - w).max(rect.left() + 12.0), rect.top() + ((above - h) * 0.5).max(4.0)),
+                Pos2::new((rack.right() - w).max(rect.left() + 12.0), (rack.top() - 27.0 - h * 0.5).max(rect.top() + 4.0)),
                 Vec2::new(w, h),
             )
         } else {
@@ -25552,6 +25596,12 @@ impl DemoApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
+                if with_flip {
+                    if theme::chip_button(ui, flip, false).on_hover_text("Flip the rack (Tab)").clicked() {
+                        self.start_flip();
+                    }
+                    ui.add_space(gap);
+                }
                 save = theme::chip_button(ui, SAVE, false)
                     .on_hover_text("save this rack (its units, cables, knobs, sounds and mix) under a name")
                     .clicked();
@@ -25860,7 +25910,7 @@ impl DemoApp {
                 Self::stage_header(
                     ui,
                     "Mixer",
-                    "every source → its rack bus → Master out · dB faders · inserts = the cable chain · Tab / Esc: back to the rack",
+                    "Sources   →   Rack buses   →   Master out",
                     self.active_patch_notice().map(|n| (n, theme::ACCENT_BRIGHT)),
                 );
                 ui.add_space(2.0);
@@ -25879,7 +25929,10 @@ impl DemoApp {
                 let sends_h = if buses.is_empty() { 0.0 } else { 18.0 + (SLOT_H + 3.0) * buses.len() as f32 };
                 // The latency row (#76) brings its own height (rule 167).
                 let latency_h = if self.strip_latency.is_empty() { 0.0 } else { STRIP_LATENCY_H + 3.0 };
-                let overhead = 240.0 + (SLOT_H + 3.0) * max_inserts as f32 + sends_h + latency_h;
+                // Reserve the deepest insert chain on every strip so equal gains line up.
+                let header_h = 88.0 + (SLOT_H + ui.spacing().item_spacing.y) * max_inserts as f32
+                    + if max_inserts >= 2 { 30.0 } else { 0.0 } + if self.stage_outputs_shown() { 30.0 } else { 0.0 };
+                let overhead = 190.0 + header_h + sends_h + latency_h;
                 let fader_h = (view_h - overhead).clamp(64.0, 480.0);
                 let h = view_h.max(fader_h + overhead);
                 ui.horizontal_top(|ui| {
@@ -25888,24 +25941,19 @@ impl DemoApp {
                         // Center the strips in the sheet while they fit (a left-
                         // huddled mixer left most of the sheet empty — review).
                         let gap = ui.spacing().item_spacing.x;
-                        let sources_w: f32 = rig_sources.iter().map(|sources| {
-                            let s_w: f32 = sources.iter().map(|&u| {
-                                let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
-                                w + gap
-                            }).sum();
-                            s_w + STRIP_W + gap
-                        }).sum();
-                        let buses_w: f32 = if buses.is_empty() { 0.0 } else {
-                            15.0 + gap + buses.iter().map(|&u| {
-                                let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
-                                w + gap
-                            }).sum::<f32>()
-                        };
-                        let kabelsalat_w = 15.0 + gap + STRIP_W + gap;
-                        let master_w = 15.0 + gap + 152.0;
-                        let pinned_w = kabelsalat_w + master_w;
-                        let content_w = sources_w + n as f32 * (15.0 + gap) + buses_w + pinned_w;
-                        let pin_master = n >= 4 && scroll_w >= 640.0 && content_w > scroll_w;
+                        // Spend spare space on readable names and larger grab areas.
+                        // Dense mixes retain their compact width and pinned master.
+                        let collapsed = rig_sources.iter().flatten().chain(&buses)
+                            .filter(|&&u| self.strip_row(self.units[u].node_id).collapsed).count();
+                        let count = rig_sources.iter().map(Vec::len).sum::<usize>() + n + buses.len() + 1;
+                        let wide = (count - collapsed) as f32;
+                        let rules = n + 1 + usize::from(!buses.is_empty());
+                        let fixed = 152.0 + rules as f32 * (15.0 + gap) + count as f32 * gap + collapsed as f32 * STRIP_COLLAPSED_W;
+                        let width = ((scroll_w - fixed - 16.0) / wide).floor().clamp(STRIP_W, 196.0);
+                        let geo = StripGeometry { width, header_h, fader_h };
+                        let pinned_w = 2.0 * (15.0 + gap) + width + gap + 152.0;
+                        let content_w = fixed + wide * width;
+                        let pin_master = scroll_w >= 640.0 && content_w > scroll_w;
                         let left_max_w = if pin_master { (scroll_w - pinned_w - 8.0).max(200.0) } else { scroll_w };
                         let pad = if pin_master { 0.0 } else { ((scroll_w - content_w) / 2.0).max(0.0) };
                         let any_bus_ext = buses.iter().any(|&u| self.out_route_of(OutSource::Bus(SendSource::Node(self.units[u].node_id))).is_some());
@@ -25923,13 +25971,13 @@ impl DemoApp {
                                         // filter/tab while every rig is shown (vision review).
                                         // The rig in the rack view gets an "IN VIEW" tag.
                                         let group_w: f32 = sources.iter().map(|&u| {
-                                            let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
+                                            let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { geo.width };
                                             w + ui.spacing().item_spacing.x
-                                        }).sum::<f32>() + STRIP_W;
+                                        }).sum::<f32>() + geo.width;
                                         // Heading truly centered over ITS strips; the "shown in
                                         // rack" tag sits on a subline reserved for every rig, so
                                         // headings stay centered and strips stay aligned.
-                                        ui.allocate_ui_with_layout(egui::vec2(group_w, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                                        ui.allocate_ui_with_layout(egui::vec2(group_w, 42.0), egui::Layout::top_down(egui::Align::Center), |ui| {
                                             let head = ui.add(egui::Label::new(egui::RichText::new(format!("{} · {}", rig + 1, name))
                                                 .font(theme::medium_font(14.0)).color(theme::INK)).sense(egui::Sense::click()))
                                                 .on_hover_text("show this rack in the rack view");
@@ -25938,7 +25986,7 @@ impl DemoApp {
                                             if rig == self.active_rig && n > 1 {
                                                 theme::tracked_label(ui, "SHOWN IN RACK", 9.0, 0.14, theme::CREAM_DIM); // neutral: teal = live
                                             } else {
-                                                ui.add_space(12.0);
+                                                theme::tracked_label(ui, "SOURCES   /   BUS", 9.0, 0.14, theme::CREAM_DIM);
                                             }
                                         });
                                         // Group rule: the heading spans its sources + bus.
@@ -25947,10 +25995,10 @@ impl DemoApp {
                                         ui.add_space(4.0);
                                         ui.horizontal_top(|ui| {
                                             for &unit in sources {
-                                                self.source_strip_ui(ui, unit, fader_h, &mut edits);
+                                                self.source_strip_ui(ui, unit, geo, &mut edits);
                                             }
                                             // The rig bus: engine per-rig mix.
-                                            self.rig_bus_strip_ui(ui, rig, fader_h);
+                                            self.rig_bus_strip_ui(ui, rig, geo);
                                         });
                                     });
                                 }
@@ -25962,10 +26010,10 @@ impl DemoApp {
                                     ui.vertical(|ui| {
                                         let gap = ui.spacing().item_spacing.x;
                                         let group_w = buses.iter().map(|&u| {
-                                            let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
+                                            let w = if self.strip_row(self.units[u].node_id).collapsed { STRIP_COLLAPSED_W } else { geo.width };
                                             w + gap
                                         }).sum::<f32>() - gap;
-                                        ui.allocate_ui_with_layout(egui::vec2(group_w, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                                        ui.allocate_ui_with_layout(egui::vec2(group_w, 42.0), egui::Layout::top_down(egui::Align::Center), |ui| {
                                             ui.label(egui::RichText::new("Aux buses").font(theme::medium_font(14.0)).color(theme::INK));
                                             theme::tracked_label(ui, if any_bus_ext { "ROUTED PER BUS" } else { "→ MASTER OUT" }, 9.0, 0.14, theme::CREAM_DIM);
                                         });
@@ -25974,7 +26022,7 @@ impl DemoApp {
                                         ui.add_space(4.0);
                                         ui.horizontal_top(|ui| {
                                             for &unit in &buses {
-                                                self.source_strip_ui(ui, unit, fader_h, &mut edits);
+                                                self.source_strip_ui(ui, unit, geo, &mut edits);
                                             }
                                         });
                                     });
@@ -25983,7 +26031,7 @@ impl DemoApp {
                                     // Kabelsalat master mix + Master out inline when everything fits.
                                     let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
                                     ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE));
-                                    self.kabelsalat_strip_ui(ui, fader_h);
+                                    self.kabelsalat_strip_ui(ui, geo);
                                     let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
                                     ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE_DARK));
                                     self.master_strip_ui(ui, fader_h, (outputs.clone(), out_current.clone(), out_wanted.clone()), &mut out_pick, &mut edits);
@@ -25995,7 +26043,7 @@ impl DemoApp {
                                 ui.horizontal_top(|ui| {
                                     let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
                                     ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE_DARK));
-                                    self.kabelsalat_strip_ui(ui, fader_h);
+                                    self.kabelsalat_strip_ui(ui, geo);
                                     let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, h - 8.0), egui::Sense::hover());
                                     ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, theme::HAIRLINE_DARK));
                                     self.master_strip_ui(ui, fader_h, (outputs, out_current, out_wanted), &mut out_pick, &mut edits);
@@ -26053,7 +26101,7 @@ impl DemoApp {
     /// One source strip (#72–77): name (click renames, drag reorders),
     /// colour dot, collapse chevron, insert slots, the dB fader with peak
     /// hold + clip, pan and mute/solo.
-    fn source_strip_ui(&mut self, ui: &mut egui::Ui, unit: usize, fader_h: f32, edits: &mut Vec<PendingInsertEdit>) {
+    fn source_strip_ui(&mut self, ui: &mut egui::Ui, unit: usize, geo: StripGeometry, edits: &mut Vec<PendingInsertEdit>) {
         let (node, rig, name, sub) = {
             let u = &self.units[unit];
             (u.node_id, u.rig, sentence_case(&u.name), u.sub.clone())
@@ -26067,8 +26115,8 @@ impl DemoApp {
         let [pan_dest, mute_dest, solo_dest] = [MixControl::Pan, MixControl::Mute, MixControl::Solo].map(|c| (node, c.param(), CcTarget::Mix));
         let is_bus = matches!(self.units[unit].node_kind, UnitKind::Dsp(DspKind::Bus));
         let collapsed = row.collapsed;
-        let w = if collapsed { STRIP_COLLAPSED_W } else { STRIP_W };
-        let level = self.strip_audio_level(unit);
+        let w = if collapsed { STRIP_COLLAPSED_W } else { geo.width };
+        let level = self.strip_audio_peak(unit);
         let mut gain: Option<f32> = None;
         let source_patch = self.clap_rigs().into_iter()
             .find(|(_, nid)| *nid == node)
@@ -26083,7 +26131,7 @@ impl DemoApp {
             // under the pointer, and a positional id would hand the drag to
             // whichever strip now sits in the old slot (it ping-ponged).
             let (nr, _) = ui.allocate_exact_size(egui::vec2(w, 20.0), egui::Sense::hover());
-            let name_col = row.color.unwrap_or(theme::INK);
+            let name_col = row.color.unwrap_or_else(|| unit_category_color(&self.units[unit]));
             let name_rect = if collapsed {
                 ui.painter().text(nr.center(), egui::Align2::CENTER_CENTER, truncate_chars(&name, 6),
                     egui::FontId::proportional(13.0), name_col);
@@ -26111,7 +26159,7 @@ impl DemoApp {
                     self.with_strip_row(node, |r| r.collapsed = true);
                 }
                 let between = Rect::from_min_max(Pos2::new(dr.right() + 4.0, nr.top()), Pos2::new(cr.left() - 4.0, nr.bottom()));
-                let g = fit_galley(ui.painter(), &name, egui::FontId::proportional, &[13.0], between.width(), name_col);
+                let g = fit_galley(ui.painter(), &name, theme::medium_font, &[15.0, 13.0], between.width(), name_col);
                 ui.painter().galley(between.center() - g.size() * 0.5, g, name_col);
                 between
             };
@@ -26209,17 +26257,17 @@ impl DemoApp {
                 if let Some(k) = knob {
                     let old = self.units[unit].knobs[k].value;
                     let mut g = old;
-                    self.strip_fader_ui(ui, node, &mut g, level, fader_h, fader_dest);
+                    self.strip_fader_ui(ui, node, &mut g, level, geo, fader_dest);
                     if (g - old).abs() > f32::EPSILON { gain = Some(g); }
                     readout = g;
                 } else {
-                    ui.add_space(fader_h.min(80.0));
+                    ui.add_space(geo.fader_h.min(80.0));
                     theme::tracked_label(ui, "NO FADER", 9.0, 0.12, theme::CREAM_DIM)
                         .on_hover_text("this source has no level knob — set it on its face");
                     readout = 0.0;
                 }
                 // Readout + pan + M/S (#73).
-                self.fader_readout_ui(ui, readout, 10.5, fader_dest)
+                self.fader_readout_ui(ui, readout, 13.0, fader_dest)
                     .on_hover_text("this source's level · double-click the fader: 0 dB");
                 self.strip_latency_ui(ui, Some(node));
                 ui.add_space(2.0);
@@ -26242,7 +26290,7 @@ impl DemoApp {
                 ui.add_space(3.0);
                 let mut ms = row;
                 ui.horizontal(|ui| {
-                    ui.add_space(((w - 52.0) * 0.5).max(4.0));
+                    ui.add_space(((w - 76.0) * 0.5).max(4.0));
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let mr = strip_ms_button(ui, &mut ms, 'M');
                     self.mixer_learn_ui(ui, &mr, mr.rect, Some(mute_dest));
@@ -26270,6 +26318,7 @@ impl DemoApp {
             Shape::Vec(vec![
                 Shape::rect_filled(bay, 3.0, theme::STRIP_BG),
                 Shape::rect_stroke(bay, 3.0, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside),
+                Shape::line_segment([bay.left_top(), bay.right_top()], Stroke::new(2.0, row.color.unwrap_or_else(|| unit_category_color(&self.units[unit])))),
             ]),
         );
         if self.mixer_scroll_target == Some(NavJumpTarget::Node(node)) {
@@ -26296,8 +26345,8 @@ impl DemoApp {
 
     /// The rig bus strip: the engine's per-rig mix (vol/pan/mute/solo) with
     /// the same dB fader, peak hold and clip as the sources (#72).
-    fn rig_bus_strip_ui(&mut self, ui: &mut egui::Ui, rig: usize, fader_h: f32) {
-        let level = self.rig_levels.get(rig).copied().unwrap_or(0.0);
+    fn rig_bus_strip_ui(&mut self, ui: &mut egui::Ui, rig: usize, geo: StripGeometry) {
+        let level = self.rig_mix_peaks.get(rig).copied().unwrap_or(0.0);
         let mut m = self.rig_mix[rig.min(Self::MAX_RIGS - 1)];
         let mut vol = m.vol;
         let old = (m.vol, m.pan, m.mute, m.solo);
@@ -26305,21 +26354,21 @@ impl DemoApp {
         let dest = |app: &Self, c: MixControl| app.rig_bus_node(rig).map(|n| (n, c.param(), CcTarget::Mix));
         let [vol_dest, pan_dest, mute_dest, solo_dest] = MixControl::ALL.map(|c| dest(self, c));
         let bg_idx = ui.painter().add(Shape::Noop);
-        let bus_resp = ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 10.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-            ui.set_width(STRIP_W);
-            ui.label(egui::RichText::new("Rack bus").size(13.0).strong().color(theme::INK));
+        let bus_resp = ui.allocate_ui_with_layout(egui::vec2(geo.width, 10.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+            ui.set_width(geo.width);
+            ui.label(egui::RichText::new("Rack bus").font(theme::medium_font(15.0)).color(theme::CABLE_VIOLET));
             if self.stage_outputs_shown() {
-                self.out_route_menu_ui(ui, OutSource::Bus(SendSource::Rig(rig as u8)), STRIP_W - 8.0);
+                self.out_route_menu_ui(ui, OutSource::Bus(SendSource::Rig(rig as u8)), geo.width - 8.0);
             }
             ui.add_space(8.0);
-            let fr = self.strip_fader_ui(ui, rig_strip_key(rig), &mut vol, level, fader_h, vol_dest);
+            let fr = self.strip_fader_ui(ui, rig_strip_key(rig), &mut vol, level, geo, vol_dest);
             self.mixer_fader_rects.push(fr);
-            self.fader_readout_ui(ui, vol, 10.5, vol_dest)
+            self.fader_readout_ui(ui, vol, 13.0, vol_dest)
                 .on_hover_text("this rack's level · double-click the fader: 0 dB");
             self.strip_latency_ui(ui, self.rig_bus_node(rig));
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.add_space(((STRIP_W - 92.0) * 0.5).max(4.0));
+                ui.add_space(((geo.width - 92.0) * 0.5).max(4.0));
                 theme::tracked_label(ui, "PAN", 9.0, 0.12, theme::INK_2);
                 let mut p = m.pan;
                 let r = drag_only(ui.add(egui::DragValue::new(&mut p).range(-1.0..=1.0).speed(0.02)
@@ -26330,22 +26379,22 @@ impl DemoApp {
                 if r.on_hover_text("rack pan (L −1 … +1 R) · drag · double-click: center · right-click: MIDI learn").changed() { m.pan = p; }
                 if dbl { m.pan = 0.0; }
             });
-            ui.add_space(4.0);
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
-                // M · S: two 26 px buttons, 4 px apart.
-                ui.add_space(((STRIP_W - 56.0) * 0.5).max(4.0));
+                // M · S: two 36 px buttons, 4 px apart.
+                ui.add_space(((geo.width - 76.0) * 0.5).max(4.0));
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let mb = egui::Button::new(egui::RichText::new("M").size(11.0)
+                let mb = egui::Button::new(egui::RichText::new("M").size(13.0)
                         .color(if m.mute { theme::DARK_PANEL } else { theme::CREAM_MID }))
-                    .fill(if m.mute { theme::CHIP_ON } else { theme::DARK_PANEL_HI })
-                    .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
+                    .fill(if m.mute { theme::CABLE_AMBER } else { theme::DARK_PANEL_HI })
+                    .corner_radius(2.0).min_size(egui::vec2(36.0, 26.0));
                 let mr = ui.add(mb);
                 self.mixer_learn_ui(ui, &mr, mr.rect, mute_dest);
                 if mr.on_hover_text("mute this rack · right-click: MIDI learn").clicked() { m.mute = !m.mute; }
-                let sb = egui::Button::new(egui::RichText::new("S").size(11.0)
+                let sb = egui::Button::new(egui::RichText::new("S").size(13.0)
                         .color(if m.solo { theme::DARK_PANEL } else { theme::CREAM_MID }))
                     .fill(if m.solo { theme::LIVE_TEAL } else { theme::DARK_PANEL_HI })
-                    .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
+                    .corner_radius(2.0).min_size(egui::vec2(36.0, 26.0));
                 let sr = ui.add(sb);
                 self.mixer_learn_ui(ui, &sr, sr.rect, solo_dest);
                 if sr.on_hover_text("solo this rack (un-solos the others) · right-click: MIDI learn").clicked() { m.solo = !m.solo; }
@@ -26358,6 +26407,7 @@ impl DemoApp {
             Shape::Vec(vec![
                 Shape::rect_filled(bus_bay, 3.0, theme::STRIP_BUS_BG),
                 Shape::rect_stroke(bus_bay, 3.0, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside),
+                Shape::line_segment([bus_bay.left_top(), bus_bay.right_top()], Stroke::new(2.0, theme::CABLE_VIOLET)),
             ]),
         );
         if self.mixer_scroll_target == Some(NavJumpTarget::Rig(rig as u8)) {
@@ -26377,7 +26427,7 @@ impl DemoApp {
     /// Dedicated Kabelsalat master mix strip (#231): one fader, meter and
     /// mute for everything coming from kabelsalat to Master out, right after
     /// System audio.
-    fn kabelsalat_strip_ui(&mut self, ui: &mut egui::Ui, fader_h: f32) {
+    fn kabelsalat_strip_ui(&mut self, ui: &mut egui::Ui, geo: StripGeometry) {
         let n = self.rig_count();
         // The fader drives the master unit in view (every master's VOLUME
         // knob is the same engine param).
@@ -26396,27 +26446,26 @@ impl DemoApp {
         };
         let bg_idx = ui.painter().add(Shape::Noop);
         let master_resp = ui.vertical(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2(STRIP_W, 36.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(geo.width, 42.0), egui::Layout::top_down(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new("Kabelsalat").font(theme::medium_font(14.0)).color(theme::INK));
                 theme::tracked_label(ui, "→ MASTER OUT", 9.0, 0.14, theme::CREAM_DIM);
             });
-            let (rule, _) = ui.allocate_exact_size(egui::vec2(STRIP_W, 5.0), egui::Sense::hover());
-            ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, theme::HAIRLINE));
+            let (rule, _) = ui.allocate_exact_size(egui::vec2(geo.width, 5.0), egui::Sense::hover());
+            ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, theme::LIVE_TEAL));
             ui.add_space(4.0);
-            ui.allocate_ui_with_layout(egui::vec2(STRIP_W, fader_h + 150.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new("Master mix").size(13.0).color(theme::INK));
+            ui.allocate_ui_with_layout(egui::vec2(geo.width, geo.fader_h + 150.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new("Master mix").font(theme::medium_font(15.0)).color(theme::LIVE_TEAL));
                 ui.label(egui::RichText::new(rigs).size(10.5).color(theme::INK_2))
                     .on_hover_text("peak meter of everything kabelsalat plays");
                 ui.add_space(4.0);
-                let _ = self.strip_fader_ui(ui, MASTER_STRIP_KEY, &mut gain, self.meter, fader_h, fader_dest);
-                ui.add_space(2.0);
-                self.fader_readout_ui(ui, gain, 11.0, fader_dest)
+                let _ = self.strip_fader_ui(ui, MASTER_STRIP_KEY, &mut gain, self.meter, geo, fader_dest);
+                self.fader_readout_ui(ui, gain, 13.0, fader_dest)
                     .on_hover_text("master volume · the last stage is the limiter, then warmth");
-                ui.add_space(2.0);
-                let mb = egui::Button::new(egui::RichText::new("M").size(11.0)
+                ui.add_space(31.0);
+                let mb = egui::Button::new(egui::RichText::new("M").size(13.0)
                         .color(if self.master_mute { theme::DARK_PANEL } else { theme::CREAM_MID }))
-                    .fill(if self.master_mute { theme::CHIP_ON } else { theme::DARK_PANEL_HI })
-                    .corner_radius(2.0).min_size(egui::vec2(26.0, 22.0));
+                    .fill(if self.master_mute { theme::CABLE_AMBER } else { theme::DARK_PANEL_HI })
+                    .corner_radius(2.0).min_size(egui::vec2(36.0, 26.0));
                 if ui.add(mb).on_hover_text("mute everything coming from kabelsalat to Master out").clicked() {
                     self.set_master_mute(!self.master_mute);
                 }
@@ -26509,16 +26558,23 @@ impl DemoApp {
                     self.pending_bus_edit = Some(BusEdit::Add);
                 }
             }
+            self.output_monitor_ui(ui);
         });
     }
 
     /// The dB fader + its meter, shared by every strip (#72). `gain` is the
     /// fader's value; the meter shows `level` with a ~1.5 s peak hold and a
     /// clip light that stays lit until clicked. Returns the fader's rect.
-    fn strip_fader_ui(&mut self, ui: &mut egui::Ui, key: u32, gain: &mut f32, level: f32, fader_h: f32, learn: Option<CcDest>) -> Rect {
-        let (r, resp) = ui.allocate_exact_size(egui::vec2(48.0, fader_h), egui::Sense::click_and_drag());
-        let fr = Rect::from_min_size(r.min, egui::vec2(30.0, fader_h));
-        let mr = Rect::from_min_size(Pos2::new(r.right() - 8.0, r.top() + 8.0), egui::vec2(6.0, fader_h - 8.0));
+    fn strip_fader_ui(&mut self, ui: &mut egui::Ui, key: u32, gain: &mut f32, level: f32, geo: StripGeometry, learn: Option<CcDest>) -> Rect {
+        let fader_h = geo.fader_h;
+        let tint = if key == MASTER_STRIP_KEY { theme::LIVE_TEAL }
+            else if key > MASTER_STRIP_KEY { theme::CABLE_VIOLET }
+            else { self.strip_row(key).color.unwrap_or(theme::CAT_INSTRUMENT) };
+        let gap = geo.header_h - (ui.next_widget_position().y - ui.min_rect().top());
+        if gap > 0.0 { ui.add_space(gap); }
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(84.0, fader_h), egui::Sense::click_and_drag());
+        let fr = Rect::from_min_size(r.min + Vec2::new(26.0, 0.0), egui::vec2(32.0, fader_h));
+        let mr = Rect::from_min_size(Pos2::new(r.right() - 16.0, r.top() + 8.0), egui::vec2(10.0, fader_h - 8.0));
         // Peak hold + clip (#72): one table keyed by the strip.
         let dt = self.ui_dt;
         let now = self.ui_time;
@@ -26526,7 +26582,7 @@ impl DemoApp {
         {
             let ph = self.mixer_peaks.entry(key).or_insert_with(PeakHold::new);
             peak_hold_update(ph, level, now, dt);
-            let clip = Rect::from_min_size(Pos2::new(mr.left() - 1.0, r.top()), egui::vec2(8.0, 5.0));
+            let clip = Rect::from_min_size(Pos2::new(mr.left() - 1.0, r.top()), egui::vec2(12.0, 6.0));
             // Id::unique hashes its salt with a fixed seed: key the light by
             // the strip or every strip's clip light would share ONE id.
             let cresp = ui.interact(clip, egui::Id::unique(("strip_clip", key)), egui::Sense::click());
@@ -26545,13 +26601,19 @@ impl DemoApp {
         }
         self.mixer_meter_rects.push((key, mr));
         // Track + cap.
-        let cap_h = 12.0;
+        let cap_h = 14.0;
         let (y0, y1) = (fr.bottom() - cap_h / 2.0, fr.top() + cap_h / 2.0);
-        ui.painter().line_segment([Pos2::new(fr.center().x, y0), Pos2::new(fr.center().x, y1)], Stroke::new(2.0, theme::HAIRLINE));
+        ui.painter().line_segment([Pos2::new(fr.center().x, y0), Pos2::new(fr.center().x, y1)], Stroke::new(6.0, theme::KNOB_WELL));
         // dB ticks on the fader's taper; unity longest.
+        let mut last_label = f32::NEG_INFINITY;
         for db in FADER_TICKS_DB {
-            let len = if db == 0.0 { 6.0 } else { 4.0 };
+            let len = if db == 0.0 { 13.0 } else { 9.0 };
             let y = y0 + (y1 - y0) * fader_pos(10f32.powf(db / 20.0));
+            if y - last_label >= 13.0 {
+                ui.painter().text(Pos2::new(fr.left() - if geo.width >= 160.0 { 10.0 } else { 6.0 }, y), egui::Align2::RIGHT_CENTER,
+                    format!("{db:.0}"), theme::medium_font(11.0), if db == 0.0 { theme::CREAM } else { theme::CREAM_DIM });
+                last_label = y;
+            }
             ui.painter().line_segment([Pos2::new(fr.center().x - len, y), Pos2::new(fr.center().x + len, y)], Stroke::new(1.0, theme::CREAM_DIM));
         }
         if resp.dragged() {
@@ -26563,9 +26625,9 @@ impl DemoApp {
         }
         if resp.double_clicked() { *gain = 1.0; }
         let y = y0 + (y1 - y0) * fader_pos(*gain);
-        ui.painter().line_segment([Pos2::new(fr.center().x, y0), Pos2::new(fr.center().x, y)], Stroke::new(2.0, theme::CREAM_MID));
-        let cap = Rect::from_center_size(Pos2::new(fr.center().x, y), egui::vec2(26.0, cap_h));
-        ui.painter().rect_filled(cap, 2.0, if resp.dragged() || resp.hovered() { theme::CREAM } else { theme::CHIP_ON });
+        ui.painter().line_segment([Pos2::new(fr.center().x, y0), Pos2::new(fr.center().x, y)], Stroke::new(3.0, tint));
+        let cap = Rect::from_center_size(Pos2::new(fr.center().x, y), egui::vec2(if geo.width >= 160.0 { 40.0 } else { 32.0 }, cap_h));
+        ui.painter().rect_filled(cap, 3.0, if resp.dragged() || resp.hovered() { theme::CREAM } else { mix(tint, theme::CREAM, 0.3) });
         ui.painter().line_segment([Pos2::new(cap.left() + 4.0, y), Pos2::new(cap.right() - 4.0, y)], Stroke::new(1.0, theme::DARK_PANEL));
         self.mixer_learn_ui(ui, &resp, cap, learn);
         resp.on_hover_text(if learn.is_some() {
@@ -26729,6 +26791,11 @@ impl DemoApp {
             ui.painter().rect_filled(plate_rect, 2.0, theme::DARK_PANEL_HI);
             ui.painter().text(Pos2::new(plate_rect.left() + PLATE_PAD_X, plate_rect.center().y), egui::Align2::LEFT_CENTER,
                 "PRE", theme::medium_font(8.0), if x.pre { theme::LIVE_TEAL } else { theme::MUTED });
+            if on {
+                let start = plate_rect.left_bottom() - Vec2::new(0.0, 1.0);
+                ui.painter().line_segment([start, start + Vec2::new(plate_rect.width() * fader_pos(x.level), 0.0)],
+                    Stroke::new(2.0, theme::LIVE_TEAL));
+            }
             // While learning the caption says so; a bound send names its CC
             // in the hover text and wears the MIDI outline.
             let caption = if cc_tag.as_deref() == Some("LEARN") { "LEARN".to_string() } else { send_readout(x.level) };
@@ -27489,15 +27556,16 @@ impl DemoApp {
                 self.ell(painter, led, 3.2, alpha(led_col, 0.25 + 0.75 * u.led), Stroke::NONE);
             }
 
+            let panel = self.instrument_panel(&label_painter, ui);
             match &u.node_kind {
                 UnitKind::Keys => {
-                    self.draw_notes_display(painter, ui);
+                    if !panel { self.draw_notes_display(painter, ui); }
                     self.draw_split_face(painter, ui);
                     self.draw_scale_face(painter, ui);
                     self.draw_zone_octaves(painter, ui);
                 }
-                UnitKind::Clap if u.clap_fx => self.draw_dsp_display(painter, ui),
-                UnitKind::Clap => self.draw_surge_display(painter, ui),
+                UnitKind::Clap | UnitKind::Master | UnitKind::Dsp(_) if panel => {}
+                UnitKind::Clap => self.draw_dsp_display(painter, ui),
                 UnitKind::Dsp(DspKind::Delay) => self.draw_delay_display(painter, ui),
                 UnitKind::Dsp(_) if u.transport => self.draw_transport_face(painter, ui),
                 UnitKind::Dsp(_) => self.draw_dsp_display(painter, ui),
@@ -27929,8 +27997,11 @@ impl DemoApp {
         // Generic DSP bar (§4.9): METER_TRACK track, flat accent fill.
         let track = Rect::from_min_size(Pos2::new(start, y - 4.0), Vec2::new(bar_w, 8.0));
         painter.rect_filled(self.xf.rect(track), 4.0, theme::METER_TRACK);
-        let fill = Rect::from_min_size(Pos2::new(start, y - 4.0), Vec2::new(bar_w * (0.15 + 0.85 * level), 8.0));
-        painter.rect_filled(self.xf.rect(fill), 4.0, alpha(theme::ACCENT, 0.5 + 0.5 * level));
+        let level = if self.edge_levels.is_some() && !matches!(u.node_kind, UnitKind::MidiFx) { u.signal.level } else { level };
+        if level > 0.001 {
+            let fill = Rect::from_min_size(Pos2::new(start, y - 4.0), Vec2::new(bar_w * level, 8.0));
+            painter.rect_filled(self.xf.rect(fill), 4.0, unit_category_color(u));
+        }
     }
 
     /// Keys face: the 12 pitch classes as a one-octave dot strip (sharps
@@ -27951,26 +28022,6 @@ impl DemoApp {
             }
         }
         self.display_caption(painter, unit, start + pitch * 6.0, &self.caption_notes_g);
-    }
-
-    fn draw_surge_display(&self, painter: &egui::Painter, unit: usize) {
-        let vis = 0.25 + 0.75 * self.units[unit].led.max(
-            self.cables.iter().filter(|c| c.src == unit && c.kind == PortKind::Audio).map(|c| c.level).fold(0.0, f32::max));
-        let (start, width) = self.display_area(unit);
-        if width < 40.0 { return; }
-        let pitch = (width / 11.0).min(9.0);
-        for i in 0..11 {
-            let h = (0.25 + 0.75 * (self.ui_time * 2.6 + i as f32 * 0.55).sin().abs()) * 34.0 * vis;
-            let bar = Rect::from_center_size(
-                Pos2::new(start + pitch * 0.5 + i as f32 * pitch, self.knob_row_y(unit)),
-                Vec2::new(pitch * 0.45, h.max(2.0)),
-            );
-            // Alternate cream / dim cream, flat (§4.9).
-            let col = if i % 2 == 0 { TEXT } else { SUBTEXT };
-            painter.rect_filled(self.xf.rect(bar), 2.0, alpha(col, 0.5 + 0.5 * vis));
-        }
-        // Caption on the knob-label baseline: the bars are the synth's output.
-        self.display_caption(painter, unit, start + pitch * 5.5, &self.caption_output_g);
     }
 
     /// A tracked micro-caps caption under a face display, centered at
@@ -28447,6 +28498,7 @@ impl DemoApp {
                     let ring = Rect::from_center_size(c, Vec2::splat(2.0 * KNOB_R + 4.0));
                     obs.push(ring.union(label));
                 }
+                if let Some(panel) = self.panel_rect(unit) { obs.push(panel); }
                 let has_display = matches!(u.node_kind, UnitKind::Keys | UnitKind::Clap | UnitKind::AudioIn)
                     || matches!(u.node_kind, UnitKind::Dsp(_)) && !u.transport;
                 if has_display {
@@ -28511,6 +28563,7 @@ impl DemoApp {
                 for (ji, j) in u.jacks.iter().enumerate() {
                     let c = self.jack_pos(unit, ji);
                     obs.push(Rect::from_center_size(c.to_pos2(), Vec2::splat(26.0)));
+                    if let Some(route) = self.jack_route_rect(unit, ji) { obs.push(route); }
                     let (jw, jh) = j.label_g.as_ref().map_or((0.0, 0.0), |g| (g.size.x, g.size.y));
                     if jw > 0.0 {
                         obs.push(Rect::from_min_size((c + Vec2::new(-jw / 2.0 - 3.0, 16.0)).to_pos2(), Vec2::new(jw + 6.0, jh + 2.0)));
@@ -29228,7 +29281,7 @@ impl DemoApp {
             hovered,
             dragging,
             border_col,
-            theme::ACCENT,
+            if hovered || dragging { theme::ACCENT } else if k.macro_id.is_some() { theme::CABLE_CYAN } else { unit_category_color(u) },
             4.5,
             2.2,
         );
@@ -30243,6 +30296,15 @@ impl DemoApp {
 
         let (hl, has_focus, is_selection) = self.back_cable_highlights();
 
+        if has_focus {
+            for (i, _) in self.units.iter().enumerate() {
+                if !self.visible(i) { continue; }
+                let in_path = self.cables.iter().zip(&hl).any(|(c, &on)| on && (c.src == i || c.dst == i));
+                if !in_path {
+                    painter.rect_filled(xf.rect(self.unit_rects[i]), 2.0, alpha(theme::PAPER_SINK, 0.6));
+                }
+            }
+        }
         self.draw_cables(painter, &hl, has_focus, is_selection);
         self.draw_jacks(painter, &hl, has_focus, is_selection);
         self.draw_plugs(painter);
@@ -30273,6 +30335,7 @@ impl DemoApp {
             for (ji, j) in u.jacks.iter().enumerate() {
                 let c = self.jack_pos(ui, ji);
                 let (jw, jh) = j.label_g.as_ref().map_or((0.0, 0.0), |g| (g.size.x, g.size.y));
+                self.draw_jack_route(&label_painter, ui, ji, &hl, has_focus);
                 // Plate-colored backing: a cable may pass BEHIND a jack label,
                 // never through its glyphs ("L" read as "WARM" in review).
                 if jw > 0.0 && self.text_alpha > 0.01 {
@@ -30335,6 +30398,33 @@ impl DemoApp {
                     if any {
                         return (hl, true, false);
                     }
+                }
+            }
+        }
+        // Trace the selected unit in both directions. Keep traversals
+        // separate so a shared master never pulls in unrelated siblings.
+        if self.pending.is_none() && matches!(self.drag, Drag::None) {
+            if let Some(root) = self.selected_unit.and_then(|id| self.units.iter().position(|u| u.node_id == id)) {
+                if self.visible(root) {
+                    for upstream in [true, false] {
+                        let mut seen = [false; MAX_CABLES];
+                        let mut pending = [0usize; MAX_CABLES];
+                        pending[0] = root;
+                        let mut len = 1;
+                        while len > 0 {
+                            len -= 1;
+                            let node = pending[len];
+                            for (ci, c) in self.cables.iter().enumerate().take(MAX_CABLES) {
+                                let (from, to) = if upstream { (c.dst, c.src) } else { (c.src, c.dst) };
+                                if seen[ci] || from != node || c.dying >= 0.0 || !self.visible(to) { continue; }
+                                hl[ci] = true;
+                                seen[ci] = true;
+                                pending[len] = to;
+                                len += 1;
+                            }
+                        }
+                    }
+                    if hl.contains(&true) { return (hl, true, false); }
                 }
             }
         }
@@ -30412,7 +30502,22 @@ impl DemoApp {
             pts.clear();
             pts.reserve(c.n);
             if draw_t >= 0.999 {
-                pts.extend(c.pts[..c.n].iter().map(|p| xf.p(p.to_vec2())));
+                // Keep both ends and every bend. On long straight spans skip
+                // alternate samples only when their deviation is subpixel.
+                // Physics, picking and pulse travel retain the full path.
+                let tolerance = 0.32 / self.rack_zoom.max(1.0);
+                for (i, &p) in c.pts[..c.n].iter().enumerate() {
+                    if i % 2 == 1 && i + 1 < c.n {
+                        let a = c.pts[i - 1];
+                        let ab = c.pts[i + 1] - a;
+                        let ap = p - a;
+                        let along = ap.dot(ab);
+                        let len2 = ab.length_sq();
+                        let cross = ab.x * ap.y - ab.y * ap.x;
+                        if along > 0.0 && along < len2 && cross * cross <= tolerance * tolerance * len2 { continue; }
+                    }
+                    pts.push(xf.p(p.to_vec2()));
+                }
             } else {
                 let (i0, _) = c.arc_seg(0.0);
                 let (i1, _) = c.arc_seg(draw_t);
@@ -30423,10 +30528,8 @@ impl DemoApp {
             let mut col = self.cable_color_with_warm(c, warm);
             let edge_at = self.agent_activity.edge_alpha(c.id, self.ui_time);
 
-            // One flat stroke per cable, round caps (§4.10). Selection = the
-            // accent color swap + dimming the rest (cable_alpha) — no glow,
-            // no centerline. Hover-to-trace keeps family jacket color, full
-            // opacity, and thicker stroke while dimming unrelated cables.
+            // A thin dark rim separates crossing jackets. Focused wires
+            // get the strongest contrast without changing their hit path.
             if has_focus && hl[ci] {
                 if is_selection {
                     col = theme::ACCENT;
@@ -30437,6 +30540,9 @@ impl DemoApp {
             } else if edge_at > 0.01 {
                 painter.add(Shape::line(pts.clone(), Stroke::new(width + 3.0, alpha(theme::AGENT_COLOR, a * edge_at * 0.45))));
                 col = mix(col, theme::AGENT_COLOR, edge_at * 0.85);
+            }
+            if a > 0.35 && (self.cables.len() <= 12 || hl[ci] || hovered || grabbed) {
+                painter.add(Shape::line(pts.clone(), Stroke::new(width + 2.4, alpha(theme::PAPER_SINK, a * 0.92))));
             }
             painter.add(Shape::line(std::mem::take(&mut pts), Stroke::new(width, alpha(col, a))));
         }
@@ -30457,24 +30563,32 @@ impl DemoApp {
                 let c = self.jack_pos(ui, ji);
                 let kind = u.kind(j.dir, j.port);
                 let hovered = matches!(self.hover, Some(Hit::Jack { unit, jack }) if unit == ui && jack == ji);
-                let traced_end = has_focus && self.cables.iter().enumerate().any(|(ci, cb)| {
-                    ci < MAX_CABLES
-                        && hl[ci]
-                        && cb.dying < 0.0
-                        && ((j.dir == Dir::Out && cb.src == ui && cb.src_port == j.port)
-                            || (j.dir == Dir::In && cb.dst == ui && cb.dst_port == j.port))
-                });
+                // Only omit the socket interior once an opaque plug has arrived.
+                // Keep it visible during draws, disconnects and cable drags.
+                let mut covered = false;
+                let mut traced_end = false;
+                for (ci, cb) in self.cables.iter().enumerate() {
+                    if cb.dying >= 0.0 { continue; }
+                    let seated = match j.dir {
+                        Dir::Out if cb.src == ui && cb.src_port == j.port => cb.over_a.is_none(),
+                        Dir::In if cb.dst == ui && cb.dst_port == j.port => cb.over_b.is_none() && cb.draw_in >= 1.0,
+                        _ => continue,
+                    };
+                    traced_end |= has_focus && ci < MAX_CABLES && hl[ci];
+                    covered |= seated && cb.age >= 0.18 && cb.rope.is_some()
+                        && self.visible(cb.src) && self.visible(cb.dst);
+                    if covered && (!has_focus || traced_end) { break; }
+                }
                 let compat = self.compatible(ui, ji);
                 // Machined socket plate: recessed well + 1.2px hairline.
                 let socket = Rect::from_center_size(c.to_pos2(), Vec2::splat(24.0));
-                painter.rect_filled(xf.rect(socket), 2.0, theme::KNOB_WELL);
                 let sock_stroke = if hovered || traced_end {
                     let ring_col = if is_selection && traced_end { theme::ACCENT } else { kind.color() };
                     Stroke::new(1.5, alpha(ring_col, if hovered { 0.9 } else { 0.65 }))
                 } else {
                     Stroke::new(1.2, theme::RAIL_EDGE)
                 };
-                painter.rect_stroke(xf.rect(socket), 2.0, sock_stroke, egui::StrokeKind::Inside);
+                painter.rect(xf.rect(socket), 2.0, theme::KNOB_WELL, sock_stroke, egui::StrokeKind::Inside);
                 if compat {
                     // Compatible drop-target ring: the accent, ±1.5px pulse.
                     let pulse = 1.5 * (self.ui_time * 7.0).sin();
@@ -30484,7 +30598,8 @@ impl DemoApp {
                     let disc_a = if hovered || compat { 0.16 } else { 0.10 };
                     self.ell(painter, c, 16.0, alpha(kind.color(), disc_a), Stroke::NONE);
                 }
-                self.ell(painter, c, 7.2, Color32::from_rgb(0x0D, 0x0C, 0x0B),
+                if covered { continue; }
+                self.ell(painter, c, 7.2, theme::PAPER_SINK,
                     Stroke::new(1.6, if hovered { mix(theme::KNOB_RIM, WHITE, 0.35) } else { theme::KNOB_RIM }));
                 // Center terminal: audio round, MIDI square (§3 separability).
                 let ta = alpha(kind.color(), if compat || hovered || traced_end { 1.0 } else { 0.8 });
@@ -30550,8 +30665,8 @@ impl DemoApp {
                 let pr = match c.kind { PortKind::Audio => 8.0, PortKind::Midi => 1.0 };
                 let edge_at = self.agent_activity.edge_alpha(c.id, self.ui_time);
                 let stroke_col = if edge_at > 0.01 { mix(BORDER, theme::AGENT_COLOR, edge_at) } else { BORDER };
-                painter.rect_filled(xf.rect(body), pr, alpha(PLUG, plug_a));
-                painter.rect_stroke(xf.rect(body), pr, Stroke::new(if edge_at > 0.01 { 1.5 } else { 1.0 }, alpha(stroke_col, plug_a)), egui::StrokeKind::Inside);
+                painter.rect(xf.rect(body), pr, alpha(PLUG, plug_a),
+                    Stroke::new(if edge_at > 0.01 { 1.5 } else { 1.0 }, alpha(stroke_col, plug_a)), egui::StrokeKind::Inside);
                 let band = Rect::from_min_size(body.min + Vec2::new(2.0, 3.0), Vec2::new(16.0, 3.5));
                 painter.rect_filled(xf.rect(band), 1.5, alpha(self.cable_color(c), plug_a));
             }
@@ -30570,12 +30685,8 @@ impl DemoApp {
             for p in &c.pulses {
                 if !p.active || p.t < 0.0 { continue; }
                 let t = p.t.clamp(0.0, 1.0);
-                let pos = xf.p(c.point_at_arc(t).to_vec2());
                 let r = (3.5 + 2.0 * p.amp) * xf.sy.max(0.5);
-                painter.add(Shape::Ellipse(egui::epaint::EllipseShape {
-                    center: pos, radius: Vec2::new(r * xf.sx, r * xf.sy),
-                    fill: alpha(col, a), stroke: Stroke::NONE, angle: 0.0,
-                }));
+                self.ell(painter, c.point_at_arc(t).to_vec2(), r, alpha(col, a), Stroke::NONE);
             }
         }
     }
@@ -30638,8 +30749,11 @@ impl DemoApp {
             painter.with_clip_rect(hint_clip).galley(pos, ng, theme::INK_2);
             return;
         }
-        let hint_right = (pos.x + g.size().x).min(hint_clip.right());
-        painter.with_clip_rect(hint_clip).galley(pos, g.clone(), col);
+        let contextual = self.pending.is_some() || self.rack_locked || matches!(self.hover, Some(Hit::Jack { .. } | Hit::Cable(..) | Hit::Knob { .. }));
+        let hint_right = if contextual {
+            painter.with_clip_rect(hint_clip).galley(pos, g.clone(), col);
+            (pos.x + g.size().x).min(hint_clip.right())
+        } else { pos.x };
         // Info line fallback (narrow window): right-aligned on the hint row,
         // clipped so it never runs into the hint text or back controls.
         if self.info_in_hint && !self.stats_line.is_empty() && !self.back_controls_rect.is_positive() && !file_on_hint_row {
@@ -31629,6 +31743,13 @@ impl KnobFormat {
 
 /// Mixer channel-strip width (sources and rig buses share it).
 const STRIP_W: f32 = 122.0;
+
+#[derive(Clone, Copy)]
+struct StripGeometry {
+    width: f32,
+    fader_h: f32,
+    header_h: f32,
+}
 /// Width of a strip collapsed to its mini form (#77).
 const STRIP_COLLAPSED_W: f32 = 46.0;
 /// Width of a coloured strip's spine (#77), drawn down its left edge.
@@ -31788,15 +31909,11 @@ fn fit_galley(painter: &egui::Painter, text: &str, font: fn(f32) -> egui::FontId
             return g;
         }
     }
-    let chars: Vec<char> = text.chars().collect();
-    for n in (1..chars.len()).rev() {
-        let t = format!("{}\u{2026}", chars[..n].iter().collect::<String>());
-        let g = painter.layout_no_wrap(t, font(last), color);
-        if g.size().x <= max_w {
-            return g;
-        }
-    }
-    painter.layout_no_wrap("\u{2026}".into(), font(last), color)
+    // A long patch name in a narrow insert used to lay out every suffix
+    // on every frame. Ask the shaper to truncate in a single pass.
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font(last), color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(1.0));
+    painter.layout_job(job)
 }
 
 const SLOT_NAME_SIZES: [f32; 2] = [11.0, 10.5];
@@ -31822,7 +31939,7 @@ fn paint_slot_texts(
     let cap_g = caption.map(|c| {
         let name_w = fit_galley(painter, name, name_font, &SLOT_NAME_SIZES, f32::INFINITY, name_col).size().x;
         let beside_whole_name = fit_galley(painter, c, theme::medium_font, &SLOT_CAPTION_SIZES, avail - name_w - GAP, cap_col);
-        if beside_whole_name.text() == c {
+        if !beside_whole_name.elided && beside_whole_name.text() == c {
             beside_whole_name
         } else {
             fit_galley(painter, c, theme::medium_font, &SLOT_CAPTION_SIZES, (avail - name_w - GAP).max(avail * 0.45), cap_col)
@@ -31967,13 +32084,16 @@ fn paint_fader_meter(p: &egui::Painter, r: Rect, level: f32) {
     let segs = ((r.height() / 6.0) as usize).max(4);
     let seg_h = r.height() / segs as f32;
     let lit = if level < 0.001 { 0 } else { lit_segments(fader_pos(level).max(0.001), segs) };
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(segs * 4);
+    mesh.reserve_triangles(segs * 2);
     for i in 0..segs {
         let y = r.bottom() - (i + 1) as f32 * seg_h;
         let sr = Rect::from_min_size(Pos2::new(r.left(), y + 1.0), egui::vec2(r.width(), seg_h - 2.0));
         let t = (i as f32 + 0.5) / segs as f32;
-        let colour = theme::meter_color(meter_db_pos(fader_gain(t)));
-        p.rect_filled(sr, 0.0, if i < lit { colour } else { theme::METER_TRACK });
+        mesh.add_colored_rect(sr, if i < lit { theme::meter_color(meter_db_pos(fader_gain(t))) } else { theme::METER_TRACK });
     }
+    p.add(Shape::mesh(mesh));
 }
 
 /// Unity (0 dB) sits at the top of the travel; dragging within this distance
@@ -32142,14 +32262,19 @@ fn strip_ms_button(ui: &mut egui::Ui, row: &mut StripUiRow, which: char) -> egui
         _ => row.solo,
     };
     let (fill, txt) = if on {
-        (if which == 'M' { theme::CHIP_ON } else { theme::LIVE_TEAL }, theme::DARK_PANEL)
+        (if which == 'M' { theme::CABLE_AMBER } else { theme::LIVE_TEAL }, theme::DARK_PANEL)
     } else {
         (theme::DARK_PANEL_HI, theme::CREAM_MID)
     };
-    ui.add(egui::Button::new(egui::RichText::new(which.to_string()).size(11.0).color(txt))
+    let small = row.collapsed;
+    let resp = ui.add(egui::Button::new(egui::RichText::new(which.to_string()).size(if small { 11.0 } else { 13.0 }).color(txt))
         .fill(fill)
         .corner_radius(2.0)
-        .min_size(egui::vec2(24.0, 20.0)))
+        .min_size(if small { egui::vec2(24.0, 20.0) } else { egui::vec2(36.0, 26.0) }));
+    if resp.clicked() {
+        if which == 'M' { row.mute = !on; } else { row.solo = !on; }
+    }
+    resp
 }
 
 /// The strip colour palette (#77): warm/neutral jacket hues (rule 3 — tomato
@@ -32185,13 +32310,17 @@ fn paint_meter(p: &egui::Painter, r: Rect, level: f32, peak: f32) {
     let seg_h = r.height() / segs as f32;
     let lit = lit_segments(level, segs);
     let peak_i = (peak.clamp(0.0, 1.0) * segs as f32).round() as usize;
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(segs * 4);
+    mesh.reserve_triangles(segs * 2);
     for i in 0..segs {
         let y = r.bottom() - (i + 1) as f32 * seg_h;
         let sr = Rect::from_min_size(Pos2::new(r.left(), y + 1.0), egui::vec2(r.width(), seg_h - 2.0));
         let t = (i as f32 + 0.5) / segs as f32;
         let on = i < lit || (peak_i > 0 && i + 1 == peak_i);
-        p.rect_filled(sr, 0.0, if on { theme::meter_color(t) } else { theme::METER_TRACK });
+        mesh.add_colored_rect(sr, if on { theme::meter_color(t) } else { theme::METER_TRACK });
     }
+    p.add(Shape::mesh(mesh));
 }
 
 fn drag_only(r: egui::Response) -> egui::Response {
@@ -39732,6 +39861,8 @@ mod face_layout_tests {
         }
         let has_display = matches!(u.node_kind, UnitKind::Keys | UnitKind::Clap | UnitKind::AudioIn)
             || matches!(u.node_kind, UnitKind::Dsp(_)) && !u.transport;
+        let panel = app.panel_rect(ui);
+        if let Some(r) = panel { v.push(("instrument panel".into(), r)); }
         if has_display {
             let (start, width) = app.display_area(ui);
             if width >= 40.0 {
@@ -39746,7 +39877,7 @@ mod face_layout_tests {
             if let Some(c) = app.audio_in_channel_rect(ui) { zone = zone.union(c); }
             if zone.is_finite() { v.push(("audio_in chips".into(), zone)); }
         }
-        if matches!(u.node_kind, UnitKind::Master) {
+        if panel.is_none() && matches!(u.node_kind, UnitKind::Master) {
             let (x, bottom, pitch) = app.meter_geom(ui);
             let top = bottom - METER_SEGS as f32 * pitch;
             v.push(("meter".into(), Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + METER_SEG_W, bottom))));
@@ -41668,6 +41799,47 @@ mod mixer_parity_tests {
     }
 
     // ---- #72: dB faders --------------------------------------------------
+
+    #[test]
+    fn mixer_meters_share_a_baseline_even_with_inserts() {
+        for rack in [Rack::Demo, Rack::Linear, Rack::TwoRigs] {
+            let (mut app, ctx) = app_with(rack);
+            open_mixer(&mut app, &ctx);
+            let meters = &app.mixer_meter_rects;
+            assert!(meters.len() >= 3);
+            for (_, r) in meters {
+                assert!((r.top() - meters[0].1.top()).abs() < 1.1, "{meters:?}");
+                assert!((r.bottom() - meters[0].1.bottom()).abs() < 1.1, "{meters:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mute_and_solo_toggle_on_full_and_collapsed_sources() {
+        let (mut app, ctx) = app_with(Rack::Demo);
+        open_mixer(&mut app, &ctx);
+        let (_, node, _) = first_strip(&app);
+        for small in [false, true] {
+            app.with_strip_row(node, |r| r.collapsed = small);
+            for _ in 0..2 { frame(&mut app, &ctx, vec![]); }
+            for label in ["M", "S"] {
+                for on in [true, false] {
+                    let mut raw = egui::RawInput::default();
+                    raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0)));
+                    let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
+                    out.textures_delta.clear();
+                    let strip = first_strip(&app).2;
+                    let p = out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label && strip.contains(t.pos) => Some(t.pos + t.galley.size() * 0.5),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("missing {label} on {strip:?}"));
+                    for events in click(p) { frame(&mut app, &ctx, events); }
+                    let row = app.strip_row(node);
+                    assert_eq!(if label == "M" { row.mute } else { row.solo }, on, "{label}, collapsed={small}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn fader_position_and_db_round_trip() {
@@ -47305,6 +47477,24 @@ mod cable_ergonomics_tests {
     }
 
     #[test]
+    fn selecting_an_instrument_traces_both_directions_without_its_sibling() {
+        let (mut app, _) = back_demo_app();
+        let (unit, _) = find_surge_out(&app);
+        app.selected_unit = Some(app.units[unit].node_id);
+        let (hl, focus, cable_selected) = app.back_cable_highlights();
+        assert!(focus && !cable_selected);
+        let mut siblings = 0;
+        for (i, c) in app.cables.iter().enumerate() {
+            if c.src == unit || c.dst == unit { assert!(hl[i]); }
+            if c.kind == PortKind::Midi && c.dst != unit {
+                assert!(!hl[i]);
+                siblings += 1;
+            }
+        }
+        assert!(siblings > 0);
+    }
+
+    #[test]
     fn hover_to_trace_highlights_jack_cables_without_disrupting_selection() {
         let (mut app, ctx) = back_demo_app();
         let (surge_u, surge_out_j) = find_surge_out(&app);
@@ -48884,7 +49074,7 @@ mod rack_file_tests {
             assert!(r.is_positive(), "{size:?}: buttons shown");
             assert!(app.stage_rect.contains_rect(r), "{size:?}: {r:?} inside the stage {:?}", app.stage_rect);
             for (t, tr) in &texts {
-                if t != "Save rack…" && t != "Load rack…" && tr.intersects(r) && app.stage_rect.contains_rect(*tr) {
+                if !matches!(t.as_str(), "Patch cables  ⇥" | "Play controls  ⇥" | "Save rack…" | "Load rack…") && tr.intersects(r) && app.stage_rect.contains_rect(*tr) {
                     panic!("{size:?}: {t:?} at {tr:?} overlaps the buttons at {r:?}");
                 }
             }

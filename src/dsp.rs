@@ -457,6 +457,22 @@ impl Eq3 {
         eq
     }
 
+    /// Magnitude response for the rack display, using the audio coefficients.
+    /// Evaluate in f64 to avoid cancellation near DC at high sample rates.
+    pub(crate) fn response_db(&self, hz: f32) -> f32 {
+        let w = std::f64::consts::TAU * hz as f64 / self.sr as f64;
+        let (s, c) = w.sin_cos();
+        // Multiply numerator and denominator by exp(i*w) before taking magnitudes.
+        let power = |a: f32, b: f32, d: f32| {
+            let (a, b, d) = (a as f64, b as f64, d as f64);
+            ((a + d) * c + b).powi(2) + ((a - d) * s).powi(2)
+        };
+        let ratio = self.bands.iter().fold(1.0, |v, b| {
+            v * power(b.b0, b.b1, b.b2) / power(1.0, b.a1, b.a2).max(1e-30)
+        });
+        (10.0 * ratio.max(1e-12).log10()) as f32
+    }
+
     /// Coefficients are rebuilt on parameter changes only (block boundary),
     /// never per sample.
     fn recompute(&mut self) {
@@ -582,7 +598,7 @@ impl Filter {
         f
     }
 
-    fn cutoff_hz(&self) -> f32 {
+    pub(crate) fn cutoff_hz(&self) -> f32 {
         let v = self.cutoff_norm;
         match self.mode {
             2 => {
@@ -595,6 +611,16 @@ impl Filter {
             }
             _ => log_map(v, 20.0, 20000.0),
         }
+    }
+
+    /// Steady-state TPT magnitude using the same prewarped frequency
+    /// and damping as the audio path. Does not advance either slew.
+    pub(crate) fn response_db(&self, hz: f32) -> f32 {
+        let w = (std::f32::consts::PI * hz / self.sr).tan() / self.g.target as f32;
+        let hp = self.mode == 1 || (self.mode == 2 && self.cutoff_norm < 0.5);
+        let num = if hp { w * w } else { 1.0 };
+        let den = (1.0 - w * w).hypot(w * self.k.target as f32);
+        20.0 * (num / den).max(1e-6).log10()
     }
 
     fn retarget(&mut self) {
@@ -878,6 +904,13 @@ pub struct Saturation {
 }
 
 impl Saturation {
+    /// Static transfer curve for the rack display at the target settings.
+    pub(crate) fn transfer(&self, x: f32) -> f32 {
+        let wet = fast_tanh(x * self.drive.target as f32);
+        let mix = self.mix.target as f32;
+        (x * (1.0 - mix) + wet * mix) * self.trim.target as f32
+    }
+
     pub fn new(sample_rate: f64) -> Self {
         Self {
             drive: Slew::new(sample_rate, 10.0, 1.0),
@@ -2413,6 +2446,29 @@ pub(crate) mod tests {
     }
 
     // -- Eq3 ------------------------------------------------------------------
+
+    #[test]
+    fn filter_and_saturation_displays_follow_the_processor_targets() {
+        let mut f = Filter::new(48000.0);
+        f.set_param(0, 0.5);
+        assert!(f.response_db(40.0) > -0.5 && f.response_db(10000.0) < -40.0);
+        f.set_param(2, 0.5);
+        assert!(f.response_db(40.0) < -40.0 && f.response_db(10000.0) > -0.5);
+        let mut s = Saturation::new(48000.0);
+        s.set_param(0, 0.75);
+        assert!(s.transfer(0.5) > 0.95);
+        s.set_param(1, 0.0);
+        assert_eq!(s.transfer(0.5), 0.5);
+    }
+
+    #[test]
+    fn eq_display_matches_low_shelf_direction_and_flat_gain() {
+        let mut eq = Eq3::new(48000.0);
+        for hz in [20.0, 1000.0, 18000.0] { assert!(eq.response_db(hz).abs() < 0.01); }
+        eq.set_param(0, 0.75);
+        assert!(eq.response_db(25.0) > 8.0);
+        assert!(eq.response_db(16000.0).abs() < 0.02);
+    }
 
     #[test]
     fn eq_flat_is_identity() {

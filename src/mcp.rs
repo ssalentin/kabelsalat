@@ -620,6 +620,9 @@ struct ManageSetlistArgs {
     /// `set_song`: song notes / ChordPro chart (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     notes: Option<Option<String>>,
+    /// Initial Show mode layout for this song (split, performance, musician or controls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage_layout: Option<crate::setlist::StageLayout>,
     /// `set_song`: ordered list of song parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parts: Option<Vec<SetlistPartArg>>,
@@ -1069,6 +1072,8 @@ fn setlist_json(st: &State) -> Value {
             "bpm": s.bpm,
             "time_signature": s.time_sig.map(|t| t.to_json()),
             "backing": s.backing,
+            "stage_layout": s.stage_layout,
+            "notes": s.notes,
             "parts": parts,
         })
     }).collect();
@@ -1512,6 +1517,8 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         if let Some(b) = &args.backing {
             st.setlist.songs[idx].backing = crate::setlist::backing_path(b.as_deref())?;
         }
+        if let Some(layout) = args.stage_layout { st.setlist.songs[idx].stage_layout = layout; }
+        if let Some(notes) = &args.notes { st.setlist.songs[idx].notes = notes.clone().unwrap_or_default(); }
         if let Some(to) = args.move_to {
             if to >= st.setlist.songs.len() {
                 return Err(format!("move_to {to} is out of range"));
@@ -1541,6 +1548,8 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         if let Some(b) = &args.backing {
             song.backing = crate::setlist::backing_path(b.as_deref())?;
         }
+        if let Some(layout) = args.stage_layout { song.stage_layout = layout; }
+        if let Some(notes) = &args.notes { song.notes = notes.clone().unwrap_or_default(); }
         st.setlist.songs.push(song);
         Ok(())
     }
@@ -7523,6 +7532,8 @@ mod tests {
             bpm: Some(Some(114.0)),
             time_signature: Some(Some(json!({"numerator": 3, "denominator": 4}))),
             backing: Some(Some("/gig/opener.wav".into())),
+            stage_layout: Some(crate::setlist::StageLayout::Musician),
+            notes: Some(Some("[C]In".into())),
             parts: Some(vec![
                 SetlistPartArg {
                     name: "Verse".into(),
@@ -7540,6 +7551,8 @@ mod tests {
             ..Default::default()
         })));
         assert_eq!(added["songs"].as_array().unwrap().len(), 1);
+        assert_eq!(added["songs"][0]["stage_layout"], "musician");
+        assert_eq!(added["songs"][0]["notes"], "[C]In");
         assert_eq!(added["songs"][0]["backing"], json!("/gig/opener.wav"), "a song names its backing track (#278)");
         let sel = tool_json(&server.manage_setlist(Parameters(ManageSetlistArgs {
             action: "select_part".into(),

@@ -5,12 +5,15 @@
 //! dropped file reaches the patch, the mix or the setlist. Its own keyboard
 //! controls are `←` / `→` and `PageUp` / `PageDown` for parts (`Shift` for
 //! songs), `↑` / `↓` to scroll song notes, `Space` for master transport /
-//! click, `J` to preview a song, `N` for large notes, `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
+//! click, `J` to preview a song, `P` / `N` / `C` to switch layouts,
+//! `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
 //! it), the Panic button, and `Esc` held until its line fills and then let go
 //! to leave. Hardware MIDI, the engine and agents keep running: a foot switch
 //! still steps the part, and the screen follows.
 
 use super::*;
+use crate::setlist::StageLayout;
+mod controls;
 
 mod chart;
 mod jump;
@@ -41,7 +44,7 @@ pub(super) struct ShowMode {
     /// Song index that `notes_scroll_y` belongs to (resets on song switch).
     notes_song: Option<usize>,
     chart: chart::Chart,
-    large_notes: bool,
+    layout_override: Option<StageLayout>,
     jump: Option<jump::Jump>,
 }
 
@@ -173,12 +176,16 @@ fn paint_bar(p: &egui::Painter, r: Rect, pos: f32, peak: Option<f32>, floor_db: 
     let seg_w = r.width() / segs as f32;
     let lit = lit_segments(pos, segs);
     let peak_i = peak.map(|v| ((v.clamp(0.0, 1.0) * segs as f32).ceil() as usize).min(segs));
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(segs * 4);
+    mesh.reserve_triangles(segs * 2);
     for i in 0..segs {
         let sr = Rect::from_min_size(Pos2::new(r.left() + i as f32 * seg_w + 1.0, r.top()), Vec2::new(seg_w - 2.0, r.height()));
         let db = floor_db * (1.0 - (i as f32 + 0.5) / segs as f32);
         let on = i < lit || peak_i.is_some_and(|k| k > 0 && i + 1 == k);
-        p.rect_filled(sr, 1.0, if on { theme::meter_color((db - MASTER_FLOOR_DB) / -MASTER_FLOOR_DB) } else { theme::METER_TRACK });
+        mesh.add_colored_rect(sr, if on { theme::meter_color((db - MASTER_FLOOR_DB) / -MASTER_FLOOR_DB) } else { theme::METER_TRACK });
     }
+    p.add(Shape::mesh(mesh));
 }
 
 /// A sliding window over the song form, including previous and upcoming
@@ -425,6 +432,13 @@ impl DemoApp {
         self.frame_end(&ctx);
     }
 
+    fn stage_layout(&self) -> StageLayout {
+        let song = self.setlist.current();
+        let idx = song.map(|(_, _, pos)| pos.song);
+        self.show_mode.as_ref().filter(|s| s.notes_song == idx).and_then(|s| s.layout_override)
+            .unwrap_or_else(|| song.map(|(s, _, _)| s.stage_layout).unwrap_or_default())
+    }
+
     fn board(&self) -> Board {
         let sl = &self.setlist;
         let (caption, song, part) = match sl.current() {
@@ -499,7 +513,10 @@ impl DemoApp {
     fn show_paint(&mut self, ui: &mut egui::Ui) {
         let screen = ui.ctx().content_rect();
         let p = ui.painter().clone();
-        let board = self.board();
+        let mut board = self.board();
+        let layout = self.stage_layout();
+        let chart_available = board.has_notes;
+        board.has_notes &= layout != StageLayout::Performance;
         theme::paper_bg(&p, screen);
 
         let cols = (((screen.width() - 48.0) / 440.0).floor().clamp(1.0, 3.0) as usize).min(board.rigs.len() + 1);
@@ -550,7 +567,8 @@ impl DemoApp {
         // centred in it. When the active song has notes/chords, share the
         // hero band with a scrollable chart card without crowding the title.
         let jumping = self.show_mode.as_ref().is_some_and(|s| s.jump.is_some());
-        let large = !jumping && board.has_notes && self.show_mode.as_ref().is_some_and(|s| s.large_notes);
+        let controls = !jumping && layout == StageLayout::Controls;
+        let large = controls || (!jumping && board.has_notes && layout == StageLayout::Musician);
         let (mut hero, notes_rect) = if large || ((jumping || board.has_notes) && reg.hero.width() < 760.0 && reg.hero.height() < 280.0) {
             let header = Rect::from_min_size(reg.hero.min, Vec2::new(reg.hero.width(), (reg.hero.height() * 0.32).min(118.0)));
             (header, Some(Rect::from_min_max(Pos2::new(reg.hero.left(), header.bottom() + 10.0), reg.hero.max)))
@@ -582,18 +600,23 @@ impl DemoApp {
         paint_title(&p, &board, hero);
 
         if let Some(show) = &mut self.show_mode {
-            if show.notes_song != board.song_idx || !board.has_notes {
+            if show.notes_song != board.song_idx {
+                show.layout_override = None;
                 show.notes_song = board.song_idx;
                 show.notes_scroll_y = 0.0;
                 show.chart = chart::Chart::default();
             }
-            if let Some(rect) = notes_rect {
+            if let Some(rect) = notes_rect.filter(|_| !controls) {
                 if let Some(jump) = &mut show.jump {
                     jump.paint(&p, rect, &self.setlist);
                 } else if let Some((song, _, pos)) = self.setlist.current() {
                     show.draw_chart(ui, rect, song, pos.part, large);
                 }
             }
+        }
+
+        if let Some(rect) = notes_rect.filter(|_| controls) {
+            self.paint_live_controls(&p, rect);
         }
 
         // Next part / next song.
@@ -681,15 +704,20 @@ impl DemoApp {
                 let note = fitted(&p, "All notes off", qsize(28.0), 14.0, note_avail, theme::INK_2);
                 p.galley(Pos2::new(panic_rect.right() + 16.0, panic_rect.center().y - note.size().y / 2.0), note, theme::INK_2);
             }
-        } else if !self.setlist.songs.is_empty() {
+        } else {
             let text = if jumping {
                 "↑ ↓ or number    Enter to play    Esc to cancel"
-            } else if large {
-                "J   Jump to song       N   Split view"
-            } else if board.has_notes {
-                "J   Jump to song       N   Large notes"
+            } else if self.setlist.songs.is_empty() {
+                if controls { "C   Performance" } else { "C   Live controls" }
+            } else if !chart_available {
+                if controls { "J   Jump to song       C   Performance" } else { "J   Jump to song       C   Live controls" }
             } else {
-                "J   Jump to song"
+                match layout {
+                    StageLayout::Split => "J   Jump       P   Performance       N   Musician       C   Controls",
+                    StageLayout::Musician => "J   Jump       P   Performance       N   Split       C   Controls",
+                    StageLayout::Controls => "J   Jump       P   Performance       N   Musician       C   Split",
+                    StageLayout::Performance => "J   Jump       P   Split       N   Musician       C   Controls",
+                }
             };
             let space = hint_pos.x - panic_rect.right() - 32.0;
             if space > 110.0 {
@@ -712,6 +740,7 @@ impl DemoApp {
         let b = self.board();
         serde_json::json!({
             "show_mode": self.show_mode.is_some(),
+            "stage_layout": self.stage_layout(),
             "song": b.song,
             "part": b.part,
             "next_part": b.next_part,
@@ -1116,6 +1145,61 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn musician_flows_to_a_second_column_and_controls_fit_at_minimum_size() {
+        let ctx = egui::Context::default();
+        let mut app = gig();
+        app.setlist.songs[0].notes = (0..35).map(|i| format!("[C]Lyric {i}\n")).collect();
+        app.setlist.songs[0].stage_layout = StageLayout::Musician;
+        app.set_show_mode(true);
+        settle(&mut app, &ctx, WIDE);
+        let text = frame(&mut app, &ctx, WIDE, vec![]);
+        let lyrics: Vec<_> = text.iter().filter(|(t, _)| t.contains("Lyric")).collect();
+        assert!(lyrics.iter().any(|(_, r)| r.left() > WIDE.x * 0.5));
+        for (i,(t,_)) in lyrics.iter().enumerate() {
+            assert!(t.ends_with(&format!("Lyric {i}")), "{lyrics:?}");
+        }
+        tap(&mut app, &ctx, Key::C, Modifiers::NONE);
+        for size in [Vec2::new(760.0,520.0), WIDE, TALL] {
+            settle(&mut app,&ctx,size);
+            let text = frame(&mut app,&ctx,size,vec![]);
+            let window = Rect::from_min_size(Pos2::ZERO,size);
+            for (s,r) in &text {
+                assert!(window.contains_rect(*r),"{size:?} {s} {r:?}");
+            }
+            assert!(text.iter().any(|(s,_)|s=="PIANO"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn song_layout_survives_temporary_changes_and_controls_are_read_only() {
+        let mut app = gig();
+        app.setlist.songs[0].notes = "[Am]Play [G]now".into();
+        app.setlist.songs[0].stage_layout = StageLayout::Musician;
+        app.setlist.songs[1].stage_layout = StageLayout::Controls;
+        let ctx = egui::Context::default();
+        app.set_show_mode(true);
+        settle(&mut app, &ctx, WIDE);
+        let before = protected(&mut app);
+        let texts = frame(&mut app, &ctx, WIDE, vec![]);
+        assert!(texts.iter().any(|(t, _)| t.contains("AmG\nPlay now")), "{texts:?}");
+        tap(&mut app, &ctx, Key::P, Modifiers::NONE);
+        assert_eq!(app.stage_layout(), StageLayout::Performance);
+        assert!(!frame(&mut app, &ctx, WIDE, vec![]).iter().any(|(t, _)| t.contains("Play now")));
+        tap(&mut app, &ctx, Key::C, Modifiers::NONE);
+        assert_eq!(app.stage_layout(), StageLayout::Controls);
+        click(&mut app, &ctx, WIDE, Pos2::new(340.0, 360.0), egui::PointerButton::Primary);
+        assert_eq!(before, protected(&mut app));
+        tap(&mut app, &ctx, Key::C, Modifiers::NONE);
+        assert_eq!(app.stage_layout(), StageLayout::Split);
+        tap(&mut app, &ctx, Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(app.stage_layout(), StageLayout::Split);
+        tap(&mut app, &ctx, Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(app.stage_layout(), StageLayout::Controls);
+        tap(&mut app, &ctx, Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(app.stage_layout(), StageLayout::Musician);
+    }
+
+    #[test]
     fn chart_follows_named_parts_once_and_refreshes_in_place() {
         let mut app = gig();
         app.setlist.songs[0].notes = format!("{{c: Verse}}\n{}{{c: CHORUS}}\n[Am]Play now\n{}", "Verse line\n".repeat(60), "End\n".repeat(40));
@@ -1133,7 +1217,7 @@ pub(super) mod tests {
         tap(&mut app, &ctx, Key::ArrowUp, Modifiers::NONE);
         assert!(app.show_mode.as_ref().unwrap().notes_scroll_y < y);
         tap(&mut app, &ctx, Key::N, Modifiers::NONE);
-        assert!(app.show_mode.as_ref().unwrap().large_notes);
+        assert_eq!(app.stage_layout(), StageLayout::Musician);
         app.setlist.songs[0].notes = "[F]Revised".to_owned();
         let texts = frame(&mut app, &ctx, WIDE, vec![]);
         assert!(texts.iter().any(|(t, _)| t.contains("Revised")));

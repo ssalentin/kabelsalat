@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/shots/front.png" width="100%" alt="The front of the kabelsalat rack: keys feed Surge XT and a delay into the master bus with live signal meters, session and rack pills and view tabs in the top bar"/>
+  <img src="docs/shots/front.png" width="100%" alt="Rack with held notes on the keyboard, two instrument histories, delay timing displays and a stereo master meter"/>
 </p>
 
 kabelsalat is a live performance host for Linux. Synths, audio inputs, and effects sit in a two-sided rack connected by physics-simulated patch cables, multiple independent racks run together from separate keyboards, and a gapless setlist switches songs and parts without cutting held notes or reverb tails. It hosts CLAP, VST3 (native Linux and yabridge-bridged Windows), and LV2 plugins in isolated per-plugin sandboxes. See [VISION.md](VISION.md) for product scope and deliberate non-goals.
@@ -67,6 +67,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 </p>
 
 **Play & build racks**
+- **Read the signal path while you play.** Monitor notes, levels and stereo output, shape the EQ curve, or flip the rack and select a unit to trace its cables. → [Read the rack](docs/GUIDE.md#read-the-rack)
 - **Factory sounds & on-screen keyboard (`V`):** built-in piano, FM electric piano, and drum kit, plus a docked **Keys | Pads** on-screen surface with pitch/mod wheels, macros, X/Y pad, scale fold, sustain, and 16 General MIDI drum pads. → [Factory sounds and the on-screen keyboard](docs/GUIDE.md#factory-sounds-and-the-on-screen-keyboard)
 - **Live audio inputs & tuner (`Ctrl+T`):** wire microphones or guitars through **Audio In** nodes with gain, monitoring, and a built-in pitch tuner. → [Audio inputs and the tuner](docs/GUIDE.md#audio-inputs-and-the-tuner)
 - **Two-sided rack & physics cables (`Tab`):** patch audio and MIDI cables on the back, trace paths on hover, edit-lock the rack (`Ctrl+L`), zoom (`Ctrl+scroll`), and arrange units into stacks and a shared joint row. → [Patch with real cables](docs/GUIDE.md#patch-with-real-cables), [Arrange a rack in stacks](docs/GUIDE.md#arrange-a-rack-in-stacks)
@@ -83,7 +84,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 
 **Controllers, tempo & live shows**
 - **MIDI learn, profiles, macros & scene morph:** learn knobs, buttons, faders, mutes, and sends; load instrument CSV profiles; map macros and A/B scene morphs; send or follow MIDI clock; count in any time signature. → [Controllers](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller), [Macros and scene morph](docs/GUIDE.md#one-control-for-several-parameters-macros-and-scene-morph)
-- **Gapless setlist & Show mode (`F12` / `F2`):** songs and parts switch at block boundaries without cutting held notes or tails, share matching plugin instances across songs, and carry ChordPro charts and WAV backing tracks. Use **J** to preview a song before jumping, **N** to enlarge the chart, or a MIDI pedal to step through matching sections. → [Play a setlist without a gap](docs/GUIDE.md#play-a-setlist-without-a-gap), [Show mode](docs/GUIDE.md#go-on-stage-with-show-mode)
+- **Gapless setlist & Show mode (`F12` / `F2`):** songs and parts switch at block boundaries without cutting held notes or tails, share matching plugin instances across songs, and carry ChordPro charts and WAV backing tracks. Use **J** to preview a song before jumping, save a preferred stage layout per song, or switch between **P**erformance, Musician (**N**) and **C**ontrols while playing. → [Play a setlist without a gap](docs/GUIDE.md#play-a-setlist-without-a-gap), [Show mode](docs/GUIDE.md#go-on-stage-with-show-mode)
 
 **Engine & MCP**
 - **Per-unit CPU overlay (`F3`) & Audio Doctor:** inspect render times per unit and diagnose PipeWire quantum, realtime priority, CPU governor, and USB autosuspend under **Settings → Audio** or `kabelsalat audio-doctor`. → [Audio Doctor](docs/GUIDE.md#diagnose-latency-and-xruns-with-audio-doctor)

@@ -130,9 +130,31 @@ note and cent offset from the input ring.
 
 ## Build racks
 
+### Read the rack
+
+The Keys panel lights the notes you play and names chords using the same
+recognition as the docked keyboard. A split tints the two ranges
+independently. The instrument displays show recent signal levels. Master
+shows left and right output levels, peak holds and limiter gain reduction.
+The rack keeps the knobs accessible and switches to compact readouts when
+there is too little space for a full display. In a [dense rack](shots/rack-dense.png),
+drag the smaller curves beside the knobs the same way as the larger ones.
+
+Delay marks show repeat spacing over two seconds. Reverb illustrates the
+tail as you change the settings. Drag up or down on the left or right half
+of the EQ curve to adjust the low or high shelf. The curve includes all
+three bands. Drag on the filter curve to sweep the cutoff, or on the
+saturation curve to change the drive.
+
+<p align="center"><img src="shots/rack-curves.png" width="85%" alt="Playing an E minor chord through a low shelf boost, high shelf cut and a resonant low-pass filter"/></p>
+
 ### Patch with real cables
 
-Press **Tab** to turn the rack around and patch on the back. Drag from jack to
+Press **Tab** or choose **Patch cables** to turn the rack around.
+Click a unit to trace its inputs and outputs through the patch. Click the
+background to clear the selection. On larger panels, the name above each
+connected jack identifies the other end. A number after the name counts
+additional connections. The line underneath shows activity. Choose **Play controls** to return. Drag from jack to
 jack to connect, drag a plug to move it, or pull it off to unplug. Cables sag,
 swing under physics, and glow or pulse when audio or MIDI flows. Hover any jack
 to trace connected cables (dimming unrelated routes) and view a live port tooltip
@@ -158,7 +180,7 @@ mutating MCP calls are blocked.
 
 <p align="center"><img src="shots/rack-locked.png" width="85%" alt="The rack locked for editing: the top-bar padlock button is engaged, a LOCKED · CTRL+L TO UNLOCK badge sits above the rack, and the rack stays playable and inspectable without accidental edits"/></p>
 
-<p align="center"><img src="shots/back.png" width="85%" alt="The back of the rack: hovering an output jack traces its audio cables while dimming unrelated routes, shows a live dBFS port tooltip, and exposes opacity and tension sliders"/></p>
+<p align="center"><img src="shots/back.png" width="85%" alt="Rear panel with cool MIDI cables, warm audio cables and controls for opacity and tension"/></p>
 
 ### Zoom the rack
 
@@ -330,13 +352,18 @@ peak, clip light, pan, mute, solo, reorder/collapse/color, insert slots, and a
 quick parameter knob per source and insert. Master out includes master inserts,
 optional warmth, and a zero-latency limiter.
 
+Read across the aligned faders to compare levels, even with different
+insert chains. The numbered ticks follow the fader taper. Amber **M** marks
+muted channels, teal **S** marks soloed channels and the line below a send
+shows its level.
+
 Parallel signal paths stay aligned via automatic **delay compensation (PDC)**:
 latent built-in processors (such as Limiter lookahead) and latent hosted plugins
 align parallel branches carrying the same source without delaying unrelated
 rigs. Bypassed latent units retain their latency compensation so bypass toggles
 stay phase-locked. Strip latency displays in milliseconds beneath each fader.
 
-<p align="center"><img src="shots/mixer.png" width="85%" alt="The mixer: a channel strip per source with dB faders, pan, mute and solo, the rack bus, and the master with its inserts"/></p>
+<p align="center"><img src="shots/mixer.png" width="85%" alt="Mixer with piano and electric piano, three sends to a reverb bus, aligned faders and a stereo output meter"/></p>
 
 ### Share an effect with sends
 
@@ -489,10 +516,23 @@ top row for a muted master or a missing audio output.
 | **← / →** or **PageUp / PageDown** | Step one part per press, crossing song boundaries |
 | **Shift** + a step key | Jump to the previous or next song |
 | **J** | Preview a song without changing what plays |
-| **N** | Switch between the split view and large song notes |
+| **P** | [Performance](shots/show-performance.png) gives the song and part the full width |
+| **N** | Musician enlarges the chart when notes are available |
+| **C** | Controls shows live macro and morph positions, sources and output levels as space permits |
 | **↑ / ↓** | Scroll notes, or browse songs while the preview is open |
 | **Space** · **Shift+T** · **Ctrl+T** | Start or stop the transport, tap the tempo, or toggle the tuner |
 | **Esc** | Cancel the preview or close the tuner. Hold for one second by default and release to leave Show mode |
+
+In **Setlist → Show layout**, choose the view that should open for each
+song. **Split** is the default. Press a layout key again to return to Split.
+The on-stage choice lasts through part changes. Recalling a different song
+or reopening Show mode restores the saved choice. Controls is read-only,
+so you can watch your hardware changes without risking a mix edit.
+
+<p align="center"><img src="shots/show-controls-layout.png" width="85%" alt="Controls layout with hardware macro positions, source meters and left and right master output levels"/></p>
+
+With MCP, pass `stage_layout` to `manage_setlist` with `action: "set_song"`.
+The options are `split`, `performance`, `musician` and `controls`.
 
 <p align="center"><img src="shots/show-mode.png" width="85%" alt="Show mode with Verse highlighted in the song form, matching chord chart, upcoming chorus, next song and rack meters"/></p>
 
@@ -518,8 +558,11 @@ with a pedal, keyboard or remote control, the chart scrolls to the matching
 section. Repeated part names use successive matching headings when available.
 Scroll manually to read ahead. Your position stays put until another matching
 part is selected. Press **N** to give the chart the full width of the window.
+Chords sit above the words they accompany. Long lines wrap with inline
+chords to keep each change next to its lyric. On wide displays the chart
+continues down the right column when it fills the left.
 
-<p align="center"><img src="shots/show-notes.png" width="85%" alt="Large chord chart with the live song, section and tempo in a compact header"/></p>
+<p align="center"><img src="shots/show-notes.png" width="85%" alt="Two-column chart with amber chords aligned over lyrics, the current section and the next song"/></p>
 
 ### Run the show from a pedal
 

@@ -2929,6 +2929,7 @@ enum BrowserAction {
     NewLv2Rig(String, String),
     AddInstrument(NodeKind, String),
     AddEffect(NodeKind, String),
+    AddStripEffect(u32, NodeKind, String),
     AddMasterEffect(NodeKind, String),
     /// A unit that is patched by hand (a routing unit, #308).
     AddUnwired(NodeKind, String),
@@ -7321,11 +7322,15 @@ impl DemoApp {
     /// context menu or Ctrl+E/D/R shortcut) so Ctrl+Z undoes it in one step.
     fn push_user_undo(&mut self) {
         if let Some(snap) = self.capture_undo() {
-            self.undo_past.push(snap);
-            if self.undo_past.len() > UNDO_LIMIT { self.undo_past.remove(0); }
-            self.undo_future.clear();
-            self.undo_job = None;
+            self.record_user_undo(snap);
         }
+    }
+
+    fn record_user_undo(&mut self, snap: UndoSnap) {
+        self.undo_past.push(snap);
+        if self.undo_past.len() > UNDO_LIMIT { self.undo_past.remove(0); }
+        self.undo_future.clear();
+        self.undo_job = None;
     }
 
     // -- rack unit actions & context menu (#305) --------------------------
@@ -19641,22 +19646,22 @@ impl DemoApp {
     /// otherwise adds the unit to the active rig for patching on the back.
     fn add_effect_to_active_rig(&mut self, kind: NodeKind, name: &str) {
         let rig = self.active_rig as u8;
-        let linear_src = self
-            .rig_strip_sources(rig)
-            .into_iter()
-            .find(|&u| self.strip_chain(u).is_some())
-            .map(|u| self.units[u].node_id);
-        if let Some(src) = linear_src {
-            match self.strip_insert_edit(src, StripInsertEdit::Add { kind, name: name.to_string() }) {
-                Ok(msg) => {
-                    self.plugin_msg = format!("{msg} in {}", self.rig_name(self.active_rig));
-                    self.stage_view = StageView::Rack;
-                }
-                Err(e) => self.plugin_msg = format!("Add failed: {e}"),
-            }
-            return;
+        if let Some(src) = self.fx_chain_source(rig, false) {
+            self.add_strip_effect(src, kind, name);
+        } else {
+            self.add_unwired_to_active_rig(kind, name);
         }
-        self.add_unwired_to_active_rig(kind, name);
+    }
+
+    fn add_strip_effect(&mut self, src: u32, kind: NodeKind, name: &str) {
+        let strip = self.unit_display_name(src);
+        match self.strip_insert_edit(src, StripInsertEdit::Add { kind, name: name.to_string() }) {
+            Ok(msg) => {
+                self.plugin_msg = format!("{msg} · {} / {strip}", self.rig_name(self.active_rig));
+                self.stage_view = StageView::Rack;
+            }
+            Err(e) => self.plugin_msg = format!("Add failed: {e}"),
+        }
     }
 
     /// Add a unit to the active rig without cables: a routing unit (#308),
@@ -20068,7 +20073,10 @@ impl DemoApp {
                 let mut do_refresh = false;
                 chip_row(ui, &mut |ui| {
                     let search_w = (ui.available_width() * 0.25).clamp(160.0, 280.0);
-                    Self::recessed_input(ui, &mut self.plugin_filter, search_w, "Search plugins by name, type or vendor…");
+                    let search = Self::recessed_input(ui, &mut self.plugin_filter, search_w, "Search plugins by name, type or vendor…");
+                    if !help && ui.ctx().input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+                        search.request_focus();
+                    }
                     if !self.plugin_filter.is_empty() && theme::wrapped_chip_button(ui, "Clear", false).clicked() {
                         self.plugin_filter.clear();
                     }
@@ -20077,9 +20085,11 @@ impl DemoApp {
                         cats.push((PluginCategory::of_type(ty), format!("{} ({n})", ty.label())));
                     }
                     for (cat, label) in cats {
-                        if theme::wrapped_nav_filter_chip(ui, &label, self.plugin_category == cat).clicked() && self.plugin_category != cat {
+                        if theme::wrapped_nav_filter_chip(ui, &label, !self.plugin_chains_view && self.plugin_category == cat).clicked()
+                            && (self.plugin_chains_view || self.plugin_category != cat) {
                             self.plugin_category = cat;
                             self.plugin_subtype = None;
+                            self.plugin_chains_view = false;
                         }
                     }
                     nav_separator(ui);
@@ -20091,6 +20101,7 @@ impl DemoApp {
                         let on = self.plugin_shelf_view == Some(view);
                         if theme::wrapped_live_toggle_chip(ui, &label, on).on_hover_text(tip).clicked() {
                             self.plugin_shelf_view = if on { None } else { Some(view) };
+                            self.plugin_chains_view = false;
                         }
                     }
                     let dir = &self.fx_chains_dir;
@@ -20100,6 +20111,10 @@ impl DemoApp {
                         .clicked()
                     {
                         self.plugin_chains_view = !self.plugin_chains_view;
+                        self.plugin_shelf_view = None;
+                        self.plugin_subtype = None;
+                        self.plugin_category = PluginCategory::All;
+                        self.plugin_format = None;
                     }
                     if theme::wrapped_quiet_filter_chip(ui, "Refresh", false)
                         .on_hover_text("rescan plugins, retrying bundles that failed before")
@@ -20110,7 +20125,7 @@ impl DemoApp {
                 });
 
                 ui.add_space(4.0);
-                if sub_counts.len() > 1 {
+                if !self.plugin_chains_view && (sub_counts.len() > 1 || self.plugin_subtype.is_some()) {
                     chip_row(ui, &mut |ui| {
                         if theme::wrapped_quiet_filter_chip(ui, "All", self.plugin_subtype.is_none()).clicked() {
                             self.plugin_subtype = None;
@@ -20125,6 +20140,9 @@ impl DemoApp {
                     ui.add_space(4.0);
                 }
                 chip_row(ui, &mut |ui| {
+                    if self.plugin_chains_view {
+                        return;
+                    }
                     if theme::wrapped_quiet_filter_chip(ui, "All formats", self.plugin_format.is_none()).clicked() {
                         self.plugin_format = None;
                     }
@@ -20132,7 +20150,18 @@ impl DemoApp {
                         let on = self.plugin_format == Some(fmt);
                         if theme::wrapped_quiet_filter_chip(ui, fmt.label(), on).clicked() {
                             self.plugin_format = if on { None } else { Some(fmt) };
+                            self.plugin_subtype = None;
                         }
+                    }
+                    if (!self.plugin_filter.is_empty() || self.plugin_category != PluginCategory::All
+                        || self.plugin_format.is_some() || self.plugin_shelf_view.is_some())
+                        && theme::wrapped_chip_button(ui, "Reset filters", false).clicked()
+                    {
+                        self.plugin_filter.clear();
+                        self.plugin_category = PluginCategory::All;
+                        self.plugin_format = None;
+                        self.plugin_subtype = None;
+                        self.plugin_shelf_view = None;
                     }
                 });
 
@@ -25569,6 +25598,7 @@ impl DemoApp {
         if self.show_help || self.flipping {
             return;
         }
+        const ADD: &str = "+ Add unit";
         const SAVE: &str = "Save rack…";
         const LOAD: &str = "Load rack…";
         let (h, gap) = (26.0, 6.0);
@@ -25576,8 +25606,12 @@ impl DemoApp {
         let flip = if self.side == Side::Front { "Patch cables  ⇥" } else { "Play controls  ⇥" };
         let buttons = files + theme::chip_button_width(ui, flip) + 2.0 * gap;
         let space = if self.back_controls_rect.is_positive() { self.back_controls_rect.left() } else { rect.right() };
-        let with_flip = space - rect.left() >= buttons + 50.0;
-        let w = if with_flip { buttons } else { files };
+        let add_w = theme::chip_button_width(ui, ADD) + gap;
+        let available = space - rect.left() - 50.0;
+        let with_add = !self.rack_locked && available >= files + add_w;
+        let extra = if with_add { add_w } else { 0.0 };
+        let with_flip = available >= buttons + extra;
+        let w = if with_flip { buttons } else { files } + extra;
         let above = rack.top() - rect.top();
         let r = if above >= h + 8.0 && rack.right() <= rect.right() {
             Rect::from_min_size(
@@ -25596,6 +25630,11 @@ impl DemoApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
+                if with_add && theme::accent_outline_button(ui, ADD)
+                    .on_hover_text("Search plugins and FX chains (Enter)").clicked()
+                {
+                    self.open_quick_add(None);
+                }
                 if with_flip {
                     if theme::chip_button(ui, flip, false).on_hover_text("Flip the rack (Tab)").clicked() {
                         self.start_flip();
@@ -49074,7 +49113,7 @@ mod rack_file_tests {
             assert!(r.is_positive(), "{size:?}: buttons shown");
             assert!(app.stage_rect.contains_rect(r), "{size:?}: {r:?} inside the stage {:?}", app.stage_rect);
             for (t, tr) in &texts {
-                if !matches!(t.as_str(), "Patch cables  ⇥" | "Play controls  ⇥" | "Save rack…" | "Load rack…") && tr.intersects(r) && app.stage_rect.contains_rect(*tr) {
+                if !matches!(t.as_str(), "+ Add unit" | "Patch cables  ⇥" | "Play controls  ⇥" | "Save rack…" | "Load rack…") && tr.intersects(r) && app.stage_rect.contains_rect(*tr) {
                     panic!("{size:?}: {t:?} at {tr:?} overlaps the buttons at {r:?}");
                 }
             }

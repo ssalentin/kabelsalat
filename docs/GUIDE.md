@@ -295,15 +295,36 @@ background without interrupting audio. Folders persist in `config.json`
 
 ### Favorites, recents and quick-add
 
-Click **☆** on any plugin card to toggle **★ Favorites**; **Recent** tracks the
-last twelve added units. Both persist in `config.json` (`plugin_favorites`,
-`plugin_recents`).
+Choose **+ Add unit**, press **Enter** on the rack or right-click empty rack
+space. Type a plugin name, vendor, format or saved FX chain. Use **↑ / ↓** to
+highlight a result and **Tab / Shift+Tab** to cycle filters. **Home**, **End**
+and **Page Up / Page Down** navigate the full list.
 
-On the Rack view, press **Enter** or right-click empty rack space to open
-**quick-add**: fuzzy search over favorites, recents, FX chains, and all
-discovered plugins (`Enter`/click adds to the active rack; `Shift+Enter` adds a
-new rack for instruments or a master insert for effects). Refused on a locked
-rack (`Ctrl+L`). Agents star plugins with `patch` (`action: "set_plugin_favorite"`).
+For example, load **Factory E-piano** with **F6** and open **+ Add unit**.
+Choose **EQ 3**. The preview shows the existing delay and reverb, then the
+new EQ before the rack bus. Press **Ctrl+Enter** to insert the EQ and keep
+searching. Type **Limiter** and press **Enter** to finish. **Ctrl+Z** removes
+the limiter and keeps the EQ.
+
+![Quick-add showing the selected effect and its position in the E-piano strip](shots/quick-add.png)
+
+| To do this | Use |
+|---|---|
+| Choose a strip for an effect or chain | **Alt+← / →** or the arrow buttons beside the strip name |
+| Add to the current rack | **Enter** or click a result |
+| Start a new rack with an instrument or put an effect on the master bus | **Shift+Enter**, **New rack** or **Master FX** |
+| Star or unstar the highlighted plugin | **Ctrl+D** or the star in the preview |
+| Close without adding another unit | **Esc** |
+
+Only strips with a single path to the rack bus appear as destinations.
+When none qualify, quick-add leaves the effect or chain ready to patch on
+the back (**Tab**). The rack lock (**Ctrl+L**) blocks additions.
+
+In **Plugins** (**B**), press **Ctrl+F** to search and use **Reset filters** to
+return to the full overview. Click **☆** on a card to keep it in **Favorites**.
+**Recent** remembers the last twelve plugins added. Both lists are shared
+with quick-add and saved in `config.json` (`plugin_favorites` and
+`plugin_recents`). Agents star plugins with `patch` (`action: "set_plugin_favorite"`).
 
 ### FX chains
 

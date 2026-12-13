@@ -18,6 +18,7 @@ const ALL_SCENES: &[&str] = &[
     "mixer",
     "big-mixer",
     "matrix",
+    "show-chart",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +132,17 @@ fn run_scene(scene: &Scene, frames: usize) -> Timing {
     if let Some(g) = &scene.graph {
         app.build_rack(g, &[]);
     }
+    if scene.name == "show-chart" {
+        use crate::setlist::{Part, Song};
+        let mut song = Song::new("After Hours", vec![Part::new("Chorus", vec![])]);
+        song.notes = (1..=64).map(|i| format!(
+            "{{c: Section {i}}}\n[Am]Keys enter on [G]four\n[F]Hold through the [C]change\n\n"
+        )).collect();
+        app.setlist.songs.push(song);
+        app.setlist.select(0, 0).unwrap();
+        app.show_mode_cfg.show_notes = true;
+        app.set_show_mode(true);
+    }
     app.stage_view = scene.view;
     app.side = scene.side;
     app.flip_to = scene.side;
@@ -192,6 +204,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         Scene { name: "big-back", graph: Some(big_rig(4)), view: StageView::Rack, side: Side::Back },
         Scene { name: "mixer", graph: None, view: StageView::Mixer, side: Side::Front },
         Scene { name: "big-mixer", graph: Some(big_rig(4)), view: StageView::Mixer, side: Side::Front },
+        Scene { name: "show-chart", graph: Some(big_rig(4)), view: StageView::Rack, side: Side::Front },
         Scene { name: "matrix", graph: Some(big_rig(4)), view: StageView::Matrix, side: Side::Front },
     ];
     if !opts.json {

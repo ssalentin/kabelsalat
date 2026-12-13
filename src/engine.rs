@@ -738,8 +738,8 @@ pub struct AudioInSlot {
     monitor: bool,
     /// Last raw sample (threaded through drops/inserts to avoid a click).
     last: [f32; 2],
-    /// Drift reconciler (input vs output clock).
-    drift: crate::audio_in::Drift,
+    /// After an underrun, let a block of headroom rebuild before resuming.
+    refilling: bool,
     /// Counters for the UI status readout (test observability too).
     dropped: u64,
     starved: u64,
@@ -747,7 +747,6 @@ pub struct AudioInSlot {
 
 impl AudioInSlot {
     fn new(node: NodeId, channels: AudioInChannel, device: Option<String>) -> Self {
-        let block = crate::bridge::configured_buffer_frames() as usize * 2;
         Self {
             node,
             channels,
@@ -758,7 +757,7 @@ impl AudioInSlot {
             gain: 1.0,
             monitor: false,
             last: [0.0; 2],
-            drift: crate::audio_in::Drift::new(block.max(2)),
+            refilling: false,
             dropped: 0,
             starved: 0,
         }
@@ -7438,66 +7437,62 @@ impl GraphEngine {
         use crate::audio_in::DriftAction;
         let n2 = frames * 2;
         for s in &mut self.audio_in {
-            for x in s.buf[..n2].iter_mut() {
-                *x = 0.0;
-            }
             let Some(consumer) = s.consumer.as_mut() else {
-                // No capture opened for this node yet: silent, no level.
+                s.buf[..n2].fill(0.0);
                 continue;
             };
-            // One chunk read for the block: popping sample by sample cost two
-            // atomics per sample. What the ring lacks reads as starved, the
-            // way a failed pop did: past `k`, each channel repeats its last.
-            let k = consumer.slots().min(n2);
-            let chunk = consumer.read_chunk(k).expect("k <= slots");
-            let (head, tail) = chunk.as_slices();
-            let at = |j: usize| if j < head.len() { head[j] } else { tail[j - head.len()] };
-            for i in 0..frames {
-                let l = if 2 * i < k {
-                    at(2 * i)
-                } else {
-                    s.starved += 1;
-                    s.last[0]
-                };
-                let r = if 2 * i + 1 < k {
-                    at(2 * i + 1)
-                } else {
-                    s.starved += 1;
-                    s.last[1]
-                };
-                s.last = [l, r];
-                let (ol, or) = match s.channels {
-                    AudioInChannel::Stereo => (l, r),
-                    AudioInChannel::MonoL => (l, l),
-                    AudioInChannel::MonoR => (r, r),
-                };
-                let g = s.gain;
-                s.buf[i * 2] = ol * g;
-                s.buf[i * 2 + 1] = or * g;
-                s.raw[i * 2] = l;
-                s.raw[i * 2 + 1] = r;
+            let available = consumer.slots() & !1;
+            let resume = (2 * n2).min(consumer.buffer().capacity() & !1);
+            if s.refilling && available < resume {
+                s.raw[..n2].fill(0.0);
+                s.buf[..n2].fill(0.0);
+                self.audio_in_levels.store(s.node, 0.0);
+                s.starved += n2.saturating_sub(available) as u64;
+                continue;
             }
-            chunk.commit_all();
-            // A backlog (capture ahead of its consumer) is cut to the target
-            // fill in one go; the ring holds interleaved stereo, so every
-            // discard is a whole frame (one sample would swap L and R).
-            s.drift = crate::audio_in::Drift::new(n2.max(2));
-            let backlog = s.drift.catch_up(consumer.slots());
-            if backlog > 0 {
-                // `catch_up` never asks for more than the ring holds.
-                if let Ok(c) = consumer.read_chunk(backlog.min(consumer.slots())) {
-                    c.commit_all();
+            s.refilling = false;
+            let drift = crate::audio_in::Drift::new(n2.max(2));
+            let action = drift.action(available.saturating_sub(n2));
+            // Stretch only an actual one-frame shortfall. Inserting a
+            // sample whenever a perfectly synchronous source has no spare
+            // block detunes it by one frame per block.
+            let stretch = frames > 1 && available == n2 - 2;
+            let k = available.min(n2 - if stretch { 2 } else { 0 });
+            consumer.pop_entire_slice(&mut s.raw[..k]).expect("k <= slots");
+            if stretch {
+                s.raw.copy_within(k - 2..k, k);
+            } else if k < n2 {
+                // A disconnected input must not hold its last DC sample
+                // indefinitely. Fade the partial block to silence.
+                s.starved += (n2 - k) as u64;
+                s.refilling = true;
+                let last = if k > 0 { [s.raw[k - 2], s.raw[k - 1]] } else { s.last };
+                let fade = ((n2 - k) / 2).min(64);
+                s.raw[k..n2].fill(0.0);
+                for (i, pair) in s.raw[k..k + 2 * fade].chunks_exact_mut(2).enumerate() {
+                    let gain = (fade - 1 - i) as f32 / fade as f32;
+                    pair[0] = last[0] * gain;
+                    pair[1] = last[1] * gain;
                 }
-                s.dropped += (backlog / 2) as u64;
             }
-            match s.drift.action(consumer.slots()) {
-                DriftAction::DropOne => {
-                    let _ = consumer.pop();
-                    let _ = consumer.pop();
-                    s.dropped += 1;
-                }
-                DriftAction::InsertOne => {}
-                DriftAction::Hold => {}
+            if frames != 0 {
+                s.last = [s.raw[n2 - 2], s.raw[n2 - 1]];
+            }
+            for (input, output) in s.raw[..n2].chunks_exact(2).zip(s.buf[..n2].chunks_exact_mut(2)) {
+                let (l, r) = (input[0] * s.gain, input[1] * s.gain);
+                let pair = match s.channels {
+                    AudioInChannel::Stereo => [l, r],
+                    AudioInChannel::MonoL => [l, l],
+                    AudioInChannel::MonoR => [r, r],
+                };
+                output.copy_from_slice(&pair);
+            }
+            // Base the whole decision on one snapshot. A producer racing
+            // this block must not trigger an additional discard.
+            if action == DriftAction::DropOne {
+                let discard = drift.catch_up(available - n2).max(2);
+                consumer.read_chunk(discard).expect("discard <= remaining").commit_all();
+                s.dropped += (discard / 2) as u64;
             }
             let peak = block_peak(&s.raw[..n2]);
             self.audio_in_levels.store(s.node, peak);
@@ -7539,6 +7534,8 @@ impl GraphEngine {
             let mut attached = false;
             if let Some(slot) = self.audio_in.iter_mut().find(|s| s.node == node) {
                 slot.consumer = Some(consumer);
+                slot.refilling = false;
+                slot.last = [0.0; 2];
                 attached = true;
             }
             if attached {
@@ -10044,6 +10041,38 @@ mod tests {
         assert_eq!(heard, vec![62], "device 3 was turned off for the organ before its instance loaded; device 1 still plays it");
         let rules = engine.matrix.rules.iter().filter(|r| r.source == off && r.dest == organ).count();
         assert_eq!(rules, 1, "one rule per (source, instrument)");
+    }
+
+    #[test]
+    fn audio_in_underrun_fades_rebuffers_and_never_swaps_channels() {
+        use crate::control::{command_bus, name_bytes, AudioInChannel, NodeKind};
+        let mut g = crate::control::Graph::default();
+        let node = g.add_node(NodeKind::AudioIn { device: None, channels: AudioInChannel::Stereo }, name_bytes("IN"));
+        let mut engine = super::GraphEngine::new(g, command_bus().1, 48000.0, vec![]);
+        let (mut tx, rx) = rtrb::RingBuffer::new(128);
+        engine.audio_in[0].consumer = Some(rx);
+        let pair = [0.75, -0.5];
+        tx.push_entire_slice(&pair.repeat(3)).unwrap();
+        engine.fill_audio_in(8);
+        let slot = &engine.audio_in[0];
+        assert_eq!(&slot.raw[..6], &pair.repeat(3));
+        assert_eq!(&slot.raw[14..16], &[0.0, 0.0]);
+        assert_eq!(slot.starved, 10);
+        tx.push_entire_slice(&pair.repeat(8)).unwrap();
+        engine.fill_audio_in(8);
+        assert_eq!(engine.audio_in_levels.load(node), 0.0);
+        tx.push_entire_slice(&pair.repeat(8)).unwrap();
+        engine.fill_audio_in(8);
+        let slot = &engine.audio_in[0];
+        assert_eq!(&slot.raw[..16], &pair.repeat(8));
+        assert_eq!(slot.consumer.as_ref().unwrap().slots(), 16, "one full spare block");
+        assert_eq!(slot.starved, 10);
+        engine.fill_audio_in(8);
+        assert_eq!(engine.audio_in[0].consumer.as_ref().unwrap().slots(), 0, "a complete block is never stretched");
+        tx.push_entire_slice(&pair.repeat(7)).unwrap();
+        engine.fill_audio_in(8);
+        assert_eq!(&engine.audio_in[0].raw[..16], &pair.repeat(8), "one missing frame is held");
+        assert_eq!(engine.audio_in[0].starved, 10);
     }
 
     #[test]

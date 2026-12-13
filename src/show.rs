@@ -433,9 +433,9 @@ impl ShowSent {
             self.controls = controls;
         }
         self.parts.retain(|p| Arc::strong_count(&p.0) > 1);
-        let now = setlist.show_parts();
-        if self.parts.last().map_or(&[][..], |p| &p.0[..]) != &now[..] {
-            let parts = ShowParts::new(now);
+        let sent = self.parts.last().map_or(&[][..], |p| &p.0[..]);
+        if !setlist.iter_show_parts().eq(sent.iter().copied()) {
+            let parts = ShowParts::new(setlist.show_parts());
             if send(Command::SetShowParts { parts: parts.clone() }) {
                 self.parts.push(parts);
             }

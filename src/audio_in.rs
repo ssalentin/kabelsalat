@@ -137,6 +137,24 @@ pub struct InputCapture {
     pub live: Arc<AtomicBool>,
 }
 
+/// Decode at most one pipe read. Neither a concurrent reader nor an
+/// overflowing ring can split a stereo pair and swap channels on recovery.
+fn feed_stereo(bytes: &[u8], engine: &mut rtrb::Producer<f32>, tuner: &mut rtrb::Producer<f32>) {
+    let mut stereo = [0.0; 1024];
+    let mut mono = [0.0; 512];
+    let frames = bytes.len() / 8;
+    for (i, pair) in bytes.chunks_exact(8).enumerate() {
+        let l = f32::from_le_bytes(pair[..4].try_into().unwrap());
+        let r = f32::from_le_bytes(pair[4..].try_into().unwrap());
+        stereo[2 * i] = l;
+        stereo[2 * i + 1] = r;
+        mono[i] = (l + r) * 0.5;
+    }
+    let count = frames.min(engine.slots() / 2);
+    let _ = engine.push_entire_slice(&stereo[..2 * count]);
+    let _ = tuner.push_partial_slice(&mono[..frames]);
+}
+
 /// Open a capture of PipeWire source `device` (None = the default source) at
 /// `rate`, stereo f32, asking PipeWire for a node latency of `buffer` frames.
 /// PipeWire-native (`pw-record`): no busy ALSA card, any source by name, and
@@ -145,7 +163,6 @@ pub struct InputCapture {
 pub fn open_capture(device: Option<&str>, rate: u32, buffer: u32) -> Option<InputCapture> {
     use std::io::Read;
     let rate = rate.max(1);
-    let latency_ms = ((buffer.max(64) as f64 * 1000.0 / rate as f64).ceil() as u32).max(2);
     // Known from the background scan (no I/O here: this runs on the UI
     // thread, rule 48). Unknown = not plugged in yet; the periodic re-sync
     // opens it once a scan has seen it.
@@ -154,16 +171,28 @@ pub fn open_capture(device: Option<&str>, rate: u32, buffer: u32) -> Option<Inpu
             return None;
         }
     }
-    let mut cmd = std::process::Command::new("pw-record");
-    cmd.args(["--raw", "--format", "f32", "--channels", "2"])
-        .args(["--rate", &rate.to_string()])
-        .args(["--latency", &format!("{latency_ms}ms")])
-        .args(["-P", "{ node.name = kabelsalat-audio-in }"]);
-    if let Some(d) = device { cmd.args(["--target", d]); }
-    let mut child = cmd.arg("-")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    // With stdio block buffering pw-record holds 4096 bytes (512 stereo
+    // frames) even at a 64-frame quantum. Flush each write where GNU
+    // coreutils is installed, keeping direct pw-record as a fallback.
+    let spawn = |unbuffered| {
+        let mut cmd = if unbuffered {
+            let mut cmd = std::process::Command::new("stdbuf");
+            cmd.args(["-o0", "pw-record"]);
+            cmd
+        } else {
+            std::process::Command::new("pw-record")
+        };
+        cmd.args(["--raw", "--format", "f32", "--channels", "2"])
+            .args(["--rate", &rate.to_string()])
+            .args(["--latency", &buffer.max(64).to_string()])
+            .args(["-P", "{ node.name = kabelsalat-audio-in }"]);
+        if let Some(d) = device { cmd.args(["--target", d]); }
+        cmd.arg("-")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    let mut child = spawn(true).or_else(|_| spawn(false))
         .map_err(|e| eprintln!("audio in: cannot start pw-record: {e}"))
         .ok()?;
     let mut out = child.stdout.take()?;
@@ -184,25 +213,21 @@ pub fn open_capture(device: Option<&str>, rate: u32, buffer: u32) -> Option<Inpu
             } else {
                 None
             };
+            // Pipe reads can split even one f32. Keep up to seven bytes,
+            // then publish a whole batch of stereo frames in a single commit.
             let mut bytes = [0u8; 4096];
-            let mut carry: Vec<u8> = Vec::with_capacity(8);
-            let mut left: Option<f32> = None;
+            let mut carry = 0;
             loop {
-                let n = match out.read(&mut bytes) { Ok(0) | Err(_) => break, Ok(n) => n };
-                carry.extend_from_slice(&bytes[..n]);
-                let whole = carry.len() / 4 * 4;
-                for c in carry[..whole].chunks_exact(4) {
-                    let s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    let _ = engine_p.push(s);
-                    // The tuner takes ONE sample per stereo frame (L+R mix):
-                    // the interleaved stream fed straight in reads an octave
-                    // low and smears the period.
-                    match left.take() {
-                        None => left = Some(s),
-                        Some(l) => { let _ = tuner_p.push((l + s) * 0.5); }
-                    }
-                }
-                carry.drain(..whole);
+                let n = match out.read(&mut bytes[carry..]) {
+                    Ok(0) => break,
+                    Ok(n) => carry + n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let whole = n / 8 * 8;
+                feed_stereo(&bytes[..whole], &mut engine_p, &mut tuner_p);
+                bytes.copy_within(whole..n, 0);
+                carry = n - whole;
             }
             live_r.store(false, Ordering::Relaxed); // EOF: device gone or process ended
         })
@@ -551,14 +576,15 @@ pub(crate) fn chirp_burst(rate: u32) -> Vec<f32> {
 
 /// Normalized cross-correlation of `marker` against `rec` at every offset
 /// (coefficient in −1..=1, amplitude-invariant), then the offsets of the
-/// local maxima above `threshold × best`, at least `min_gap` apart.
+/// local maxima above absolute `threshold`, at least `min_gap` apart.
 pub(crate) fn marker_arrivals(rec: &[f32], marker: &[f32], threshold: f32, min_gap: usize) -> Vec<usize> {
     let vals = marker_correlations(rec, marker);
     if vals.len() < 3 {
         return Vec::new();
     }
-    let best = vals.iter().cloned().fold(0.0f32, f32::max);
-    let cut = best * threshold;
+    // A silent capture has a flat zero correlation and would otherwise
+    // "pass" with one arrival every min_gap samples. Reject noise too.
+    let cut = threshold.max(f32::EPSILON);
     let mut arrivals = Vec::new();
     let mut last = usize::MAX;
     for i in 1..vals.len() - 1 {
@@ -578,9 +604,9 @@ pub(crate) fn marker_arrivals(rec: &[f32], marker: &[f32], threshold: f32, min_g
 ///
 /// 1. a null sink + its monitor stand in for the interface (nothing is
 ///    audible: our output stream is moved onto the null sink);
-/// 2. one short tone burst is injected into the null sink (pw-play);
+/// 2. one short chirp is mixed into the stream on that sink;
 /// 3. it travels monitor → pw-record (the app's real capture path) → engine
-///    ring → MON (post-gain into the master) → our cpal output → back into
+///    ring → MON (post-gain into the master) → native PipeWire output → back into
 ///    the null sink — and comes around again;
 /// 4. the interval between successive arrivals in our own played output IS
 ///    the round trip: every constant of the loop (both stream latencies,
@@ -595,15 +621,9 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
     use crate::control::{command_bus, name_bytes, AudioInChannel, Command, Graph, NodeKind};
     use crate::engine::{GraphEngine, P_AUDIO_IN_GAIN, P_AUDIO_IN_MONITOR};
 
-    let host = crate::ui::preferred_host();
-    let Some(out_dev) = host.default_output_device() else {
-        println!("monitor-latency-test: SKIP — no output device");
-        return Ok(None);
-    };
-    let out_cfg = out_dev.default_output_config()?;
-    let (rate, ch) = (out_cfg.sample_rate().max(1), out_cfg.channels().max(1) as usize);
+    let rate = 48_000u32;
     let buffer = crate::bridge::BUFFER_FRAMES;
-    for tool in ["pactl", "pw-play", "pw-record"] {
+    for tool in ["pactl", "pw-record"] {
         if std::process::Command::new(tool).output().is_err() {
             println!("monitor-latency-test: SKIP — {tool} not available (no PipeWire)");
             return Ok(None);
@@ -623,13 +643,13 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
         }
     };
     let monitor = format!("{sink}.monitor");
-    let teardown = |msg: Option<String>, module: u32| -> anyhow::Result<Option<Measure>> {
-        let _ = sh(&["pactl", "unload-module", &module.to_string()]);
-        match msg {
-            Some(m) => Err(anyhow::anyhow!(m)),
-            None => Ok(None),
+    struct NullSink(u32);
+    impl Drop for NullSink {
+        fn drop(&mut self) {
+            let _ = sh(&["pactl", "unload-module", &self.0.to_string()]);
         }
-    };
+    }
+    let _sink_guard = NullSink(module);
     anyhow::ensure!(
         sh(&["pactl", "list", "short", "sinks"]).map_or(false, |s| s.contains(&sink)),
         "the null sink did not appear"
@@ -639,11 +659,11 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
     //    would never list; seeded for this process only, rule 60).
     remember_source(&monitor, "Latency loopback");
     let Some(cap) = open_capture(Some(&monitor), rate, buffer) else {
-        return teardown(Some("pw-record could not open the loopback monitor".into()), module);
+        anyhow::bail!("pw-record could not open the loopback monitor");
     };
 
     // 3. The engine exactly as the app runs it: Audio In → MON → Master,
-    //    driven by the real cpal output stream.
+    //    driven by the native PipeWire output stream.
     let mut g = Graph::default();
     let ain = g.add_node(
         NodeKind::AudioIn { device: Some(monitor.clone()), channels: AudioInChannel::MonoL },
@@ -662,113 +682,60 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
     bus.send(Command::SetParam { node: master, param: crate::engine::P_VOL, value: 0.75 });
     bus.send(Command::SetParam { node: master, param: crate::engine::P_WARM, value: 0.1 });
 
-    // 4. The output stream, moved onto the null sink: the loop closes in
-    //    software, nothing is audible.
-    let mut config: cpal::StreamConfig = out_cfg.into();
-    config.buffer_size = cpal::BufferSize::Fixed(buffer);
-    config.sample_rate = rate;
+    // 4. Bind directly to the test sink using the app's native backend.
+    // Never let an ALSA/JACK override send the marker to the stage.
+    let ch = 2;
     let (mut rec_tx, mut rec_rx) = rtrb::RingBuffer::<f32>::new((rate as usize) * ch * 8);
-    let stats = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let stats = Arc::new([const { AtomicU64::new(0) }; 3]);
     let stats_cb = stats.clone();
-    let mut rt_tried = false;
-    let mut _rt_handle: Option<audio_thread_priority::RtPriorityHandle> = None;
-    let sample_rate = rate as f64;
-    let stream = out_dev.build_output_stream(
-        config,
-        move |data: &mut [f32], _| {
-            if !rt_tried {
-                rt_tried = true;
-                if std::env::var_os("KABELSALAT_NO_RT").is_none() {
-                    // Rule 38: sample_rate, never one buffer.
-                    match audio_thread_priority::promote_current_thread_to_real_time(sample_rate as u32, sample_rate as u32) {
-                        Ok(h) => _rt_handle = Some(h),
-                        Err(e) => eprintln!("monitor-latency-test: no realtime ({e})"),
-                    }
-                }
-            }
+    let burst = Arc::new(chirp_burst(rate));
+    let marker = burst.clone();
+    let inject = Arc::new(AtomicBool::new(false));
+    let armed = inject.clone();
+    let mut cursor = 0;
+    let closing = Arc::new(AtomicBool::new(false));
+    let stopping = closing.clone();
+    let stream = crate::audio_backend::open_pipewire(
+        Some(&sink), Some(rate as f64), buffer,
+        Box::new(move |data, ch, _| {
+            stats_cb[2].store((data.len() / ch) as u64, Ordering::Relaxed);
             engine.render(data, ch);
             if let Some((d, s)) = engine.audio_in_status(ain) {
                 stats_cb[0].store(d, Ordering::Relaxed);
                 stats_cb[1].store(s, Ordering::Relaxed);
             }
-            for s in data.iter() {
-                if rec_tx.push(*s).is_err() {
-                    break; // recording full: keep rendering
+            // Record only the MON returns. Inject ONCE, after startup
+            // on this same clock and outside the recording.
+            let _ = rec_tx.push_partial_slice(data);
+            if cursor < marker.len() && armed.load(Ordering::Acquire) {
+                for frame in data.chunks_exact_mut(ch).take(marker.len() - cursor) {
+                    frame.fill(marker[cursor]);
+                    cursor += 1;
                 }
             }
-        },
-        |e| eprintln!("monitor-latency-test: stream error: {e}"),
-        None,
+        }),
+        Box::new(move |e| {
+            if !stopping.load(Ordering::Acquire) {
+                eprintln!("monitor-latency-test: stream error: {e}");
+            }
+        }),
     )?;
-    stream.play()?;
-    // Move our playback onto the null sink so the loop closes in software
-    // (nothing is audible: the null sink has no hardware behind it).
-    let moved = {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let inputs = sh(&["pactl", "-f", "json", "list", "sink-inputs"]).unwrap_or_default();
-            let clients = sh(&["pactl", "-f", "json", "list", "clients"]).unwrap_or_default();
-            if let Some((input, _)) = crate::audio_out::find_our_stream(&inputs, &clients, pid) {
-                if sh(&["pactl", "move-sink-input", &input.to_string(), &sink]).is_some() {
-                    break true;
-                }
-            }
-            if std::time::Instant::now() > deadline {
-                break false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    };
-    if !moved {
-        stream.pause()?;
-        drop(stream);
-        drop(cap.stream);
-        return teardown(Some("could not move our output onto the null sink".into()), module);
-    }
+    anyhow::ensure!(stream.channels == ch, "expected a stereo loopback");
 
     // 5. One burst into the null sink, then let it recirculate.
-    let burst_len = (rate as usize) / 160; // ~6 ms
-    let mut burst = Vec::with_capacity(burst_len);
-    for i in 0..burst_len {
-        let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / burst_len as f32).cos(); // Hann
-        burst.push((2.0 * std::f32::consts::PI * 1000.0 * i as f32 / rate as f32).sin() * 0.4 * w);
-    }
-    let dir = crate::config::home_dir().join(".cache").join("ksalat-monitor-latency");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-    let raw = dir.join("burst.raw");
-    let mut bytes = Vec::with_capacity(burst_len * 8);
-    for s in &burst {
-        bytes.extend_from_slice(&s.to_le_bytes());
-        bytes.extend_from_slice(&s.to_le_bytes());
-    }
-    std::fs::write(&raw, &bytes)?;
-    let inject = std::process::Command::new("pw-play")
-        .args(["--target", &sink])
-        .args(["--rate", &rate.to_string()])
-        .args(["--channels", "2"])
-        .args(["--format", "f32"])
-        .args(["--latency", &format!("{buffer}/{rate}")])
-        .arg(&raw)
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    inject.store(true, Ordering::Release);
     std::thread::sleep(std::time::Duration::from_secs(4));
-    if let Ok(mut child) = inject {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
 
     // 6. What we played, off the recording ring.
-    stream.pause()?;
+    closing.store(true, Ordering::Release);
     drop(stream);
     drop(cap.stream); // end pw-record (the rest of `cap` drops with the scope)
     let mut played = Vec::with_capacity((rate as usize) * ch * 6);
     while let Ok(s) = rec_rx.pop() {
         played.push(s);
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    teardown(None, module)?;
-    let l: Vec<f32> = played.iter().step_by(2).copied().collect();
+    let l: Vec<f32> = played.iter().step_by(ch).copied().collect();
 
     // 7. The arrivals and their intervals.
     let arrivals = marker_arrivals(&l, &burst, 0.55, (rate as usize) / 100);
@@ -787,7 +754,7 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
         dropped,
         starved,
         rate,
-        buffer,
+        buffer: stats[2].load(Ordering::Relaxed) as u32,
     }))
 }
 
@@ -804,7 +771,7 @@ struct Measure {
 }
 
 pub fn run_monitor_latency_test() -> anyhow::Result<()> {
-    // The loop runs through other processes (pw-record, pw-play, the
+    // The loop runs through other processes (pw-record, the
     // PipeWire graph) at normal priority: on a loaded desktop one pass can be
     // starved and the burst lost. A measurement counts when the loop
     // recirculated at least 16 times; up to three tries, each printed.
@@ -1094,6 +1061,27 @@ mod tests {
         assert_eq!(pretty_device_name("alsa_input.usb-MOTU_M2_M2MC0123-00.analog-stereo"), "MOTU M2");
         assert_eq!(pretty_device_name("alsa_input.usb-Focusrite_Scarlett_2i2_USB_ABCD-00.analog-stereo"), "Focusrite Scarlett");
         assert_eq!(pretty_device_name(""), "");
+    }
+
+    #[test]
+    fn capture_overflow_keeps_stereo_pairs_and_independent_mono_tuner() {
+        let (mut engine, mut rx) = rtrb::RingBuffer::new(3);
+        let (mut tuner, mut mono) = rtrb::RingBuffer::new(4);
+        let bytes: Vec<_> = [0.25f32, -0.5, 0.5, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        feed_stereo(&bytes, &mut engine, &mut tuner);
+        assert_eq!(rx.slots(), 2);
+        assert_eq!((rx.pop().unwrap(), rx.pop().unwrap()), (0.25, -0.5));
+        assert_eq!((mono.pop().unwrap(), mono.pop().unwrap()), (-0.125, 0.75));
+        feed_stereo(&bytes[8..], &mut engine, &mut tuner);
+        assert_eq!((rx.pop().unwrap(), rx.pop().unwrap()), (0.5, 1.0));
+    }
+
+    #[test]
+    fn silence_and_dc_are_not_monitor_loopbacks() {
+        let marker = chirp_burst(48_000);
+        for value in [0.0, 0.25] {
+            assert!(marker_arrivals(&vec![value; 4000], &marker, 0.55, 480).is_empty());
+        }
     }
 
     #[test]

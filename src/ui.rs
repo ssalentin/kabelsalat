@@ -5408,10 +5408,30 @@ impl DemoApp {
     /// Galleys are laid out on the first frame: egui loads fonts only once
     /// `Context::run` has started, so the app creator cannot do this.
     fn ensure_galleys(&mut self, ctx: &egui::Context) {
+        // egui applies a scale override on the next frame. The wordmark is
+        // built with the other persistent labels, so its raster scale tells
+        // us when to refresh them, including after a monitor change.
+        if self.wordmark_g.as_ref().is_some_and(|g| g.galley.pixels_per_point != ctx.pixels_per_point()) {
+            self.wordmark_g = None; // rebuild shared captions and hints below
+            self.rack_meta_g = None;
+            self.help_cols.clear();
+            self.help_title_g = None;
+            self.help_foot_g = None;
+            for u in &mut self.units {
+                u.name_g = None;
+                u.sub_g = None;
+                u.back_g = None;
+                u.label_fit_w = f32::INFINITY;
+                u.natural_title_w = 0.0;
+                u.natural_sub_w = 0.0;
+                for k in &mut u.knobs { k.label_g = None; }
+                for j in &mut u.jacks { j.label_g = None; }
+            }
+        }
         let layout = |text: &str, font: FontId, color: Color32, wrap: f32| -> Arc<Galley> {
             ctx.fonts_mut(|f| f.layout(text.to_owned(), font, color, wrap))
         };
-        // Tracked micro-caps (§4.5): per-char galleys, cached like the rest.
+        // Tracked micro-caps (§4.5), cached like the rest.
         let tracked = |text: &str, size: f32, tracking_em: f32| -> Arc<theme::TrackedLabel> {
             let font = FontId::proportional(size);
             Arc::new(ctx.fonts_mut(|f| theme::layout_tracked(f, text, font, tracking_em)))

@@ -70,6 +70,33 @@ impl Rig {
 }
 
 #[test]
+fn cached_rack_labels_follow_ui_scale_at_normal_rack_zoom() {
+    let mut r = Rig::new();
+    r.app.show_help = true;
+    r.frame(vec![]);
+    r.app.show_help = false;
+    for scale in [1.25, 2.0, 1.0] {
+        r.ctx.set_pixels_per_point(scale);
+        r.frame(vec![]);
+        assert_eq!(r.ctx.pixels_per_point(), scale);
+        assert_eq!(r.app.rack_zoom, 1.0);
+        let check = |g: &Galley| assert_eq!(g.pixels_per_point, scale, "{}", g.text());
+        for u in &r.app.units {
+            check(u.name_g.as_ref().unwrap());
+            check(&u.sub_g.as_ref().unwrap().galley);
+            check(&u.back_g.as_ref().unwrap().galley);
+            for k in &u.knobs { check(&k.label_g.as_ref().unwrap().galley); }
+            for j in &u.jacks { check(&j.label_g.as_ref().unwrap().galley); }
+        }
+        check(&r.app.caption_output_g.as_ref().unwrap().galley);
+        // The metadata row only appears when there is room above the rack.
+        if let Some((.., meta)) = &r.app.rack_meta_g { check(&meta.galley); }
+        r.app.ensure_help_galleys(&r.ctx);
+        check(&r.app.help_cols[0].header.galley);
+    }
+}
+
+#[test]
 fn keys_step_reset_and_fit_the_zoom() {
     let mut r = Rig::new();
     assert_eq!(r.app.rack_zoom, 1.0);

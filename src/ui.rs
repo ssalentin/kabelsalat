@@ -30563,24 +30563,32 @@ impl DemoApp {
                 let c = self.jack_pos(ui, ji);
                 let kind = u.kind(j.dir, j.port);
                 let hovered = matches!(self.hover, Some(Hit::Jack { unit, jack }) if unit == ui && jack == ji);
-                let traced_end = has_focus && self.cables.iter().enumerate().any(|(ci, cb)| {
-                    ci < MAX_CABLES
-                        && hl[ci]
-                        && cb.dying < 0.0
-                        && ((j.dir == Dir::Out && cb.src == ui && cb.src_port == j.port)
-                            || (j.dir == Dir::In && cb.dst == ui && cb.dst_port == j.port))
-                });
+                // Only omit the socket interior once an opaque plug has arrived.
+                // Keep it visible during draws, disconnects and cable drags.
+                let mut covered = false;
+                let mut traced_end = false;
+                for (ci, cb) in self.cables.iter().enumerate() {
+                    if cb.dying >= 0.0 { continue; }
+                    let seated = match j.dir {
+                        Dir::Out if cb.src == ui && cb.src_port == j.port => cb.over_a.is_none(),
+                        Dir::In if cb.dst == ui && cb.dst_port == j.port => cb.over_b.is_none() && cb.draw_in >= 1.0,
+                        _ => continue,
+                    };
+                    traced_end |= has_focus && ci < MAX_CABLES && hl[ci];
+                    covered |= seated && cb.age >= 0.18 && cb.rope.is_some()
+                        && self.visible(cb.src) && self.visible(cb.dst);
+                    if covered && (!has_focus || traced_end) { break; }
+                }
                 let compat = self.compatible(ui, ji);
                 // Machined socket plate: recessed well + 1.2px hairline.
                 let socket = Rect::from_center_size(c.to_pos2(), Vec2::splat(24.0));
-                painter.rect_filled(xf.rect(socket), 2.0, theme::KNOB_WELL);
                 let sock_stroke = if hovered || traced_end {
                     let ring_col = if is_selection && traced_end { theme::ACCENT } else { kind.color() };
                     Stroke::new(1.5, alpha(ring_col, if hovered { 0.9 } else { 0.65 }))
                 } else {
                     Stroke::new(1.2, theme::RAIL_EDGE)
                 };
-                painter.rect_stroke(xf.rect(socket), 2.0, sock_stroke, egui::StrokeKind::Inside);
+                painter.rect(xf.rect(socket), 2.0, theme::KNOB_WELL, sock_stroke, egui::StrokeKind::Inside);
                 if compat {
                     // Compatible drop-target ring: the accent, ±1.5px pulse.
                     let pulse = 1.5 * (self.ui_time * 7.0).sin();
@@ -30590,6 +30598,7 @@ impl DemoApp {
                     let disc_a = if hovered || compat { 0.16 } else { 0.10 };
                     self.ell(painter, c, 16.0, alpha(kind.color(), disc_a), Stroke::NONE);
                 }
+                if covered { continue; }
                 self.ell(painter, c, 7.2, theme::PAPER_SINK,
                     Stroke::new(1.6, if hovered { mix(theme::KNOB_RIM, WHITE, 0.35) } else { theme::KNOB_RIM }));
                 // Center terminal: audio round, MIDI square (§3 separability).
@@ -30656,8 +30665,8 @@ impl DemoApp {
                 let pr = match c.kind { PortKind::Audio => 8.0, PortKind::Midi => 1.0 };
                 let edge_at = self.agent_activity.edge_alpha(c.id, self.ui_time);
                 let stroke_col = if edge_at > 0.01 { mix(BORDER, theme::AGENT_COLOR, edge_at) } else { BORDER };
-                painter.rect_filled(xf.rect(body), pr, alpha(PLUG, plug_a));
-                painter.rect_stroke(xf.rect(body), pr, Stroke::new(if edge_at > 0.01 { 1.5 } else { 1.0 }, alpha(stroke_col, plug_a)), egui::StrokeKind::Inside);
+                painter.rect(xf.rect(body), pr, alpha(PLUG, plug_a),
+                    Stroke::new(if edge_at > 0.01 { 1.5 } else { 1.0 }, alpha(stroke_col, plug_a)), egui::StrokeKind::Inside);
                 let band = Rect::from_min_size(body.min + Vec2::new(2.0, 3.0), Vec2::new(16.0, 3.5));
                 painter.rect_filled(xf.rect(band), 1.5, alpha(self.cable_color(c), plug_a));
             }
@@ -30676,12 +30685,8 @@ impl DemoApp {
             for p in &c.pulses {
                 if !p.active || p.t < 0.0 { continue; }
                 let t = p.t.clamp(0.0, 1.0);
-                let pos = xf.p(c.point_at_arc(t).to_vec2());
                 let r = (3.5 + 2.0 * p.amp) * xf.sy.max(0.5);
-                painter.add(Shape::Ellipse(egui::epaint::EllipseShape {
-                    center: pos, radius: Vec2::new(r * xf.sx, r * xf.sy),
-                    fill: alpha(col, a), stroke: Stroke::NONE, angle: 0.0,
-                }));
+                self.ell(painter, c.point_at_arc(t).to_vec2(), r, alpha(col, a), Stroke::NONE);
             }
         }
     }

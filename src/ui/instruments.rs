@@ -181,8 +181,13 @@ impl DemoApp {
         if !p.clip_rect().intersects(screen) {
             return true;
         }
-        p.rect_filled(screen, 5.0, theme::KNOB_WELL);
-        p.rect_stroke(screen, 5.0, Stroke::new(1.0, theme::KNOB_RIM), egui::StrokeKind::Inside);
+        p.rect(
+            screen,
+            5.0,
+            theme::KNOB_WELL,
+            Stroke::new(1.0, theme::KNOB_RIM),
+            egui::StrokeKind::Inside,
+        );
         let r = panel.shrink2(if full.is_some() {
             Vec2::new(12.0, 10.0)
         } else {
@@ -581,7 +586,7 @@ impl DemoApp {
         let text = fit_galley(p, &caption, theme::medium_font, &[12.0, 11.0], r.width() - 4.0, tint);
         let w = (text.size().x + 8.0).min(r.width());
         let plate = Rect::from_center_size(r.center(), Vec2::new(w, 24.0));
-        p.rect_filled(self.xf.rect(plate), 3.0, theme::UNIT_FACE);
+        p.rect_filled(self.xf.rect(plate), 0.0, theme::UNIT_FACE);
         let mut tp = p.clone();
         tp.set_opacity(self.text_alpha);
         tp.galley(
@@ -590,12 +595,12 @@ impl DemoApp {
             tint,
         );
         let track = Rect::from_min_size(plate.left_bottom() + Vec2::new(4.0, -3.0), Vec2::new(w - 8.0, 2.0));
-        p.rect_filled(self.xf.rect(track), 1.0, alpha(tint, 0.28));
+        p.rect_filled(self.xf.rect(track), 0.0, alpha(tint, 0.28));
         if level > 0.01 {
             p.rect_filled(
                 self.xf
                     .rect(Rect::from_min_size(track.min, Vec2::new(track.width() * level.min(1.0), 2.0))),
-                1.0,
+                0.0,
                 tint,
             );
         }

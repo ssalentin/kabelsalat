@@ -478,21 +478,48 @@ song**. MCP manages setlists through `manage_setlist` and `inspect` (`what:
 
 Press **F2** or click **Show mode** in the Setlist header (MCP:
 `manage_setlist` `action: "set_show_mode"`) for a locked, two-metre-readable
-stage view showing the current song and part, upcoming part and next song,
-tempo/time signature, master and active rack meters, and a stage clock. Editing
-inputs are locked; use **← / →** or **PageUp / PageDown** (**Shift** for songs)
-to step, **↑ / ↓** to scroll song notes, **Space** for transport, **Shift+T**
-for tap tempo, **Ctrl+T** for the tuner, **Panic** for all-notes-off, and hold
-**Esc** (default 1 s) to exit back to editing.
+stage view. The highlighted section shows where you are in the song. The
+next part and next song stay visible alongside the meters, clock and Panic
+button. While the transport runs, the beat marks follow the engine clock
+and the song’s time signature. Amber marks indicate a count-in. Check the
+top row for a muted master or a missing audio output.
 
-<p align="center"><img src="shots/show-mode.png" width="85%" alt="Show mode: current song and part in large type, next song, meters, clock, Panic button and hold-Esc exit hint"/></p>
+| Key | On stage |
+| --- | --- |
+| **← / →** or **PageUp / PageDown** | Step one part per press, crossing song boundaries |
+| **Shift** + a step key | Jump to the previous or next song |
+| **J** | Preview a song without changing what plays |
+| **N** | Switch between the split view and large song notes |
+| **↑ / ↓** | Scroll notes, or browse songs while the preview is open |
+| **Space** · **Shift+T** · **Ctrl+T** | Start or stop the transport, tap the tempo, or toggle the tuner |
+| **Esc** | Cancel the preview or close the tuner. Hold for one second by default and release to leave Show mode |
+
+<p align="center"><img src="shots/show-mode.png" width="85%" alt="Show mode with Verse highlighted in the song form, matching chord chart, upcoming chorus, next song and rack meters"/></p>
+
+#### Change the running order on stage
+
+Press **J**, then type the song number shown in the setlist (starting at 1)
+or browse with **↑ / ↓**. The orange marker shows the proposed destination.
+The current song stays live until you press **Enter** to recall the first
+part of the previewed song. **Backspace** corrects a number. **Esc** or
+**J** cancels. A foot switch can still advance the live part and dismisses
+the preview. **Panic** remains available throughout.
+
+<p align="center"><img src="shots/show-jump.png" width="85%" alt="Song preview distinguishes the live song from the selected destination and shows tempos"/></p>
 
 ### Song notes and chord charts
 
 Each song in the Setlist editor includes a collapsible **Notes / Chords** field
 supporting plain text or [ChordPro](https://www.chordpro.org/) markup (`[Am]`,
 `{title:...}`, `{c:...}` / `{comment:...}`). When non-empty, Show mode displays
-a scrollable chart beside the stage title readout.
+a scrollable chart beside the stage title. Give a section the same name as
+a part, for example `{c: Chorus}` for **Chorus**. When you select that part
+with a pedal, keyboard or remote control, the chart scrolls to the matching
+section. Repeated part names use successive matching headings when available.
+Scroll manually to read ahead. Your position stays put until another matching
+part is selected. Press **N** to give the chart the full width of the window.
+
+<p align="center"><img src="shots/show-notes.png" width="85%" alt="Large chord chart with the live song, section and tempo in a compact header"/></p>
 
 ### Run the show from a pedal
 

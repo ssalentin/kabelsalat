@@ -83,7 +83,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 
 **Controllers, tempo & live shows**
 - **MIDI learn, profiles, macros & scene morph:** learn knobs, buttons, faders, mutes, and sends; load instrument CSV profiles; map macros and A/B scene morphs; send or follow MIDI clock; count in any time signature. → [Controllers](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller), [Macros and scene morph](docs/GUIDE.md#one-control-for-several-parameters-macros-and-scene-morph)
-- **Gapless setlist & Show mode (`F12` / `F2`):** songs and parts switch at block boundaries without cutting held notes or tails, share matching plugin instances across songs, carry notes/ChordPro charts and WAV backing tracks inside the session, bind permanent MIDI **Show controls**, and survive bumped USB cables with hot-plug recovery. → [Play a setlist without a gap](docs/GUIDE.md#play-a-setlist-without-a-gap), [Show mode](docs/GUIDE.md#go-on-stage-with-show-mode)
+- **Gapless setlist & Show mode (`F12` / `F2`):** songs and parts switch at block boundaries without cutting held notes or tails, share matching plugin instances across songs, and carry ChordPro charts and WAV backing tracks. Use **J** to preview a song before jumping, **N** to enlarge the chart, or a MIDI pedal to step through matching sections. → [Play a setlist without a gap](docs/GUIDE.md#play-a-setlist-without-a-gap), [Show mode](docs/GUIDE.md#go-on-stage-with-show-mode)
 
 **Engine & MCP**
 - **Per-unit CPU overlay (`F3`) & Audio Doctor:** inspect render times per unit and diagnose PipeWire quantum, realtime priority, CPU governor, and USB autosuspend under **Settings → Audio** or `kabelsalat audio-doctor`. → [Audio Doctor](docs/GUIDE.md#diagnose-latency-and-xruns-with-audio-doctor)

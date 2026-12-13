@@ -145,6 +145,8 @@ of the EQ curve to adjust the low or high shelf. The curve includes all
 three bands. Drag on the filter curve to sweep the cutoff, or on the
 saturation curve to change the drive.
 
+<p align="center"><img src="shots/rack-curves.png" width="85%" alt="Playing an E minor chord through a low shelf boost, high shelf cut and a resonant low-pass filter"/></p>
+
 ### Patch with real cables
 
 Press **Tab** or choose **Patch cables** to turn the rack around.

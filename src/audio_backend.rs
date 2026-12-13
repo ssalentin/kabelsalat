@@ -676,7 +676,7 @@ fn looks_like_alsa_pcm(name: &str) -> bool {
         || name.starts_with("dmix:")
 }
 
-fn open_pipewire(
+pub(crate) fn open_pipewire(
     target_device: Option<&str>,
     expected_rate: Option<f64>,
     buffer_frames: u32,

@@ -534,20 +534,13 @@ impl SeqClient {
     /// the caller drops (a full clock tick, not a catastrophe) — we surface
     /// it as an error the caller may ignore.
     pub fn write_events(&mut self, events: &[Event]) -> anyhow::Result<()> {
-        if events.is_empty() { return Ok(()); }
-        let bytes = events.len() * std::mem::size_of::<Event>();
-        // SAFETY: write(2) of a &-borrowed immutable struct slice.
-        let n = unsafe {
-            libc::write(self.fd, events.as_ptr() as *const libc::c_void, bytes)
-        };
-        if n < 0 {
-            return Err(anyhow::anyhow!("seq write: {}", io::Error::last_os_error()));
-        }
-        self.written += (n as usize) / std::mem::size_of::<Event>();
-        if (n as usize) < bytes {
-            return Err(anyhow::anyhow!("seq write truncated: {n} of {bytes} bytes"));
-        }
-        Ok(())
+        write_batch(events, &mut self.written, |pending| {
+            // SAFETY: the kernel reads only this immutable, initialized event slice.
+            let n = unsafe {
+                libc::write(self.fd, pending.as_ptr().cast(), std::mem::size_of_val(pending))
+            };
+            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        }).map_err(|e| anyhow::anyhow!("seq write: {e}"))
     }
 
     /// Read up to `buf.len()` pending input events (non-blocking).
@@ -700,9 +693,72 @@ pub fn mono_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+/// A short sequencer write commits a prefix of complete events. Never
+/// replay it, even if a later non-blocking write finds the pool full.
+fn write_batch(
+    mut pending: &[Event],
+    written: &mut usize,
+    mut write: impl FnMut(&[Event]) -> io::Result<usize>,
+) -> io::Result<()> {
+    let size = std::mem::size_of::<Event>();
+    while !pending.is_empty() {
+        let n = match write(pending) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        if n % size != 0 || n / size > pending.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid sequencer event count"));
+        }
+        *written += n / size;
+        pending = &pending[n / size..];
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_writes_resume_at_the_first_unsent_event() {
+        let mut events = [Event::empty(); 7];
+        for (i, event) in events.iter_mut().enumerate() {
+            event.dest.port = i as u8;
+        }
+        let mut written = 0;
+        let mut sends = [0, 1, 2, 4].into_iter();
+        let mut ports = Vec::new();
+        write_batch(&events, &mut written, |pending| {
+            let count = sends.next().unwrap();
+            if count == 0 { return Err(io::ErrorKind::Interrupted.into()); }
+            ports.extend(pending[..count].iter().map(|e| e.dest.port));
+            Ok(count * std::mem::size_of::<Event>())
+        }).unwrap();
+        assert_eq!(written, 7);
+        assert_eq!(ports, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn full_pool_and_invalid_writes_stop_without_spinning() {
+        use io::ErrorKind::*;
+        for (n, kind) in [(None, WouldBlock), (Some(0), WriteZero), (Some(1), InvalidData)] {
+            let mut written = 0;
+            let mut calls = 0;
+            let error = write_batch(&[Event::empty(); 2], &mut written, |_| {
+                calls += 1;
+                match calls {
+                    1 => Ok(std::mem::size_of::<Event>()),
+                    2 => n.ok_or_else(|| WouldBlock.into()),
+                    _ => panic!("write loop did not stop"),
+                }
+            }).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(written, 1);
+        }
+    }
 
     #[test]
     fn channel_messages_become_sequencer_events_field_by_field() {

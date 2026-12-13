@@ -4301,6 +4301,7 @@ struct DemoApp {
     /// thread. The real app swaps in `clocksend::global()`; tests keep
     /// their own, so none of them touches another's or the user's.
     clock: Arc<crate::clocksend::ClockControl>,
+    stage_clock: Option<Arc<crate::clocksend::ClockPos>>,
     /// MIDI Clock In (#401): following an external clock.
     clock_in: Arc<crate::clockin::ClockInControl>,
     /// External agents: when the bridge last heard one and whether the user
@@ -4790,6 +4791,7 @@ impl DemoApp {
             rig_snapshot: Arc::new(Mutex::new(crate::control::RigSnapshot::default())),
             graph_pub: None,
             clock: crate::clocksend::ClockControl::new(),
+            stage_clock: None,
             clock_in: crate::clockin::ClockInControl::new(),
             remote: Arc::default(),
             last_graph_rev: 0,
@@ -9038,10 +9040,14 @@ impl DemoApp {
     /// Send the engine what changed of the setlist's show controls, parts
     /// and active part (#261, #437).
     fn publish_show(&mut self) {
-        let controls = self.effective_show_controls();
         let Some(bus) = &self.bus else { return };
-        let mut b = bus.lock().unwrap_or_else(|e| e.into_inner());
-        self.show_sent.publish_with_controls(controls, &self.setlist, |cmd| b.send(cmd));
+        let controls = self.effective_show_controls();
+        // Keep all commands of one update together, but don't contend with
+        // live MIDI input for the producer on every unchanged frame.
+        let mut writer = None;
+        self.show_sent.publish_with_controls(controls, &self.setlist, |cmd| {
+            writer.get_or_insert_with(|| bus.lock().unwrap_or_else(|e| e.into_inner())).send(cmd)
+        });
     }
 
     /// Recall the part the engine stepped to on a show control (#261). The
@@ -24019,7 +24025,26 @@ impl DemoApp {
         // published per-edge levels, rule 16): UI LEDs only follow the rig in
         // view, while the keyboard can play every rig that listens to it.
         // Read the levels directly: a hidden rig's cables are not simulated.
-        let heard = self.edge_levels.clone();
+        // One pass over sources, even with 32 racks. Convert only each
+        // rack's maximum to display units (the transfer is monotonic).
+        let mut peaks = [0.0f32; Self::MAX_RIGS];
+        if let Some(levels) = &self.edge_levels {
+            for c in &self.cables {
+                if c.kind != PortKind::Audio || c.dying >= 0.0 { continue; }
+                if let Some(peak) = self.units.get(c.src).and_then(|u| peaks.get_mut(u.rig as usize)) {
+                    *peak = peak.max(levels.load(c.id));
+                }
+            }
+            for peak in peaks.iter_mut().take(n_rigs) {
+                *peak = edge_display_level(*peak).min(1.0);
+            }
+        } else {
+            for u in &self.units {
+                if let Some(peak) = peaks.get_mut(u.rig as usize) {
+                    *peak = peak.max(u.led);
+                }
+            }
+        }
         // Post-fader, like the engine's rig bus: a muted rig, or any rig
         // while another is soloed, reads silent (rule 16 — never show a
         // silenced path as live).
@@ -24027,15 +24052,7 @@ impl DemoApp {
         for r in 0..n_rigs {
             let m = self.rig_mix[r.min(Self::MAX_RIGS - 1)];
             let bus_gain = if m.mute || (any_solo && !m.solo) { 0.0 } else { m.vol };
-            let target = bus_gain * if let Some(l) = &heard {
-                self.cables.iter()
-                    .filter(|c| c.kind == PortKind::Audio && c.dying < 0.0)
-                    .filter(|c| self.units.get(c.src).map_or(false, |u| u.rig == r as u8))
-                    .map(|c| edge_display_level(l.load(c.id)).min(1.0))
-                    .fold(0.0f32, f32::max)
-            } else {
-                self.units.iter().filter(|u| u.rig == r as u8).map(|u| u.led).fold(0.0f32, f32::max)
-            };
+            let target = bus_gain * peaks.get(r).copied().unwrap_or_default();
             let cur = self.rig_levels[r];
             self.rig_levels[r] = if target > cur { target } else { cur + (target - cur) * (1.0 - (-dt / 0.25).exp()) };
         }
@@ -24057,7 +24074,7 @@ impl DemoApp {
         let rope_steps = (self.rope_acc / rope::STEP) as usize;
         self.rope_acc -= rope_steps as f32 * rope::STEP;
         let bounds = rope::Bounds { min_x: 4.0, max_x: self.rack_w - 4.0, floor: self.rack_h - 6.0 };
-        let step_ropes = self.stage_view == StageView::Rack
+        let step_ropes = self.show_mode.is_none() && self.stage_view == StageView::Rack
             && (self.side == Side::Back || self.flipping || self.pending.is_some());
 
         let mut n_arrivals = 0usize;
@@ -33301,6 +33318,7 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
             let mut sink = sink;
             let mut audio = None;
             let mut no_output: Option<String> = None;
+            let mut stage_clock = None;
             if with_audio {
                 match build_audio() {
                     Ok(ba) => {
@@ -33329,6 +33347,7 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                         // MIDI clock send: attach the engine and start the
                         // thread (it owns the ALSA sequencer client).
                         let clock = crate::clocksend::global();
+                        stage_clock = Some(clock_pos.clone());
                         let clock_pos_in = clock_pos.clone();
                         clock.set_engine(clock_pos, bus.clone());
                         crate::clocksend::spawn_clock_thread(clock);
@@ -33391,7 +33410,8 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                 }
             }
             let mut app = DemoApp::new_with_sink(sink);
-            let _ = no_output;
+            app.audio_backend_err = no_output;
+            app.stage_clock = stage_clock;
             // Scan plugins in the background from the start, so the browser
             // opens instantly.
             app.start_plugin_scan(false);

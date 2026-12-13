@@ -459,13 +459,17 @@ impl Setlist {
     /// Every part in setlist order as the engine steps through it on a foot
     /// switch (#261). Songs without parts add nothing.
     pub fn show_parts(&self) -> Vec<ShowPart> {
+        self.iter_show_parts().collect()
+    }
+
+    /// The UI compares this stream with the published table every frame.
+    pub(crate) fn iter_show_parts(&self) -> impl Iterator<Item = ShowPart> + '_ {
         self.songs
             .iter()
             .enumerate()
             .flat_map(|(i, song)| {
                 song.parts.iter().map(move |part| ShowPart { song: i, zones: part.zones() })
             })
-            .collect()
     }
 
     /// Replace a song's parts.

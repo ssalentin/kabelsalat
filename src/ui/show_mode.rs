@@ -5,12 +5,15 @@
 //! dropped file reaches the patch, the mix or the setlist. Its own keyboard
 //! controls are `←` / `→` and `PageUp` / `PageDown` for parts (`Shift` for
 //! songs), `↑` / `↓` to scroll song notes, `Space` for master transport /
-//! click, `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
+//! click, `J` to preview a song, `N` for large notes, `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
 //! it), the Panic button, and `Esc` held until its line fills and then let go
 //! to leave. Hardware MIDI, the engine and agents keep running: a foot switch
 //! still steps the part, and the screen follows.
 
 use super::*;
+
+mod chart;
+mod jump;
 
 /// How long Esc is held before letting go of it leaves.
 #[cfg(test)]
@@ -37,6 +40,9 @@ pub(super) struct ShowMode {
     notes_scroll_y: f32,
     /// Song index that `notes_scroll_y` belongs to (resets on song switch).
     notes_song: Option<usize>,
+    chart: chart::Chart,
+    large_notes: bool,
+    jump: Option<jump::Jump>,
 }
 
 /// What the screen shows, read from the app once a frame.
@@ -48,7 +54,7 @@ struct Board {
     next_part: Option<String>,
     next: Option<String>,
     tempo: String,
-    notes: Option<String>,
+    has_notes: bool,
     indicators: Vec<(&'static str, Color32)>,
     /// Live rigs: name and level (`rig_levels`, −48…0 dBFS).
     rigs: Vec<(String, f32)>,
@@ -175,6 +181,25 @@ fn paint_bar(p: &egui::Painter, r: Rect, pos: f32, peak: Option<f32>, floor_db: 
     }
 }
 
+/// A sliding window over the song form, including previous and upcoming
+/// sections. Current is identified by its number and underline as well as color.
+fn paint_parts(p: &egui::Painter, hero: Rect, song: &crate::setlist::Song, current: usize) {
+    let area = hero.shrink2(Vec2::new(28.0, 24.0));
+    let count = ((area.width() / 115.0) as usize).clamp(2, 8).min(song.parts.len());
+    let first = current.saturating_sub((count - 1) / 2).min(song.parts.len() - count);
+    let w = (area.width() + 8.0) / count as f32;
+    for (col, i) in (first..first + count).enumerate() {
+        let start = area.left_bottom() + Vec2::new(w * col as f32, -5.0);
+        let active = i == current;
+        let line = if active { theme::ACCENT } else { theme::HAIRLINE };
+        p.rect_filled(Rect::from_min_size(start, Vec2::new(w - 8.0, 5.0)), 2.0, line);
+        let ink = if active { theme::CREAM } else { theme::CREAM_MID };
+        let label = format!("{:02}  {}", i + 1, song.parts[i].name);
+        let g = fitted(p, &label, 19.0, 13.0, w - 12.0, ink);
+        p.galley(start - Vec2::new(0.0, g.size().y + 10.0), g, ink);
+    }
+}
+
 /// The hero's text at `scale`.
 fn hero_block(p: &egui::Painter, board: &Board, hero: Rect, scale: f32) -> HeroBlock {
     let q = |v: f32| (v * scale * 2.0).round() / 2.0;
@@ -194,6 +219,53 @@ fn hero_block(p: &egui::Painter, board: &Board, hero: Rect, scale: f32) -> HeroB
     };
     let height = caption.size.y + gap + song.size().y + gap + lines;
     HeroBlock { inner, height, gap, caption, song, part, tempo, stacked }
+}
+
+fn paint_title(p: &egui::Painter, board: &Board, hero: Rect) {
+    // When the chart takes centre stage, keep the live song, part and
+    // tempo readable in one row instead of shrinking the whole title card.
+    if hero.height() < 132.0 {
+        let r = hero.shrink2(Vec2::new(22.0, 0.0));
+        let size = (hero.height() * 0.55).min(54.0);
+        let mut x = r.left();
+        for (text, portion, scale, color) in [
+            (board.song.as_str(), 0.46, 1.0, theme::CREAM),
+            (board.part.as_deref().unwrap_or_default(), 0.27, 0.85, theme::LIVE_TEAL),
+            (board.tempo.as_str(), 0.27, 0.72, theme::CREAM_META),
+        ] {
+            let width = r.width() * portion;
+            let g = fitted(p, text, size * scale, 14.0, width - 12.0, color);
+            let left = if color == theme::CREAM_META { r.right() - g.size().x } else { x };
+            p.galley(Pos2::new(left, r.center().y - g.size().y / 2.0), g, color);
+            x += width;
+        }
+        return;
+    }
+    let mut scale = (hero.height() / 330.0).clamp(0.12, 1.4);
+    let mut block = hero_block(p, board, hero, scale);
+    if block.height > block.inner.height() {
+        scale *= (block.inner.height() / block.height).clamp(0.5, 1.0);
+        block = hero_block(p, board, hero, scale);
+    }
+    let HeroBlock { inner, height, gap, caption: cap, song, part, tempo, stacked } = block;
+    let top = (hero.center().y - height / 2.0).max(inner.top());
+    theme::paint_tracked(p, Pos2::new(inner.left(), top), &cap, theme::CREAM_DIM);
+    let song_top = top + cap.size.y + gap;
+    let line_top = song_top + song.size().y + gap;
+    p.galley(Pos2::new(inner.left(), song_top), song, theme::CREAM);
+    let tempo_pos = match part {
+        Some(part) => {
+            let part_h = part.size().y;
+            p.galley(Pos2::new(inner.left(), line_top), part, theme::LIVE_TEAL);
+            if stacked {
+                Pos2::new(inner.left(), line_top + part_h)
+            } else {
+                Pos2::new(inner.right() - tempo.size().x, line_top + part_h - tempo.size().y)
+            }
+        }
+        None => Pos2::new(inner.left(), line_top),
+    };
+    p.galley(tempo_pos, tempo, theme::CREAM_META);
 }
 
 impl DemoApp {
@@ -249,6 +321,7 @@ impl DemoApp {
         let now = self.ui_time;
         if let Some(show) = &mut self.show_mode {
             show.panic_at = Some(now);
+            show.jump = None;
         }
     }
 
@@ -263,6 +336,7 @@ impl DemoApp {
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 1.0 / 20.0);
         self.sync_main_knobs();
         self.sync_midi_knobs();
+        self.show_shortcuts(&ctx);
         // Shift variants are checked before NONE (rule 143), and plain/command
         // controls reject extra Alt/Shift modifiers so stray chords stay locked.
         let (step, toggle_play, tap_tempo, toggle_tuner, scroll_delta) = ctx.input_mut(|i| {
@@ -295,6 +369,7 @@ impl DemoApp {
             (step, play, tap, tuner, scroll)
         });
         if let Some(action) = step {
+            if let Some(show) = &mut self.show_mode { show.jump = None; }
             let _ = self.step_setlist(action);
         }
         if toggle_play {
@@ -367,22 +442,24 @@ impl DemoApp {
             Vec::new()
         };
         let next_part = sl.current().and_then(|(s, _, pos)| s.parts.get(pos.part + 1).map(|p| p.name.clone()));
-        let mut indicators = Vec::new();
+        // Preserve the most important warnings even when space is tight.
+        let mut indicators = self.hotplug_indicators();
+        if self.audio_host.is_none() && self.audio_backend_err.is_some() {
+            indicators.push(("NO AUDIO OUT", theme::CLIP_BRIGHT));
+        }
+        if self.master_mute {
+            indicators.push(("MASTER MUTED", theme::CLIP_BRIGHT));
+        }
         if self.player.playing || self.player.pending {
             indicators.push(("♫ TRACK", theme::LIVE_TEAL));
         }
-        if self.playing {
+        if self.counting_in {
+            indicators.push(("COUNT IN", theme::CABLE_AMBER));
+        } else if self.playing {
             indicators.push(("CLICK", theme::CREAM_META));
         }
-        indicators.extend(self.hotplug_indicators());
-        let (song_idx, notes) = sl.current().map_or((None, None), |(s, _, pos)| {
-            let notes = if self.show_mode_cfg.show_notes && !s.notes.trim().is_empty() {
-                Some(s.notes.clone())
-            } else {
-                None
-            };
-            (Some(pos.song), notes)
-        });
+        let song_idx = sl.current().map(|(_, _, pos)| pos.song);
+        let has_notes = self.show_mode_cfg.show_notes && sl.current().is_some_and(|(s, _, _)| !s.notes.trim().is_empty());
         Board {
             song_idx,
             caption,
@@ -391,12 +468,29 @@ impl DemoApp {
             next_part,
             next: sl.upcoming_song().map(|i| sl.songs[i].name.clone()),
             tempo: format!("{} BPM · {}", self.bpm.round() as u32, self.time_sig),
-            notes,
+            has_notes,
             indicators,
             rigs,
             master: meter_db_pos(self.meter),
             master_peak: meter_db_pos(self.meter_peak),
         }
+    }
+
+    /// One-based beat of this bar, taken from the audio clock. The demo
+    /// without an engine uses its simulated transport instead.
+    fn stage_beat(&self) -> Option<u8> {
+        if self.counting_in {
+            return Some(self.count_in_beat.saturating_sub(1) % self.time_sig.num + 1);
+        }
+        if !self.playing { return None; }
+        let beats = if let Some(clock) = &self.stage_clock {
+            let snap = clock.snapshot();
+            if !snap.playing { return None; }
+            snap.beats
+        } else {
+            self.time * self.bpm as f64 / 60.0
+        };
+        Some(self.time_sig.beat_in_bar(beats).0 + 1)
     }
 
     fn show_paint(&mut self, ui: &mut egui::Ui) {
@@ -405,16 +499,16 @@ impl DemoApp {
         let board = self.board();
         theme::paper_bg(&p, screen);
 
-        let cols = ((screen.width() - 48.0) / 440.0).floor().clamp(1.0, 3.0) as usize;
+        let cols = (((screen.width() - 48.0) / 440.0).floor().clamp(1.0, 3.0) as usize).min(board.rigs.len() + 1);
         let fit_rows = ((screen.height() - 520.0) / (METER_ROW_H + METER_GAP)).floor().max(1.0) as usize;
-        let meters: Vec<(String, f32, Option<f32>)> = std::iter::once(("Master".to_string(), board.master, Some(board.master_peak)))
-            .chain(board.rigs.iter().map(|(n, l)| (n.clone(), *l, None)))
-            .take(cols * fit_rows)
-            .collect();
-        let mut reg = regions(screen, meters.len().div_ceil(cols));
+        let meters = std::iter::once(("Master", board.master, Some(board.master_peak)))
+            .chain(board.rigs.iter().map(|(n, l)| (n.as_str(), *l, None)))
+            .take(cols * fit_rows);
+        let reg = regions(screen, (board.rigs.len() + 1).div_ceil(cols).min(fit_rows));
 
         // Top: what this screen is, live status indicators, and the clock.
-        let top_cap = caption(&p, reg.top.left_center() - Vec2::new(0.0, 9.0), "Show mode · editing locked", 18.0, theme::INK_2);
+        let lock = if reg.top.width() < 900.0 { "Show · locked" } else { "Show mode · editing locked" };
+        let top_cap = caption(&p, reg.top.left_center() - Vec2::new(0.0, 9.0), lock, 18.0, theme::INK_2);
         let clock = p.layout_no_wrap(clock_now(self.show_mode_cfg.clock_24h), theme::medium_font(40.0), theme::INK);
         let clock_x = reg.top.right() - clock.size().x;
         p.galley(Pos2::new(clock_x, reg.top.center().y - clock.size().y / 2.0), clock, theme::INK);
@@ -431,144 +525,70 @@ impl DemoApp {
                 p.galley(pill.center() - g.size() / 2.0, g, col);
                 ix = pill.right() + 8.0;
             }
+            if let Some(beat) = self.stage_beat() {
+                let n = self.time_sig.num;
+                let width = (clock_x - ix - 28.0).min(300.0);
+                let pitch = (width / n as f32).min(50.0);
+                if pitch >= 12.0 {
+                    let start = ((reg.top.center().x - pitch * n as f32 / 2.0).max(ix)).min(clock_x - pitch * n as f32 - 16.0);
+                    for i in 0..n {
+                        let on = i + 1 == beat;
+                        let color = if self.counting_in { theme::CABLE_AMBER } else { theme::LIVE_TEAL };
+                        let pos = Pos2::new(start + i as f32 * pitch, reg.top.center().y);
+                        let height = if on { 24.0 } else { 6.0 };
+                        let cell = Rect::from_min_size(pos - Vec2::new(0.0, height / 2.0), Vec2::new(pitch - 5.0, height));
+                        p.rect_filled(cell, 3.0, if on { color } else { theme::METER_TRACK });
+                    }
+                }
+            }
         }
 
         // The hero: song, part and tempo, as large as the panel allows,
         // centred in it. When the active song has notes/chords, share the
         // hero band with a scrollable chart card without crowding the title.
-        let (hero, notes_rect) = if board.notes.is_some() {
+        let jumping = self.show_mode.as_ref().is_some_and(|s| s.jump.is_some());
+        let large = !jumping && board.has_notes && self.show_mode.as_ref().is_some_and(|s| s.large_notes);
+        let (mut hero, notes_rect) = if large || ((jumping || board.has_notes) && reg.hero.width() < 760.0 && reg.hero.height() < 280.0) {
+            let header = Rect::from_min_size(reg.hero.min, Vec2::new(reg.hero.width(), (reg.hero.height() * 0.32).min(118.0)));
+            (header, Some(Rect::from_min_max(Pos2::new(reg.hero.left(), header.bottom() + 10.0), reg.hero.max)))
+        } else if board.has_notes || jumping {
             if reg.hero.width() >= 760.0 {
                 let split_gap = 16.0;
                 let hero_w = ((reg.hero.width() - split_gap) * 0.56).round();
                 let h = Rect::from_min_size(reg.hero.min, Vec2::new(hero_w, reg.hero.height()));
                 let n = Rect::from_min_max(Pos2::new(h.right() + split_gap, reg.hero.top()), reg.hero.max);
                 (h, Some(n))
-            } else if reg.hero.height() >= 280.0 {
+            } else {
                 let split_gap = 12.0;
                 let hero_h = ((reg.hero.height() - split_gap) * 0.48).round();
                 let h = Rect::from_min_size(reg.hero.min, Vec2::new(reg.hero.width(), hero_h));
                 let n = Rect::from_min_max(Pos2::new(reg.hero.left(), h.bottom() + split_gap), reg.hero.max);
                 (h, Some(n))
-            } else {
-                (reg.hero, None)
             }
         } else {
             (reg.hero, None)
         };
         let hero_radius = if notes_rect.is_some() { 24.0 } else { 36.0 };
         p.rect_filled(hero, hero_radius, theme::DARK_PANEL);
-        let mut scale = (hero.height() / 330.0).clamp(0.5, 1.4);
-        let mut block = hero_block(&p, &board, hero, scale);
-        if block.height > block.inner.height() {
-            scale *= (block.inner.height() / block.height).clamp(0.5, 1.0);
-            block = hero_block(&p, &board, hero, scale);
-        }
-        let HeroBlock { inner, height, gap, caption: cap, song, part, tempo, stacked } = block;
-        let top = (hero.center().y - height / 2.0).max(inner.top());
-        theme::paint_tracked(&p, Pos2::new(inner.left(), top), &cap, theme::CREAM_DIM);
-        let song_top = top + cap.size.y + gap;
-        let line_top = song_top + song.size().y + gap;
-        p.galley(Pos2::new(inner.left(), song_top), song, theme::CREAM);
-        let tempo_pos = match part {
-            Some(part) => {
-                let part_h = part.size().y;
-                p.galley(Pos2::new(inner.left(), line_top), part, theme::LIVE_TEAL);
-                if stacked {
-                    Pos2::new(inner.left(), line_top + part_h)
-                } else {
-                    Pos2::new(inner.right() - tempo.size().x, line_top + part_h - tempo.size().y)
-                }
+        if !large && hero.height() >= 264.0 {
+            if let Some((song, _, pos)) = self.setlist.current().filter(|(s, _, _)| s.parts.len() > 1) {
+                paint_parts(&p, hero, song, pos.part);
+                hero.max.y -= 76.0;
             }
-            None => Pos2::new(inner.left(), line_top),
-        };
-        p.galley(tempo_pos, tempo, theme::CREAM_META);
+        }
+        paint_title(&p, &board, hero);
 
         if let Some(show) = &mut self.show_mode {
-            if show.notes_song != board.song_idx || board.notes.is_none() {
+            if show.notes_song != board.song_idx || !board.has_notes {
                 show.notes_song = board.song_idx;
                 show.notes_scroll_y = 0.0;
+                show.chart = chart::Chart::default();
             }
-        }
-        if let (Some(notes), Some(nrect)) = (&board.notes, notes_rect) {
-            let scroll_y = self.show_mode.as_ref().map_or(0.0, |s| s.notes_scroll_y);
-            p.rect_filled(nrect, 24.0, theme::DARK_PANEL);
-            p.rect_stroke(nrect, 24.0, Stroke::new(1.0, theme::HAIRLINE), egui::StrokeKind::Inside);
-            let pad = if nrect.width() < 400.0 || nrect.height() < 180.0 { 16.0 } else { 24.0 };
-            let ninner = nrect.shrink(pad);
-            let hdr_sz = caption(&p, ninner.left_top(), "Song notes", 14.0, theme::CREAM_DIM);
-            let body = Rect::from_min_max(Pos2::new(ninner.left(), ninner.top() + hdr_sz.y + 10.0), ninner.max);
-            if body.width() > 40.0 && body.height() > 24.0 {
-                let lines = crate::setlist::parse_chart(notes);
-                let mut new_scroll_y = scroll_y;
-                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                    ui.shrink_clip_rect(body);
-                    let out = egui::ScrollArea::vertical()
-                        .id_salt("show_mode_notes_scroll")
-                        .vertical_scroll_offset(scroll_y)
-                        .max_height(body.height())
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            for line in &lines {
-                                match line {
-                                    crate::setlist::ChartLine::Blank => {
-                                        ui.add_space(8.0);
-                                    }
-                                    crate::setlist::ChartLine::Directive { kind, text } => match kind {
-                                        crate::setlist::ChartDirective::Title => {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(text).font(theme::medium_font(20.0)).color(theme::CREAM),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                        crate::setlist::ChartDirective::Subtitle => {
-                                            ui.add(
-                                                egui::Label::new(egui::RichText::new(text).size(15.0).color(theme::CREAM_META)).wrap(),
-                                            );
-                                        }
-                                        crate::setlist::ChartDirective::Section => {
-                                            ui.add_space(6.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(text).font(theme::medium_font(15.0)).color(theme::LIVE_TEAL),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                    },
-                                    crate::setlist::ChartLine::Line(segs) => {
-                                        let mut job = egui::text::LayoutJob::default();
-                                        let mut prev_chord = false;
-                                        for seg in segs {
-                                            match seg {
-                                                crate::setlist::ChartSegment::Chord(c) => {
-                                                    if prev_chord {
-                                                        job.append(" ", 0.0, egui::TextFormat::simple(FontId::proportional(18.0), theme::CREAM));
-                                                    }
-                                                    job.append(
-                                                        &format!("[{c}]"),
-                                                        0.0,
-                                                        egui::TextFormat::simple(theme::medium_font(18.0), theme::CABLE_AMBER),
-                                                    );
-                                                    prev_chord = true;
-                                                }
-                                                crate::setlist::ChartSegment::Text(t) => {
-                                                    job.append(t, 0.0, egui::TextFormat::simple(FontId::proportional(18.0), theme::CREAM));
-                                                    prev_chord = false;
-                                                }
-                                            }
-                                        }
-                                        ui.add(egui::Label::new(job).wrap());
-                                    }
-                                }
-                            }
-                        });
-                    new_scroll_y = out.state.clamped_offset().y;
-                });
-                if let Some(show) = &mut self.show_mode {
-                    show.notes_scroll_y = new_scroll_y;
+            if let Some(rect) = notes_rect {
+                if let Some(jump) = &mut show.jump {
+                    jump.paint(&p, rect, &self.setlist);
+                } else if let Some((song, _, pos)) = self.setlist.current() {
+                    show.draw_chart(ui, rect, song, pos.part, large);
                 }
             }
         }
@@ -611,7 +631,7 @@ impl DemoApp {
 
         // Meters: the master, then every rig that plays in this part.
         let col_w = (reg.meters.width() - (cols - 1) as f32 * 24.0) / cols as f32;
-        for (i, (name, pos, peak)) in meters.iter().enumerate() {
+        for (i, (name, pos, peak)) in meters.enumerate() {
             let (row, col) = (i / cols, i % cols);
             let cell = Rect::from_min_size(
                 Pos2::new(reg.meters.left() + col as f32 * (col_w + 24.0), reg.meters.top() + row as f32 * (METER_ROW_H + METER_GAP)),
@@ -622,7 +642,7 @@ impl DemoApp {
             p.galley(Pos2::new(cell.left(), cell.center().y - g.size().y / 2.0), g, theme::INK);
             let bar = Rect::from_min_max(Pos2::new(cell.left() + label_w, cell.center().y - 10.0), Pos2::new(cell.right(), cell.center().y + 10.0));
             let floor = if peak.is_some() { MASTER_FLOOR_DB } else { RIG_FLOOR_DB };
-            paint_bar(&p, bar, *pos, *peak, floor);
+            paint_bar(&p, bar, pos, peak, floor);
         }
 
         // Panic (destructive, rule 85) and the way out.
@@ -658,6 +678,22 @@ impl DemoApp {
                 let note = fitted(&p, "All notes off", qsize(28.0), 14.0, note_avail, theme::INK_2);
                 p.galley(Pos2::new(panic_rect.right() + 16.0, panic_rect.center().y - note.size().y / 2.0), note, theme::INK_2);
             }
+        } else if !self.setlist.songs.is_empty() {
+            let text = if jumping {
+                "↑ ↓ or number    Enter to play    Esc to cancel"
+            } else if large {
+                "J   Jump to song       N   Split view"
+            } else if board.has_notes {
+                "J   Jump to song       N   Large notes"
+            } else {
+                "J   Jump to song"
+            };
+            let space = hint_pos.x - panic_rect.right() - 32.0;
+            if space > 110.0 {
+                let g = fitted(&p, text, 21.0, 11.0, space, theme::CREAM_META);
+                let center = Pos2::new((panic_rect.right() + hint_pos.x) / 2.0, bottom.center().y);
+                p.galley(center - g.size() * 0.5, g, theme::CREAM_META);
+            }
         }
         let track = Rect::from_min_size(Pos2::new(hint_pos.x, hint_pos.y + hint.size().y + 6.0), Vec2::new(hint_w, 4.0));
         p.galley(hint_pos, hint, theme::INK_2);
@@ -678,7 +714,9 @@ impl DemoApp {
             "next_part": b.next_part,
             "next_song": b.next,
             "tempo": b.tempo,
-            "notes": b.notes,
+            "notes": b.song_idx.filter(|_| b.has_notes).map(|i| &self.setlist.songs[i].notes),
+            "master_mute": self.master_mute,
+            "beat_in_bar": self.stage_beat(),
             "live_rigs": b.rigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         })
     }
@@ -948,7 +986,7 @@ pub(super) mod tests {
         out.textures_delta.clear();
         fn lit(shape: &Shape, n: &mut usize) {
             match shape {
-                Shape::Rect(r) if [theme::CREAM, theme::ACCENT, theme::CLIP_RED].contains(&r.fill) => *n += 1,
+                Shape::Rect(r) if r.rect.height() == 20.0 && [theme::CREAM, theme::ACCENT, theme::CLIP_RED].contains(&r.fill) => *n += 1,
                 Shape::Vec(v) => v.iter().for_each(|s| lit(s, n)),
                 _ => {}
             }
@@ -1000,6 +1038,103 @@ pub(super) mod tests {
         assert!(app.show_mode.is_none(), "letting go after a full hold leaves");
         frame(&mut app, &ctx, WIDE, vec![]);
         assert_eq!(app.stage_view, StageView::Setlist, "back where Show mode was opened, not closed by the held Esc");
+    }
+
+    #[test]
+    fn jump_previews_without_recall_and_commits_only_a_visible_song() {
+        let mut app = gig();
+        app.set_show_mode(true);
+        let ctx = egui::Context::default();
+        settle(&mut app, &ctx, WIDE);
+        let initial = app.setlist.active;
+        let before = protected(&mut app);
+        for k in [Key::J, Key::ArrowDown, Key::ArrowUp, Key::Num9, Key::Enter] {
+            tap(&mut app, &ctx, k, Modifiers::NONE);
+            assert_eq!(app.setlist.active, initial);
+        }
+        assert_eq!(protected(&mut app), before);
+        tap(&mut app, &ctx, Key::Backspace, Modifiers::NONE);
+        tap(&mut app, &ctx, Key::Num3, Modifiers::NONE);
+        assert!(frame(&mut app, &ctx, WIDE, vec![]).iter().any(|(t, _)| t == "Light My Fire"));
+        tap(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(app.show_mode.as_ref().unwrap().jump.is_none());
+        assert_eq!(app.setlist.active, initial);
+        tap(&mut app, &ctx, Key::J, Modifiers::NONE);
+        tap(&mut app, &ctx, Key::Num3, Modifiers::NONE);
+        tap(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 2, part: 0 }));
+        assert_eq!(app.bpm, 126.0);
+        assert!(app.show_mode.as_ref().unwrap().jump.is_none());
+
+        // A hardware step or remote selection wins over an open preview.
+        tap(&mut app, &ctx, Key::J, Modifiers::NONE);
+        app.select_setlist(0, 1).unwrap();
+        tap(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 1 }));
+        assert!(app.show_mode.as_ref().unwrap().jump.is_none());
+    }
+
+    #[test]
+    fn beat_follows_engine_time_signature_and_count_in() {
+        let mut app = gig();
+        let clock = crate::clocksend::ClockPos::new();
+        app.stage_clock = Some(clock.clone());
+        app.time_sig = crate::transport::TimeSig::checked(6, 8).unwrap();
+        app.playing = true;
+        assert_eq!(app.stage_beat(), None);
+        clock.publish_block(5.5, 120.0, true, false, 1);
+        assert_eq!(app.stage_beat(), Some(6));
+        clock.publish_block(6.0, 120.0, true, false, 2);
+        assert_eq!(app.stage_beat(), Some(1));
+        app.counting_in = true;
+        app.count_in_beat = 8;
+        assert_eq!(app.stage_beat(), Some(2));
+        app.audio_backend_err = Some("device not found".into());
+        assert!(app.board().indicators.iter().any(|(text, _)| *text == "NO AUDIO OUT"));
+    }
+
+    #[test]
+    fn held_navigation_and_space_do_not_repeat_on_stage() {
+        let mut app = gig();
+        app.set_show_mode(true);
+        let ctx = egui::Context::default();
+        settle(&mut app, &ctx, WIDE);
+        for k in [Key::PageDown, Key::Space] {
+            frame(&mut app, &ctx, WIDE, vec![key(k, true, Modifiers::NONE)]);
+            for _ in 0..4 {
+                frame(&mut app, &ctx, WIDE, vec![egui::Event::Key {
+                    key: k, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE,
+                }]);
+            }
+            frame(&mut app, &ctx, WIDE, vec![key(k, false, Modifiers::NONE)]);
+        }
+        assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 1 }));
+        assert!(app.playing);
+    }
+
+    #[test]
+    fn chart_follows_named_parts_once_and_refreshes_in_place() {
+        let mut app = gig();
+        app.setlist.songs[0].notes = format!("{{c: Verse}}\n{}{{c: CHORUS}}\n[Am]Play now\n{}", "Verse line\n".repeat(60), "End\n".repeat(40));
+        app.set_show_mode(true);
+        app.master_mute = true;
+        let ctx = egui::Context::default();
+        settle(&mut app, &ctx, WIDE);
+        tap(&mut app, &ctx, Key::ArrowRight, Modifiers::NONE);
+        let texts = frame(&mut app, &ctx, WIDE, vec![]);
+        assert!(texts.iter().any(|(t, _)| t.contains("Play now")));
+        assert!(texts.iter().any(|(t, _)| t == "MASTER MUTED"));
+        assert!(!texts.iter().any(|(t, _)| t == "Verse line"), "skip off-screen rows");
+        let y = app.show_mode.as_ref().unwrap().notes_scroll_y;
+        assert!(y > 500.0);
+        tap(&mut app, &ctx, Key::ArrowUp, Modifiers::NONE);
+        assert!(app.show_mode.as_ref().unwrap().notes_scroll_y < y);
+        tap(&mut app, &ctx, Key::N, Modifiers::NONE);
+        assert!(app.show_mode.as_ref().unwrap().large_notes);
+        app.setlist.songs[0].notes = "[F]Revised".to_owned();
+        let texts = frame(&mut app, &ctx, WIDE, vec![]);
+        assert!(texts.iter().any(|(t, _)| t.contains("Revised")));
+        assert_eq!(app.show_mode.as_ref().unwrap().notes_scroll_y, 0.0);
     }
 
     #[test]

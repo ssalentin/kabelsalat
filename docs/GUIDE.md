@@ -137,7 +137,8 @@ recognition as the docked keyboard. A split tints the two ranges
 independently. The instrument displays show recent signal levels. Master
 shows left and right output levels, peak holds and limiter gain reduction.
 The rack keeps the knobs accessible and switches to compact readouts when
-there is too little space for a full display.
+there is too little space for a full display. In a [dense rack](shots/rack-dense.png),
+drag the smaller curves beside the knobs the same way as the larger ones.
 
 Delay marks show repeat spacing over two seconds. Reverb illustrates the
 tail as you change the settings. Drag up or down on the left or right half
@@ -362,7 +363,7 @@ align parallel branches carrying the same source without delaying unrelated
 rigs. Bypassed latent units retain their latency compensation so bypass toggles
 stay phase-locked. Strip latency displays in milliseconds beneath each fader.
 
-<p align="center"><img src="shots/mixer.png" width="85%" alt="The mixer: a channel strip per source with dB faders, pan, mute and solo, the rack bus, and the master with its inserts"/></p>
+<p align="center"><img src="shots/mixer.png" width="85%" alt="Mixer with piano and electric piano, three sends to a reverb bus, aligned faders and a stereo output meter"/></p>
 
 ### Share an effect with sends
 
@@ -515,7 +516,7 @@ top row for a muted master or a missing audio output.
 | **← / →** or **PageUp / PageDown** | Step one part per press, crossing song boundaries |
 | **Shift** + a step key | Jump to the previous or next song |
 | **J** | Preview a song without changing what plays |
-| **P** | Performance gives the song and part the full width |
+| **P** | [Performance](shots/show-performance.png) gives the song and part the full width |
 | **N** | Musician enlarges the chart when notes are available |
 | **C** | Controls shows live macro and morph positions, sources and output levels as space permits |
 | **↑ / ↓** | Scroll notes, or browse songs while the preview is open |
@@ -561,7 +562,7 @@ Chords sit above the words they accompany. Long lines wrap with inline
 chords to keep each change next to its lyric. On wide displays the chart
 continues down the right column when it fills the left.
 
-<p align="center"><img src="shots/show-notes.png" width="85%" alt="Large chord chart with the live song, section and tempo in a compact header"/></p>
+<p align="center"><img src="shots/show-notes.png" width="85%" alt="Two-column chart with amber chords aligned over lyrics, the current section and the next song"/></p>
 
 ### Run the show from a pedal
 

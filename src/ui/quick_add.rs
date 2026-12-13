@@ -1098,7 +1098,7 @@ mod tests {
 
     #[test]
     fn quick_add_fits_small_windows_and_keeps_its_text_inside() {
-        for size in [Vec2::new(760.0, 520.0), Vec2::new(1000.0, 700.0), SIZE] {
+        for size in [Vec2::new(560.0, 500.0), Vec2::new(760.0, 520.0), Vec2::new(1000.0, 700.0), SIZE] {
             for query in ["", "re"] {
                 let mut app = app();
                 app.plugin_shelf.set_favorite(DEXED, true);
@@ -1120,12 +1120,38 @@ mod tests {
                 let inside = &texts[start..];
                 assert!(!query.is_empty() || inside.iter().any(|(t, _)| t == "Dexed"), "{size:?} '{query}': the favorite is listed");
                 for (t, r) in inside {
+                    // An empty TextEdit paints an empty galley with no ink bounds.
+                    if t.is_empty() { continue; }
                     assert!(
                         r.left() >= qa.left() - 0.5 && r.right() <= qa.right() + 0.5,
                         "{size:?} '{query}': '{t}' {r:?} runs out of the picker {qa:?}"
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_wiring_stays_intact_and_holding_enter_does_not_repeat_an_add() {
+        let mut app = app();
+        let mut b = Bench::new(SIZE);
+        b.settle(&mut app);
+        let edges = app.mirror_graph().edges;
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        b.type_text(&mut app, "reverb");
+        let preview = b.settle(&mut app);
+        assert!(preview.iter().any(|(t, _)| t.contains("Custom wiring")));
+        assert!(app.quick_add.as_ref().unwrap().source.is_none());
+        b.key(&mut app, Key::Enter, Modifiers::COMMAND);
+        b.frame_with(&mut app, vec![egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::COMMAND,
+        }], Modifiers::COMMAND);
+        assert_eq!(count(&app, DspKind::Reverb), 1);
+        assert_eq!(app.undo_past.len(), 1);
+        let after = app.mirror_graph().edges;
+        assert_eq!(after.len(), edges.len());
+        for e in edges {
+            assert!(after.iter().any(|c| c.from == e.from && c.to == e.to && c.kind == e.kind));
         }
     }
 

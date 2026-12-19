@@ -39,9 +39,20 @@ pub(super) enum MidiChange {
 }
 
 /// Compare two device lists (name, plugged in) by index: an index is one
-/// device for the whole run (`match_midi_device`).
-pub(super) fn midi_changes(old: &[(String, bool)], new: &[(String, bool)]) -> Vec<MidiChange> {
-    let label = |raw: &str| midi_port_name(raw).device;
+/// device for the whole run (`match_midi_device`). Uses custom per-port aliases
+/// when present.
+pub(super) fn midi_changes_named(
+    old: &[(String, bool)],
+    new: &[(String, bool)],
+    aliases: &std::collections::BTreeMap<String, String>,
+) -> Vec<MidiChange> {
+    let label = |raw: &str| {
+        aliases
+            .get(midi_port_key(raw))
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| midi_port_name(raw).device)
+    };
     let mut out = Vec::new();
     for (i, (name, live)) in new.iter().enumerate() {
         match (old.get(i), *live) {
@@ -52,6 +63,12 @@ pub(super) fn midi_changes(old: &[(String, bool)], new: &[(String, bool)]) -> Ve
         }
     }
     out
+}
+
+/// Compare two device lists (name, plugged in) by index: an index is one
+/// device for the whole run (`match_midi_device`).
+pub(super) fn midi_changes(old: &[(String, bool)], new: &[(String, bool)]) -> Vec<MidiChange> {
+    midi_changes_named(old, new, &std::collections::BTreeMap::new())
 }
 
 /// One notice line for a pass's MIDI changes.
@@ -227,7 +244,7 @@ impl DemoApp {
 
     /// From `adopt_hw_devices`: say what the MIDI thread's pass changed.
     pub(super) fn note_midi_changes(&mut self, old: &[(String, bool)], new: &[(String, bool)]) {
-        let mut changes = midi_changes(old, new);
+        let mut changes = midi_changes_named(old, new, &self.midi_input_names);
         if self.ui_time < STARTUP_QUIET_SECS {
             changes.retain(|c| !matches!(c, MidiChange::New(_)));
         }

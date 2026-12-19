@@ -98,6 +98,8 @@ struct State {
     device_instruments: std::collections::BTreeMap<u32, String>,
     /// Headless: the CC bindings those profiles hold in `cc_maps`.
     instrument_bound: Vec<crate::instruments::Bound>,
+    /// Persistent per-port custom names for hardware MIDI inputs (`midi_input_names`).
+    midi_input_names: std::collections::BTreeMap<String, String>,
     /// Single-rig preset directory (isolated in unit tests).
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
@@ -226,7 +228,7 @@ struct InspectArgs {
     /// Target node id (for `params`, `plugin_details`, `strip_knobs`, `cc_maps`).
     #[serde(default)]
     node: Option<NodeId>,
-    /// Optional source filter (`"keys"` or `"hw:<device index>"`) for `cc_maps`.
+    /// Optional source filter (`"keys"`, `"hw:<device index>"`, or a renamed MIDI input port name) for `cc_maps`.
     #[serde(default)]
     source: Option<String>,
     /// Search/filter query (for `plugins`, `plugin_details`, `params`).
@@ -496,12 +498,12 @@ struct MixArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct RouteMidiArgs {
     /// MIDI routing action: `set_cell` | `set_rule` | `set_rig_source` | `set_rig_device` |
-    /// `set_cc_map` | `clear_cc_map` | `learn_cc` | `set_device_instrument`.
+    /// `set_cc_map` | `clear_cc_map` | `learn_cc` | `set_device_instrument` | `set_input_name`.
     action: String,
     /// Target node id.
     #[serde(default)]
     node: Option<NodeId>,
-    /// Source row (`"keys"`, `"hw_all"`, or `"hw:<device index>"`).
+    /// Source row (`"keys"`, `"hw_all"`, `"hw:<device index>"`, or a renamed MIDI input port name like `"Nordklavier"`).
     #[serde(default)]
     source: Option<String>,
     /// `set_cell`: route (true) or unroute (false).
@@ -538,9 +540,15 @@ struct RouteMidiArgs {
     #[schemars(skip)]
     #[serde(default)]
     laptop: Option<bool>,
-    /// Hardware device index (`set_rig_device`: null = any; `set_device_instrument`: required).
+    /// Hardware device index or renamed MIDI input port name (`set_rig_device`: null = any; `set_device_instrument` / `set_input_name`).
     #[serde(default)]
-    device: Option<u32>,
+    device: Option<Value>,
+    /// Stable MIDI port key (`set_input_name`; works even when the port is currently offline).
+    #[serde(default)]
+    port: Option<String>,
+    /// Persistent custom name for an individual MIDI input port (`set_input_name`; empty/null resets to hardware name).
+    #[serde(default)]
+    name: Option<String>,
     /// MIDI CC number 0..=127 (`set_cc_map`, `clear_cc_map`).
     #[serde(default)]
     cc: Option<u8>,
@@ -954,6 +962,9 @@ struct AudioSettingsArgs {
     /// `set_config`: expose ALSA Midi Through port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     midi_through: Option<bool>,
+    /// `set_config`: object mapping individual MIDI port keys to custom names (or null/empty to clear).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    midi_input_names: Option<Value>,
 }
 
 /// Arguments for `audio_doctor` (none required).
@@ -1267,6 +1278,7 @@ fn headless_config_json(st: &State) -> Value {
         },
         "midi": {
             "midi_through": crate::config::midi_through(),
+            "input_names": st.midi_input_names,
         },
         "audio": {
             "backend": crate::config::load_audio_backend().as_str(),
@@ -1400,6 +1412,14 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
         .get("midi_through")
         .map(|v| parse_bool("midi_through", v))
         .transpose()?;
+    let midi_input_names_patch = match obj.get("midi_input_names") {
+        None => None,
+        Some(v) => Some(
+            v.as_object()
+                .ok_or("midi_input_names must be an object mapping port keys to strings or null")?
+                .clone(),
+        ),
+    };
 
     let mut changed: Vec<&'static str> = Vec::new();
     let mut show_mode_dirty = false;
@@ -1483,6 +1503,13 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     if let Some(on) = midi_through {
         let _ = crate::config::save_midi_through(on);
         changed.push("midi_through");
+    }
+    if let Some(patch) = midi_input_names_patch {
+        let mut next = st.midi_input_names.clone();
+        crate::config::apply_midi_input_names_patch(&mut next, &patch)?;
+        st.midi_input_names = next;
+        let _ = crate::config::save_midi_input_names(&st.midi_input_names);
+        changed.push("midi_input_names");
     }
 
     if changed.is_empty() {
@@ -2971,15 +2998,104 @@ impl McpServer {
     }
 
     /// Select which hardware device feeds a rig.
-    fn set_rig_device(&self, node: NodeId, device: Option<u32>) -> Result<CallToolResult, McpError> {
+    fn set_rig_device(&self, node: NodeId, device: Option<Value>) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool(
+                "route_midi",
+                json!({"action": "set_rig_device", "node": node, "device": device}),
+            );
+        }
         if st.graph.node(node).is_none() {
             return tool_err(format!("node {node} does not exist"));
         }
-        if let Err(e) = send_cmd(&mut st, Command::SetRigDevice { node, device }) {
+        let parsed = match device {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => match n.as_u64().and_then(|u| u32::try_from(u).ok()) {
+                Some(d) => Some(d),
+                None => return tool_err("device must be a non-negative integer index or MIDI input name"),
+            },
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty()
+                    || t.eq_ignore_ascii_case("any")
+                    || t.eq_ignore_ascii_case("all")
+                    || t.eq_ignore_ascii_case("hw_all")
+                {
+                    None
+                } else {
+                    let stripped = if t.len() >= 3 && t[..3].eq_ignore_ascii_case("hw:") {
+                        t[3..].trim()
+                    } else {
+                        t
+                    };
+                    match stripped.parse::<u32>() {
+                        Ok(d) => Some(d),
+                        Err(_) => return tool_err(format!("headless mode has no live hardware MIDI devices to resolve '{t}' — pass a numeric index or use --attach")),
+                    }
+                }
+            }
+            Some(_) => return tool_err("device must be an integer index, a MIDI input name string, or null"),
+        };
+        if let Err(e) = send_cmd(&mut st, Command::SetRigDevice { node, device: parsed }) {
             return tool_err(e);
         }
-        ok_json(json!({"node": node, "device": device}))
+        ok_json(json!({"node": node, "device": parsed}))
+    }
+
+    /// Set or clear a persistent custom name for one individual MIDI input port.
+    fn set_input_name(
+        &self,
+        device: Option<Value>,
+        port: Option<String>,
+        name: Option<String>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool(
+                "route_midi",
+                json!({"action": "set_input_name", "device": device, "port": port, "name": name}),
+            );
+        }
+        let raw_key = match (port.as_deref().map(str::trim).filter(|s| !s.is_empty()), &device) {
+            (Some(p), _) => p.to_string(),
+            (None, Some(Value::String(s))) if !s.trim().is_empty() => {
+                let t = s.trim();
+                if t.bytes().all(|b| b.is_ascii_digit()) {
+                    return tool_err("headless mode has no live hardware MIDI devices — pass 'port' (stable MIDI port key) or use --attach");
+                }
+                t.to_string()
+            }
+            (None, Some(Value::Number(_))) => {
+                return tool_err("headless mode has no live hardware MIDI devices — pass 'port' (stable MIDI port key) or use --attach");
+            }
+            _ => return tool_err("route_midi(action='set_input_name') needs 'port' (or 'device' when attached)"),
+        };
+        let key = crate::clocksend::midi_port_key(&raw_key).trim().to_string();
+        if key.is_empty() {
+            return tool_err("port must be a non-empty MIDI port key");
+        }
+        let clean = name.as_deref().and_then(crate::config::normalize_midi_input_name);
+        match &clean {
+            Some(alias) => {
+                st.midi_input_names.insert(key.clone(), alias.clone());
+            }
+            None => {
+                st.midi_input_names.remove(&key);
+            }
+        }
+        if let Err(e) = crate::config::save_midi_input_names(&st.midi_input_names) {
+            return tool_err(format!("could not save midi_input_names: {e}"));
+        }
+        let display = clean.clone().unwrap_or_else(|| key.clone());
+        ok_json(json!({
+            "port_key": key,
+            "custom_name": clean,
+            "name": display,
+            "midi_input_names": st.midi_input_names,
+        }))
     }
 
     /// List instrument profiles and what each device has.
@@ -3006,11 +3122,18 @@ impl McpServer {
     }
 
     /// Pick the instrument profile of a hardware device.
-    fn set_device_instrument(&self, device: u32, profile_arg: String) -> Result<CallToolResult, McpError> {
+    fn set_device_instrument(&self, device: Value, profile_arg: String) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
             return Self::ui_bridge_tool("route_midi", json!({"action": "set_device_instrument", "device": device, "profile": profile_arg}));
         }
+        let Some(device) = device
+            .as_u64()
+            .and_then(|u| u32::try_from(u).ok())
+            .or_else(|| device.as_str().and_then(|s| s.trim().strip_prefix("hw:").unwrap_or(s.trim()).parse::<u32>().ok()))
+        else {
+            return tool_err("device must be a non-negative integer index in headless mode (or use --attach to pass a MIDI input name)");
+        };
         if device >= crate::engine::MAX_HW_DEVICES {
             return tool_err(format!("no hardware MIDI device {device}: indices are 0..{}", crate::engine::MAX_HW_DEVICES - 1));
         }
@@ -3122,6 +3245,24 @@ impl McpServer {
         enabled: Option<bool>,
     ) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().unwrap();
+        if matches!(st.backend, Backend::Remote) {
+            drop(st);
+            return Self::ui_bridge_tool(
+                "route_midi",
+                json!({
+                    "action": "set_rule",
+                    "node": node,
+                    "source": source_str,
+                    "channel": channel,
+                    "transpose": transpose,
+                    "key_lo": key_lo,
+                    "key_hi": key_hi,
+                    "vel_lo": vel_lo,
+                    "vel_hi": vel_hi,
+                    "enabled": enabled,
+                }),
+            );
+        }
         if st.graph.node(node).is_none() {
             return tool_err(format!("node {node} does not exist"));
         }
@@ -5180,6 +5321,8 @@ impl McpServer {
             "sources": ["keys", "hw_all", "hw:<device index>"],
             "keys": "the computer keyboard: on-screen clicks and laptop typing are one source",
             "hw_devices": [],
+            "midi_inputs": [],
+            "midi_input_names": st.midi_input_names,
             "sinks": sinks,
             "cc_maps": cc_maps,
         }))
@@ -6059,8 +6202,9 @@ impl McpServer {
                 };
                 self.set_device_instrument(device, profile)
             }
+            "set_input_name" => self.set_input_name(args.device, args.port, args.name),
             other => tool_err(format!(
-                "unknown route_midi action '{other}' (use set_cell|set_rule|set_rig_source|set_rig_device|set_cc_map|clear_cc_map|learn_cc|set_device_instrument)"
+                "unknown route_midi action '{other}' (use set_cell|set_rule|set_rig_source|set_rig_device|set_cc_map|clear_cc_map|learn_cc|set_device_instrument|set_input_name)"
             )),
         }
     }
@@ -6286,8 +6430,8 @@ impl McpServer {
         self.handle_mix(args)
     }
 
-    /// Route MIDI sources, matrix rules, CC mappings, MIDI learn, and hardware instrument profiles.
-    #[tool(name = "route_midi", description = "Configure MIDI matrix cells and shaping rules (channel/transpose/key/velocity/mute), per-rig source/device filters, CC mappings, MIDI learn, and hardware instrument profiles. `action`: set_cell | set_rule | set_rig_source | set_rig_device | set_cc_map | clear_cc_map | learn_cc | set_device_instrument.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    /// Route MIDI sources, matrix rules, CC mappings, MIDI learn, hardware instrument profiles, and persistent port names.
+    #[tool(name = "route_midi", description = "Configure MIDI matrix cells and shaping rules (channel/transpose/key/velocity/mute), per-rig source/device filters, CC mappings, MIDI learn, hardware instrument profiles, and persistent per-port custom input names. `source` and `device` accept renamed port names when attached. `action`: set_cell | set_rule | set_rig_source | set_rig_device | set_cc_map | clear_cc_map | learn_cc | set_device_instrument | set_input_name.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn route_midi(&self, Parameters(args): Parameters<RouteMidiArgs>) -> Result<CallToolResult, McpError> {
         self.handle_route_midi(args)
     }
@@ -6375,7 +6519,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, \
 `collapse_strip`, `set_strip_knob`.
 - **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, \
-`clear_cc_map`, `learn_cc`, `set_device_instrument`.
+`clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name`.
 - **`manage_setlist`**: `set_song`, `select_part`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
@@ -6406,7 +6550,7 @@ Audio In (live mic/guitar/interface with tuner), system audio capture, file play
 and Master. Wire only nodes within the same rig. Call `inspect(what=\"graph\")` (or read `kabelsalat://graph`) \
 before wiring so you have authoritative node and cable IDs.
 - **Live MCP Resources:** Read current state directly via `kabelsalat://status`, \
-`kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://setlist`, and `kabelsalat://mixer`.
+`kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://matrix`, `kabelsalat://setlist`, and `kabelsalat://mixer`.
 - **Workflow Prompts:** Available via MCP prompts: `build-rig`, `setup-keyboard-split`, \
 `mix-check`, `setup-setlist`, `troubleshoot-audio`, and `listen-and-improve`.
 
@@ -6432,11 +6576,15 @@ NEVER substitute another synth. Check `inspect(what=\"plugins\", type=\"instrume
 out of the box and also available via `manage_session(action=\"load_template\")` (`factory_piano`, `factory_epiano`).
 
 ## MIDI routing, splits, layers & arps
-- Use `inspect(what=\"matrix\")`, `route_midi(action=\"set_cell\")` (`keys`, `hw_all`, `hw:<index>`), \
-`route_midi(action=\"set_rule\")` (channel filter, transpose, key range, velocity layer, mute), \
-`route_midi(action=\"set_rig_source\")`, `route_midi(action=\"set_rig_device\")`, \
+- Use `inspect(what=\"matrix\")` (or `kabelsalat://matrix`) to see all sources, renamed individual \
+hardware MIDI input ports (`midi_inputs`, `midi_input_names`), and per-sink routing (`hw_inputs`). \
+`route_midi(action=\"set_input_name\")` assigns persistent per-port custom names across sessions. \
+`route_midi(action=\"set_cell\")` (`keys`, `hw_all`, `hw:<index>`, or a renamed port name like \
+`\"Nordklavier\"`), `route_midi(action=\"set_rule\")` (channel filter, transpose, key range, velocity \
+layer, mute), `route_midi(action=\"set_rig_source\")`, `route_midi(action=\"set_rig_device\")`, \
 and `route_midi(action=\"set_device_instrument\")` (prefer a hardware instrument profile from \
-`inspect(what=\"instrument_profiles\")` over individual `set_cc_map` calls when a profile matches).
+`inspect(what=\"instrument_profiles\")` over individual `set_cc_map` calls when a profile matches) \
+all accept custom port names directly when attached.
 - **Splits (`play_notes(action=\"set_split\")`):** splits a Keys node into two MIDI outputs — port 0 = LOW \
 (below split), port 1 = HIGH (at/above split). Wire each output to its target instrument with \
 `patch(action=\"connect\", from_port=0|1)`. When putting a bass sound on the LOW zone, set `low_octave: 1` \
@@ -6510,6 +6658,12 @@ impl McpServer {
                     "All loaded racks/rigs with indices, names, MIDI device bindings, and active rack index.",
                 )
                 .with_mime_type("application/json"),
+            Resource::new("kabelsalat://matrix", "matrix")
+                .with_title("MIDI Matrix & Input Ports")
+                .with_description(
+                    "Live MIDI routing matrix: individual hardware MIDI input ports with persistent custom names (`midi_inputs`, `midi_input_names`), sinks (`hw_inputs`), splits, shaping rules, and CC learn state.",
+                )
+                .with_mime_type("application/json"),
             Resource::new("kabelsalat://setlist", "setlist")
                 .with_title("Live Setlist")
                 .with_description(
@@ -6531,6 +6685,7 @@ impl McpServer {
             "kabelsalat://status" => extract_tool_json(self.handle_inspect(InspectArgs::what("status")))?,
             "kabelsalat://graph" => extract_tool_json(self.handle_inspect(InspectArgs::what("graph")))?,
             "kabelsalat://rigs" => extract_tool_json(self.handle_inspect(InspectArgs::what("rigs")))?,
+            "kabelsalat://matrix" => extract_tool_json(self.handle_inspect(InspectArgs::what("matrix")))?,
             "kabelsalat://setlist" => extract_tool_json(self.handle_inspect(InspectArgs::what("setlist")))?,
             "kabelsalat://mixer" => {
                 let sends = extract_tool_json(self.handle_inspect(InspectArgs::what("sends")))?;
@@ -7004,6 +7159,7 @@ pub fn run() -> anyhow::Result<()> {
         cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
+        midi_input_names: crate::config::load_midi_input_names(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         rig_types: Vec::new(),
@@ -7052,6 +7208,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
+        midi_input_names: crate::config::load_midi_input_names(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         rig_types: Vec::new(),
@@ -7170,6 +7327,7 @@ mod tests {
             cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
+        midi_input_names: crate::config::load_midi_input_names(),
             rig_presets_dir: std::env::var_os("CARGO_TARGET_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
@@ -7805,7 +7963,7 @@ mod tests {
 
         let set = |device: u32, profile: &str| server.route_midi(Parameters(RouteMidiArgs {
             action: "set_device_instrument".into(),
-            device: Some(device),
+            device: Some(json!(device)),
             profile: Some(profile.into()),
             ..Default::default()
         }));
@@ -8291,6 +8449,7 @@ mod tests {
             "kabelsalat://status",
             "kabelsalat://graph",
             "kabelsalat://rigs",
+            "kabelsalat://matrix",
             "kabelsalat://setlist",
             "kabelsalat://mixer",
             "build-rig",
@@ -8425,6 +8584,7 @@ mod tests {
                 "kabelsalat://status",
                 "kabelsalat://graph",
                 "kabelsalat://rigs",
+                "kabelsalat://matrix",
                 "kabelsalat://setlist",
                 "kabelsalat://mixer",
             ]
@@ -8452,6 +8612,11 @@ mod tests {
                 "kabelsalat://rigs" => {
                     assert!(parsed["rigs"].is_array(), "{parsed}");
                     assert!(parsed.get("active").is_some(), "{parsed}");
+                }
+                "kabelsalat://matrix" => {
+                    assert!(parsed["sinks"].is_array(), "{parsed}");
+                    assert!(parsed["midi_inputs"].is_array(), "{parsed}");
+                    assert!(parsed["midi_input_names"].is_object(), "{parsed}");
                 }
                 "kabelsalat://setlist" => {
                     assert!(parsed["songs"].is_array(), "{parsed}");
@@ -8541,6 +8706,51 @@ mod tests {
             ..Default::default()
         })).unwrap();
         assert_eq!(bad_cell.is_error, Some(true));
+
+        // route_midi(set_input_name) & audio_settings(set_config.midi_input_names) & kabelsalat://matrix
+        let port1 = "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1";
+        let renamed = tool_json(&server.route_midi(Parameters(RouteMidiArgs {
+            action: "set_input_name".into(),
+            port: Some(format!("{port1} 24:0")),
+            name: Some("Nordklavier".into()),
+            ..Default::default()
+        })));
+        assert_eq!(renamed["port_key"], json!(port1));
+        assert_eq!(renamed["custom_name"], json!("Nordklavier"));
+        let mat_res = server.read_resource_uri("kabelsalat://matrix").unwrap();
+        let ResourceContents::TextResourceContents { text, .. } = &mat_res.contents[0] else {
+            panic!("expected text resource");
+        };
+        let mat_json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(mat_json["midi_input_names"][port1], json!("Nordklavier"));
+        let cfg = tool_json(&server.inspect(Parameters(InspectArgs::what("config"))));
+        assert_eq!(cfg["midi"]["input_names"][port1], json!("Nordklavier"));
+
+        let patched = tool_json(&server.audio_settings(Parameters(AudioSettingsArgs {
+            action: "set_config".into(),
+            midi_input_names: Some(json!({
+                port1: null,
+                "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 2 24:1": "Yamaha N100"
+            })),
+            ..Default::default()
+        })));
+        assert!(patched["midi"]["input_names"].get(port1).is_none());
+        assert_eq!(
+            patched["midi"]["input_names"]["ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 2"],
+            json!("Yamaha N100")
+        );
+        let bad_patch = server.audio_settings(Parameters(AudioSettingsArgs {
+            action: "set_config".into(),
+            midi_input_names: Some(json!({"BadPort": 42})),
+            ..Default::default()
+        })).unwrap();
+        assert_eq!(bad_patch.is_error, Some(true));
+
+        let route_schema = serde_json::to_value(schemars::schema_for!(RouteMidiArgs)).unwrap();
+        assert!(route_schema["properties"].get("port").is_some());
+        assert!(route_schema["properties"].get("name").is_some());
+        let audio_schema = serde_json::to_value(schemars::schema_for!(AudioSettingsArgs)).unwrap();
+        assert!(audio_schema["properties"].get("midi_input_names").is_some());
 
         // manage_racks(select)
         let sel = tool_json(&server.manage_racks(Parameters(ManageRacksArgs {

@@ -189,6 +189,7 @@ mod hotplug;
 pub(crate) use hotplug::midi_selftest as hotplug_midi_selftest;
 mod quick_add;
 mod fx_chain;
+mod midi_inputs;
 
 fn dist_sq_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
@@ -1055,9 +1056,10 @@ fn unit_time_mul(u: &Unit) -> f32 {
 enum MatrixRow { Keys, HwAll, HwDev(u32) }
 
 /// A matrix source row as drawn: `port` is set only when its device has
-/// several ports, and `continues` marks a further port of the device above.
+/// several ports (or when renamed, showing the underlying hardware port), and
+/// `continues` marks a further port of the device above.
 #[derive(Clone, Debug)]
-struct MatrixSource { row: MatrixRow, name: String, port: Option<String>, live: bool, continues: bool, led: f32 }
+struct MatrixSource { row: MatrixRow, name: String, port: Option<String>, hw_port: Option<String>, live: bool, continues: bool, led: f32 }
 
 impl MatrixRow {
     /// The concrete source a row edits (HwAll is an aggregate — no single rule).
@@ -1066,13 +1068,6 @@ impl MatrixRow {
             MatrixRow::Keys => Some(SourceId::Keys),
             MatrixRow::HwAll => None,
             MatrixRow::HwDev(d) => Some(SourceId::Hardware(d)),
-        }
-    }
-    fn label(self) -> String {
-        match self {
-            MatrixRow::Keys => "Keyboard".into(),
-            MatrixRow::HwAll => "HW all".into(),
-            MatrixRow::HwDev(d) => format!("HW {d}"),
         }
     }
 }
@@ -2753,6 +2748,7 @@ enum StageView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
     Audio,
+    Midi,
     Session,
     Show,
     Display,
@@ -2761,8 +2757,9 @@ enum SettingsPage {
 }
 
 impl SettingsPage {
-    const APP: [SettingsPage; 5] = [
+    const APP: [SettingsPage; 6] = [
         SettingsPage::Audio,
+        SettingsPage::Midi,
         SettingsPage::Session,
         SettingsPage::Show,
         SettingsPage::Display,
@@ -2773,6 +2770,7 @@ impl SettingsPage {
     fn label(self) -> &'static str {
         match self {
             SettingsPage::Audio => "Audio",
+            SettingsPage::Midi => "MIDI",
             SettingsPage::Session => "Session",
             SettingsPage::Show => "Show",
             SettingsPage::Display => "Display",
@@ -2788,6 +2786,7 @@ impl SettingsPage {
     fn blurb(self) -> &'static str {
         match self {
             SettingsPage::Audio => "Where kabelsalat plays and how much latency it adds.",
+            SettingsPage::Midi => "Name individual hardware MIDI input ports permanently across all sessions.",
             SettingsPage::Session => "How your work is kept and how playback starts.",
             SettingsPage::Show => "How Show mode behaves and which MIDI controls run your setlist across sessions.",
             SettingsPage::Display => "How the app moves and how large it is drawn.",
@@ -2822,6 +2821,7 @@ enum SettingsAction {
     SetAudioBackend(crate::audio_backend::AudioBackendChoice),
     SetAudioOutput(Option<String>),
     SetBufferSize(u32),
+    MidiInput(midi_inputs::MidiInputAction),
     Plugins(plugin_folders::FolderAction),
 }
 
@@ -3317,7 +3317,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
         "patch" => matches!(act, "flip_rack" | "set_plugin_favorite" | "save_fx_chain"),
         "manage_racks" => matches!(act, "select" | "save_preset"),
         "manage_session" => matches!(act, "save" | "set_rack_locked"),
-        "route_midi" => act == "set_device_instrument",
+        "route_midi" => matches!(act, "set_device_instrument" | "set_input_name"),
         "manage_setlist" => match act {
             "set_show_mode" => true,
             "set_show_control" => {
@@ -3367,6 +3367,7 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_audio_output"
             | "set_midi_clock"
             | "set_device_instrument"
+            | "set_midi_input_name"
             | "play_note"
             | "flip_rack"
             | "select_rig"
@@ -4147,6 +4148,10 @@ struct DemoApp {
     confirm_delete_rig: Option<usize>,
     /// Rename dialog: (rig, the name being edited). Double-click a rig chip.
     rename_rig_dialog: Option<(usize, String)>,
+    /// Rename dialog for an individual hardware MIDI input port.
+    rename_midi_port_dialog: Option<midi_inputs::MidiPortRenameModal>,
+    /// Inline rename state on `Settings → MIDI`.
+    midi_input_edit: Option<midi_inputs::MidiInputInlineEdit>,
     /// Save-rig-preset modal: (rig index, preset name being edited).
     save_rig_dialog: Option<(usize, String)>,
     /// Load-rig-preset modal: `Some(None)` = as new rig, `Some(Some(rig))` = replace `rig`.
@@ -4212,6 +4217,9 @@ struct DemoApp {
     /// reaches plugins, knobs, or MIDI learn. Stored in config.json as
     /// `ignored_ccs`.
     ignored_ccs: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Persistent per-port custom names for hardware MIDI inputs, keyed by
+    /// `midi_port_key`. Stored in config.json as `midi_input_names`.
+    midi_input_names: std::collections::BTreeMap<String, String>,
     /// Tracks continuously chattering CCs so MIDI learn / show learn skip them
     /// automatically even before the user ignores them.
     pub(super) cc_chatter: CcChatter,
@@ -4707,6 +4715,8 @@ impl DemoApp {
             master_mute: false,
             confirm_delete_rig: None,
             rename_rig_dialog: None,
+            rename_midi_port_dialog: None,
+            midi_input_edit: None,
             save_rig_dialog: None,
             load_rig_dialog: None,
             saved_racks: None,
@@ -4751,6 +4761,7 @@ impl DemoApp {
                     m
                 })
                 .unwrap_or_default(),
+            midi_input_names: crate::config::load_midi_input_names(),
             cc_chatter: CcChatter::default(),
             instrument_bound: Vec::new(),
             node_params: std::collections::HashMap::new(),
@@ -5202,9 +5213,30 @@ impl DemoApp {
         }
     }
 
+    /// Hardware MIDI device bound to `rig`: snapshot binding first, falling
+    /// back to the rig's live CLAP voice slot filter when hardware is enabled.
+    fn effective_rig_midi_device(&self, rig: usize) -> Option<u32> {
+        if let Some(d) = self
+            .rig_snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.rigs.get(rig).and_then(|m| m.midi_device))
+        {
+            return Some(d);
+        }
+        let r = rig as u8;
+        self.clap_rigs()
+            .into_iter()
+            .find(|(_, node)| self.units.iter().any(|u| u.node_id == *node && u.rig == r))
+            .and_then(|(slot, _)| {
+                let hw_on = self.rig_sources.get(slot).is_some_and(|s| s.1);
+                hw_on.then(|| self.rig_device.get(slot).copied().flatten()).flatten()
+            })
+    }
+
     /// Overview device line: the rig's bound hardware MIDI device, or ALL.
     fn rig_device_label(&self, rig: usize) -> String {
-        let dev = self.rig_snapshot.lock().ok().and_then(|s| s.rigs.get(rig).and_then(|m| m.midi_device));
+        let dev = self.effective_rig_midi_device(rig);
         match dev {
             None => "ALL SOURCES".into(),
             Some(d) => match self.hw_devices.get(d as usize) {
@@ -5224,7 +5256,7 @@ impl DemoApp {
         if has_audio_in && !has_midi_inst {
             return ("IN".into(), true);
         }
-        let dev = self.rig_snapshot.lock().ok().and_then(|s| s.rigs.get(rig).and_then(|m| m.midi_device));
+        let dev = self.effective_rig_midi_device(rig);
         match dev {
             None => ("ALL".into(), false),
             Some(d) => {
@@ -7256,13 +7288,8 @@ impl DemoApp {
             after = d.clone();
             self.hw_devices = d.iter().map(|(n, _)| n.clone()).collect();
             self.hw_live = d.iter().map(|(_, l)| *l).collect();
-            let live: Vec<&str> = d.iter().filter(|(_, l)| *l).map(|(n, _)| n.as_str()).collect();
-            self.hw_status = if live.is_empty() {
-                "no hardware MIDI — laptop keys live".into()
-            } else {
-                format!("MIDI in: {}", live.join(", "))
-            };
         }
+        self.refresh_hw_status();
         self.note_midi_changes(&before, &after);
         self.sync_ignored_ccs();
     }
@@ -9494,6 +9521,7 @@ impl DemoApp {
                     "clear_cc_map" => "clear_cc_map",
                     "learn_cc" => "learn_cc",
                     "set_device_instrument" => "set_device_instrument",
+                    "set_input_name" => "set_midi_input_name",
                     "set_rule" => "set_matrix_rule",
                     "set_rig_source" => "set_rig_source",
                     "set_rig_device" => "set_rig_device",
@@ -10053,7 +10081,13 @@ impl DemoApp {
             }
             "set_rig_device" => {
                 let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                let device = args.get("device").and_then(|v| v.as_u64()).map(|d| d as u32);
+                let device = match args.get("device") {
+                    None => None,
+                    Some(v) => match self.resolve_hw_device_arg(v, true) {
+                        Ok(d) => d,
+                        Err(e) => return format!("error: {e}"),
+                    },
+                };
                 let Some(rig) = self.voice_slot_of_node(node) else {
                     return format!("set_rig_device: node {node} is not a CLAP instrument — see get_rigs");
                 };
@@ -10066,13 +10100,15 @@ impl DemoApp {
                 }
                 self.agent_activity.record(origin, format!("Device → {}", self.unit_display_name(node)), vec![node], now);
                 match device {
-                    Some(d) => format!("rack {node} now listens only to hardware device {d}"),
+                    Some(d) => format!("rack {node} now listens only to hardware device {d} ({})", self.hw_device_label(d)),
                     None => format!("rack {node} listens to any hardware device"),
                 }
             }
+            "set_midi_input_name" => self.set_midi_input_name_tool(args, origin, now),
             "list_instrument_profiles" => self.instrument_profiles_report().to_string(),
             "set_device_instrument" => self.set_device_instrument_tool(args, origin, now),
             "get_matrix" => {
+                let midi_inputs = self.midi_inputs_json();
                 let sinks: Vec<serde_json::Value> = self.matrix_sinks().iter().map(|&s| {
                     let u = &self.units[s];
                     let gate = self.midi_cable_to(s).is_some();
@@ -10081,6 +10117,14 @@ impl DemoApp {
                     let src = self.rig_sources.get(rig).copied().unwrap_or((true, true));
                     let dev = self.rig_device.get(rig).copied().flatten();
                     let cell = |row: MatrixRow| if is_clap { clap_cell(src, dev, gate, row) } else { gate };
+                    let hw_inputs: Vec<serde_json::Value> = (0..self.hw_devices.len())
+                        .map(|d| serde_json::json!({
+                            "device": d,
+                            "source": format!("hw:{d}"),
+                            "name": self.hw_device_label(d as u32),
+                            "routed": cell(MatrixRow::HwDev(d as u32)),
+                        }))
+                        .collect();
                     serde_json::json!({
                         "node": u.node_id, "name": u.name, "rig": u.rig,
                         "kind": if is_clap { "clap" } else { "lv2" },
@@ -10089,17 +10133,23 @@ impl DemoApp {
                         "hw_all": cell(MatrixRow::HwAll),
                         "hw_devices": (0..self.hw_devices.len())
                             .map(|d| cell(MatrixRow::HwDev(d as u32))).collect::<Vec<_>>(),
+                        "hw_inputs": hw_inputs,
                     })
                 }).collect();
                 serde_json::json!({
                     "sources": ["keys", "hw_all", "hw:<device index>"],
                     "keys": "the computer keyboard: on-screen clicks and laptop typing are one source",
                     "hw_devices": self.hw_devices,
+                    "midi_inputs": midi_inputs,
+                    "midi_input_names": self.midi_input_names,
                     "split": self.split_report(),
                     "sinks": sinks,
                     "rule_edits": self.rule_edits.iter().map(|((src, node), e)| {
                         serde_json::json!({
-                            "source": format!("{src:?}"), "node": node,
+                            "source": format!("{src:?}"),
+                            "source_id": Self::source_str(*src),
+                            "source_name": self.source_display_name(*src),
+                            "node": node,
                             "channel": e.channel, "transpose": e.transpose,
                             "key_range": [e.key_lo, e.key_hi], "vel_range": [e.vel_lo, e.vel_hi],
                             "enabled": e.enabled,
@@ -10119,15 +10169,9 @@ impl DemoApp {
                 let Some(inst) = self.units.iter().position(|u| u.node_id == node) else {
                     return format!("no unit with node id {node}");
                 };
-                let row = match source {
-                    // "laptop" is the legacy spelling of the one keyboard row.
-                    "keys" | "keyboard" | "laptop" => MatrixRow::Keys,
-                    "hw_all" => MatrixRow::HwAll,
-                    s if s.starts_with("hw:") => match s[3..].parse::<u32>() {
-                        Ok(d) => MatrixRow::HwDev(d),
-                        Err(_) => return format!("bad source '{source}'"),
-                    },
-                    _ => return format!("unknown source '{source}' (keys|hw_all|hw:<d>)"),
+                let row = match self.parse_matrix_row(source) {
+                    Ok(r) => r,
+                    Err(e) => return format!("error: {e}"),
                 };
                 self.matrix_toggle(inst, row, on);
                 if let Some(src) = row.source() {
@@ -10136,8 +10180,8 @@ impl DemoApp {
                 if let Some(ci) = self.midi_cable_to(inst) {
                     self.agent_activity.touch_edge(self.cables[ci].id, now);
                 }
-                self.agent_activity.record(origin, format!("Matrix {source} → {}", self.unit_display_name(node)), vec![node], now);
-                format!("matrix cell {source} → node {node} = {on}")
+                self.agent_activity.record(origin, format!("Matrix {} → {}", self.matrix_row_label(row), self.unit_display_name(node)), vec![node], now);
+                format!("matrix cell {} → node {node} = {on}", self.matrix_row_label(row))
             }
             "set_matrix_rule" => {
                 let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
@@ -10329,6 +10373,7 @@ impl DemoApp {
                         }).collect();
                         entries.push(serde_json::json!({
                             "source": Self::source_str(src),
+                            "source_name": self.source_display_name(src),
                             "node": node,
                             "bindings": bindings,
                         }));
@@ -10959,11 +11004,14 @@ impl DemoApp {
                     }
                     match parsed {
                         crate::setlist::ParsedShowControl::SongOfProgram { device, device_port, on } => {
+                            let device_port = self.resolve_show_control_port(device_port);
                             if device.is_none() && device_port.is_none() {
                                 return Err("song_of_program needs 'device' or 'device_port'".into());
                             }
                             self.set_permanent_program_device(device, device_port.clone(), on)?;
                             let who = device_port
+                                .as_deref()
+                                .map(|p| self.midi_input_alias_for_key(p).unwrap_or(p).to_string())
                                 .or_else(|| device.map(|d| self.hw_device_label(d)))
                                 .unwrap_or_else(|| "device".into());
                             Ok(format!(
@@ -10976,6 +11024,7 @@ impl DemoApp {
                             Ok(format!("Cleared {} (saved to config.json)", action.label()))
                         }
                         crate::setlist::ParsedShowControl::Bind { action, msg, device, device_port, channel } => {
+                            let device_port = self.resolve_show_control_port(device_port);
                             let displaced = self.persist_show_control(
                                 action,
                                 device,
@@ -10984,6 +11033,8 @@ impl DemoApp {
                                 msg,
                             );
                             let from = device_port
+                                .as_deref()
+                                .map(|p| self.midi_input_alias_for_key(p).unwrap_or(p).to_string())
                                 .or_else(|| device.map(|d| self.hw_device_label(d)))
                                 .unwrap_or_else(|| "any device".into());
                             let ch = channel.map_or(String::new(), |c| format!(" ch {}", c + 1));
@@ -11949,15 +12000,13 @@ impl DemoApp {
         }
     }
 
-    /// A hardware device's display name, with its port when the device has
-    /// several ("U6MIDI Pro · Port 2"). One name for the matrix and rig strip.
+    /// A hardware device's display name: its persistent custom per-port alias
+    /// if set, otherwise its hardware name (with port when the device has several).
     fn hw_device_label(&self, d: u32) -> String {
-        let Some(raw) = self.hw_devices.get(d as usize) else { return format!("Device {d}") };
-        let n = midi_port_name(raw);
-        match self.hw_port_shown(&n) {
-            Some(port) => format!("{} · {port}", n.device),
-            None => n.device,
+        if let Some(alias) = self.midi_input_alias(d) {
+            return alias.to_string();
         }
+        self.hw_default_device_label(d)
     }
 
     fn hw_port_shown(&self, n: &MidiPortName) -> Option<String> {
@@ -11969,22 +12018,39 @@ impl DemoApp {
     /// typing), hardware omni, then one row per detected device port.
     fn matrix_rows(&self) -> Vec<MatrixSource> {
         let mut rows = vec![
-            MatrixSource { row: MatrixRow::Keys, name: "Keyboard".into(), port: None, live: true, continues: false, led: self.keyboard_led() },
-            MatrixSource { row: MatrixRow::HwAll, name: "All hardware".into(), port: None, live: true, continues: false,
+            MatrixSource { row: MatrixRow::Keys, name: "Keyboard".into(), port: None, hw_port: None, live: true, continues: false, led: self.keyboard_led() },
+            MatrixSource { row: MatrixRow::HwAll, name: "All hardware".into(), port: None, hw_port: None, live: true, continues: false,
                 led: self.hw_leds.iter().cloned().fold(0.0f32, f32::max) },
         ];
         let mut prev_device: Option<String> = None;
         for (d, raw) in self.hw_devices.iter().enumerate() {
+            let live = self.hw_live.get(d).copied().unwrap_or(true);
+            let led = self.hw_leds.get(d).copied().unwrap_or(0.0);
+            if let Some(alias) = self.midi_input_alias(d as u32) {
+                let hw = self.hw_default_device_label(d as u32);
+                prev_device = None;
+                rows.push(MatrixSource {
+                    row: MatrixRow::HwDev(d as u32),
+                    name: alias.to_string(),
+                    port: Some(hw.clone()),
+                    hw_port: Some(hw),
+                    live,
+                    continues: false,
+                    led,
+                });
+                continue;
+            }
             let n = midi_port_name(raw);
             let continues = prev_device.as_deref() == Some(n.device.as_str());
             prev_device = Some(n.device.clone());
             rows.push(MatrixSource {
                 row: MatrixRow::HwDev(d as u32),
                 port: self.hw_port_shown(&n),
+                hw_port: None,
                 name: n.device,
-                live: self.hw_live.get(d).copied().unwrap_or(true),
+                live,
                 continues,
-                led: self.hw_leds.get(d).copied().unwrap_or(0.0),
+                led,
             });
         }
         rows
@@ -11997,7 +12063,7 @@ impl DemoApp {
         let current = self.device_profile(d);
         let mut pick = None;
         theme::Dropdown::new(("dd_instrument", d), current.map_or(NONE.to_string(), |p| p.title()))
-            .width(178.0)
+            .width(148.0)
             .text_size(12.0)
             .show_ui(ui, |menu| {
                 if menu.item(current.is_none(), NONE) { pick = Some(String::new()); }
@@ -12081,7 +12147,8 @@ impl DemoApp {
     /// A matrix row header: activity LED, a kind badge (KEYS, ANY HW, HW),
     /// the source's name, its port chip and an UNPLUGGED chip. Further ports
     /// of one device hang off the first by an elbow instead of a badge.
-    fn matrix_source_head(ui: &mut egui::Ui, src: &MatrixSource) {
+    /// Returns `true` when a hardware row header was double-clicked to rename.
+    fn matrix_source_head(ui: &mut egui::Ui, src: &MatrixSource) -> bool {
         const H: f32 = 32.0;
         const BADGE_W: f32 = 74.0;
         const GAP: f32 = 10.0;
@@ -12113,14 +12180,26 @@ impl DemoApp {
         if let Some(g) = &sub { w += g.size().x + GAP; }
         if let Some(g) = &port { w += chip_w(g) + GAP; }
         if let Some(g) = &offline { w += chip_w(g); }
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, H), egui::Sense::hover());
+        let sense = if matches!(src.row, MatrixRow::HwDev(_)) {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, H), sense);
+        let mut dbl_clicked = false;
         if matches!(src.row, MatrixRow::HwDev(_)) {
-            let tip = match (&src.port, src.live) {
-                (Some(port), true) => format!("{} · {port}", src.name),
-                (Some(port), false) => format!("{} · {port} (unplugged)", src.name),
-                (None, true) => src.name.clone(),
-                (None, false) => format!("{} (unplugged)", src.name),
+            let tip = match (&src.hw_port, &src.port, src.live) {
+                (Some(hw), _, true) => format!("{}\nHardware port: {hw}\nDouble-click to rename", src.name),
+                (Some(hw), _, false) => format!("{}\nHardware port: {hw} (unplugged)\nDouble-click to rename", src.name),
+                (None, Some(port), true) => format!("{} · {port}\nDouble-click to rename", src.name),
+                (None, Some(port), false) => format!("{} · {port} (unplugged)\nDouble-click to rename", src.name),
+                (None, None, true) => format!("{}\nDouble-click to rename", src.name),
+                (None, None, false) => format!("{} (unplugged)\nDouble-click to rename", src.name),
             };
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            dbl_clicked = resp.double_clicked();
             resp.on_hover_text(tip);
         }
         let p = ui.painter();
@@ -12183,6 +12262,7 @@ impl DemoApp {
         };
         if let Some(g) = port { x += chip(g, x, theme::CREAM_META) + GAP; }
         if let Some(g) = offline { chip(g, x, theme::INK_2); }
+        dbl_clicked
     }
 
     /// The hot-wire MIDI matrix grid: sources × instrument rigs, live.
@@ -12201,6 +12281,7 @@ impl DemoApp {
         let mut edit_requests: Vec<(usize, MatrixRow)> = Vec::new();
         let mut profile_picks: Vec<(u32, String)> = Vec::new();
         let mut cc_ignore_edits: Vec<(u32, u8, bool)> = Vec::new();
+        let mut rename_req: Option<u32> = None;
         let rows = self.matrix_rows();
         // Header cells never wrap ("Surge A" split across lines): Extend
         // labels + a min column width keep names and status on fixed rows.
@@ -12267,16 +12348,48 @@ impl DemoApp {
                 match src.row {
                     MatrixRow::HwDev(d) => {
                         ui.horizontal(|ui| {
-                            Self::matrix_source_head(ui, src);
+                            if Self::matrix_source_head(ui, src) {
+                                rename_req = Some(d);
+                            }
+                            let rename_btn = egui::Button::new(
+                                egui::RichText::new("Rename")
+                                    .font(theme::medium_font(11.0))
+                                    .color(theme::INK_2),
+                            )
+                            .fill(theme::PAPER_SINK)
+                            .stroke(Stroke::new(1.0, theme::HAIRLINE))
+                            .corner_radius(theme::RADIUS_CONTROL)
+                            .min_size(egui::vec2(0.0, 22.0));
+                            let rresp = ui
+                                .scope(|ui| {
+                                    ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                                    ui.add(rename_btn)
+                                })
+                                .inner
+                                .on_hover_text("Rename this MIDI input port (persists across all sessions)");
+                            if rresp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if rresp.clicked() {
+                                rename_req = Some(d);
+                            }
                             if !src.continues {
-                                if let Some(id) = self.instrument_dropdown(ui, d) { profile_picks.push((d, id)); }
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(148.0, 26.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(id) = self.instrument_dropdown(ui, d) {
+                                            profile_picks.push((d, id));
+                                        }
+                                    },
+                                );
                             }
                             if let Some((cc, ignore)) = self.hw_ignored_cc_chips(ui, d) {
                                 cc_ignore_edits.push((d, cc, ignore));
                             }
                         });
                     }
-                    _ => Self::matrix_source_head(ui, src),
+                    _ => { let _ = Self::matrix_source_head(ui, src); }
                 }
                 for &s in &sinks {
                     let on = self.matrix_cell_on(s, *row);
@@ -12359,6 +12472,9 @@ impl DemoApp {
                 if let Some(cell) = edit_requests.last() { self.rule_editor = Some(*cell); }
             }
         }
+        if let Some(d) = rename_req {
+            self.open_rename_midi_port_modal(d);
+        }
     }
 
     /// MIDI Clock Send (#85), the matrix view's last block: the master
@@ -12428,7 +12544,9 @@ impl DemoApp {
                 edits.push(serde_json::json!({"follow": !fcfg.enabled}));
             }
             for key in &fstats.inputs {
-                let short = key.rsplit_once(':').map_or(key.as_str(), |(_, p)| p);
+                let short = self
+                    .midi_input_alias_for_key(key)
+                    .unwrap_or_else(|| key.rsplit_once(':').map_or(key.as_str(), |(_, p)| p));
                 let on = fcfg.input.as_deref() == Some(key.as_str());
                 if theme::wrapped_chip_button(ui, short, on).on_hover_text(key.as_str()).clicked() {
                     edits.push(serde_json::json!({"input": if on { "" } else { key.as_str() }}));
@@ -12534,15 +12652,14 @@ impl DemoApp {
     }
 
     fn parse_rule_source(&self, source: &str) -> Result<SourceId, String> {
-        let row = match source {
-            "keys" | "keyboard" | "laptop" => MatrixRow::Keys,
-            s if s.starts_with("hw:") => match s[3..].parse::<u32>() {
-                Ok(d) => MatrixRow::HwDev(d),
-                Err(_) => return Err(format!("bad source '{source}'")),
-            },
-            _ => return Err(format!("unknown source '{source}' (keys|hw:<d>)")),
-        };
-        row.source().ok_or_else(|| "hw:all has no single rule — use hw:<d>".to_string())
+        let s = source.trim();
+        match s.to_ascii_lowercase().as_str() {
+            "keys" | "keyboard" | "laptop" => Ok(SourceId::Keys),
+            "hw_all" | "hw:all" | "all_hardware" => {
+                Err("hw:all has no single rule — use hw:<d> or a MIDI input name".to_string())
+            }
+            _ => self.resolve_hw_device_ref(s).map(SourceId::Hardware),
+        }
     }
 
     fn source_str(src: SourceId) -> String {
@@ -14515,10 +14632,17 @@ impl DemoApp {
     fn instrument_profiles_report(&self) -> serde_json::Value {
         let devices: Vec<serde_json::Value> = (0..self.hw_devices.len() as u32).map(|d| {
             let raw = &self.hw_devices[d as usize];
+            let port_key = midi_port_key(raw);
             let profile = self.device_profile(d);
-            let mut v = crate::instruments::device_report(d, midi_port_key(raw), profile, &self.instrument_bound, &self.base_graph);
+            let custom = self.midi_input_alias(d);
+            let shown_name = custom.unwrap_or(port_key);
+            let mut v = crate::instruments::device_report(d, shown_name, profile, &self.instrument_bound, &self.base_graph);
+            v["display_name"] = serde_json::json!(self.hw_device_label(d));
+            v["custom_name"] = serde_json::json!(custom);
+            v["hardware_name"] = serde_json::json!(self.hw_default_device_label(d));
+            v["port_key"] = serde_json::json!(port_key);
             v["live"] = serde_json::json!(self.hw_live.get(d as usize).copied().unwrap_or(true));
-            v["chosen_by"] = match (profile.is_some(), self.device_instruments.contains_key(midi_port_key(raw))) {
+            v["chosen_by"] = match (profile.is_some(), self.device_instruments.contains_key(port_key)) {
                 (_, true) => "pick".into(),
                 (true, false) => "port name".into(),
                 (false, false) => serde_json::Value::Null,
@@ -14534,8 +14658,13 @@ impl DemoApp {
 
     /// `set_device_instrument`: what the matrix's profile picker does.
     fn set_device_instrument_tool(&mut self, args: &serde_json::Value, origin: AgentOrigin, now: f32) -> String {
-        let Some(d) = args.get("device").and_then(|v| v.as_u64()).map(|d| d as u32) else {
-            return "set_device_instrument: device (a hardware device index from list_instrument_profiles) is required".into();
+        let d = match args.get("device") {
+            Some(v) if !v.is_null() => match self.resolve_hw_device_arg(v, false) {
+                Ok(Some(idx)) => idx,
+                Ok(None) => return "set_device_instrument: device (a hardware device index or MIDI input name) is required".into(),
+                Err(e) => return format!("set_device_instrument: {e}"),
+            },
+            _ => return "set_device_instrument: device (a hardware device index from list_instrument_profiles) is required".into(),
         };
         let Some(raw) = self.hw_devices.get(d as usize).cloned() else {
             return format!("set_device_instrument: no hardware MIDI device {d} ({} known) — see list_instrument_profiles", self.hw_devices.len());
@@ -14554,8 +14683,10 @@ impl DemoApp {
             self.agent_activity.touch_cell(SourceId::Hardware(d), node, now);
         }
         let title = self.device_profile(d).map_or("No profile".to_string(), |p| p.title());
-        self.agent_activity.record(origin, format!("{title} → {}", midi_port_name(&raw).device), touched, now);
-        crate::instruments::device_report(d, midi_port_key(&raw), self.device_profile(d), &self.instrument_bound, &self.base_graph).to_string()
+        let label = self.hw_device_label(d);
+        self.agent_activity.record(origin, format!("{title} → {label}"), touched, now);
+        let shown = self.midi_input_alias(d).unwrap_or_else(|| midi_port_key(&raw));
+        crate::instruments::device_report(d, shown, self.device_profile(d), &self.instrument_bound, &self.base_graph).to_string()
     }
 
     /// Whether a CC destination is an on/off switch: a mixer mute/solo, a
@@ -14708,7 +14839,7 @@ impl DemoApp {
         } else {
             String::new()
         };
-        let title = format!("{rig_tag}{} → {}", row.label(), sentence_case(&u.name));
+        let title = format!("{rig_tag}{} → {}", self.matrix_row_label(row), sentence_case(&u.name));
         if self.rule_param_cache.as_ref().map(|(id, _)| *id) != Some(node) {
             let choices = self.node_param_choices(node);
             if let Some(&(first_id, _)) = choices
@@ -20496,7 +20627,7 @@ impl DemoApp {
 
     /// One line per page for the rail: what is set there now, and a warning
     /// colour when the page holds something the user has to fix.
-    fn settings_summaries(&self, ppp: f32) -> [(String, Color32); 6] {
+    fn settings_summaries(&self, ppp: f32) -> [(String, Color32); 7] {
         use std::sync::atomic::Ordering::Relaxed;
         let ok = theme::CREAM_DIM;
         let warn = theme::ACCENT_BRIGHT;
@@ -20543,6 +20674,7 @@ impl DemoApp {
         let shown_buf = if self.engine_stats.audio_live { self.engine_stats.buffer_frames } else { self.buffer_frames };
         [
             (format!("{shown_buf} frames · {out}"), ok),
+            (self.midi_settings_summary(), ok),
             (format!("autosave {} · count-in {}", on_off(self.autosave.enabled), on_off(self.count_in_enabled)), ok),
             (show_line, ok),
             (format!("{:.2}× · motion {}", ppp, if self.reduce_motion { "reduced" } else { "full" }), ok),
@@ -20563,7 +20695,7 @@ impl DemoApp {
 
     /// The vertical page list: App pages, then Agent pages under their own
     /// heading, each with a line of what is set there.
-    fn settings_rail(&mut self, ui: &mut egui::Ui, w: f32, summaries: &[(String, Color32); 6]) {
+    fn settings_rail(&mut self, ui: &mut egui::Ui, w: f32, summaries: &[(String, Color32); 7]) {
         for (gi, pages) in [&SettingsPage::APP[..], &SettingsPage::AGENT[..]].into_iter().enumerate() {
             if gi > 0 {
                 ui.add_space(12.0);
@@ -20704,6 +20836,7 @@ impl DemoApp {
                 ui.add_space(if titled { 16.0 } else { 10.0 });
                 match page {
                     SettingsPage::Audio => self.settings_audio_page(ui, actions),
+                    SettingsPage::Midi => self.settings_midi_page(ui, actions),
                     SettingsPage::Session => self.settings_session_page(ui, actions),
                     SettingsPage::Show => self.settings_show_page(ui, actions),
                     SettingsPage::Display => self.settings_display_page(ui, actions),
@@ -21469,6 +21602,7 @@ impl DemoApp {
                 Ok(msg) => self.settings_msg = msg,
                 Err(e) => self.settings_msg = format!("Buffer size failed: {e}"),
             },
+            SettingsAction::MidiInput(action) => self.apply_midi_input_action(action),
             SettingsAction::Plugins(action) => self.apply_plugin_folder_action(action),
         }
     }
@@ -23942,7 +24076,15 @@ impl DemoApp {
         }
         let input = match args.get("input").and_then(|v| v.as_str()) {
             Some("") => Some(None),
-            Some(name) => Some(Some(self.clock_in.input_key(name)?)),
+            Some(name) => {
+                let mapped = self
+                    .midi_input_names
+                    .iter()
+                    .find(|(_, alias)| alias.eq_ignore_ascii_case(name.trim()))
+                    .map(|(k, _)| k.as_str())
+                    .unwrap_or(name);
+                Some(Some(self.clock_in.input_key(mapped)?))
+            }
             None => None,
         };
         if follow == Some(true) && cfg.enabled {
@@ -24517,6 +24659,7 @@ impl DemoApp {
             || self.save_chain_dialog.is_some()
             || self.load_rig_dialog.is_some()
             || self.rename_rig_dialog.is_some()
+            || self.rename_midi_port_dialog.is_some()
             || self.strip_rename.is_some()
             // The quick-add picker owns keys and clicks while it is open (#307).
             || self.quick_add.is_some()
@@ -24689,6 +24832,7 @@ impl DemoApp {
             }
             let modal_open = self.confirm_delete_rig.is_some()
                 || self.rename_rig_dialog.is_some()
+                || self.rename_midi_port_dialog.is_some()
                 || self.save_rig_dialog.is_some()
                 || self.save_chain_dialog.is_some()
                 || self.load_rig_dialog.is_some();
@@ -24718,6 +24862,7 @@ impl DemoApp {
                 else if self.confirm_remove_song.is_some() { self.confirm_remove_song = None; }
                 else if self.confirm_remove_part.is_some() { self.confirm_remove_part = None; }
                 else if self.stage_view == StageView::Matrix && self.rule_editor.is_some() { self.rule_editor = None; }
+                else if self.stage_view == StageView::Settings && self.settings_page == SettingsPage::Midi && self.midi_input_edit.is_some() { self.midi_input_edit = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_backing_open.is_some() { self.setlist_backing_open = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_import_open { self.setlist_import_open = false; }
                 else if self.confirm_session.is_some() { self.confirm_session = None; }
@@ -28348,6 +28493,7 @@ impl DemoApp {
             },
             "midi": {
                 "midi_through": self.midi_through_pref,
+                "input_names": self.midi_input_names,
             },
             "audio": {
                 "backend": self.audio_backend.as_str(),
@@ -28458,6 +28604,14 @@ impl DemoApp {
         let system_ime = obj.get("system_ime").map(|v| parse_bool("system_ime", v)).transpose()?;
         let plugin_sandbox = obj.get("plugin_sandbox").map(|v| parse_bool("plugin_sandbox", v)).transpose()?;
         let midi_through = obj.get("midi_through").map(|v| parse_bool("midi_through", v)).transpose()?;
+        let midi_input_names_patch = match obj.get("midi_input_names") {
+            None => None,
+            Some(v) => Some(
+                v.as_object()
+                    .ok_or("midi_input_names must be an object mapping port keys to strings or null")?
+                    .clone(),
+            ),
+        };
 
         let mut show_mode_dirty = false;
         if let Some(secs) = leave_hold {
@@ -28540,6 +28694,14 @@ impl DemoApp {
             self.midi_through_pref = on;
             let _ = crate::config::save_midi_through(on);
             changed.push("midi_through");
+        }
+        if let Some(patch) = midi_input_names_patch {
+            let mut next = self.midi_input_names.clone();
+            crate::config::apply_midi_input_names_patch(&mut next, &patch)?;
+            self.midi_input_names = next;
+            self.refresh_hw_status();
+            let _ = crate::config::save_midi_input_names(&self.midi_input_names);
+            changed.push("midi_input_names");
         }
 
         if changed.is_empty() {
@@ -31180,8 +31342,15 @@ impl DemoApp {
     /// client prefix/suffix, then the event.
     fn midi_event_text(&self, src: SourceId, what: &str) -> String {
         let dev = match src {
-            SourceId::Hardware(d) => self.hw_devices.get(d as usize)
-                .map(|n| { let k = midi_port_key(n); k.split_once(':').map_or(k, |(_, port)| port).trim().to_string() })
+            SourceId::Hardware(d) => self
+                .midi_input_alias(d)
+                .map(str::to_string)
+                .or_else(|| {
+                    self.hw_devices.get(d as usize).map(|n| {
+                        let k = midi_port_key(n);
+                        k.split_once(':').map_or(k, |(_, port)| port).trim().to_string()
+                    })
+                })
                 .unwrap_or_else(|| format!("HW {d}")),
             SourceId::Keys => "Keyboard".into(),
             other => format!("{other:?}"),
@@ -32617,6 +32786,7 @@ impl DemoApp {
         self.nav_rig_menu_ui(&ctx);
         self.delete_rig_modal(&ctx);
         self.rename_rig_modal(&ctx);
+        self.rename_midi_port_modal(&ctx);
         self.save_rig_modal(&ctx);
         self.save_chain_modal(&ctx);
         self.load_rig_modal(&ctx);
@@ -45187,6 +45357,7 @@ mod window_size_layout_tests {
             ("bass keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Bass)]),
             ("wind keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Wind)]),
             ("drums keyboard", &|a| a.rig_types = vec![Some(crate::keyboard::KeyboardType::Drums)]),
+            ("settings-midi", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Midi }),
             ("settings-session", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Session }),
             ("settings-show", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Show }),
             ("settings-display", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Display }),
@@ -45931,6 +46102,7 @@ mod offline_shots {
                 a.settings_page = SettingsPage::Audio;
                 a.audio_doctor = super::audio_doctor::tests::sample_state();
             }),
+            ("settings-midi", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Midi }),
             ("settings-session", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Session }),
             ("settings-show", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Show }),
             ("settings-display", &|a| { a.stage_view = StageView::Settings; a.settings_page = SettingsPage::Display }),

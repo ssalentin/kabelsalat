@@ -349,6 +349,8 @@ impl DemoApp {
                 match self.set_permanent_program_device(device, port.clone(), on) {
                     Ok(()) => {
                         let name = port
+                            .as_deref()
+                            .map(|p| self.midi_input_alias_for_key(p).unwrap_or(p).to_string())
                             .or_else(|| device.map(|d| self.hw_device_label(d)))
                             .unwrap_or_else(|| "Device".into());
                         self.settings_msg = if on {
@@ -658,7 +660,8 @@ impl DemoApp {
         }
         for port in &self.config_show_controls.program_devices {
             if !seen_ports.iter().any(|p| p == port) {
-                rows.push((None, Some(port.clone()), format!("{port} (offline)"), false, true));
+                let shown = self.midi_input_alias_for_key(port).unwrap_or(port);
+                rows.push((None, Some(port.clone()), format!("{shown} (offline)"), false, true));
             }
         }
         rows
@@ -910,20 +913,7 @@ impl DemoApp {
             }
         }
 
-        // 3. MIDI & config info
-        Self::settings_gap(ui);
-        let through_on = self.midi_through_pref;
-        let through_env = std::env::var_os("KABELSALAT_MIDI_THROUGH").is_some();
-        let through_desc = if through_env {
-            "Lists ALSA's kernel Midi Through port as a hardware port (overridden by KABELSALAT_MIDI_THROUGH)."
-        } else {
-            "Lists ALSA's kernel Midi Through port alongside hardware controllers for loopback or virtual routing."
-        };
-        Self::settings_row(ui, "ALSA Midi Through", through_desc, |ui| {
-            if theme::chip_button(ui, if through_on { "On" } else { "Off" }, through_on).clicked() {
-                actions.push(SettingsAction::ToggleMidiThrough);
-            }
-        });
+        // 3. Config info (ALSA Midi Through now lives on Settings → MIDI)
         Self::settings_gap(ui);
         let cfg_display = crate::plugin_dirs::display(&crate::config::config_path());
         Self::settings_row(
@@ -951,7 +941,8 @@ impl DemoApp {
             .and_then(|e| e.device_port.as_ref())
         {
             if !device_opts.iter().any(|(k, _)| k.as_deref() == Some(port.as_str())) {
-                device_opts.push((Some(port.clone()), format!("{port} (offline)")));
+                let shown = self.midi_input_alias_for_key(port).unwrap_or(port);
+                device_opts.push((Some(port.clone()), format!("{shown} (offline)")));
             }
         }
 
@@ -1101,7 +1092,11 @@ impl DemoApp {
                         m.insert("label".into(), serde_json::json!(crate::setlist::msg_label(saved.msg)));
                         m.insert("device".into(), serde_json::Value::Null);
                         m.insert("device_port".into(), serde_json::json!(saved.device));
-                        m.insert("device_name".into(), serde_json::json!(saved.device));
+                        let dev_name = saved
+                            .device
+                            .as_deref()
+                            .map(|p| self.midi_input_alias_for_key(p).unwrap_or(p));
+                        m.insert("device_name".into(), serde_json::json!(dev_name));
                         m.insert("connected".into(), serde_json::json!(false));
                         m.insert("scope".into(), serde_json::json!("global"));
                         if let Some(ch) = saved.channel {
@@ -1158,10 +1153,11 @@ impl DemoApp {
         }
         for port in &self.config_show_controls.program_devices {
             if !seen_ports.iter().any(|p| p == port) {
+                let name = self.midi_input_alias_for_key(port).unwrap_or(port);
                 programs.push(serde_json::json!({
                     "device": serde_json::Value::Null,
                     "device_port": port,
-                    "name": port,
+                    "name": name,
                     "on": true,
                     "connected": false,
                 }));

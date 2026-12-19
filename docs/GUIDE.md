@@ -702,10 +702,10 @@ MIDI, mix, configure stage outputs, and manage setlists:
 }
 ```
 
-The MCP server exposes **12 focused workflow tools**, **5 live JSON resources**,
-and **5 starter prompts**:
+The MCP server exposes **13 focused workflow tools**, **5 live JSON resources**,
+and **6 starter prompts**:
 
-- **12 tools:**
+- **13 tools:**
   - `inspect` *(read-only)* — query `graph`, `status`, `engine_info`, `rigs`, `channels`, `plugins`, `midi_fx`, `plugin_details`, `params`, `sessions`, `rig_presets`, `fx_chains`, `sends`, `output_routes`, `strip_knobs`, `matrix`, `cc_maps`, `instrument_profiles`, `setlist`, `show_controls`, `keyboard`, `macros`, `audio_outputs`, `audio_devices`, `midi_clock`, `plugin_folders`, `config`
   - `patch` — `add_node`, `remove_node`, `duplicate_node`, `rename_node`, `set_bypass`, `connect`, `disconnect`, `add_insert`, `remove_insert`, `save_fx_chain`, `insert_fx_chain`, `set_param`, `reset_params`, `randomize_params`, `set_audio_in`, `set_plugin_favorite`, `flip_rack`
   - `manage_racks` — `add`, `clone`, `rename`, `delete` (`confirm: true`), `select` (`only` focus mode), `save_preset`, `load_preset`, `load_rigs`
@@ -714,18 +714,20 @@ and **5 starter prompts**:
   - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`
   - `manage_setlist` — `set_song`, `select_part`, `add_song_from_session`, `set_show_mode`, `set_show_control`
   - `transport` — `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, `set_count_in`, `play_file`, `stop_file`, `set_player`
-  - `play_notes` — `play_note`, `note_on`, `note_off`, `panic`, `set_octave`, `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`
+  - `play_notes` — `play_note` (single `note` or `notes` chord array 1..=12, optional `listen_secs` to capture Master Out from the attack), `note_on`, `note_off`, `panic`, `set_octave`, `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`
   - `macros` — `set`, `delete`, `set_morph`
   - `audio_settings` — `set_output`, `set_backend`, `set_buffer_size`, `set_midi_clock`, `reset_peaks`, `add_plugin_folder`, `remove_plugin_folder`, `set_config`
   - `audio_doctor` *(read-only)* — run Linux audio diagnostics
+  - `listen_master` *(read-only)* — capture live Master Out audio (post-inserts, post-limiter, post-volume, pre-stage-output matrix) as native MCP `audio/wav` `AudioContent` plus objective measurements (`peak_dbfs`, `rms_dbfs`, `crest_db`, `clipped`, `near_ceiling_pct`, `stereo_correlation`, `lr_balance_db`, `spectral_centroid_hz`, `fundamental_hz`, and 4-band `bands_db`). Options: `seconds` (`0.25..=15.0`, default `4.0`), `wait_for_signal` (`true` waits up to `wait_secs` for audio above `threshold_db` with a 150 ms pre-roll so attacks are preserved), `sample_rate` (default `24000`, min `8000`), `channels` (`"stereo"` or `"mono"`), `include_audio` (`false` returns metrics only), and `save_wav` (`true` keeps up to 5 rolling temp WAV files and returns `wav_path`).
 - **5 JSON resources (`application/json`):** `kabelsalat://status`,
   `kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://setlist`,
   `kabelsalat://mixer`.
-- **5 prompts:** `build-rig`, `setup-keyboard-split`, `mix-check`,
-  `setup-setlist`, `troubleshoot-audio`.
+- **6 prompts:** `build-rig`, `setup-keyboard-split`, `mix-check`,
+  `setup-setlist`, `troubleshoot-audio`, `listen-and-improve`.
 - **Live feedback & safety:** units touched by an agent highlight in the rack,
   the top bar displays connection status with one-click pause (synced with
-  **Settings → MCP**; read-only tools like `inspect` and `audio_doctor` still
-  answer while paused), and **Ctrl+Z** undoes an agent's edit burst in one step.
+  **Settings → MCP**; read-only tools like `inspect`, `audio_doctor`, and
+  `listen_master` still answer while paused), and **Ctrl+Z** undoes an agent's
+  edit burst in one step.
 
 <p align="center"><img src="shots/settings-mcp.png" width="85%" alt="Settings → MCP showing live MCP bridge status, Pause/Resume control, Unix socket path, and one-click Copy JSON and Copy command snippets"/></p>

@@ -140,6 +140,27 @@ impl Spectrum {
         (above / total) as f32
     }
 
+    /// Share of the power within `[lo_hz, hi_hz)` (0..1).
+    pub fn band_share(&self, lo_hz: f32, hi_hz: f32) -> f32 {
+        let total = self.total();
+        if total <= 0.0 || hi_hz <= lo_hz {
+            return 0.0;
+        }
+        let lo = lo_hz as f64;
+        let hi = hi_hz as f64;
+        let inside: f64 = self
+            .power
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| {
+                let f = *k as f64 * self.bin_hz;
+                f >= lo && f < hi
+            })
+            .map(|(_, p)| p)
+            .sum();
+        (inside / total) as f32
+    }
+
     /// Share of the power that is not at a multiple of `f0` (0..1): aliases
     /// of partials folded back from above Nyquist, intermodulation, noise.
     /// A harmonic is the window's main lobe and a little more around k·f0
@@ -430,6 +451,15 @@ mod tests {
         assert!(peak(&w) <= 1.0 && peak(&p) < 1.0, "in range: {} {}", peak(&w), peak(&p));
         assert!(white(1).take(64).eq(white(1).take(64)) && !white(1).take(64).eq(white(2).take(64)));
         assert!(pink(3).take(64).eq(pink(3).take(64)));
+    }
+
+    #[test]
+    fn band_share_isolates_a_tone_into_its_band() {
+        let s = Spectrum::of(&tone(0.5, &[(440.0, 0.5)]), SR);
+        assert!(s.band_share(120.0, 500.0) > 0.95, "440 Hz belongs in 120..500 Hz");
+        assert!(s.band_share(4000.0, SR * 0.5) < 0.01, "440 Hz has ~0 power above 4 kHz");
+        assert_eq!(s.band_share(500.0, 120.0), 0.0, "empty/inverted band returns 0");
+        assert_eq!(Spectrum::of(&vec![0.0; 1024], SR).band_share(120.0, 500.0), 0.0);
     }
 
     #[test]

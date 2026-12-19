@@ -238,7 +238,16 @@ keyboard, hardware MIDI ports, virtual ports, MIDI FX strips) across
 destinations. Each cell configures channel filtering, key-range splits,
 semitone transpose, and velocity filtering.
 
-<p align="center"><img src="shots/matrix.png" width="85%" alt="The MIDI matrix: keyboard and hardware sources routed to two racks"/></p>
+Click **Rename** or double-click any individual hardware MIDI input port row
+(or open **Settings → MIDI**) to give that port a permanent custom name across
+all sessions — for example naming port 1 of a multi-port interface
+*Nordklavier* and port 2 *Yamaha N100*. Names persist in `config.json`
+(`midi_input_names`, keyed by stable ALSA port name without client numbers),
+and MCP publishes them in `inspect` (`what: "matrix"`) and
+`kabelsalat://matrix` so agents can route directly by custom name (e.g.
+`route_midi(action="set_cell", source="Nordklavier", ...)`).
+
+<p align="center"><img src="shots/matrix.png" width="85%" alt="The MIDI matrix: keyboard and renamed hardware MIDI input ports routed to two racks"/></p>
 
 ### Put MIDI effects in front of an instrument
 
@@ -602,9 +611,12 @@ instruments so bindings work in Show mode and at block latency.
 Global preferences persist in `~/.config/kabelsalat/config.json` across
 sessions and templates:
 
+- **Settings → MIDI:** persistent custom names for individual hardware MIDI
+  input ports across all sessions (even per port on multi-port interfaces and
+  for offline ports), plus the **ALSA Midi Through** toggle.
 - **Settings → Show:** Show mode exit hold duration, 12/24h clock format, song
-  notes and rack meter visibility, **Start in Show mode**, **ALSA Midi Through**,
-  and permanent port-keyed **Show controls** (**Learn** or inline **Edit** by
+  notes and rack meter visibility, **Start in Show mode**, and permanent
+  port-keyed **Show controls** (**Learn** or inline **Edit** by
   CC/Note/Program, channel, and MIDI port name).
 - **Settings → Session:** **Reopen last session**, **Reopen last rack** (enabled
   by default — reloads the last saved or opened rack at startup unless a session
@@ -619,7 +631,9 @@ Environment overrides (`KABELSALAT_UI_SCALE`, `KABELSALAT_IME`,
 take precedence when set. MCP reads/updates config via `inspect` (`what:
 "config"`) and `audio_settings` (`set_config`).
 
-<p align="center"><img src="shots/settings-show.png" width="85%" alt="Settings → Show: Show mode preferences, permanent MIDI Show controls with Edit and Learn, program change song selection, and ALSA Midi Through"/></p>
+<p align="center"><img src="shots/settings-midi.png" width="85%" alt="Settings → MIDI showing individually named hardware MIDI input ports, an offline saved port, and ALSA Midi Through"/></p>
+
+<p align="center"><img src="shots/settings-show.png" width="85%" alt="Settings → Show: Show mode preferences, permanent MIDI Show controls with Edit and Learn, and program change song selection"/></p>
 
 ### Play along with a backing track
 
@@ -702,7 +716,7 @@ MIDI, mix, configure stage outputs, and manage setlists:
 }
 ```
 
-The MCP server exposes **13 focused workflow tools**, **5 live JSON resources**,
+The MCP server exposes **13 focused workflow tools**, **6 live JSON resources**,
 and **6 starter prompts**:
 
 - **13 tools:**
@@ -711,7 +725,7 @@ and **6 starter prompts**:
   - `manage_racks` — `add`, `clone`, `rename`, `delete` (`confirm: true`), `select` (`only` focus mode), `save_preset`, `load_preset`, `load_rigs`
   - `manage_session` — `save`, `load`, `load_template`, `undo`, `redo`, `set_rack_locked`
   - `mix` — `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, `collapse_strip`, `set_strip_knob`
-  - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`
+  - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name` (accepts renamed port names for `source` and `device` when attached)
   - `manage_setlist` — `set_song`, `select_part`, `add_song_from_session`, `set_show_mode`, `set_show_control`
   - `transport` — `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, `set_count_in`, `play_file`, `stop_file`, `set_player`
   - `play_notes` — `play_note` (single `note` or `notes` chord array 1..=12, optional `listen_secs` to capture Master Out from the attack), `note_on`, `note_off`, `panic`, `set_octave`, `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`
@@ -719,9 +733,9 @@ and **6 starter prompts**:
   - `audio_settings` — `set_output`, `set_backend`, `set_buffer_size`, `set_midi_clock`, `reset_peaks`, `add_plugin_folder`, `remove_plugin_folder`, `set_config`
   - `audio_doctor` *(read-only)* — run Linux audio diagnostics
   - `listen_master` *(read-only)* — capture live Master Out audio (post-inserts, post-limiter, post-volume, pre-stage-output matrix) as native MCP `audio/wav` `AudioContent` plus objective measurements (`peak_dbfs`, `rms_dbfs`, `crest_db`, `clipped`, `near_ceiling_pct`, `stereo_correlation`, `lr_balance_db`, `spectral_centroid_hz`, `fundamental_hz`, and 4-band `bands_db`). Options: `seconds` (`0.25..=15.0`, default `4.0`), `wait_for_signal` (`true` waits up to `wait_secs` for audio above `threshold_db` with a 150 ms pre-roll so attacks are preserved), `sample_rate` (default `24000`, min `8000`), `channels` (`"stereo"` or `"mono"`), `include_audio` (`false` returns metrics only), and `save_wav` (`true` keeps up to 5 rolling temp WAV files and returns `wav_path`).
-- **5 JSON resources (`application/json`):** `kabelsalat://status`,
-  `kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://setlist`,
-  `kabelsalat://mixer`.
+- **6 JSON resources (`application/json`):** `kabelsalat://status`,
+  `kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://matrix`,
+  `kabelsalat://setlist`, `kabelsalat://mixer`.
 - **6 prompts:** `build-rig`, `setup-keyboard-split`, `mix-check`,
   `setup-setlist`, `troubleshoot-audio`, `listen-and-improve`.
 - **Live feedback & safety:** units touched by an agent highlight in the rack,

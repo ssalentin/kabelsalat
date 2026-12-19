@@ -1,0 +1,2 @@
+### Added
+- **Persistent per-port MIDI input names:** rename individual hardware MIDI input ports permanently across all sessions (including separate ports on multi-port interfaces) from the MIDI Matrix or **Settings → MIDI**, stored in `config.json` under `midi_input_names` by stable port key. MCP publishes the matrix and renamed ports via `inspect(what="matrix")` and the new `kabelsalat://matrix` resource, adds `route_midi(action="set_input_name")`, and accepts custom port names directly in `route_midi` and `inspect(what="cc_maps")`.

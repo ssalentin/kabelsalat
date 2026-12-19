@@ -377,6 +377,8 @@ pub const UI_SCALE_FIELD: &str = "ui_scale";
 pub const SYSTEM_IME_FIELD: &str = "system_ime";
 pub const PLUGIN_SANDBOX_FIELD: &str = "plugin_sandbox";
 pub const MIDI_THROUGH_FIELD: &str = "midi_through";
+pub const MIDI_INPUT_NAMES_FIELD: &str = "midi_input_names";
+pub const MAX_MIDI_INPUT_NAME_LEN: usize = 48;
 
 pub const LEAVE_HOLD_CHOICES: &[f32] = &[0.5, 1.0, 2.0, 3.0];
 pub const DEFAULT_LEAVE_HOLD_SECS: f32 = 1.0;
@@ -1150,6 +1152,132 @@ pub fn save_midi_through(on: bool) -> std::io::Result<()> {
     save_midi_through_to(&config_path(), on)
 }
 
+// ---------------------------------------------------------------------------
+// Persistent per-port MIDI input names (keyed by individual stable port key)
+// ---------------------------------------------------------------------------
+
+/// Clean a custom MIDI input port name: replace control characters with spaces,
+/// trim whitespace, and clamp to [`MAX_MIDI_INPUT_NAME_LEN`] characters.
+/// Returns `None` when empty so empty strings clear an alias.
+pub fn normalize_midi_input_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let limited: String = trimmed.chars().take(MAX_MIDI_INPUT_NAME_LEN).collect();
+    let final_name = limited.trim();
+    (!final_name.is_empty()).then(|| final_name.to_string())
+}
+
+/// Normalize a map of individual MIDI input port aliases, stripping trailing
+/// ALSA `client:port` numbers from keys and dropping empty keys or aliases.
+pub fn normalize_midi_input_names(
+    raw: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (raw_key, raw_name) in raw {
+        let key = crate::clocksend::midi_port_key(raw_key.trim()).trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(name) = normalize_midi_input_name(&raw_name) {
+            out.insert(key.to_string(), name);
+        }
+    }
+    out
+}
+
+/// Validate and apply a JSON object patch onto `target` (`midi_input_names`).
+/// String values set/normalize aliases (empty string clears); `null` clears.
+/// Validation runs completely before mutating `target`. Returns sorted changed keys.
+pub fn apply_midi_input_names_patch(
+    target: &mut std::collections::BTreeMap<String, String>,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, String> {
+    let mut updates: Vec<(String, Option<String>)> = Vec::with_capacity(patch.len());
+    for (raw_key, val) in patch {
+        let key = crate::clocksend::midi_port_key(raw_key.trim()).trim();
+        if key.is_empty() {
+            return Err("midi_input_names keys must be non-empty MIDI port keys".into());
+        }
+        let next = match val {
+            Value::Null => None,
+            Value::String(s) => normalize_midi_input_name(s),
+            _ => {
+                return Err(format!(
+                    "midi_input_names['{raw_key}'] must be a string or null"
+                ));
+            }
+        };
+        updates.push((key.to_string(), next));
+    }
+    let mut changed = Vec::new();
+    for (key, next) in updates {
+        let prev = target.get(&key).cloned();
+        if prev != next {
+            match next {
+                Some(name) => {
+                    target.insert(key.clone(), name);
+                }
+                None => {
+                    target.remove(&key);
+                }
+            }
+            changed.push(key);
+        } else if next.is_none() {
+            target.remove(&key);
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    Ok(changed)
+}
+
+/// Load persisted per-port MIDI input aliases from `path`. Malformed entries
+/// are ignored individually so a single bad value never drops the whole map.
+pub fn load_midi_input_names_from(path: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut raw = std::collections::BTreeMap::new();
+    if let Some(Value::Object(obj)) = load_config_value_from(path, MIDI_INPUT_NAMES_FIELD) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                raw.insert(k, s.to_string());
+            }
+        }
+    }
+    normalize_midi_input_names(raw)
+}
+
+/// Persist normalized per-port MIDI input aliases to `path`, preserving unrelated fields.
+pub fn save_midi_input_names_to(
+    path: &Path,
+    names: &std::collections::BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    let clean = normalize_midi_input_names(names.clone());
+    save_config_values_to(path, &[(MIDI_INPUT_NAMES_FIELD, json!(clean))])
+}
+
+/// Persisted per-port MIDI input aliases in config.json (empty under `cfg(test)`, rule 37).
+pub fn load_midi_input_names() -> std::collections::BTreeMap<String, String> {
+    if cfg!(test) {
+        return std::collections::BTreeMap::new();
+    }
+    load_midi_input_names_from(&config_path())
+}
+
+/// Save per-port MIDI input aliases to config.json (no-op under `cfg(test)`, rule 37).
+pub fn save_midi_input_names(
+    names: &std::collections::BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    save_midi_input_names_to(&config_path(), names)
+}
+
 /// Read process-wide config flags once at startup (no-op under `cfg(test)`, rule 37).
 pub fn init() {
     if cfg!(test) {
@@ -1517,5 +1645,74 @@ mod tests {
         save_cable_opacity_to(&p, 0.75).unwrap();
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(raw["other"], json!(true), "preserves unrelated config fields");
+    }
+
+    #[test]
+    fn midi_input_names_persist_per_port_normalize_and_preserve_unrelated_fields() {
+        let dir = ScratchDir::new("midi-input-names");
+        let p = dir.0.join("config.json");
+        std::fs::write(&p, r#"{"openrouter_api_key": "keep-secret"}"#).unwrap();
+
+        let port1_raw = "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 24:0";
+        let port2_raw = "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 2 24:1";
+        let port1_key = "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1";
+        let port2_key = "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 2";
+
+        let mut names = std::collections::BTreeMap::new();
+        names.insert(port1_raw.into(), "  Nord\nklavier  ".into());
+        names.insert(port2_raw.into(), "Yamaha N100".into());
+        names.insert("   ".into(), "Dropped Empty Key".into());
+        names.insert("EmptyAlias:Port 1 12:0".into(), "   \t\n  ".into());
+        names.insert("Long:Port 1".into(), "A".repeat(80));
+        save_midi_input_names_to(&p, &names).unwrap();
+
+        let loaded = load_midi_input_names_from(&p);
+        assert_eq!(loaded.get(port1_key).map(String::as_str), Some("Nord klavier"));
+        assert_eq!(loaded.get(port2_key).map(String::as_str), Some("Yamaha N100"));
+        assert_eq!(loaded.get("Long:Port 1").map(String::len), Some(MAX_MIDI_INPUT_NAME_LEN));
+        assert_eq!(loaded.len(), 3, "empty key and empty alias dropped");
+
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["openrouter_api_key"], "keep-secret");
+        assert!(raw[MIDI_INPUT_NAMES_FIELD].get(port1_key).is_some());
+        assert!(raw[MIDI_INPUT_NAMES_FIELD].get(port2_key).is_some());
+
+        // Malformed non-string entries are ignored on load without losing valid aliases.
+        std::fs::write(
+            &p,
+            r#"{
+                "midi_input_names": {
+                    "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 28:0": "Nordklavier",
+                    "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 2 28:1": 42,
+                    "Broken:Port": null
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut target = load_midi_input_names_from(&p);
+        assert_eq!(target.len(), 1);
+        assert_eq!(target.get(port1_key).map(String::as_str), Some("Nordklavier"));
+
+        // Patching validates atomically before mutating.
+        let bad = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            port2_raw: "Yamaha N100",
+            "BadPort": 123
+        }))
+        .unwrap();
+        assert!(apply_midi_input_names_patch(&mut target, &bad).is_err());
+        assert!(!target.contains_key(port2_key), "failed patch must not partially mutate");
+
+        // Patching sets, clears via null, and clears via empty string.
+        let patch = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            port1_raw: null,
+            port2_raw: "Yamaha N100",
+            "Third:Port 1 30:0": "   "
+        }))
+        .unwrap();
+        let changed = apply_midi_input_names_patch(&mut target, &patch).unwrap();
+        assert_eq!(changed, vec![port1_key.to_string(), port2_key.to_string()]);
+        assert!(!target.contains_key(port1_key));
+        assert_eq!(target.get(port2_key).map(String::as_str), Some("Yamaha N100"));
+        assert_eq!(target.len(), 1);
     }
 }

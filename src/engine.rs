@@ -2281,6 +2281,8 @@ pub struct GraphEngine {
     /// MIDI clock send (#85): the song position, published every block.
     clock_pos: Option<Arc<crate::clocksend::ClockPos>>,
     out_peak: Arc<AtomicU32>,
+    /// Optional lock-free Master Out tap for external MCP audio monitoring.
+    master_tap: Option<crate::master_tap::MasterTap>,
     // Per-edge audio levels (source node's block peak), published per block.
     edge_levels: Arc<EdgeLevels>,
     /// Render time per voice and effect (Engine Info), written per block.
@@ -2561,6 +2563,7 @@ impl GraphEngine {
             transport_dirty: false,
             clock_pos: None,
             out_peak: Arc::new(AtomicU32::new(0)),
+            master_tap: None,
             edge_levels: Arc::new(EdgeLevels::new()),
             node_timer: crate::engine_info::NodeTimer::new(),
             matrix,
@@ -4526,6 +4529,10 @@ impl GraphEngine {
 
     pub fn level_handle(&self) -> Arc<AtomicU32> {
         self.out_peak.clone()
+    }
+
+    pub fn set_master_tap(&mut self, tap: crate::master_tap::MasterTap) {
+        self.master_tap = Some(tap);
     }
 
     /// The LV2 nodes whose instance the loader thread has attached, MIDI
@@ -8127,6 +8134,13 @@ impl GraphEngine {
             peak = self.master_lim.process_block(acc, data, ch, drive, vol);
             hw_ready = true;
         }
+        if let Some(tap) = &mut self.master_tap {
+            if hw_ready {
+                tap.push_stereo(data, ch);
+            } else {
+                tap.push_silence(frames);
+            }
+        }
         // The stage output matrix (#399), last: the taps above heard the
         // master on the first two channels, wherever it plays.
         if hw_ready && self.hw_active {
@@ -8532,6 +8546,53 @@ mod macros_test;
 
 #[cfg(test)]
 mod master_limiter_tests {
+    #[test]
+    fn master_tap_captures_master_before_stage_output_routing() {
+        use crate::control::{command_bus, name_bytes, Command, DspKind, Graph, NodeKind, OutChannels, OutSource, PortKind, PortRef};
+
+        let mut g = Graph::default();
+        let metro = g.add_node(NodeKind::Dsp(DspKind::Metronome), name_bytes("Metro"));
+        let master = g.add_node(NodeKind::MasterOut, name_bytes("Master"));
+        assert!(g.connect_with_id(1, PortRef { node: metro, port: 0 }, PortRef { node: master, port: 0 }, PortKind::Audio));
+
+        let (mut bus, drain) = command_bus();
+        let mut engine = super::GraphEngine::new(g, drain, 48_000.0, vec![]);
+        let (tap, capture) = crate::master_tap::tap(48_000);
+        engine.set_master_tap(tap);
+        let armed = capture.arm().unwrap();
+
+        // Start metronome and route Master to stage output channels 3-4 (ch=4).
+        assert!(bus.send(Command::SetBpm { bpm: 240.0 }));
+        assert!(bus.send(Command::SetNodePlaying { node: metro, playing: true }));
+        assert!(bus.send(Command::SetOutRoute {
+            source: OutSource::Master,
+            to: Some(OutChannels { first: 2, mono: false, level: 1.0, pan: 0.0 }),
+        }));
+
+        let mut buf = vec![0.0f32; 256 * 4];
+        let mut out_12_peak = 0.0f32;
+        let mut out_34_peak = 0.0f32;
+        for _ in 0..60 {
+            engine.render(&mut buf, 4);
+            for frame in buf.chunks_exact(4) {
+                out_12_peak = out_12_peak.max(frame[0].abs()).max(frame[1].abs());
+                out_34_peak = out_34_peak.max(frame[2].abs()).max(frame[3].abs());
+            }
+        }
+        assert!(out_12_peak < 1e-6, "stage routing moved master off ch 1-2: {out_12_peak}");
+        assert!(out_34_peak > 0.05, "stage routing plays master on ch 3-4: {out_34_peak}");
+
+        let opts = crate::master_tap::CaptureRequest {
+            seconds: Some(0.25),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+        let captured = armed.record(&opts).unwrap();
+        let tap_peak = captured.clip.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(tap_peak > 0.05, "master tap still captures Master Out pre-routing: {tap_peak}");
+    }
+
     #[test]
     fn master_snapshot_keeps_stereo_peaks_and_limiter_gain() {
         let mut limiter = super::MasterLimiter::new(48000.0);

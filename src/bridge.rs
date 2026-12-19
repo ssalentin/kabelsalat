@@ -111,13 +111,13 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// While paused: commands and changing UI tools are refused; queries and
-/// read-only UI tools (`inspect`, `audio_doctor`) still answer.
+/// While paused: commands, play-and-capture, and changing UI tools are refused;
+/// queries (including `capture_master`) and read-only UI tools still answer.
 pub(crate) fn refused_while_paused(req: &Value) -> bool {
     let op = req.get("op").and_then(Value::as_str);
     let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
-    let reads = matches!(tool, "inspect" | "audio_doctor");
-    op == Some("cmd") || (op == Some("ui") && !reads)
+    let reads = matches!(tool, "inspect" | "audio_doctor" | "listen_master");
+    op == Some("cmd") || op == Some("play_and_capture") || (op == Some("ui") && !reads)
 }
 
 const PAUSED_MSG: &str = "external agents are paused in the kabelsalat app — the user can allow them again with the 'Agent paused' chip in the top bar";
@@ -293,11 +293,12 @@ pub fn spawn_with_rigs(
     sample_rate: f64,
     rigs: Arc<Mutex<RigSnapshot>>,
 ) -> anyhow::Result<()> {
-    spawn_at(socket_path(), bus, graph, level, sample_rate, rigs, None)
+    spawn_at(socket_path(), bus, graph, level, sample_rate, rigs, None, None)
 }
 
 /// Like [`spawn_with_rigs`], plus the engine's `GraphPub` so `get_status`
 /// reports live transport, tempo, and count-in state.
+#[allow(dead_code)]
 pub fn spawn_with_state(
     bus: Arc<Mutex<CommandBus>>,
     graph: Arc<Mutex<Graph>>,
@@ -306,9 +307,43 @@ pub fn spawn_with_state(
     rigs: Arc<Mutex<RigSnapshot>>,
     graph_pub: Arc<Mutex<GraphPub>>,
 ) -> anyhow::Result<()> {
-    spawn_at(socket_path(), bus, graph, level, sample_rate, rigs, Some(graph_pub))
+    spawn_at(socket_path(), bus, graph, level, sample_rate, rigs, Some(graph_pub), None)
 }
 
+/// Like [`spawn_with_state`], plus the engine's lock-free [`MasterCapture`] so
+/// attached MCP agents can stream Master Out audio without touching the UI thread.
+pub fn spawn_with_audio(
+    bus: Arc<Mutex<CommandBus>>,
+    graph: Arc<Mutex<Graph>>,
+    level: Arc<AtomicU32>,
+    sample_rate: f64,
+    rigs: Arc<Mutex<RigSnapshot>>,
+    graph_pub: Arc<Mutex<GraphPub>>,
+    master_capture: Arc<crate::master_tap::MasterCapture>,
+) -> anyhow::Result<()> {
+    spawn_at(
+        socket_path(),
+        bus,
+        graph,
+        level,
+        sample_rate,
+        rigs,
+        Some(graph_pub),
+        Some(master_capture),
+    )
+}
+
+const MAX_CONCURRENT_CLIENTS: usize = 16;
+
+struct ActiveClientGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_at(
     path: PathBuf,
     bus: Arc<Mutex<CommandBus>>,
@@ -317,6 +352,7 @@ fn spawn_at(
     sample_rate: f64,
     rigs: Arc<Mutex<RigSnapshot>>,
     graph_pub: Option<Arc<Mutex<GraphPub>>>,
+    master_capture: Option<Arc<crate::master_tap::MasterCapture>>,
 ) -> anyhow::Result<()> {
     if path.exists() {
         // Refuse to steal the socket from a live instance; clean up stale ones.
@@ -335,14 +371,44 @@ fn spawn_at(
     let listener = UnixListener::bind(&path)
         .map_err(|e| anyhow::anyhow!("binding bridge socket {}: {e}", path.display()))?;
     eprintln!("bridge: listening on {}", path.display());
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("kabelsalat-bridge".into())
         .spawn(move || {
-            // Sequential connections: one client at a time, each may pipeline
-            // many request lines. Accept errors are logged, never fatal.
+            // Bounded concurrent connections so a multi-second master audio
+            // capture never blocks concurrent commands, queries, or play_notes.
             for conn in listener.incoming() {
                 match conn {
-                    Ok(stream) => handle_conn(stream, &bus, &graph, &level, sample_rate, &rigs, graph_pub.as_ref()),
+                    Ok(mut stream) => {
+                        if active.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+                            active.fetch_sub(1, Ordering::Relaxed);
+                            let _ = writeln!(stream, "{}", err_reply("bridge busy — too many concurrent clients"));
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        let guard = ActiveClientGuard(active.clone());
+                        let bus = bus.clone();
+                        let graph = graph.clone();
+                        let level = level.clone();
+                        let rigs = rigs.clone();
+                        let graph_pub = graph_pub.clone();
+                        let master_capture = master_capture.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("kabelsalat-bridge-client".into())
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_conn(
+                                    stream,
+                                    &bus,
+                                    &graph,
+                                    &level,
+                                    sample_rate,
+                                    &rigs,
+                                    graph_pub.as_ref(),
+                                    master_capture.as_ref(),
+                                );
+                            });
+                    }
                     Err(e) => eprintln!("bridge: accept error: {e}"),
                 }
             }
@@ -351,6 +417,7 @@ fn spawn_at(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     stream: UnixStream,
     bus: &Arc<Mutex<CommandBus>>,
@@ -359,6 +426,7 @@ fn handle_conn(
     sample_rate: f64,
     rigs: &Arc<Mutex<RigSnapshot>>,
     graph_pub: Option<&Arc<Mutex<GraphPub>>>,
+    master_capture: Option<&Arc<crate::master_tap::MasterCapture>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let mut writer = match stream.try_clone() {
@@ -374,7 +442,7 @@ fn handle_conn(
         if line.trim().is_empty() {
             continue;
         }
-        let reply = handle_line_with_pub(&line, bus, graph, level, sample_rate, rigs, graph_pub);
+        let reply = handle_line_full(&line, bus, graph, level, sample_rate, rigs, graph_pub, master_capture);
         if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
             return;
         }
@@ -409,6 +477,7 @@ fn handle_line(
     handle_line_with_pub(line, bus, graph, level, sample_rate, rigs, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn handle_line_with_pub(
     line: &str,
     bus: &Arc<Mutex<CommandBus>>,
@@ -417,6 +486,20 @@ fn handle_line_with_pub(
     sample_rate: f64,
     rigs: &Arc<Mutex<RigSnapshot>>,
     graph_pub: Option<&Arc<Mutex<GraphPub>>>,
+) -> Value {
+    handle_line_full(line, bus, graph, level, sample_rate, rigs, graph_pub, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_line_full(
+    line: &str,
+    bus: &Arc<Mutex<CommandBus>>,
+    graph: &Arc<Mutex<Graph>>,
+    level: &AtomicU32,
+    sample_rate: f64,
+    rigs: &Arc<Mutex<RigSnapshot>>,
+    graph_pub: Option<&Arc<Mutex<GraphPub>>>,
+    master_capture: Option<&Arc<crate::master_tap::MasterCapture>>,
 ) -> Value {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -493,7 +576,94 @@ fn handle_line_with_pub(
                 Err(e) => err_reply(e),
             }
         }
+        Some("play_and_capture") => {
+            let play_args = req.get("play").cloned().unwrap_or_else(|| json!({}));
+            let cap_req: crate::master_tap::CaptureRequest = match req.get("capture") {
+                Some(v) => match serde_json::from_value(v.clone()) {
+                    Ok(r) => r,
+                    Err(e) => return err_reply(format!("invalid capture args: {e}")),
+                },
+                None => crate::master_tap::CaptureRequest::default(),
+            };
+            let opts = match cap_req.validate() {
+                Ok(o) => o,
+                Err(e) => return err_reply(e),
+            };
+            let Some(cap) = master_capture else {
+                return err_reply("master audio capture is not attached");
+            };
+            let armed = match cap.arm() {
+                Ok(a) => a,
+                Err(e) => return err_reply(e),
+            };
+            let play_reply = match ui_call_within("play_notes".into(), play_args, Duration::from_secs(5)) {
+                Ok(text) => text,
+                Err(e) => {
+                    drop(armed);
+                    return err_reply(e);
+                }
+            };
+            if play_reply.starts_with("error:") {
+                drop(armed);
+                return err_reply(play_reply);
+            }
+            let captured = match armed.record(&opts) {
+                Ok(c) => c,
+                Err(e) => return err_reply(e),
+            };
+            remote.last_ms.store(now_ms(), Ordering::Relaxed);
+            let master_mute = graph_pub
+                .and_then(|p| p.lock().ok())
+                .map(|g| g.master_mute)
+                .unwrap_or(false);
+            let enc = crate::master_tap::encode_capture_for_wire(&captured, &opts, master_mute);
+            json!({
+                "ok": true,
+                "data": {
+                    "play": play_reply,
+                    "meta": enc.meta,
+                    "audio_base64": enc.audio_base64,
+                }
+            })
+        }
         Some("query") => match req.get("name").and_then(Value::as_str) {
+            Some("capture_master") => {
+                let cap_req: crate::master_tap::CaptureRequest = match req.get("args") {
+                    Some(v) => match serde_json::from_value(v.clone()) {
+                        Ok(r) => r,
+                        Err(e) => return err_reply(format!("invalid capture_master args: {e}")),
+                    },
+                    None => crate::master_tap::CaptureRequest::default(),
+                };
+                let opts = match cap_req.validate() {
+                    Ok(o) => o,
+                    Err(e) => return err_reply(e),
+                };
+                let Some(cap) = master_capture else {
+                    return err_reply("master audio capture is not attached");
+                };
+                let armed = match cap.arm() {
+                    Ok(a) => a,
+                    Err(e) => return err_reply(e),
+                };
+                let captured = match armed.record(&opts) {
+                    Ok(c) => c,
+                    Err(e) => return err_reply(e),
+                };
+                remote.last_ms.store(now_ms(), Ordering::Relaxed);
+                let master_mute = graph_pub
+                    .and_then(|p| p.lock().ok())
+                    .map(|g| g.master_mute)
+                    .unwrap_or(false);
+                let enc = crate::master_tap::encode_capture_for_wire(&captured, &opts, master_mute);
+                json!({
+                    "ok": true,
+                    "data": {
+                        "meta": enc.meta,
+                        "audio_base64": enc.audio_base64,
+                    }
+                })
+            }
             Some("get_graph") => {
                 // The engine's publication is authoritative; the UI's copy
                 // only catches up when a frame adopts it (#37). Before the
@@ -570,12 +740,12 @@ fn handle_line_with_pub(
                 }})
             }
             other => err_reply(format!(
-                "unknown query '{}' (use get_graph|get_status|get_rigs)",
+                "unknown query '{}' (use get_graph|get_status|get_rigs|capture_master)",
                 other.unwrap_or("<missing>")
             )),
         },
         other => err_reply(format!(
-            "unknown op '{}' (use cmd|query)",
+            "unknown op '{}' (use cmd|query|ui|play_and_capture)",
             other.unwrap_or("<missing>")
         )),
     }
@@ -809,7 +979,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         // A stale (unbound) socket file must be replaced, not fatal.
         std::fs::write(&path, b"").unwrap();
-        spawn_at(path.clone(), bus.clone(), graph.clone(), level.clone(), 44100.0, rigs.clone(), None).unwrap();
+        spawn_at(path.clone(), bus.clone(), graph.clone(), level.clone(), 44100.0, rigs.clone(), None, None).unwrap();
 
         let mut stream = UnixStream::connect(&path).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -827,7 +997,7 @@ mod tests {
 
         // A second spawn while the first is live must fail, not steal.
         let (bus2, _d2, g2, lv2, rigs2) = fixtures();
-        assert!(spawn_at(path.clone(), bus2, g2, lv2, 48000.0, rigs2, None).is_err());
+        assert!(spawn_at(path.clone(), bus2, g2, lv2, 48000.0, rigs2, None, None).is_err());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -870,9 +1040,77 @@ mod tests {
         assert!(refused_while_paused(&json!({"op": "ui", "tool": "manage_racks", "args": {"action": "add"}})));
         assert!(refused_while_paused(&json!({"op": "ui", "tool": "patch", "args": {"action": "add_node"}})));
         assert!(refused_while_paused(&json!({"op": "ui", "tool": "get_graph", "args": {}})));
+        assert!(refused_while_paused(&json!({"op": "play_and_capture", "play": {"action": "play_note", "note": 60}})));
         assert!(!refused_while_paused(&json!({"op": "ui", "tool": "inspect", "args": {"what": "graph"}})));
         assert!(!refused_while_paused(&json!({"op": "ui", "tool": "audio_doctor", "args": {}})));
+        assert!(!refused_while_paused(&json!({"op": "ui", "tool": "listen_master", "args": {}})));
         assert!(!refused_while_paused(&json!({"op": "query", "name": "get_graph"})));
+        assert!(!refused_while_paused(&json!({"op": "query", "name": "capture_master", "args": {"seconds": 1.0}})));
+    }
+
+    #[test]
+    fn capture_master_query_streams_audio_and_does_not_block_concurrent_requests() {
+        let (bus, _drain, graph, level, rigs) = fixtures();
+        let (mut tap, capture) = crate::master_tap::tap(48_000);
+        let path = std::env::temp_dir().join(format!("ksalat-bridge-cap-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        spawn_at(path.clone(), bus, graph, level, 48_000.0, rigs, None, Some(capture)).unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_prod = stop.clone();
+        let producer = std::thread::spawn(move || {
+            let mut phase = 0.0f64;
+            let mut block = [0.0f32; 256 * 2];
+            while !stop_prod.load(Ordering::Relaxed) {
+                for f in block.chunks_exact_mut(2) {
+                    let s = (2.0 * std::f64::consts::PI * phase).sin() as f32 * 0.4;
+                    phase = (phase + 440.0 / 48_000.0).fract();
+                    f[0] = s;
+                    f[1] = s;
+                }
+                tap.push_stereo(&block, 2);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let p1 = path.clone();
+        let cap_thread = std::thread::spawn(move || -> Value {
+            let mut s = UnixStream::connect(&p1).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            writeln!(s, r#"{{"op":"query","name":"capture_master","args":{{"seconds":0.35,"sample_rate":24000}}}}"#).unwrap();
+            s.flush().unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        });
+
+        // Wait briefly so connection 1 is mid-capture, then send a concurrent get_status.
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = std::time::Instant::now();
+        let mut s2 = UnixStream::connect(&path).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(s2, r#"{{"op":"query","name":"get_status"}}"#).unwrap();
+        s2.flush().unwrap();
+        let mut l2 = String::new();
+        BufReader::new(s2).read_line(&mut l2).unwrap();
+        let elapsed = t0.elapsed();
+        let v2: Value = serde_json::from_str(&l2).unwrap();
+        assert_eq!(v2["ok"], json!(true));
+        assert!(elapsed < Duration::from_millis(200), "concurrent get_status must not wait for capture: {elapsed:?}");
+
+        let v1 = cap_thread.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        producer.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(v1["ok"], json!(true), "{v1}");
+        assert_eq!(v1["data"]["meta"]["sample_rate"], json!(24_000));
+        assert_eq!(v1["data"]["meta"]["channels"], json!(2));
+        assert_eq!(v1["data"]["meta"]["silent"], json!(false));
+        let b64 = v1["data"]["audio_base64"].as_str().expect("base64 wav");
+        let wav = crate::master_tap::base64_decode(b64).expect("valid base64");
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
     }
 
     #[test]

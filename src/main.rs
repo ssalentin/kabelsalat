@@ -33,6 +33,7 @@ mod keyboard;
 mod lv2;
 mod macros;
 mod main_controls;
+mod master_tap;
 mod matrix;
 mod mcp;
 mod instruments;

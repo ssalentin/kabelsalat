@@ -90,7 +90,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 
 **Engine & MCP**
 - **Per-unit CPU overlay (`F3`) & Audio Doctor:** inspect render times per unit and diagnose PipeWire quantum, realtime priority, CPU governor, and USB autosuspend under **Settings → Audio** or `kabelsalat audio-doctor`. → [Audio Doctor](docs/GUIDE.md#diagnose-latency-and-xruns-with-audio-doctor)
-- **First-class MCP server:** control the running app (`kabelsalat mcp --attach`) or a headless engine (`kabelsalat mcp`) through 12 workflow tools, 5 live JSON resources, and 5 starter prompts, with **Settings → MCP** setup snippets, live rack highlights, top-bar pause, and single-step **Ctrl+Z** undo. → [Control kabelsalat from your AI agent (MCP)](docs/GUIDE.md#control-kabelsalat-from-your-ai-agent-mcp)
+- **First-class MCP server:** control the running app (`kabelsalat mcp --attach`) or a headless engine (`kabelsalat mcp`) through 13 workflow tools — including live Master Out audio monitoring (`listen_master`) — 5 live JSON resources, and 6 starter prompts, with **Settings → MCP** setup snippets, live rack highlights, top-bar pause, and single-step **Ctrl+Z** undo. → [Control kabelsalat from your AI agent (MCP)](docs/GUIDE.md#control-kabelsalat-from-your-ai-agent-mcp)
 
 ## Install
 

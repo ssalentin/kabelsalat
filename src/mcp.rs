@@ -87,6 +87,8 @@ struct State {
     graph_pub: Option<Arc<Mutex<GraphPub>>>,
     /// Render time per node (Local: the headless engine's own table).
     node_times: Option<Arc<crate::engine_info::NodeTimes>>,
+    /// Lock-free Master Out tap reader (Local mode; Remote streams over bridge).
+    master_capture: Option<Arc<crate::master_tap::MasterCapture>>,
     count_in_enabled: bool,
     count_in_bars: u8,
     /// Headless CC binding mirror keyed by (source, dest).
@@ -721,12 +723,28 @@ struct PlayNotesArgs {
     /// MIDI note number 0..=127 (`play_note`, `note_on`, `note_off`).
     #[serde(default)]
     note: Option<u8>,
+    /// `play_note`: MIDI note numbers for playing a chord (1..=12 notes, each 0..=127).
+    #[serde(default)]
+    notes: Option<Vec<u8>>,
     /// `play_note`: duration in ms (default 500, clamped 20..=8000).
     #[serde(default)]
     ms: Option<u64>,
     /// `play_note` / `note_on`: velocity 0..=1 (default 0.8).
     #[serde(default)]
     velocity: Option<f32>,
+    /// `play_note`: optionally capture Master Out for this many seconds (0.25..=15.0)
+    /// starting just before the note/chord fires and return audio/wav + measurements.
+    #[serde(default)]
+    listen_secs: Option<f32>,
+    /// `play_note` with `listen_secs`: output sample rate in Hz (default 24000, min 8000).
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    /// `play_note` with `listen_secs`: `"stereo"` (default) or `"mono"`.
+    #[serde(default)]
+    channels: Option<String>,
+    /// `play_note` with `listen_secs`: save a rolling temp WAV file and include `wav_path`.
+    #[serde(default)]
+    save_wav: Option<bool>,
     /// Source (`"keys"` default, `"hw:<d>"`, `"hardware:<port>"`, `"virtual:<port>"`).
     #[serde(default)]
     source: Option<String>,
@@ -941,6 +959,35 @@ struct AudioSettingsArgs {
 /// Arguments for `audio_doctor` (none required).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct AudioDoctorArgs {}
+
+/// Arguments for `listen_master` (read-only live Master Out audio capture).
+#[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
+struct ListenMasterArgs {
+    /// Capture duration in seconds (default 4.0, range 0.25..=15.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seconds: Option<f32>,
+    /// Wait until Master Out exceeds `threshold_db` before recording (keeps a 150 ms pre-roll so attacks are not clipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_for_signal: Option<bool>,
+    /// Maximum seconds to wait when `wait_for_signal` is true (default 8.0, range 0.5..=15.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_secs: Option<f32>,
+    /// Trigger threshold in dBFS when `wait_for_signal` is true (default -55.0, range -90.0..=-6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    threshold_db: Option<f32>,
+    /// Returned WAV sample rate in Hz (default 24000, min 8000; clamped to engine rate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_rate: Option<u32>,
+    /// Returned WAV channel layout: `"stereo"` (default) or `"mono"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channels: Option<String>,
+    /// Include base64 `audio/wav` AudioContent block (default true; false returns measurements only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    include_audio: Option<bool>,
+    /// Save the captured WAV to a rolling temp file (max 5 kept) and return `wav_path` in metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_wav: Option<bool>,
+}
 
 /// Every starter template id, for the "use …" hints.
 fn template_ids() -> String {
@@ -5325,45 +5372,294 @@ impl McpServer {
         tool_err("play_notes(action='set_octave') needs the running app (kabelsalat mcp --attach)")
     }
 
-    /// Play a timed note (automatic note-off after `ms` milliseconds).
-    fn play_note(
+}
+
+fn build_audio_tool_result(
+    mut meta: Value,
+    audio_b64: Option<String>,
+    raw_wav: Option<Vec<u8>>,
+    include_audio: bool,
+    save_wav: bool,
+) -> Result<CallToolResult, McpError> {
+    if save_wav {
+        let wav_opt = match raw_wav {
+            Some(bytes) => Some(bytes),
+            None => match audio_b64.as_deref() {
+                Some(b64) => match crate::master_tap::base64_decode(b64) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => return tool_err(format!("decoding captured WAV for save_wav: {e}")),
+                },
+                None => None,
+            },
+        };
+        if let Some(wav) = wav_opt {
+            match crate::master_tap::save_monitor_wav(&wav) {
+                Ok(path) => {
+                    meta["wav_path"] = json!(path.display().to_string());
+                }
+                Err(e) => return tool_err(format!("saving monitor WAV: {e}")),
+            }
+        }
+    }
+    let mut blocks = vec![ContentBlock::text(meta.to_string())];
+    if include_audio {
+        if let Some(b64) = audio_b64 {
+            blocks.push(ContentBlock::audio(b64, "audio/wav"));
+        }
+    }
+    Ok(CallToolResult::success(blocks))
+}
+
+impl McpServer {
+    fn handle_listen_master(&self, args: ListenMasterArgs) -> Result<CallToolResult, McpError> {
+        let req = crate::master_tap::CaptureRequest {
+            seconds: args.seconds,
+            wait_for_signal: args.wait_for_signal,
+            wait_secs: args.wait_secs,
+            threshold_db: args.threshold_db,
+            sample_rate: args.sample_rate,
+            channels: args.channels,
+            include_audio: args.include_audio,
+            save_wav: args.save_wav,
+        };
+        let opts = match req.validate() {
+            Ok(o) => o,
+            Err(e) => return tool_err(e),
+        };
+        let (is_remote, master_capture, graph_pub) = {
+            let st = self.state.lock().unwrap();
+            (
+                matches!(st.backend, Backend::Remote),
+                st.master_capture.clone(),
+                st.graph_pub.clone(),
+            )
+        };
+        if is_remote {
+            let wait_secs = if opts.wait_for_signal { opts.wait_secs } else { 0.0 } + opts.seconds + 5.0;
+            let reply = match bridge::request_within(
+                &json!({"op": "query", "name": "capture_master", "args": req}),
+                Duration::from_secs_f32(wait_secs),
+            ) {
+                Ok(r) => r,
+                Err(e) => return tool_err(format!("listen_master failed: {e:#}")),
+            };
+            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                let err = reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("capture_master failed");
+                return tool_err(err);
+            }
+            let data = reply.get("data").cloned().unwrap_or(Value::Null);
+            let meta = data.get("meta").cloned().unwrap_or_else(|| json!({}));
+            let b64 = data
+                .get("audio_base64")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            return build_audio_tool_result(meta, b64, None, opts.include_audio, opts.save_wav);
+        }
+        let Some(cap) = master_capture else {
+            return tool_err("master audio capture is unavailable in this process");
+        };
+        let armed = match cap.arm() {
+            Ok(a) => a,
+            Err(e) => return tool_err(e),
+        };
+        let captured = match armed.record(&opts) {
+            Ok(c) => c,
+            Err(e) => return tool_err(e),
+        };
+        let master_mute = graph_pub
+            .as_ref()
+            .and_then(|p| p.lock().ok())
+            .map(|g| g.master_mute)
+            .unwrap_or(false);
+        let enc = crate::master_tap::encode_capture(&captured, &opts, master_mute);
+        build_audio_tool_result(enc.meta, enc.audio_base64, enc.wav_bytes, opts.include_audio, opts.save_wav)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_note_with_options(
         &self,
-        note: u8,
+        note_arg: Option<u8>,
+        notes_arg: Option<Vec<u8>>,
         ms_arg: Option<u64>,
         velocity_arg: Option<f32>,
         source_arg: Option<String>,
+        listen_secs: Option<f32>,
+        sample_rate: Option<u32>,
+        channels: Option<String>,
+        save_wav: Option<bool>,
     ) -> Result<CallToolResult, McpError> {
-        if note > 127 {
-            return tool_err("note must be 0..=127");
-        }
+        let mut notes: Vec<u8> = match notes_arg {
+            Some(list) => {
+                if list.is_empty() || list.len() > 12 {
+                    return tool_err("notes must contain between 1 and 12 MIDI note numbers");
+                }
+                if let Some(&bad) = list.iter().find(|&&n| n > 127) {
+                    return tool_err(format!("note must be 0..=127, got {bad}"));
+                }
+                list
+            }
+            None => {
+                let Some(n) = note_arg else {
+                    return tool_err("play_notes(action='play_note') needs 'note' or 'notes'");
+                };
+                if n > 127 {
+                    return tool_err("note must be 0..=127");
+                }
+                vec![n]
+            }
+        };
+        notes.sort_unstable();
+        notes.dedup();
         let ms = ms_arg.unwrap_or(500).clamp(20, 8000);
-        if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
-            let mut body = json!({"action": "play_note", "note": note, "ms": ms});
-            if let Some(v) = velocity_arg { body["velocity"] = json!(v); }
-            if let Some(s) = source_arg { body["source"] = json!(s); }
-            return Self::ui_bridge_tool("play_notes", body);
+        let velocity = velocity_arg.unwrap_or(0.8).clamp(0.0, 1.0);
+
+        let Some(secs) = listen_secs else {
+            if matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                let mut body = json!({"action": "play_note", "ms": ms, "velocity": velocity});
+                if notes.len() == 1 {
+                    body["note"] = json!(notes[0]);
+                } else {
+                    body["notes"] = json!(notes);
+                }
+                if let Some(s) = source_arg {
+                    body["source"] = json!(s);
+                }
+                return Self::ui_bridge_tool("play_notes", body);
+            }
+            let source = match parse_source(source_arg.as_deref()) {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            {
+                let mut st = self.state.lock().unwrap();
+                for &note in &notes {
+                    if let Err(e) = send_cmd(&mut st, Command::NoteOn { note, velocity, source, channel: 0 }) {
+                        return tool_err(e);
+                    }
+                }
+            }
+            let state = self.state.clone();
+            let off_notes = notes.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                if let Ok(mut st) = state.lock() {
+                    for note in off_notes {
+                        let _ = send_cmd(&mut st, Command::NoteOff { note, source, channel: 0 });
+                    }
+                }
+            });
+            return if notes.len() == 1 {
+                ok_json(json!({"note": notes[0], "ms": ms, "velocity": velocity, "source": format!("{source:?}")}))
+            } else {
+                ok_json(json!({"notes": notes, "ms": ms, "velocity": velocity, "source": format!("{source:?}")}))
+            };
+        };
+
+        let cap_req = crate::master_tap::CaptureRequest {
+            seconds: Some(secs),
+            wait_for_signal: Some(false),
+            sample_rate,
+            channels,
+            include_audio: Some(true),
+            save_wav,
+            ..Default::default()
+        };
+        let opts = match cap_req.validate() {
+            Ok(o) => o,
+            Err(e) => return tool_err(e),
+        };
+        let (is_remote, master_capture, graph_pub) = {
+            let st = self.state.lock().unwrap();
+            (
+                matches!(st.backend, Backend::Remote),
+                st.master_capture.clone(),
+                st.graph_pub.clone(),
+            )
+        };
+        if is_remote {
+            let mut play_body = json!({"action": "play_note", "ms": ms, "velocity": velocity});
+            if notes.len() == 1 {
+                play_body["note"] = json!(notes[0]);
+            } else {
+                play_body["notes"] = json!(notes);
+            }
+            if let Some(s) = source_arg {
+                play_body["source"] = json!(s);
+            }
+            let reply = match bridge::request_within(
+                &json!({"op": "play_and_capture", "play": play_body, "capture": cap_req}),
+                Duration::from_secs_f32(opts.seconds + 6.0),
+            ) {
+                Ok(r) => r,
+                Err(e) => return tool_err(format!("play_note with listen_secs failed: {e:#}")),
+            };
+            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                let err = reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("play_and_capture failed");
+                return tool_err(err);
+            }
+            let data = reply.get("data").cloned().unwrap_or(Value::Null);
+            let mut meta = data.get("meta").cloned().unwrap_or_else(|| json!({}));
+            meta["played"] = json!({"notes": notes, "ms": ms, "velocity": velocity});
+            let b64 = data
+                .get("audio_base64")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            return build_audio_tool_result(meta, b64, None, true, opts.save_wav);
         }
+
         let source = match parse_source(source_arg.as_deref()) {
             Ok(s) => s,
             Err(e) => return tool_err(e),
         };
-        let velocity = velocity_arg.unwrap_or(0.8).clamp(0.0, 1.0);
+        let Some(cap) = master_capture else {
+            return tool_err("master audio capture is unavailable in this process");
+        };
+        // Arm before NoteOn so the initial attack transient is captured cleanly.
+        let armed = match cap.arm() {
+            Ok(a) => a,
+            Err(e) => return tool_err(e),
+        };
         {
             let mut st = self.state.lock().unwrap();
-            if let Err(e) = send_cmd(&mut st, Command::NoteOn { note, velocity, source, channel: 0 }) {
-                return tool_err(e);
+            for &note in &notes {
+                if let Err(e) = send_cmd(&mut st, Command::NoteOn { note, velocity, source, channel: 0 }) {
+                    drop(armed);
+                    return tool_err(e);
+                }
             }
         }
         let state = self.state.clone();
+        let off_notes = notes.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(ms));
             if let Ok(mut st) = state.lock() {
-                let _ = send_cmd(&mut st, Command::NoteOff { note, source, channel: 0 });
+                for note in off_notes {
+                    let _ = send_cmd(&mut st, Command::NoteOff { note, source, channel: 0 });
+                }
             }
         });
-        ok_json(json!({"note": note, "ms": ms, "velocity": velocity, "source": format!("{source:?}")}))
+        let captured = match armed.record(&opts) {
+            Ok(c) => c,
+            Err(e) => return tool_err(e),
+        };
+        let master_mute = graph_pub
+            .as_ref()
+            .and_then(|p| p.lock().ok())
+            .map(|g| g.master_mute)
+            .unwrap_or(false);
+        let mut enc = crate::master_tap::encode_capture(&captured, &opts, master_mute);
+        enc.meta["played"] = json!({"notes": notes, "ms": ms, "velocity": velocity, "source": format!("{source:?}")});
+        build_audio_tool_result(enc.meta, enc.audio_base64, enc.wav_bytes, true, opts.save_wav)
     }
+}
 
+impl McpServer {
     fn handle_inspect(&self, args: InspectArgs) -> Result<CallToolResult, McpError> {
         match args.what.trim() {
             "graph" => self.get_graph(),
@@ -5831,12 +6127,17 @@ impl McpServer {
 
     fn handle_play_notes(&self, args: PlayNotesArgs) -> Result<CallToolResult, McpError> {
         match args.action.trim() {
-            "play_note" => {
-                let Some(note) = args.note else {
-                    return tool_err("play_notes(action='play_note') needs 'note'");
-                };
-                self.play_note(note, args.ms, args.velocity, args.source)
-            }
+            "play_note" => self.play_note_with_options(
+                args.note,
+                args.notes,
+                args.ms,
+                args.velocity,
+                args.source,
+                args.listen_secs,
+                args.sample_rate,
+                args.channels,
+                args.save_wav,
+            ),
             "note_on" => {
                 let Some(note) = args.note else {
                     return tool_err("play_notes(action='note_on') needs 'note'");
@@ -6004,8 +6305,15 @@ impl McpServer {
     }
 
     /// Play notes, panic, and configure keyboard splits, scales, arpeggiator, and software keyboard dock.
-    #[tool(name = "play_notes", description = "Trigger timed or held MIDI notes (`play_note`/`note_on` sound immediately — only play when asked), silence all notes (`panic`), set keyboard octave/mode, split a Keys node, snap notes to a scale, or configure an Arp node. `action`: play_note | note_on | note_off | panic | set_octave | set_keyboard_mode | set_split | set_scale | set_arp.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
-    fn play_notes(&self, Parameters(args): Parameters<PlayNotesArgs>) -> Result<CallToolResult, McpError> {
+    #[tool(name = "play_notes", description = "Trigger timed or held MIDI notes (`play_note`/`note_on` sound immediately — only play when asked; `play_note` accepts single `note` or `notes` chord array 1..=12, plus optional `listen_secs` to capture Master Out `audio/wav` + measurements from the attack), silence all notes (`panic`), set keyboard octave/mode, split a Keys node, snap notes to a scale, or configure an Arp node. `action`: play_note | note_on | note_off | panic | set_octave | set_keyboard_mode | set_split | set_scale | set_arp.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    async fn play_notes(&self, Parameters(args): Parameters<PlayNotesArgs>) -> Result<CallToolResult, McpError> {
+        if args.listen_secs.is_some() {
+            let this = self.clone();
+            return match tokio::task::spawn_blocking(move || this.handle_play_notes(args)).await {
+                Ok(res) => res,
+                Err(e) => tool_err(format!("play_notes task failed: {e}")),
+            };
+        }
         self.handle_play_notes(args)
     }
 
@@ -6026,6 +6334,20 @@ impl McpServer {
     fn audio_doctor(&self, Parameters(_args): Parameters<AudioDoctorArgs>) -> Result<CallToolResult, McpError> {
         self.handle_audio_doctor()
     }
+
+    /// Capture live audio from Master Out as native `audio/wav` plus objective measurements.
+    #[tool(
+        name = "listen_master",
+        description = "Capture live audio from Master Out (post-inserts, post-limiter, post-volume) and return native `audio/wav` AudioContent plus objective level, stereo, pitch, and 4-band spectral measurements. Read-only. Supports immediate capture (`seconds`) or waiting for playing to start (`wait_for_signal: true` with 150 ms pre-roll).",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn listen_master(&self, Parameters(args): Parameters<ListenMasterArgs>) -> Result<CallToolResult, McpError> {
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.handle_listen_master(args)).await {
+            Ok(res) => res,
+            Err(e) => tool_err(format!("listen_master task failed: {e}")),
+        }
+    }
 }
 
 /// Comprehensive domain guide delivered to external MCP clients in `ServerInfo::instructions`.
@@ -6035,9 +6357,9 @@ You are connected to kabelsalat, a live audio/MIDI rack and modular routing appl
 In `--attach` mode you drive the RUNNING GUI app live — touched units highlight in the rack, \
 the user can pause external agents in one click, and `Ctrl+Z` (or `manage_session(action=\"undo\")`) \
 reverts a burst of edits in a single step. In headless mode (`kabelsalat mcp`) you drive a \
-standalone GraphEngine instance with the same 12 coarse workflow tools.
+standalone GraphEngine instance with the same 13 coarse workflow tools.
 
-## The 12 workflow tools
+## The 13 workflow tools
 - **`inspect`** (read-only): read `graph`, `status`, `engine_info`, `rigs`, `channels`, `plugins`, \
 `midi_fx`, `plugin_details`, `params`, `sessions`, `rig_presets`, `fx_chains`, `sends`, \
 `output_routes`, `strip_knobs`, `matrix`, `cc_maps`, `instrument_profiles`, `setlist`, \
@@ -6064,6 +6386,13 @@ standalone GraphEngine instance with the same 12 coarse workflow tools.
 - **`audio_settings`**: `set_output`, `set_backend`, `set_buffer_size`, `set_midi_clock`, \
 `reset_peaks`, `add_plugin_folder`, `remove_plugin_folder`, `set_config`.
 - **`audio_doctor`** (read-only): PipeWire quantum, RT priority, CPU governor, and xrun diagnostics.
+- **`listen_master`** (read-only): capture live Master Out audio (post-inserts, post-limiter, post-volume, pre-stage-output matrix) as native `audio/wav` AudioContent plus objective peak/RMS/crest/clip/stereo/pitch/4-band measurements.
+
+## Listening to Master Out
+- Call `listen_master` to actually hear what kabelsalat is outputting right now (in both `--attach` and headless modes). Pass `seconds` (`0.25..=15.0`, default `4.0`), `sample_rate` (default `24000`, clamped to engine rate), `channels` (`\"stereo\"` default or `\"mono\"`), `include_audio` (`false` returns objective metrics only), or `save_wav: true` to persist a rolling temp file (`wav_path`).
+- When the user is about to play, pass `wait_for_signal: true` (`wait_secs`, `threshold_db`): the tap waits silently and keeps a 150 ms pre-roll so the first attack transient is preserved.
+- To audition a sound change directly when the user asks you to test or play something, pass `listen_secs` (and optional chord `notes: [...]`) to `play_notes(action=\"play_note\")`: the tap arms before NoteOn so you hear the attack and tail in one round-trip.
+- Pair what you hear with the returned measurements (`peak_dbfs`, `rms_dbfs`, `crest_db`, `clipped`, `near_ceiling_pct`, `stereo_correlation`, `lr_balance_db`, `spectral_centroid_hz`, `fundamental_hz`, `bands_db`) and the current patch (`inspect(what=\"graph\")`, `inspect(what=\"params\")`, `kabelsalat://mixer`).
 
 ## Core concepts & terminology
 - **Racks (rigs):** The user and GUI call each independent channel/rack a \"rack\" (Rack A, rack 1, \
@@ -6079,7 +6408,7 @@ before wiring so you have authoritative node and cable IDs.
 - **Live MCP Resources:** Read current state directly via `kabelsalat://status`, \
 `kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://setlist`, and `kabelsalat://mixer`.
 - **Workflow Prompts:** Available via MCP prompts: `build-rig`, `setup-keyboard-split`, \
-`mix-check`, `setup-setlist`, and `troubleshoot-audio`.
+`mix-check`, `setup-setlist`, `troubleshoot-audio`, and `listen-and-improve`.
 
 ## Inspecting & shaping plugins
 - Call `inspect(what=\"params\", node=...)` (or `inspect(what=\"plugin_details\", query=...)` before \
@@ -6284,6 +6613,14 @@ impl McpServer {
                     .with_required(false)]),
             )
             .with_title("Troubleshoot Audio & MIDI"),
+            Prompt::new(
+                "listen-and-improve",
+                Some("Listen to live Master Out audio and propose or apply concrete sound/mix improvements"),
+                Some(vec![PromptArgument::new("goal")
+                    .with_description("Optional target sound or issue (e.g. 'warmer low end, less harsh highs')")
+                    .with_required(false)]),
+            )
+            .with_title("Listen & Improve Sound"),
         ]
     }
 
@@ -6344,8 +6681,9 @@ impl McpServer {
                     "Perform a mix and routing check on the current kabelsalat session.\n{target_line}\n\
                      Workflow:\n\
                      1. Read `kabelsalat://mixer` (or call `inspect(what=\"sends\")`, `inspect(what=\"output_routes\")`) and `inspect(what=\"channels\")`.\n\
-                     2. Inspect rig/strip gain, pan, mute/solo states, pre/post send levels, and insert chains (e.g. `eq3` balance across overlapping rigs).\n\
-                     3. Recommend or apply targeted fixes (`mix(action=\"set_rig_mix\")`, `mix(action=\"set_strip_mix\")`, `mix(action=\"set_send\")`, or `eq3` via `patch(action=\"set_param\")`), then re-check `kabelsalat://mixer`."
+                     2. Call `listen_master` (e.g. `seconds=4`, `wait_for_signal=true` if waiting for playing) to hear the live Master Out and check levels, clipping, stereo correlation, and 4-band balance.\n\
+                     3. Inspect rig/strip gain, pan, mute/solo states, pre/post send levels, and insert chains (e.g. `eq3` balance across overlapping rigs).\n\
+                     4. Recommend or apply targeted fixes (`mix(action=\"set_rig_mix\")`, `mix(action=\"set_strip_mix\")`, `mix(action=\"set_send\")`, or `eq3` via `patch(action=\"set_param\")`), then re-check `kabelsalat://mixer` and `listen_master`."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
                     .with_description("Audit mix balance, aux sends, and stage output routes"))
@@ -6373,13 +6711,29 @@ impl McpServer {
                 let text = format!(
                     "Troubleshoot audio, MIDI, or performance issues in kabelsalat.\n{symptom_line}\n\
                      Workflow:\n\
-                     1. Start with `inspect(what=\"status\")`, `inspect(what=\"engine_info\")`, `audio_doctor()`, and `inspect(what=\"graph\")` (plus `inspect(what=\"matrix\")` if MIDI notes aren't reaching an instrument).\n\
-                     2. Check DSP %, `late_blocks`, `xruns`, `buffer_frames`, PipeWire quantum/RT scheduling, and top CPU nodes.\n\
+                     1. Start with `inspect(what=\"status\")`, `inspect(what=\"engine_info\")`, `audio_doctor()`, `listen_master(seconds=2)` (if audio should be playing), and `inspect(what=\"graph\")` (plus `inspect(what=\"matrix\")` if MIDI notes aren't reaching an instrument).\n\
+                     2. Check DSP %, `late_blocks`, `xruns`, `buffer_frames`, PipeWire quantum/RT scheduling, clipping/near-ceiling stats, and top CPU nodes.\n\
                      3. Check for missing MIDI/audio cables, muted/soloed strips or bypassed units, or stage output routes (`inspect(what=\"output_routes\")`).\n\
                      4. Explain the root cause concisely and propose concrete fixes (e.g. `audio_settings(action=\"set_buffer_size\")`, bypassing heavy FX via `patch(action=\"set_bypass\")`, or repairing cables via `patch(action=\"connect\")`)."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
                     .with_description("Diagnose audio crackles, xruns, latency, or silent routing"))
+            }
+            "listen-and-improve" => {
+                let goal_line = match arg("goal") {
+                    Some(g) => format!("Target sound/goal: {g}.\n"),
+                    None => "Evaluate the current live sound critically and suggest practical sound-design and mix improvements.\n".into(),
+                };
+                let text = format!(
+                    "Listen to kabelsalat's live Master Out audio and improve the sound.\n{goal_line}\n\
+                     Workflow:\n\
+                     1. Call `listen_master(seconds=4, wait_for_signal=true)` (or `play_notes(action=\"play_note\", ..., listen_secs=...)` only if asked to audition notes).\n\
+                     2. Inspect `inspect(what=\"graph\")`, `kabelsalat://mixer`, and `inspect(what=\"params\", node=..., only_modified=true)` for the active units.\n\
+                     3. Describe clearly what you actually heard alongside the measured levels, crest factor, stereo correlation, pitch, and 4-band balance.\n\
+                     4. Propose concrete, minimal edits (plugin/DSP parameters, EQ3, gain staging, sends, or bypasses) and apply them when requested, then listen again to confirm the improvement."
+                );
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                    .with_description("Listen to live Master Out audio and improve sound/mix"))
             }
             _ => Err(McpError::invalid_params(
                 format!("unknown kabelsalat prompt '{name}'"),
@@ -6451,6 +6805,7 @@ struct AudioHandles {
     level: Arc<AtomicU32>,
     graph_pub: Arc<Mutex<GraphPub>>,
     node_times: Arc<crate::engine_info::NodeTimes>,
+    master_capture: Arc<crate::master_tap::MasterCapture>,
     sample_rate: f64,
     live: bool,
 }
@@ -6510,6 +6865,8 @@ fn try_build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> anyhow::Result<AudioHandles
     engine.set_graph_pub(graph_pub.clone());
     let level = engine.level_handle();
     let node_times = engine.node_times_handle();
+    let (master_tap, master_capture) = crate::master_tap::tap(sample_rate as u32);
+    engine.set_master_tap(master_tap);
     bridge::SAMPLE_RATE.store(sample_rate as u32, Ordering::Relaxed);
     let stream = device.build_output_stream(
         config,
@@ -6525,7 +6882,7 @@ fn try_build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> anyhow::Result<AudioHandles
         None,
     )?;
     stream.play()?;
-    Ok(AudioHandles { mains, stream: Some(stream), bus, level, graph_pub, node_times, sample_rate, live: true })
+    Ok(AudioHandles { mains, stream: Some(stream), bus, level, graph_pub, node_times, master_capture, sample_rate, live: true })
 }
 
 /// No audio device (or plugin failure): keep the engine rendering into a
@@ -6540,6 +6897,8 @@ fn dummy_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
     engine.set_graph_pub(graph_pub.clone());
     let level = engine.level_handle();
     let node_times = engine.node_times_handle();
+    let (master_tap, master_capture) = crate::master_tap::tap(sample_rate as u32);
+    engine.set_master_tap(master_tap);
     std::thread::Builder::new()
         .name("mcp-audio-dummy".into())
         .spawn(move || {
@@ -6550,7 +6909,7 @@ fn dummy_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
             }
         })
         .expect("spawning dummy audio thread");
-    AudioHandles { mains: vec![], stream: None, bus, level, graph_pub, node_times, sample_rate, live: false }
+    AudioHandles { mains: vec![], stream: None, bus, level, graph_pub, node_times, master_capture, sample_rate, live: false }
 }
 
 fn build_audio(rigs: Arc<Mutex<RigSnapshot>>) -> AudioHandles {
@@ -6639,6 +6998,7 @@ pub fn run() -> anyhow::Result<()> {
         rigs,
         graph_pub: Some(audio.graph_pub),
         node_times: Some(audio.node_times),
+        master_capture: Some(audio.master_capture),
         count_in_enabled: ci_enabled,
         count_in_bars: ci_bars,
         cc_maps: std::collections::HashMap::new(),
@@ -6686,6 +7046,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         rigs: Arc::new(Mutex::new(RigSnapshot::default())),
         graph_pub: None,
         node_times: None,
+        master_capture: None,
         count_in_enabled: false,
         count_in_bars: 1,
         cc_maps: std::collections::HashMap::new(),
@@ -6791,6 +7152,8 @@ mod tests {
         engine.set_rig_snapshot(rigs.clone());
         let graph_pub = Arc::new(Mutex::new(GraphPub { graph: Graph::demo_patch(), ..Default::default() }));
         engine.set_graph_pub(graph_pub.clone());
+        let (master_tap, master_capture) = crate::master_tap::tap(48_000);
+        engine.set_master_tap(master_tap);
         let state = State {
             graph: Graph::demo_patch(),
             backend: Backend::Local(bus),
@@ -6801,6 +7164,7 @@ mod tests {
             rigs,
             graph_pub: Some(graph_pub),
             node_times: Some(engine.node_times_handle()),
+            master_capture: Some(master_capture),
             count_in_enabled: false,
             count_in_bars: 1,
             cc_maps: std::collections::HashMap::new(),
@@ -7235,22 +7599,22 @@ mod tests {
     fn set_split_tool_targets_the_keys_node() {
         let (server, mut engine) = local_server();
         let mut buf = vec![0.0f32; 64 * 2];
-        let r = tool_json(&server.play_notes(Parameters(PlayNotesArgs {
+        let r = tool_json(&server.handle_play_notes(PlayNotesArgs {
             action: "set_split".into(),
             point: Some(60),
             ..Default::default()
-        })));
+        }));
         assert_eq!(r["node"], json!(0), "defaults to the first Keys node");
         assert_eq!(r["split"], json!(true));
         engine.render(&mut buf, 2);
         assert_eq!(engine.graph().node(0).unwrap().split, Some(60), "engine received SetNodeSplit");
         let keys = |v: &Value| v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == json!(0)).cloned().unwrap();
         assert_eq!(keys(&tool_json(&server.inspect(Parameters(InspectArgs::what("graph")))))["split"], json!(60), "get_graph exposes split");
-        tool_json(&server.play_notes(Parameters(PlayNotesArgs {
+        tool_json(&server.handle_play_notes(PlayNotesArgs {
             action: "set_split".into(),
             node: Some(0),
             ..Default::default()
-        })));
+        }));
         engine.render(&mut buf, 2);
         assert_eq!(engine.graph().node(0).unwrap().split, None);
         assert_eq!(keys(&tool_json(&server.inspect(Parameters(InspectArgs::what("graph")))))["split"], Value::Null);
@@ -7259,9 +7623,9 @@ mod tests {
             let v = serde_json::to_value(res.unwrap()).unwrap();
             v.get("isError").and_then(Value::as_bool) == Some(true)
         };
-        assert!(is_err(server.play_notes(Parameters(PlayNotesArgs { action: "set_split".into(), node: Some(1), point: Some(60), ..Default::default() }))));
-        assert!(is_err(server.play_notes(Parameters(PlayNotesArgs { action: "set_split".into(), node: Some(999), point: Some(60), ..Default::default() }))));
-        assert!(is_err(server.play_notes(Parameters(PlayNotesArgs { action: "set_split".into(), point: Some(200), ..Default::default() }))));
+        assert!(is_err(server.handle_play_notes(PlayNotesArgs { action: "set_split".into(), node: Some(1), point: Some(60), ..Default::default() })));
+        assert!(is_err(server.handle_play_notes(PlayNotesArgs { action: "set_split".into(), node: Some(999), point: Some(60), ..Default::default() })));
+        assert!(is_err(server.handle_play_notes(PlayNotesArgs { action: "set_split".into(), point: Some(200), ..Default::default() })));
     }
 
     #[test]
@@ -7943,6 +8307,8 @@ mod tests {
             "macros",
             "audio_settings",
             "audio_doctor",
+            "listen_master",
+            "listen-and-improve",
             "set_split",
             "low_octave: 1",
             "Dexed",
@@ -7986,6 +8352,7 @@ mod tests {
                 "audio_doctor",
                 "audio_settings",
                 "inspect",
+                "listen_master",
                 "macros",
                 "manage_racks",
                 "manage_session",
@@ -7996,7 +8363,7 @@ mod tests {
                 "route_midi",
                 "transport",
             ],
-            "expected exact 12 coarse MCP tools, got {names:?}"
+            "expected exact 13 coarse MCP tools, got {names:?}"
         );
         for t in &tools {
             let a = t
@@ -8020,6 +8387,10 @@ mod tests {
             assert_eq!(a.destructive_hint, Some(false), "{ro} should not be destructive");
             assert_eq!(a.idempotent_hint, Some(true), "{ro} should be idempotent");
         }
+        let lm = by_name("listen_master");
+        assert_eq!(lm.read_only_hint, Some(true), "listen_master should be read_only");
+        assert_eq!(lm.destructive_hint, Some(false), "listen_master should not be destructive");
+        assert_eq!(lm.idempotent_hint, Some(false), "listen_master captures live audio");
         for (name, dest, idem) in [
             ("patch", true, false),
             ("manage_racks", true, false),
@@ -8115,6 +8486,7 @@ mod tests {
                 "mix-check",
                 "setup-setlist",
                 "troubleshoot-audio",
+                "listen-and-improve",
             ]
         );
         for name in &names {
@@ -8205,13 +8577,13 @@ mod tests {
         engine.render(&mut buf, 2);
 
         // play_notes(play_note) sends NoteOn and schedules automatic NoteOff
-        let played = tool_json(&server.play_notes(Parameters(PlayNotesArgs {
+        let played = tool_json(&server.handle_play_notes(PlayNotesArgs {
             action: "play_note".into(),
             note: Some(60),
             ms: Some(25),
             velocity: Some(0.75),
             ..Default::default()
-        })));
+        }));
         assert_eq!(played["note"], json!(60));
         assert_eq!(played["ms"], json!(25));
         engine.render(&mut buf, 2);
@@ -8220,9 +8592,9 @@ mod tests {
 
         // UI-only actions fail clearly in headless mode
         assert_eq!(server.patch(Parameters(PatchArgs { action: "flip_rack".into(), ..Default::default() })).unwrap().is_error, Some(true));
-        assert_eq!(server.play_notes(Parameters(PlayNotesArgs { action: "set_octave".into(), octave: Some(4), ..Default::default() })).unwrap().is_error, Some(true));
+        assert_eq!(server.handle_play_notes(PlayNotesArgs { action: "set_octave".into(), octave: Some(4), ..Default::default() }).unwrap().is_error, Some(true));
 
-        // Master mute, set_audio_in, macros, audio_doctor, and template loading cover all 12 tools headless
+        // Master mute, set_audio_in, macros, audio_doctor, listen_master, and template loading cover all 13 tools headless
         let muted = tool_json(&server.mix(Parameters(MixArgs { action: "set_master_mute".into(), muted: Some(true), ..Default::default() })));
         assert_eq!(muted, json!({"master_mute": true}));
         engine.render(&mut buf, 2);
@@ -8254,5 +8626,205 @@ mod tests {
             ..Default::default()
         })));
         assert!(tmpl.get("loaded").is_some(), "{tmpl}");
+    }
+
+    fn spawn_test_engine(mut engine: GraphEngine) -> (Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut buf = vec![0.0f32; 256 * 2];
+            while !stop_bg.load(Ordering::Relaxed) {
+                engine.render(&mut buf, 2);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        (stop, handle)
+    }
+
+    #[test]
+    fn listen_master_captures_live_audio_and_returns_wav_content_block() {
+        let (server, engine) = local_server();
+        let (stop, handle) = spawn_test_engine(engine);
+
+        // Add & wire a fast metronome so Master Out renders audible audio with no external plugins.
+        let added = tool_json(&server.patch(Parameters(PatchArgs {
+            action: "add_node".into(),
+            kind: Some("dsp".into()),
+            dsp: Some("metronome".into()),
+            name: Some("Click".into()),
+            ..Default::default()
+        })));
+        let metro = added["id"].as_u64().unwrap() as NodeId;
+        tool_json(&server.patch(Parameters(PatchArgs {
+            action: "connect".into(),
+            from_node: Some(metro),
+            to_node: Some(3),
+            kind: Some("audio".into()),
+            ..Default::default()
+        })));
+        tool_json(&server.transport(Parameters(TransportArgs {
+            action: "set_bpm".into(),
+            bpm: Some(240.0),
+            ..Default::default()
+        })));
+        tool_json(&server.transport(Parameters(TransportArgs {
+            action: "set_node_playing".into(),
+            node: Some(metro),
+            playing: Some(true),
+            ..Default::default()
+        })));
+
+        let res = server
+            .handle_listen_master(ListenMasterArgs {
+                seconds: Some(0.45),
+                sample_rate: Some(24_000),
+                ..Default::default()
+            })
+            .expect("listen_master ok");
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_ne!(res.is_error, Some(true), "{res:?}");
+        assert_eq!(res.content.len(), 2, "text metadata + audio/wav block");
+        let meta: Value = serde_json::from_str(res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(meta["silent"], json!(false), "{meta}");
+        assert_eq!(meta["sample_rate"], json!(24_000));
+        assert_eq!(meta["channels"], json!(2));
+        let audio = res.content[1].as_audio().expect("AudioContent block");
+        assert_eq!(audio.mime_type, "audio/wav");
+        let wav = crate::master_tap::base64_decode(&audio.data).expect("valid base64 wav");
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn listen_master_wait_for_signal_triggers_and_handles_timeout() {
+        let (server, engine) = local_server();
+        let (stop, handle) = spawn_test_engine(engine);
+
+        // Silent timeout returns triggered=false, silent=true, and only text block.
+        let timeout_res = server
+            .handle_listen_master(ListenMasterArgs {
+                seconds: Some(0.25),
+                wait_for_signal: Some(true),
+                wait_secs: Some(0.5),
+                threshold_db: Some(-40.0),
+                ..Default::default()
+            })
+            .expect("timeout result");
+        assert_ne!(timeout_res.is_error, Some(true), "{timeout_res:?}");
+        assert_eq!(timeout_res.content.len(), 1);
+        let tmeta: Value = serde_json::from_str(timeout_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(tmeta["triggered"], json!(false));
+        assert_eq!(tmeta["silent"], json!(true));
+
+        // Add a metronome triggered after ~120 ms.
+        let added = tool_json(&server.patch(Parameters(PatchArgs {
+            action: "add_node".into(),
+            kind: Some("dsp".into()),
+            dsp: Some("metronome".into()),
+            ..Default::default()
+        })));
+        let metro = added["id"].as_u64().unwrap() as NodeId;
+        tool_json(&server.patch(Parameters(PatchArgs {
+            action: "connect".into(),
+            from_node: Some(metro),
+            to_node: Some(3),
+            kind: Some("audio".into()),
+            ..Default::default()
+        })));
+        tool_json(&server.transport(Parameters(TransportArgs {
+            action: "set_bpm".into(),
+            bpm: Some(240.0),
+            ..Default::default()
+        })));
+        let srv2 = server.clone();
+        let trigger_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = srv2.transport(Parameters(TransportArgs {
+                action: "set_node_playing".into(),
+                node: Some(metro),
+                playing: Some(true),
+                ..Default::default()
+            }));
+        });
+        let trig_res = server
+            .handle_listen_master(ListenMasterArgs {
+                seconds: Some(0.35),
+                wait_for_signal: Some(true),
+                wait_secs: Some(1.5),
+                threshold_db: Some(-45.0),
+                ..Default::default()
+            })
+            .expect("triggered result");
+        trigger_thread.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(trig_res.content.len(), 2, "{trig_res:?}");
+        let meta: Value = serde_json::from_str(trig_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(meta["triggered"], json!(true), "{meta}");
+        assert_eq!(meta["silent"], json!(false), "{meta}");
+    }
+
+    #[test]
+    fn listen_master_mono_and_metrics_only_and_save_wav() {
+        let (server, engine) = local_server();
+        let (stop, handle) = spawn_test_engine(engine);
+
+        let metrics_only = server
+            .handle_listen_master(ListenMasterArgs {
+                seconds: Some(0.25),
+                channels: Some("mono".into()),
+                include_audio: Some(false),
+                save_wav: Some(true),
+                ..Default::default()
+            })
+            .expect("metrics only");
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(metrics_only.content.len(), 1, "no audio block when include_audio=false");
+        let meta: Value = serde_json::from_str(metrics_only.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(meta["channels"], json!(1));
+        let path = meta["wav_path"].as_str().expect("wav_path set when save_wav=true");
+        let bytes = std::fs::read(path).expect("saved wav exists");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn play_note_chord_with_listen_secs_captures_audio_and_releases_notes() {
+        let (server, engine) = local_server();
+        let (stop, handle) = spawn_test_engine(engine);
+
+        let res = server
+            .handle_play_notes(PlayNotesArgs {
+                action: "play_note".into(),
+                notes: Some(vec![60, 64, 67, 64]),
+                ms: Some(40),
+                velocity: Some(0.75),
+                listen_secs: Some(0.3),
+                sample_rate: Some(24_000),
+                channels: Some("stereo".into()),
+                ..Default::default()
+            })
+            .expect("chord audition");
+        // Wait for the NoteOff timer thread to fire cleanly.
+        std::thread::sleep(Duration::from_millis(80));
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_ne!(res.is_error, Some(true), "{res:?}");
+        assert_eq!(res.content.len(), 2);
+        let meta: Value = serde_json::from_str(res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(meta["played"]["notes"], json!([60, 64, 67]));
+        assert_eq!(meta["played"]["ms"], json!(40));
+        let audio = res.content[1].as_audio().expect("AudioContent block");
+        let wav = crate::master_tap::base64_decode(&audio.data).expect("valid wav");
+        assert_eq!(&wav[0..4], b"RIFF");
     }
 }

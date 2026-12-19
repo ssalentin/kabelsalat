@@ -3265,8 +3265,10 @@ fn sentence_first(s: &str) -> String {
 }
 
 /// Tools the running app serves to `kabelsalat mcp --attach` over the UI
-/// bridge (they need the app's UI-thread state). Every MCP tool that calls
-/// `ui_bridge_tool("…")` must be listed — `ui_bridge_tools_cover_mcp` checks.
+/// bridge (they need the app's UI-thread state). `listen_master` streams
+/// directly from the engine's lock-free `MasterCapture` off the UI thread.
+/// Every MCP tool that calls `ui_bridge_tool("…")` must be listed —
+/// `ui_bridge_tools_cover_mcp` checks.
 const UI_BRIDGE_TOOLS: &[&str] = &[
     "inspect",
     "patch",
@@ -3291,7 +3293,7 @@ const REMOTE_JOB_GAP: f32 = 3.0;
 fn tool_action_is_read_only(name: &str, args: &serde_json::Value) -> bool {
     let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match name {
-        "inspect" | "audio_doctor" => true,
+        "inspect" | "audio_doctor" | "listen_master" => true,
         "manage_session" => matches!(act, "undo" | "redo"),
         _ => tool_is_read_only(name),
     }
@@ -3299,7 +3301,7 @@ fn tool_action_is_read_only(name: &str, args: &serde_json::Value) -> bool {
 
 /// Tools that only read: they never open an undo step.
 fn tool_is_read_only(name: &str) -> bool {
-    matches!(name, "inspect" | "audio_doctor" | "undo" | "redo")
+    matches!(name, "inspect" | "audio_doctor" | "listen_master" | "undo" | "redo")
         || name.starts_with("get_")
         || name.starts_with("list_")
         || name.starts_with("search_")
@@ -9671,25 +9673,46 @@ impl DemoApp {
                 Err(e) => format!("error: {e}"),
             },
             "play_note" => {
-                let note = args.get("note").and_then(|v| v.as_u64()).unwrap_or(60).min(127);
+                let mut notes: Vec<u8> = if let Some(arr) = args.get("notes").and_then(|v| v.as_array()) {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64())
+                        .map(|n| n.min(127) as u8)
+                        .take(12)
+                        .collect()
+                } else {
+                    vec![args.get("note").and_then(|v| v.as_u64()).unwrap_or(60).min(127) as u8]
+                };
+                notes.sort_unstable();
+                notes.dedup();
+                if notes.is_empty() {
+                    return "error: play_note needs 'note' or a non-empty 'notes' array".into();
+                }
                 let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(10000);
                 let velocity = args
                     .get("velocity")
                     .and_then(|v| v.as_f64())
                     .map(|v| (v as f32).clamp(0.01, 1.0))
                     .unwrap_or(0.8);
-                let semi = note as usize;
+                let off_at = std::time::Instant::now() + std::time::Duration::from_millis(ms);
                 self.current_source = SourceId::Keys;
-                self.fire_keys(semi, velocity);
-                self.note_offs.push((
-                    std::time::Instant::now() + std::time::Duration::from_millis(ms),
-                    semi,
-                    0,
-                ));
-                if let Some(k) = self.keys_unit.and_then(|u| self.units.get(u)).map(|u| u.node_id) {
-                    self.agent_activity.record(origin, format!("Play note {note}"), vec![k], now);
+                for &note in &notes {
+                    let semi = note as usize;
+                    self.fire_keys(semi, velocity);
+                    self.note_offs.push((off_at, semi, 0));
                 }
-                format!("played note {note} for {ms} ms")
+                if let Some(k) = self.keys_unit.and_then(|u| self.units.get(u)).map(|u| u.node_id) {
+                    let label = if notes.len() == 1 {
+                        format!("Play note {}", notes[0])
+                    } else {
+                        format!("Play {} notes", notes.len())
+                    };
+                    self.agent_activity.record(origin, label, vec![k], now);
+                }
+                if notes.len() == 1 {
+                    format!("played note {} for {ms} ms", notes[0])
+                } else {
+                    format!("played notes {:?} for {ms} ms", notes)
+                }
             }
             "set_show_mode" => match args.get("on").and_then(|v| v.as_bool()) {
                 Some(on) => {
@@ -32631,7 +32654,7 @@ impl DemoApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
 
-        // Scheduled note-offs (assistant play_note tool).
+        // Scheduled note-offs (MCP play_note tool).
         let now = std::time::Instant::now();
         let mut i = 0;
         while i < self.note_offs.len() {
@@ -32641,6 +32664,14 @@ impl DemoApp {
             } else {
                 i += 1;
             }
+        }
+        // Keep the logic loop waking while MCP-scheduled note-offs are pending
+        // so timed notes still release on time when the Wayland window is occluded.
+        if let Some(next_off) = self.note_offs.iter().map(|(t, _, _)| *t).min() {
+            let wait = next_off
+                .saturating_duration_since(now)
+                .clamp(std::time::Duration::from_millis(5), std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(wait);
         }
 
         // Hardware MIDI: the midir thread already sounded it (hw_direct);
@@ -33281,6 +33312,7 @@ struct BuiltAudio {
     audio_in_levels: Arc<AudioInLevels>,
     clock_pos: Arc<crate::clocksend::ClockPos>,
     lv2_loader_client: Option<crate::engine::Lv2LoaderClient>,
+    master_capture: Arc<crate::master_tap::MasterCapture>,
 }
 
 fn build_audio() -> anyhow::Result<BuiltAudio> {
@@ -33312,6 +33344,8 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let level = engine.level_handle();
     let edge_levels = engine.edge_levels_handle();
     let node_times = engine.node_times_handle();
+    let (master_tap, master_capture) = crate::master_tap::tap(sample_rate as u32);
+    engine.set_master_tap(master_tap);
     // Multi-rig snapshot: engine publishes rig list/active on LoadRigs; the
     // bridge + UI read it (the audio render path never locks it).
     let rig_snapshot = Arc::new(Mutex::new(crate::control::RigSnapshot::default()));
@@ -33422,6 +33456,7 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
         audio_in_levels,
         clock_pos,
         lv2_loader_client,
+        master_capture,
     })
 }
 
@@ -33530,6 +33565,7 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                             audio_in_levels,
                             clock_pos,
                             lv2_loader_client,
+                            master_capture,
                         } = ba;
                         let bus = Arc::new(Mutex::new(bus));
                         // MIDI clock send: attach the engine and start the
@@ -33546,13 +33582,14 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                         // the same bus + a live graph mirror. Additive — if the
                         // socket is unavailable the app just runs without it.
                         let shared_graph = Arc::new(Mutex::new(Graph::demo_patch()));
-                        if let Err(e) = crate::bridge::spawn_with_state(
+                        if let Err(e) = crate::bridge::spawn_with_audio(
                             bus.clone(),
                             shared_graph.clone(),
                             level.clone(),
                             sample_rate,
                             rig_snapshot.clone(),
                             graph_pub.clone(),
+                            master_capture,
                         ) {
                             eprintln!("bridge: control socket unavailable: {e:#}");
                         }
@@ -35461,7 +35498,7 @@ mod rig_switch_tests {
                 "audio_settings",
                 "audio_doctor",
             ],
-            "UI_BRIDGE_TOOLS must list only the 12 coarse MCP tools"
+            "UI_BRIDGE_TOOLS must list only the 12 UI-thread MCP tools (listen_master streams directly from the engine over the bridge)"
         );
         let src = include_str!("mcp.rs");
         let mut missing = Vec::new();
@@ -35480,6 +35517,7 @@ mod rig_switch_tests {
         use serde_json::json;
         assert!(tool_action_is_read_only("inspect", &json!({"what": "engine_info"})));
         assert!(tool_action_is_read_only("audio_doctor", &json!({})));
+        assert!(tool_action_is_read_only("listen_master", &json!({})));
         assert!(tool_action_is_read_only("manage_session", &json!({"action": "undo"})));
         assert!(tool_action_is_read_only("manage_session", &json!({"action": "redo"})));
         assert!(!tool_action_is_read_only("manage_session", &json!({"action": "load"})));
@@ -35612,6 +35650,10 @@ mod rig_switch_tests {
         assert_eq!(app.exec_tool("transport", &json!({"action": "stop_file"})), "file player stopped");
         assert_eq!(app.exec_tool("play_notes", &json!({"action": "set_octave", "octave": -1})), "octave set to C1");
         assert!(app.exec_tool("play_notes", &json!({"action": "play_note", "note": 60, "ms": 20, "velocity": 0.5})).contains("played note 60"));
+        app.note_offs.clear();
+        let chord_out = app.exec_tool("play_notes", &json!({"action": "play_note", "notes": [60, 64, 67, 64], "ms": 40, "velocity": 0.7}));
+        assert!(chord_out.contains("played notes [60, 64, 67]"), "{chord_out}");
+        assert_eq!(app.note_offs.len(), 3, "deduplicated chord notes scheduled for release");
         let mac: serde_json::Value = serde_json::from_str(&app.exec_tool("macros", &json!({"action": "set", "node": 2, "name": "Mix"}))).unwrap();
         let mac_id = mac["id"].as_u64().unwrap();
         let del: serde_json::Value = serde_json::from_str(&app.exec_tool("macros", &json!({"action": "delete", "macro": mac_id}))).unwrap();

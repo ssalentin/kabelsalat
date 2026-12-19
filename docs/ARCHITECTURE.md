@@ -19,17 +19,25 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   lock-free `rtrb` `command_bus()`.
 - `bridge.rs` — Unix-socket bridge (`$XDG_RUNTIME_DIR/kabelsalat.sock`)
   connecting the running GUI app with `kabelsalat mcp --attach` and
-  `kabelsalat send`, managing `UI_INBOX`, `REMOTE_CMDS`, `Remote::paused`
+  `kabelsalat send`, serving bounded concurrent connections (up to 16) so
+  streaming `capture_master` / `play_and_capture` never blocks concurrent
+  commands or queries, managing `UI_INBOX`, `REMOTE_CMDS`, `Remote::paused`
   (`refused_while_paused`), and the `#515` `UI_WAKER` (`set_ui_waker` /
   `wake_ui`) that wakes occluded Wayland windows in `PassMode::LogicOnly`.
+- `master_tap.rs` — lock-free, allocation-free `MasterTap` / `MasterCapture`
+  ring buffer tapping Master Out post-inserts, post-limiter, post-volume, and
+  pre-stage-output matrix, with threshold-triggered pre-roll capture,
+  4th-order Butterworth anti-aliased resampling, full-rate stereo audio
+  analysis, pure-Rust RFC 4648 base64 codec, and rolling temp WAV saving.
 - `mcp.rs` — built-in `rmcp` MCP server (`kabelsalat mcp` headless or
-  `kabelsalat mcp --attach` remote) exposing **12 coarse workflow tools**
+  `kabelsalat mcp --attach` remote) exposing **13 coarse workflow tools**
   (`inspect`, `patch`, `manage_racks`, `manage_session`, `mix`, `route_midi`,
   `manage_setlist`, `transport`, `play_notes`, `macros`, `audio_settings`,
-  `audio_doctor`), **5 live JSON resources** (`kabelsalat://status`, `graph`,
-  `rigs`, `setlist`, `mixer`), **5 starter prompts** (`build-rig`,
-  `setup-keyboard-split`, `mix-check`, `setup-setlist`, `troubleshoot-audio`),
-  tool annotations, and server instructions.
+  `audio_doctor`, `listen_master`), **5 live JSON resources**
+  (`kabelsalat://status`, `graph`, `rigs`, `setlist`, `mixer`), **6 starter
+  prompts** (`build-rig`, `setup-keyboard-split`, `mix-check`, `setup-setlist`,
+  `troubleshoot-audio`, `listen-and-improve`), native MCP `audio/wav`
+  `AudioContent`, tool annotations, and server instructions.
 - `main.rs` — CLI dispatcher (`app`, `mcp [--attach]`, `send`,
   `plugin-worker`, `scan-clap`, `scan-vst3`, `audio-doctor`, benchmarks, and
   headless self-tests).

@@ -149,6 +149,16 @@ impl SystemCapture {
 }
 
 impl CaptureFeed {
+    /// Push a finished stereo ring directly into the engine capture queue (unit tests only).
+    #[cfg(test)]
+    pub(crate) fn push_test_stream(&mut self, samples: &[f32]) {
+        let (mut prod, cons) = RingBuffer::<f32>::new(samples.len().max(2));
+        for &s in samples {
+            let _ = prod.push(s);
+        }
+        let _ = self.outgoing.push(cons);
+    }
+
     /// Capture exactly these sink-inputs (none while the capture is muted):
     /// start readers for new ones, stop those that left the list or whose
     /// reader exited. Blocking I/O: scan thread only.

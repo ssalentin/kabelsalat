@@ -14,7 +14,9 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::io::Read;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,8 +51,41 @@ const RING_SECS: usize = 2;
 /// Maximum saved temporary WAV files retained in the monitor directory.
 const MAX_SAVED_WAVS: usize = 5;
 
+/// Sample rate requested from `parec` when monitoring a PipeWire/PulseAudio sink.
+pub const SYSTEM_MONITOR_RATE: u32 = 48_000;
+
 const SILENT_DBFS: f32 = -60.0;
 const FLOOR_DBFS: f32 = -120.0;
+
+/// Which audio source `listen_master` captures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSource {
+    /// kabelsalat's own Master Out (post-inserts, post-limiter, post-volume).
+    #[default]
+    Master,
+    /// PipeWire/PulseAudio `<sink>.monitor` (all desktop/system output).
+    System,
+}
+
+impl CaptureSource {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("master") | Some("master_out") => Ok(Self::Master),
+            Some("system") | Some("system_out") | Some("desktop") => Ok(Self::System),
+            Some(other) => Err(format!(
+                "unknown source '{other}' (use \"master\" or \"system\")"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Master => "master",
+            Self::System => "system",
+        }
+    }
+}
 
 /// Engine-side half: pushes the final stereo Master Out while armed.
 /// Strictly RT-safe: no allocation, no locks, drops frames cleanly if full.
@@ -177,6 +212,10 @@ impl MasterCapture {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CaptureRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_signal: Option<bool>,
@@ -197,6 +236,8 @@ pub struct CaptureRequest {
 /// Validated capture options ready for [`ArmedCapture::record`] and encoding.
 #[derive(Clone, Debug)]
 pub struct CaptureOptions {
+    pub source: CaptureSource,
+    pub device: Option<String>,
     pub seconds: f32,
     pub wait_for_signal: bool,
     pub wait_secs: f32,
@@ -209,6 +250,13 @@ pub struct CaptureOptions {
 
 impl CaptureRequest {
     pub fn validate(&self) -> Result<CaptureOptions, String> {
+        let source = CaptureSource::parse(self.source.as_deref())?;
+        let device = self
+            .device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let seconds = self.seconds.unwrap_or(DEFAULT_SECS);
         if !seconds.is_finite() || !(MIN_SECS..=MAX_SECS).contains(&seconds) {
             return Err(format!(
@@ -254,6 +302,8 @@ impl CaptureRequest {
             }
         };
         Ok(CaptureOptions {
+            source,
+            device,
             seconds,
             wait_for_signal,
             wait_secs,
@@ -273,6 +323,7 @@ pub struct CapturedAudio {
     pub triggered: bool,
     pub waited_secs: f32,
     pub dropped_frames: u64,
+    pub monitor_device: Option<String>,
 }
 
 impl ArmedCapture<'_> {
@@ -326,6 +377,12 @@ impl ArmedCapture<'_> {
                     }
                 }
                 if let Some(offset) = hit {
+                    for &s in &scratch[..offset] {
+                        if preroll.len() == preroll_samples {
+                            preroll.pop_front();
+                        }
+                        preroll.push_back(s);
+                    }
                     triggered = true;
                     waited_secs = wait_start.elapsed().as_secs_f32();
                     let (p1, p2) = preroll.as_slices();
@@ -361,6 +418,7 @@ impl ArmedCapture<'_> {
                     triggered: false,
                     waited_secs: opts.wait_secs,
                     dropped_frames,
+                    monitor_device: None,
                 });
             }
         }
@@ -399,7 +457,173 @@ impl ArmedCapture<'_> {
             triggered,
             waited_secs,
             dropped_frames,
+            monitor_device: None,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PipeWire / PulseAudio desktop sink monitor capture
+// ---------------------------------------------------------------------------
+
+/// Resolve a sink/source argument and optional default sink name into a
+/// `<sink>.monitor` source name. Pure helper for deterministic unit tests.
+pub fn resolve_monitor_source_name(
+    device: Option<&str>,
+    default_sink: Option<&str>,
+) -> Result<String, String> {
+    let raw = device
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_sink.map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or_else(|| {
+            "could not resolve default PipeWire/PulseAudio sink (is `pactl` available?)".to_string()
+        })?;
+    if raw.ends_with(".monitor") {
+        Ok(raw.to_string())
+    } else {
+        Ok(format!("{raw}.monitor"))
+    }
+}
+
+fn resolve_monitor_device(device: Option<&str>) -> Result<String, String> {
+    if let Some(d) = device.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_monitor_source_name(Some(d), None);
+    }
+    let default_sink = crate::audio_out::pactl(&["get-default-sink"]);
+    resolve_monitor_source_name(None, default_sink.as_deref())
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+impl ChildGuard {
+    fn new(mut child: Child) -> Self {
+        let stderr = child.stderr.take();
+        Self {
+            child: Some(child),
+            stderr,
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let mut text = String::new();
+        if let Some(mut err) = self.stderr.take() {
+            let _ = err.read_to_string(&mut text);
+        }
+        text.trim().to_string()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Capture stereo `f32le` frames from `reader` through the same [`MasterTap`]
+/// / [`ArmedCapture::record`] pipeline (pre-roll, trigger, drop tracking).
+/// Calls `on_done` **before** joining the reader thread so a pipe producer can
+/// be stopped to unblock `read()`.
+pub fn record_system_stream<R: Read + Send + 'static>(
+    mut reader: R,
+    sample_rate: u32,
+    opts: &CaptureOptions,
+    monitor_device: String,
+    on_done: impl FnOnce(),
+) -> Result<CapturedAudio, String> {
+    let (mut tap_tx, cap) = tap(sample_rate);
+    let armed = cap.arm()?;
+    let armed_flag = cap.armed.clone();
+
+    let handle = std::thread::Builder::new()
+        .name("kabelsalat-monitor-read".into())
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut held = 0usize;
+            let mut samples = Vec::with_capacity(buf.len() / 4);
+            while armed_flag.load(Ordering::Relaxed) {
+                match reader.read(&mut buf[held..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let len = held + n;
+                        let whole = len - len % 8;
+                        if whole > 0 {
+                            samples.clear();
+                            for b in buf[..whole].chunks_exact(4) {
+                                samples.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                            }
+                            tap_tx.push_stereo(&samples, 2);
+                        }
+                        buf.copy_within(whole..len, 0);
+                        held = len - whole;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("spawning system monitor reader thread: {e}"))?;
+
+    let result = armed.record(opts);
+    on_done();
+    let _ = handle.join();
+    result.map(|mut captured| {
+        captured.monitor_device = Some(monitor_device);
+        captured
+    })
+}
+
+/// Pure in-memory helper around [`record_system_stream`] for unit tests.
+#[cfg(test)]
+pub fn record_system_from_reader<R: Read + Send + 'static>(
+    reader: R,
+    sample_rate: u32,
+    opts: &CaptureOptions,
+    monitor_device: String,
+) -> Result<CapturedAudio, String> {
+    record_system_stream(reader, sample_rate, opts, monitor_device, || {})
+}
+
+/// Capture unfiltered desktop/system audio from PipeWire/PulseAudio
+/// `<sink>.monitor` via `parec`.
+pub fn capture_system_monitor(opts: &CaptureOptions) -> Result<CapturedAudio, String> {
+    let monitor_device = resolve_monitor_device(opts.device.as_deref())?;
+    let mut child = Command::new("parec")
+        .args([
+            &format!("--device={monitor_device}"),
+            "--format=float32le",
+            &format!("--rate={SYSTEM_MONITOR_RATE}"),
+            "--channels=2",
+            "--raw",
+            "--latency-msec=20",
+            "--client-name=kabelsalat-monitor",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn parec for {monitor_device}: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "parec stdout was not piped".to_string())?;
+    let mut guard = ChildGuard::new(child);
+    let mut stderr = String::new();
+    let res = record_system_stream(stdout, SYSTEM_MONITOR_RATE, opts, monitor_device, || {
+        stderr = guard.finish();
+    });
+    match res {
+        Ok(captured) => Ok(captured),
+        Err(e) if !stderr.is_empty() => Err(format!("{e} (parec: {stderr})")),
+        Err(e) => Err(e),
     }
 }
 
@@ -916,16 +1140,26 @@ fn encode_capture_inner(
     force_base64_for_save: bool,
 ) -> EncodedCapture {
     if captured.clip.samples.is_empty() {
+        let note = if opts.source == CaptureSource::System {
+            "No audio signal above threshold detected on system output during wait window."
+        } else {
+            "No audio signal above threshold detected on Master Out during wait window."
+        };
+        let mut meta = json!({
+            "source": opts.source.as_str(),
+            "triggered": false,
+            "silent": true,
+            "duration_secs": 0.0,
+            "waited_secs": round2(captured.waited_secs),
+            "dropped_frames": captured.dropped_frames,
+            "master_mute": master_mute,
+            "note": note,
+        });
+        if let Some(dev) = &captured.monitor_device {
+            meta["monitor_device"] = json!(dev);
+        }
         return EncodedCapture {
-            meta: json!({
-                "triggered": false,
-                "silent": true,
-                "duration_secs": 0.0,
-                "waited_secs": round2(captured.waited_secs),
-                "dropped_frames": captured.dropped_frames,
-                "master_mute": master_mute,
-                "note": "No audio signal above threshold detected on Master Out during wait window.",
-            }),
+            meta,
             audio_base64: None,
             wav_bytes: None,
         };
@@ -945,7 +1179,8 @@ fn encode_capture_inner(
     let audio_base64 = need_b64.then(|| base64_encode(&wav));
     let wav_bytes = opts.save_wav.then_some(wav);
 
-    let meta = json!({
+    let mut meta = json!({
+        "source": opts.source.as_str(),
         "sample_rate": formatted.sample_rate,
         "source_sample_rate": captured.clip.sample_rate,
         "channels": formatted.channels,
@@ -969,6 +1204,9 @@ fn encode_capture_inner(
         "fundamental_hz": analysis.fundamental_hz,
         "bands_db": analysis.bands_db,
     });
+    if let Some(dev) = &captured.monitor_device {
+        meta["monitor_device"] = json!(dev);
+    }
 
     EncodedCapture {
         meta,
@@ -1267,5 +1505,132 @@ mod tests {
             .collect();
         assert_eq!(remaining.len(), MAX_SAVED_WAVS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_source_parses_aliases_and_rejects_invalid() {
+        assert_eq!(CaptureSource::parse(None).unwrap(), CaptureSource::Master);
+        assert_eq!(CaptureSource::parse(Some("")).unwrap(), CaptureSource::Master);
+        assert_eq!(CaptureSource::parse(Some("master")).unwrap(), CaptureSource::Master);
+        assert_eq!(CaptureSource::parse(Some("Master_Out")).unwrap(), CaptureSource::Master);
+        assert_eq!(CaptureSource::parse(Some("system")).unwrap(), CaptureSource::System);
+        assert_eq!(CaptureSource::parse(Some("SYSTEM_OUT")).unwrap(), CaptureSource::System);
+        assert_eq!(CaptureSource::parse(Some("desktop")).unwrap(), CaptureSource::System);
+        assert!(CaptureSource::parse(Some("bogus")).is_err());
+
+        let req = CaptureRequest {
+            source: Some("system".into()),
+            device: Some("  my-sink  ".into()),
+            ..Default::default()
+        };
+        let opts = req.validate().unwrap();
+        assert_eq!(opts.source, CaptureSource::System);
+        assert_eq!(opts.device.as_deref(), Some("my-sink"));
+    }
+
+    #[test]
+    fn resolve_monitor_source_name_handles_device_default_and_monitor_suffix() {
+        assert_eq!(
+            resolve_monitor_source_name(Some("alsa_out"), Some("fallback")).unwrap(),
+            "alsa_out.monitor"
+        );
+        assert_eq!(
+            resolve_monitor_source_name(Some("alsa_out.monitor"), None).unwrap(),
+            "alsa_out.monitor"
+        );
+        assert_eq!(
+            resolve_monitor_source_name(Some("   "), Some("default_sink\n")).unwrap(),
+            "default_sink.monitor"
+        );
+        assert_eq!(
+            resolve_monitor_source_name(None, Some("default_sink.monitor\n")).unwrap(),
+            "default_sink.monitor"
+        );
+        assert!(resolve_monitor_source_name(None, None).is_err());
+        assert!(resolve_monitor_source_name(Some(""), Some("  \n")).is_err());
+    }
+
+    struct ChunkedReader {
+        bytes: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            let take = buf.len().min(self.chunk_size).min(self.bytes.len() - self.pos);
+            buf[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn record_system_from_reader_handles_partial_reads_and_wait_trigger() {
+        let sr = 8000u32;
+        let encode_bytes = |samples: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(samples.len() * 4);
+            for &s in samples {
+                b.extend_from_slice(&s.to_le_bytes());
+            }
+            b
+        };
+
+        // Immediate capture with unaligned 13-byte chunks.
+        let mut imm_samples = Vec::new();
+        for i in 0..(sr as usize / 2) {
+            let v = 0.5 * (2.0 * PI * 440.0 * i as f64 / sr as f64).sin() as f32;
+            imm_samples.push(v);
+            imm_samples.push(v);
+        }
+        let imm_opts = CaptureRequest {
+            source: Some("system".into()),
+            seconds: Some(0.3),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+        let imm_reader = ChunkedReader {
+            bytes: encode_bytes(&imm_samples),
+            pos: 0,
+            chunk_size: 13,
+        };
+        let imm = record_system_from_reader(imm_reader, sr, &imm_opts, "test_sink.monitor".into())
+            .expect("immediate system capture");
+        assert_eq!(imm.monitor_device.as_deref(), Some("test_sink.monitor"));
+        let enc = encode_capture(&imm, &imm_opts, false);
+        assert_eq!(enc.meta["source"], json!("system"));
+        assert_eq!(enc.meta["monitor_device"], json!("test_sink.monitor"));
+        assert_eq!(enc.meta["silent"], json!(false));
+        let freq = enc.meta["fundamental_hz"].as_f64().unwrap();
+        assert!((freq - 440.0).abs() < 4.0, "expected ~440 Hz, got {freq}");
+
+        // Wait-for-signal capture preserving pre-roll across 13-byte chunks.
+        let mut trig_samples = vec![0.001f32; (sr as usize / 5) * 2];
+        trig_samples.extend(vec![0.5f32; ((sr as usize * 35) / 100) * 2]);
+        let trig_opts = CaptureRequest {
+            source: Some("system".into()),
+            seconds: Some(0.3),
+            wait_for_signal: Some(true),
+            wait_secs: Some(0.5),
+            threshold_db: Some(-40.0),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+        let trig_reader = ChunkedReader {
+            bytes: encode_bytes(&trig_samples),
+            pos: 0,
+            chunk_size: 13,
+        };
+        let trig = record_system_from_reader(trig_reader, sr, &trig_opts, "test_sink.monitor".into())
+            .expect("triggered system capture");
+        assert!(trig.triggered, "threshold hit must trigger capture");
+        assert_eq!(trig.monitor_device.as_deref(), Some("test_sink.monitor"));
+        assert!(trig.clip.samples[0].abs() < 0.01, "pre-roll preserved before attack");
+        assert!(trig.clip.samples.iter().any(|&s| (s - 0.5).abs() < 1e-6));
     }
 }

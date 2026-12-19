@@ -639,16 +639,23 @@ fn handle_line_full(
                     Ok(o) => o,
                     Err(e) => return err_reply(e),
                 };
-                let Some(cap) = master_capture else {
-                    return err_reply("master audio capture is not attached");
-                };
-                let armed = match cap.arm() {
-                    Ok(a) => a,
-                    Err(e) => return err_reply(e),
-                };
-                let captured = match armed.record(&opts) {
-                    Ok(c) => c,
-                    Err(e) => return err_reply(e),
+                let captured = if opts.source == crate::master_tap::CaptureSource::System {
+                    match crate::master_tap::capture_system_monitor(&opts) {
+                        Ok(c) => c,
+                        Err(e) => return err_reply(e),
+                    }
+                } else {
+                    let Some(cap) = master_capture else {
+                        return err_reply("master audio capture is not attached");
+                    };
+                    let armed = match cap.arm() {
+                        Ok(a) => a,
+                        Err(e) => return err_reply(e),
+                    };
+                    match armed.record(&opts) {
+                        Ok(c) => c,
+                        Err(e) => return err_reply(e),
+                    }
                 };
                 remote.last_ms.store(now_ms(), Ordering::Relaxed);
                 let master_mute = graph_pub

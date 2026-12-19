@@ -26,9 +26,11 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `wake_ui`) that wakes occluded Wayland windows in `PassMode::LogicOnly`.
 - `master_tap.rs` — lock-free, allocation-free `MasterTap` / `MasterCapture`
   ring buffer tapping Master Out post-inserts, post-limiter, post-volume, and
-  pre-stage-output matrix, with threshold-triggered pre-roll capture,
-  4th-order Butterworth anti-aliased resampling, full-rate stereo audio
-  analysis, pure-Rust RFC 4648 base64 codec, and rolling temp WAV saving.
+  pre-stage-output matrix, plus PipeWire/PulseAudio `<sink>.monitor` capture
+  (`capture_system_monitor`, `source: "system"`) feeding the same
+  threshold-triggered pre-roll capture, 4th-order Butterworth anti-aliased
+  resampling, full-rate stereo audio analysis, pure-Rust RFC 4648 base64 codec,
+  and rolling temp WAV saving.
 - `mcp.rs` — built-in `rmcp` MCP server (`kabelsalat mcp` headless or
   `kabelsalat mcp --attach` remote) exposing **13 coarse workflow tools**
   (`inspect`, `patch`, `manage_racks`, `manage_session`, `mix`, `route_midi`,
@@ -86,8 +88,9 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
 - `audio_in.rs` — per-node `pw-record` PipeWire capture for `AudioIn` units
   feeding lock-free engine and pitch-tuner `rtrb` rings with drift trim.
 - `capture.rs` — `CaptureFeed` / `SystemCapture` capturing external PipeWire
-  playback streams for `SystemAudio` rack nodes while excluding kabelsalat's
-  own stream.
+  playback streams for `SystemAudio` rack nodes (honoring the strip's Mixer
+  mute and equal-power pan in `engine.rs`, and resetting capture gain to `0.0`
+  when removed) while excluding kabelsalat's own stream.
 - `player.rs` — background WAV decoder (`PlayerControl`) feeding a lock-free
   ring for song backing tracks (looping, varispeed tempo sync, beat length,
   offset, next-bar sync start).

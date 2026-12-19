@@ -414,10 +414,14 @@ Under **Settings → Audio**, switch backends live between **Auto**, native
 Under **Master out** in the mixer, pick your output audio interface (`System
 default` or any detected sink).
 
-To bring external desktop audio into a rack, add a **System Audio** source node
-(`capture.rs`, MCP `patch` `kind: "system_audio"` / `mix` `set_system_audio`)
-which captures other apps' PipeWire playback streams while excluding kabelsalat's
-own output to prevent feedback.
+To bring external desktop audio into a rack, click **+ System audio** under
+**Master out** in the Mixer (or add **System audio** from Quick-Add / the
+Plugins browser, `builtin.system_audio`, or MCP `patch` `kind: "system_audio"` /
+`mix` `set_system_audio`). It creates a `SystemAudio` strip at 75% gain (`capture.rs`)
+that captures other apps' PipeWire playback streams while excluding kabelsalat's
+own output to prevent feedback. Its Mixer strip **Mute** and **Pan** controls
+shape the captured feed directly, and removing the node resets capture gain to
+`0.0`.
 
 ### Stage outputs: FOH, in-ears and click on one interface
 
@@ -732,7 +736,7 @@ and **6 starter prompts**:
   - `macros` — `set`, `delete`, `set_morph`
   - `audio_settings` — `set_output`, `set_backend`, `set_buffer_size`, `set_midi_clock`, `reset_peaks`, `add_plugin_folder`, `remove_plugin_folder`, `set_config`
   - `audio_doctor` *(read-only)* — run Linux audio diagnostics
-  - `listen_master` *(read-only)* — capture live Master Out audio (post-inserts, post-limiter, post-volume, pre-stage-output matrix) as native MCP `audio/wav` `AudioContent` plus objective measurements (`peak_dbfs`, `rms_dbfs`, `crest_db`, `clipped`, `near_ceiling_pct`, `stereo_correlation`, `lr_balance_db`, `spectral_centroid_hz`, `fundamental_hz`, and 4-band `bands_db`). Options: `seconds` (`0.25..=15.0`, default `4.0`), `wait_for_signal` (`true` waits up to `wait_secs` for audio above `threshold_db` with a 150 ms pre-roll so attacks are preserved), `sample_rate` (default `24000`, min `8000`), `channels` (`"stereo"` or `"mono"`), `include_audio` (`false` returns metrics only), and `save_wav` (`true` keeps up to 5 rolling temp WAV files and returns `wav_path`).
+  - `listen_master` *(read-only)* — capture live Master Out audio (`source: "master"`, default: post-inserts, post-limiter, post-volume, pre-stage-output matrix) or unfiltered desktop/system output (`source: "system"` via PipeWire/PulseAudio `<sink>.monitor`, optional `device`) as native MCP `audio/wav` `AudioContent` plus objective measurements (`peak_dbfs`, `rms_dbfs`, `crest_db`, `clipped`, `near_ceiling_pct`, `stereo_correlation`, `lr_balance_db`, `spectral_centroid_hz`, `fundamental_hz`, and 4-band `bands_db`). Options: `source` (`"master"` or `"system"`), `device` (sink or `.monitor` name for `"system"`), `seconds` (`0.25..=15.0`, default `4.0`), `wait_for_signal` (`true` waits up to `wait_secs` for audio above `threshold_db` with a 150 ms pre-roll so attacks are preserved), `sample_rate` (default `24000`, min `8000`), `channels` (`"stereo"` or `"mono"`), `include_audio` (`false` returns metrics only), and `save_wav` (`true` keeps up to 5 rolling temp WAV files and returns `wav_path`).
 - **6 JSON resources (`application/json`):** `kabelsalat://status`,
   `kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://matrix`,
   `kabelsalat://setlist`, `kabelsalat://mixer`.

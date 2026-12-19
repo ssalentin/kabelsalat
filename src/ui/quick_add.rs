@@ -275,6 +275,11 @@ impl DemoApp {
             BrowserAction::AddUnwired(kind, name) => self.add_unwired_to_active_rig(kind, &name),
             BrowserAction::AddArp => self.add_arp_to_active_rig(),
             BrowserAction::AddMetronome => self.add_metronome_to_active_rig(),
+            BrowserAction::AddSystemAudio => {
+                if self.add_system_audio_to_active_rig(true).is_err() {
+                    return;
+                }
+            }
             BrowserAction::AddMidiFx(uri, name) => self.add_midi_fx_to_active_rig(uri.as_deref(), &name),
             BrowserAction::ShowType(_) | BrowserAction::ToggleFavorite(_) => {}
         }
@@ -445,6 +450,7 @@ impl DemoApp {
                             _ if insert => "Custom wiring · Add unpatched, then use Tab to connect the unit.",
                             Some((_, _, BrowserAction::AddInstrument(..))) => "Keys → Layer → Rack bus",
                             Some((_, _, BrowserAction::AddMetronome)) => "Metronome → Rack bus",
+                            Some((_, _, BrowserAction::AddSystemAudio)) => "System audio → Master out",
                             Some((_, _, BrowserAction::AddUnwired(..))) => "Patch on the back with Tab.",
                             _ => "Keys → MIDI FX → Instruments",
                         };

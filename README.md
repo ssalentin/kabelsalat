@@ -81,7 +81,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **Out-of-process crash isolation:** every hosted plugin runs in its own shared-memory `plugin-worker` process; a crash or hang silences only that strip and restarts it automatically with saved state while other racks stay live. → [Plugin crash isolation](docs/GUIDE.md#plugin-crash-isolation)
 
 **Mix & stage outputs**
-- **Mixer, aux sends & delay compensation:** channel strips with perceptual faders, inserts, pre/post aux sends, automatic parallel delay compensation (PDC), selectable PipeWire / JACK / ALSA backends, and a `SystemAudio` node. → [Mix](docs/GUIDE.md#mix), [Share an effect with sends](docs/GUIDE.md#share-an-effect-with-sends)
+- **Mixer, aux sends & delay compensation:** channel strips with perceptual faders, inserts, pre/post aux sends, automatic parallel delay compensation (PDC), selectable PipeWire / JACK / ALSA backends, and a one-click **+ System audio** strip (`builtin.system_audio`) for external apps. → [Mix](docs/GUIDE.md#mix), [Share an effect with sends](docs/GUIDE.md#share-an-effect-with-sends)
 - **Multi-channel stage outputs (`out_routes`):** route Master (1–2), Click (3–4), backing track, or any rack/aux bus to distinct channels on a multi-output interface with independent levels and balance. → [Stage outputs](docs/GUIDE.md#stage-outputs-foh-in-ears-and-click-on-one-interface)
 
 **Controllers, tempo & live shows**
@@ -90,7 +90,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 
 **Engine & MCP**
 - **Per-unit CPU overlay (`F3`) & Audio Doctor:** inspect render times per unit and diagnose PipeWire quantum, realtime priority, CPU governor, and USB autosuspend under **Settings → Audio** or `kabelsalat audio-doctor`. → [Audio Doctor](docs/GUIDE.md#diagnose-latency-and-xruns-with-audio-doctor)
-- **First-class MCP server:** control the running app (`kabelsalat mcp --attach`) or a headless engine (`kabelsalat mcp`) through 13 workflow tools — including live Master Out audio monitoring (`listen_master`) — 6 live JSON resources, and 6 starter prompts, with **Settings → MCP** setup snippets, live rack highlights, top-bar pause, and single-step **Ctrl+Z** undo. → [Control kabelsalat from your AI agent (MCP)](docs/GUIDE.md#control-kabelsalat-from-your-ai-agent-mcp)
+- **First-class MCP server:** control the running app (`kabelsalat mcp --attach`) or a headless engine (`kabelsalat mcp`) through 13 workflow tools — including live Master Out and desktop/system output audio monitoring (`listen_master`) — 6 live JSON resources, and 6 starter prompts, with **Settings → MCP** setup snippets, live rack highlights, top-bar pause, and single-step **Ctrl+Z** undo. → [Control kabelsalat from your AI agent (MCP)](docs/GUIDE.md#control-kabelsalat-from-your-ai-agent-mcp)
 
 ## Install
 

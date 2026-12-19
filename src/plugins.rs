@@ -364,6 +364,7 @@ pub enum BuiltinAction {
     Dsp(DspKind),
     Arp,
     MidiTranspose,
+    SystemAudio,
 }
 
 /// One built-in rack unit shown in the Plugins browser and agent listings.
@@ -401,6 +402,7 @@ pub static BUILTIN_PLUGINS: &[BuiltinPlugin] = &[
     builtin("builtin.pan", "Pan", "stereo balance · left to right", PluginSubtype::MixerRouting, BuiltinAction::Dsp(DspKind::Pan)),
     builtin("builtin.crossfade", "Crossfader", "a/b switch & crossfader · two inputs, one output", PluginSubtype::MixerRouting, BuiltinAction::Dsp(DspKind::Crossfade)),
     builtin("builtin.split", "Splitter", "low/high, mid/side or left/right · one input, two outputs", PluginSubtype::MixerRouting, BuiltinAction::Dsp(DspKind::Split)),
+    builtin("builtin.system_audio", "System audio", "other apps' PipeWire audio · gain", PluginSubtype::MixerRouting, BuiltinAction::SystemAudio),
 ];
 
 /// The subcategory of a built-in DSP kind (Plugins browser and insert picker).
@@ -1955,6 +1957,20 @@ mod tests {
                 assert_eq!(classify_dsp(kind), b.subtype, "{}", b.id);
             }
         }
+    }
+
+    #[test]
+    fn system_audio_builtin_is_listed_and_searchable() {
+        let all = entries(&[], &[], &[]);
+        assert!(
+            all.iter().any(|e| e.key() == "builtin:builtin.system_audio" && e.id() == "builtin.system_audio" && e.name() == "System audio"),
+            "builtin.system_audio should be present in entries()"
+        );
+        let hits = quick_search(&all, "system", &Shelf::default(), None, None);
+        assert!(
+            hits.iter().any(|e| e.id() == "builtin.system_audio"),
+            "quick_search('system') should surface builtin.system_audio"
+        );
     }
 
     #[test]

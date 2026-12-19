@@ -2935,6 +2935,7 @@ enum BrowserAction {
     AddUnwired(NodeKind, String),
     AddArp,
     AddMetronome,
+    AddSystemAudio,
     AddMidiFx(Option<String>, String),
     ShowType(PluginType),
     /// Star or unstar the plugin with this shelf key (#307).
@@ -2978,6 +2979,9 @@ impl BrowserCard {
                     BuiltinAction::Arp => vec![("Add MIDI strip", STRIP, BrowserAction::AddArp)],
                     BuiltinAction::MidiTranspose => {
                         vec![("Add MIDI strip", STRIP, BrowserAction::AddMidiFx(None, "Transpose".into()))]
+                    }
+                    BuiltinAction::SystemAudio => {
+                        vec![("Add to rack", "capture other apps' PipeWire audio into Master out", BrowserAction::AddSystemAudio)]
                     }
                 };
                 (b.description.to_string(), b.id.to_string(), None, actions)
@@ -20126,6 +20130,55 @@ impl DemoApp {
         self.stage_view = StageView::Rack;
     }
 
+    fn has_system_audio_node(&self) -> bool {
+        self.base_graph
+            .nodes
+            .iter()
+            .any(|n| matches!(n.kind, NodeKind::SystemAudio))
+    }
+
+    /// Add a single System audio capture node to the active rig and wire it to that rig's MasterOut.
+    fn add_system_audio_to_active_rig(&mut self, switch_to_rack: bool) -> Result<u32, String> {
+        if self.has_system_audio_node() {
+            let msg = "System audio is already in the rack".to_string();
+            self.plugin_msg = msg.clone();
+            return Err(msg);
+        }
+        let rig = self.active_rig as u8;
+        let master = self.units.iter()
+            .find(|u| matches!(u.node_kind, UnitKind::Master) && (self.rig_count() <= 1 || u.rig == rig))
+            .map(|u| u.node_id);
+        let mut g = self.mirror_graph();
+        let sys_id = g.add_node(NodeKind::SystemAudio, name_bytes("SYSTEM AUDIO"));
+        g.set_rig(sys_id, rig);
+        if let Some(m) = master {
+            let eid = g.edges.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+            g.connect_with_id(eid, PortRef { node: sys_id, port: 0 }, PortRef { node: m, port: 0 }, CPortKind::Audio);
+        }
+        let keep_rig = self.active_rig;
+        let keep_mix = self.rig_mix;
+        self.load_graph_into_engine(&g);
+        self.build_rack(&g, &[]);
+        self.rig_mix = keep_mix;
+        self.set_active_rig(keep_rig);
+        self.send_all_strip_state();
+        if let Some((ui_idx, ki)) = self.units.iter().enumerate().find_map(|(ui_idx, u)| {
+            (u.node_id == sys_id).then(|| {
+                u.knobs
+                    .iter()
+                    .position(|k| k.param == Some(crate::engine::P_SYSTEM_GAIN))
+                    .map(|ki| (ui_idx, ki))
+            })?
+        }) {
+            self.set_unit_knob(ui_idx, ki, 0.75);
+        }
+        self.plugin_msg = "Added System audio — wired to Master".into();
+        if switch_to_rack {
+            self.stage_view = StageView::Rack;
+        }
+        Ok(sys_id)
+    }
+
     /// Start a fresh single-Surge rig.
     fn add_surge_rig(&mut self) {
         self.add_clap_rig(SURGE_ID, "Surge");
@@ -26309,10 +26362,14 @@ impl DemoApp {
             if self.rack_locked {
                 self.notify_rack_locked();
             } else {
-                self.push_user_undo();
+                if !matches!(e, BusEdit::AddSystemAudio) || !self.has_system_audio_node() {
+                    self.push_user_undo();
+                }
                 let msg = match e {
                     BusEdit::Add => self.add_bus(None, self.active_rig as u8)
                         .map(|node| format!("Added {} — send to it from any strip", self.unit_display_name(node))),
+                    BusEdit::AddSystemAudio => self.add_system_audio_to_active_rig(false)
+                        .map(|_| "Added System audio — wired to Master".into()),
                     BusEdit::Remove(node) => self.remove_bus(node),
                 }.unwrap_or_else(|e| e);
                 self.session_msg = msg.clone();
@@ -26783,6 +26840,19 @@ impl DemoApp {
                     self.notify_rack_locked();
                 } else {
                     self.pending_bus_edit = Some(BusEdit::Add);
+                }
+            }
+            if !self.has_system_audio_node() {
+                ui.add_space(4.0);
+                if theme::chip_button(ui, "+ System audio", false)
+                    .on_hover_text("add a System audio strip to capture other apps' PipeWire audio into Master out")
+                    .clicked()
+                {
+                    if self.rack_locked {
+                        self.notify_rack_locked();
+                    } else {
+                        self.pending_bus_edit = Some(BusEdit::AddSystemAudio);
+                    }
                 }
             }
             self.output_monitor_ui(ui);
@@ -32456,6 +32526,7 @@ impl StripUiRow {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BusEdit {
     Add,
+    AddSystemAudio,
     Remove(u32),
 }
 
@@ -48953,6 +49024,107 @@ mod precision_knob_tests {
             run_ev(&mut app, ev);
         }
         assert!(app.bus_units().is_empty(), "+ Aux bus blocked while rack is locked");
+    }
+
+    #[test]
+    fn mixer_system_audio_button_adds_strip_honors_lock_and_undoes() {
+        let mut app = DemoApp::new_with_sink(None);
+        app.stage_view = StageView::Mixer;
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1280.0, 800.0);
+        let mut t = 0.0f64;
+        let mut run_ev = |app: &mut DemoApp, events: Vec<egui::Event>| -> Vec<(String, Rect)> {
+            t += 0.05;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(app, &ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+            fn walk(s: &egui::Shape, acc: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => acc.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, acc)),
+                    _ => {}
+                }
+            }
+            let mut acc = Vec::new();
+            out.shapes.iter().for_each(|cs| walk(&cs.shape, &mut acc));
+            acc
+        };
+        let click = |app: &mut DemoApp, run_ev: &mut dyn FnMut(&mut DemoApp, Vec<egui::Event>) -> Vec<(String, Rect)>, pos: Pos2| {
+            for ev in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+                vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+            ] {
+                run_ev(app, ev);
+            }
+        };
+
+        let find_btn = |texts: &[(String, Rect)]| -> Pos2 {
+            texts
+                .iter()
+                .find(|(t, _)| t == "+ System audio")
+                .expect("+ System audio chip visible")
+                .1
+                .center()
+        };
+
+        let _ = run_ev(&mut app, vec![]);
+        let texts = run_ev(&mut app, vec![]);
+        let _ = find_btn(&texts);
+
+        app.set_rack_locked(true);
+        let _ = run_ev(&mut app, vec![]);
+        let texts = run_ev(&mut app, vec![]);
+        let btn_locked = find_btn(&texts);
+        click(&mut app, &mut run_ev, btn_locked);
+        assert!(!app.has_system_audio_node(), "+ System audio blocked while locked");
+        assert!(
+            app.patch_notice.as_ref().is_some_and(|(m, _)| m.contains("locked")),
+            "expected lock notice, got {:?}",
+            app.patch_notice
+        );
+
+        app.set_rack_locked(false);
+        let _ = run_ev(&mut app, vec![]);
+        let texts = run_ev(&mut app, vec![]);
+        let btn = find_btn(&texts);
+        click(&mut app, &mut run_ev, btn);
+        let texts = run_ev(&mut app, vec![]);
+        assert!(app.has_system_audio_node(), "adds SystemAudio node");
+        assert!(!texts.iter().any(|(t, _)| t == "+ System audio"), "hides button once added");
+
+        let sources = app.mixer_sources(app.active_rig as u8);
+        let (unit_idx, gain_knob) = sources
+            .iter()
+            .copied()
+            .find(|(i, _)| {
+                let nid = app.units[*i].node_id;
+                app.base_graph.node(nid).is_some_and(|n| matches!(n.kind, NodeKind::SystemAudio))
+            })
+            .expect("SystemAudio visible in mixer_sources");
+        let ki = gain_knob.expect("SystemAudio GAIN knob index");
+        assert!((app.units[unit_idx].knobs[ki].value - 0.75).abs() < 1e-4, "initial GAIN = 0.75");
+
+        assert!(app.undo_agent(true).is_ok());
+        assert!(!app.has_system_audio_node(), "Ctrl+Z removes SystemAudio node");
+        let texts = run_ev(&mut app, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "+ System audio"), "button returns after undo");
+
+        app.run_browser_action(BrowserAction::AddSystemAudio, None);
+        app.run_browser_action(BrowserAction::AddSystemAudio, None);
+        let sys_count = app
+            .base_graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::SystemAudio))
+            .count();
+        assert_eq!(sys_count, 1, "BrowserAction::AddSystemAudio adds once without duplicates");
     }
 
     #[test]

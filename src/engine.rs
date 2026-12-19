@@ -2198,6 +2198,7 @@ struct RenderPlan {
     master_return_inputs: Vec<PlannedReturn>,
     master_inserts: Vec<PlannedMasterInsert>,
     edge_levels: Vec<PlannedEdgeLevel>,
+    system_audio_node: Option<NodeId>,
     present_rigs_mask: u64,
     rig_has_lv2_mask: u64,
     sleep_voices: Vec<(usize, usize)>,
@@ -2228,6 +2229,7 @@ impl RenderPlan {
             master_return_inputs: Vec::with_capacity(16),
             master_inserts: Vec::with_capacity(MAX_MASTER_INSERTS),
             edge_levels: Vec::with_capacity(64),
+            system_audio_node: None,
             present_rigs_mask: 0,
             rig_has_lv2_mask: 0,
             sleep_voices: Vec::with_capacity(8),
@@ -3787,6 +3789,7 @@ impl GraphEngine {
         p.master_return_inputs.clear();
         p.master_inserts.clear();
         p.edge_levels.clear();
+        p.system_audio_node = None;
         p.sleep_voices.clear();
         p.sleep_lv2.clear();
         p.sleep_dsp.clear();
@@ -3798,6 +3801,9 @@ impl GraphEngine {
             let r = n.rig as usize;
             if r < MAX_RIGS {
                 p.present_rigs_mask |= 1u64 << r;
+            }
+            if p.system_audio_node.is_none() && matches!(n.kind, NodeKind::SystemAudio) {
+                p.system_audio_node = Some(n.id);
             }
         }
 
@@ -6405,7 +6411,11 @@ impl GraphEngine {
                 // (An Arp node cascades: its generated notes die with it.)
                 self.release_all(id);
                 let rig_of_fx = self.graph.node(id).filter(|n| matches!(n.kind, NodeKind::MidiFx { .. })).map(|n| n.rig);
+                let was_sys = self.graph.node(id).is_some_and(|n| matches!(n.kind, NodeKind::SystemAudio));
                 self.graph.remove_node(id);
+                if was_sys && !self.graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::SystemAudio)) {
+                    self.set_system_gain(0.0);
+                }
                 if let Some(i) = self.midi_fx.iter().position(|s| s.node == id) {
                     let slot = self.midi_fx.remove(i);
                     if let Some(MidiFxProc::Lv2(s)) = slot.proc {
@@ -6563,7 +6573,11 @@ impl GraphEngine {
                     let id = self.graph.nodes[i].id;
                     self.release_all(id);
                 }
+                let had_sys = self.graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::SystemAudio));
                 self.graph = graph;
+                if had_sys && !self.graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::SystemAudio)) {
+                    self.set_system_gain(0.0);
+                }
                 let sr = self.sample_rate;
                 self.dsp = self
                     .graph
@@ -7889,6 +7903,11 @@ impl GraphEngine {
 
         // 3. Master sums everything wired to it.
         let sys = self.system_gain > 0.0 && self.system_capture.is_some();
+        let sys_mix = plan
+            .system_audio_node
+            .and_then(|id| self.strips.iter().find(|(n, _)| *n == id).map(|(_, m)| *m))
+            .unwrap_or(StripMix::DEFAULT);
+        let sys_audible = sys && !sys_mix.mute;
         if let Some(cap) = &mut self.system_capture {
             cap.read(&mut self.system_buf[..n2]);
         }
@@ -8061,10 +8080,13 @@ impl GraphEngine {
                     }
                 }
             }
-            if sys {
+            if sys_audible {
                 let g = self.system_gain;
-                for (d, s) in acc.iter_mut().zip(self.system_buf[..n2].iter()) {
-                    *d += *s * g;
+                let pan = sys_mix.pan.clamp(-1.0, 1.0);
+                let (gl, gr) = (g * (1.0 - pan).sqrt(), g * (1.0 + pan).sqrt());
+                for (d, s) in acc.chunks_exact_mut(2).zip(self.system_buf[..n2].chunks_exact(2)) {
+                    d[0] += s[0] * gl;
+                    d[1] += s[1] * gr;
                 }
             }
             if ply {
@@ -8196,7 +8218,7 @@ impl GraphEngine {
         } else {
             self.edge_levels.publish_master([0.0; 2], 1.0);
         }
-        self.publish_edge_levels(&plan, n2, sys);
+        self.publish_edge_levels(&plan, n2, sys_audible);
         self.plan = plan;
     }
 }
@@ -9409,6 +9431,83 @@ mod tests {
         bus.send(Command::SetSystemAudio { gain: 0.0 });
         engine.render(&mut buf, 2);
         assert!(!engine.system_capture.as_ref().unwrap().is_wanted(), "muting stops capture");
+    }
+
+    #[test]
+    fn system_audio_honors_strip_mute_pan_and_resets_on_remove_node() {
+        let make_engine = || {
+            let (mut bus, drain) = command_bus();
+            let mut g = crate::control::Graph::demo_patch();
+            let master = g
+                .nodes
+                .iter()
+                .find(|n| matches!(n.kind, NodeKind::MasterOut))
+                .unwrap()
+                .id;
+            let sys = g.add_node(NodeKind::SystemAudio, name_bytes("SYSTEM AUDIO"));
+            let eid = g.edges.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+            g.connect_with_id(
+                eid,
+                crate::control::PortRef { node: sys, port: 0 },
+                crate::control::PortRef { node: master, port: 0 },
+                crate::control::PortKind::Audio,
+            );
+            let mut engine = super::GraphEngine::new(g, drain, 48000.0, vec![]);
+            let (cap, feed) = crate::capture::system_capture(48000);
+            engine.set_system_capture(cap);
+            (bus, engine, feed, sys)
+        };
+
+        let frames = 64;
+        let tone = vec![0.2f32; frames * 2];
+
+        // Fresh engine per mix state avoids MasterLimiter's 5 Hz DC blocker tail
+        // carrying the previous constant-DC test block into the next assertion.
+        let (mut bus, mut engine, mut feed, _sys) = make_engine();
+        let mut buf = vec![0.0f32; frames * 2];
+        bus.send(Command::SetSystemAudio { gain: 0.5 });
+        feed.push_test_stream(&tone);
+        engine.render(&mut buf, 2);
+        assert!(engine.system_capture.as_ref().unwrap().is_wanted());
+        let l_mid = buf[0];
+        let r_mid = buf[1];
+        assert!(l_mid > 0.05 && (l_mid - r_mid).abs() < 1e-5, "center pan ({l_mid}, {r_mid})");
+
+        let (mut bus, mut engine, mut feed, sys) = make_engine();
+        let mut buf = vec![0.0f32; frames * 2];
+        bus.send(Command::SetSystemAudio { gain: 0.5 });
+        bus.send(Command::SetStripMix { node: sys, pan: Some(-1.0), mute: None, solo: None });
+        feed.push_test_stream(&tone);
+        engine.render(&mut buf, 2);
+        assert!(buf[0] > l_mid, "hard-left pan boosts left ({} vs {l_mid})", buf[0]);
+        assert!(buf[1].abs() < 1e-6, "hard-left pan silences right ({})", buf[1]);
+
+        let (mut bus, mut engine, mut feed, sys) = make_engine();
+        let mut buf = vec![0.0f32; frames * 2];
+        bus.send(Command::SetSystemAudio { gain: 0.5 });
+        bus.send(Command::SetStripMix { node: sys, pan: None, mute: Some(true), solo: None });
+        feed.push_test_stream(&tone);
+        engine.render(&mut buf, 2);
+        assert!(buf.iter().all(|&s| s.abs() < 1e-6), "muted SystemAudio produces silence");
+
+        bus.send(Command::RemoveNode(sys));
+        engine.render(&mut buf, 2);
+        assert_eq!(engine.system_gain, 0.0, "removing SystemAudio resets gain");
+        assert!(
+            !engine.system_capture.as_ref().unwrap().is_wanted(),
+            "removing SystemAudio clears capture wanted flag"
+        );
+
+        // LoadGraph dropping a SystemAudio node also resets system_gain to 0.0.
+        let mut g_with_sys = crate::control::Graph::demo_patch();
+        let sys2 = g_with_sys.add_node(NodeKind::SystemAudio, name_bytes("SYSTEM AUDIO"));
+        bus.send(Command::LoadGraph { graph: g_with_sys });
+        bus.send(Command::SetSystemAudio { gain: 0.75 });
+        engine.render(&mut buf, 2);
+        assert!((engine.system_gain - 0.75).abs() < 1e-6 && sys2 != 0);
+        bus.send(Command::LoadGraph { graph: crate::control::Graph::demo_patch() });
+        engine.render(&mut buf, 2);
+        assert_eq!(engine.system_gain, 0.0, "LoadGraph without SystemAudio resets gain");
     }
 
     /// #19: one knob table — rack labels canonical, long names as aliases.

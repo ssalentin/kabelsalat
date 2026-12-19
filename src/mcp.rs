@@ -971,9 +971,15 @@ struct AudioSettingsArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct AudioDoctorArgs {}
 
-/// Arguments for `listen_master` (read-only live Master Out audio capture).
+/// Arguments for `listen_master` (read-only live Master Out or system output capture).
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ListenMasterArgs {
+    /// Capture source: `"master"` (default: kabelsalat's Master Out) or `"system"` (PipeWire/PulseAudio `<sink>.monitor`, all desktop audio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    /// Optional PipeWire/PulseAudio sink or `.monitor` source name when `source` is `"system"` (defaults to the system default sink).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
     /// Capture duration in seconds (default 4.0, range 0.25..=15.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seconds: Option<f32>,
@@ -5556,6 +5562,8 @@ fn build_audio_tool_result(
 impl McpServer {
     fn handle_listen_master(&self, args: ListenMasterArgs) -> Result<CallToolResult, McpError> {
         let req = crate::master_tap::CaptureRequest {
+            source: args.source,
+            device: args.device,
             seconds: args.seconds,
             wait_for_signal: args.wait_for_signal,
             wait_secs: args.wait_secs,
@@ -5601,16 +5609,23 @@ impl McpServer {
                 .map(str::to_string);
             return build_audio_tool_result(meta, b64, None, opts.include_audio, opts.save_wav);
         }
-        let Some(cap) = master_capture else {
-            return tool_err("master audio capture is unavailable in this process");
-        };
-        let armed = match cap.arm() {
-            Ok(a) => a,
-            Err(e) => return tool_err(e),
-        };
-        let captured = match armed.record(&opts) {
-            Ok(c) => c,
-            Err(e) => return tool_err(e),
+        let captured = if opts.source == crate::master_tap::CaptureSource::System {
+            match crate::master_tap::capture_system_monitor(&opts) {
+                Ok(c) => c,
+                Err(e) => return tool_err(e),
+            }
+        } else {
+            let Some(cap) = master_capture else {
+                return tool_err("master audio capture is unavailable in this process");
+            };
+            let armed = match cap.arm() {
+                Ok(a) => a,
+                Err(e) => return tool_err(e),
+            };
+            match armed.record(&opts) {
+                Ok(c) => c,
+                Err(e) => return tool_err(e),
+            }
         };
         let master_mute = graph_pub
             .as_ref()
@@ -6479,10 +6494,10 @@ impl McpServer {
         self.handle_audio_doctor()
     }
 
-    /// Capture live audio from Master Out as native `audio/wav` plus objective measurements.
+    /// Capture live audio from Master Out or system output as native `audio/wav` plus objective measurements.
     #[tool(
         name = "listen_master",
-        description = "Capture live audio from Master Out (post-inserts, post-limiter, post-volume) and return native `audio/wav` AudioContent plus objective level, stereo, pitch, and 4-band spectral measurements. Read-only. Supports immediate capture (`seconds`) or waiting for playing to start (`wait_for_signal: true` with 150 ms pre-roll).",
+        description = "Capture live audio from Master Out (`source: \"master\"`, default: post-inserts, post-limiter, post-volume) or unfiltered desktop/system output (`source: \"system\"` via PipeWire/PulseAudio `<sink>.monitor`, optional `device`) and return native `audio/wav` AudioContent plus objective level, stereo, pitch, and 4-band spectral measurements. Read-only. Supports immediate capture (`seconds`) or waiting for playing to start (`wait_for_signal: true` with 150 ms pre-roll).",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
     async fn listen_master(&self, Parameters(args): Parameters<ListenMasterArgs>) -> Result<CallToolResult, McpError> {
@@ -6530,10 +6545,10 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 - **`audio_settings`**: `set_output`, `set_backend`, `set_buffer_size`, `set_midi_clock`, \
 `reset_peaks`, `add_plugin_folder`, `remove_plugin_folder`, `set_config`.
 - **`audio_doctor`** (read-only): PipeWire quantum, RT priority, CPU governor, and xrun diagnostics.
-- **`listen_master`** (read-only): capture live Master Out audio (post-inserts, post-limiter, post-volume, pre-stage-output matrix) as native `audio/wav` AudioContent plus objective peak/RMS/crest/clip/stereo/pitch/4-band measurements.
+- **`listen_master`** (read-only): capture live Master Out (`source: \"master\"`, default) or unfiltered desktop/system output (`source: \"system\"`, optional `device`) as native `audio/wav` AudioContent plus objective peak/RMS/crest/clip/stereo/pitch/4-band measurements.
 
-## Listening to Master Out
-- Call `listen_master` to actually hear what kabelsalat is outputting right now (in both `--attach` and headless modes). Pass `seconds` (`0.25..=15.0`, default `4.0`), `sample_rate` (default `24000`, clamped to engine rate), `channels` (`\"stereo\"` default or `\"mono\"`), `include_audio` (`false` returns objective metrics only), or `save_wav: true` to persist a rolling temp file (`wav_path`).
+## Listening to Master Out & system output
+- Call `listen_master` to actually hear what kabelsalat is outputting right now (in both `--attach` and headless modes). Pass `source: \"system\"` (and optional `device`, defaulting to the system default sink's `.monitor`) to hear all desktop/system output alongside or outside kabelsalat. Pass `seconds` (`0.25..=15.0`, default `4.0`), `sample_rate` (default `24000`, clamped to engine rate), `channels` (`\"stereo\"` default or `\"mono\"`), `include_audio` (`false` returns objective metrics only), or `save_wav: true` to persist a rolling temp file (`wav_path`).
 - When the user is about to play, pass `wait_for_signal: true` (`wait_secs`, `threshold_db`): the tap waits silently and keeps a 150 ms pre-roll so the first attack transient is preserved.
 - To audition a sound change directly when the user asks you to test or play something, pass `listen_secs` (and optional chord `notes: [...]`) to `play_notes(action=\"play_note\")`: the tap arms before NoteOn so you hear the attack and tail in one round-trip.
 - Pair what you hear with the returned measurements (`peak_dbfs`, `rms_dbfs`, `crest_db`, `clipped`, `near_ceiling_pct`, `stereo_correlation`, `lr_balance_db`, `spectral_centroid_hz`, `fundamental_hz`, `bands_db`) and the current patch (`inspect(what=\"graph\")`, `inspect(what=\"params\")`, `kabelsalat://mixer`).
@@ -6882,7 +6897,7 @@ impl McpServer {
                 let text = format!(
                     "Listen to kabelsalat's live Master Out audio and improve the sound.\n{goal_line}\n\
                      Workflow:\n\
-                     1. Call `listen_master(seconds=4, wait_for_signal=true)` (or `play_notes(action=\"play_note\", ..., listen_secs=...)` only if asked to audition notes).\n\
+                     1. Call `listen_master(seconds=4, wait_for_signal=true)` (pass `source=\"system\"` and optional `device` to hear all desktop/system audio instead of only Master Out, or `play_notes(action=\"play_note\", ..., listen_secs=...)` only if asked to audition notes).\n\
                      2. Inspect `inspect(what=\"graph\")`, `kabelsalat://mixer`, and `inspect(what=\"params\", node=..., only_modified=true)` for the active units.\n\
                      3. Describe clearly what you actually heard alongside the measured levels, crest factor, stereo correlation, pitch, and 4-band balance.\n\
                      4. Propose concrete, minimal edits (plugin/DSP parameters, EQ3, gain staging, sends, or bypasses) and apply them when requested, then listen again to confirm the improvement."
@@ -8897,6 +8912,7 @@ mod tests {
         assert_ne!(res.is_error, Some(true), "{res:?}");
         assert_eq!(res.content.len(), 2, "text metadata + audio/wav block");
         let meta: Value = serde_json::from_str(res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(meta["source"], json!("master"), "{meta}");
         assert_eq!(meta["silent"], json!(false), "{meta}");
         assert_eq!(meta["sample_rate"], json!(24_000));
         assert_eq!(meta["channels"], json!(2));
@@ -8907,6 +8923,14 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
         assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
+
+        let bad_source = server
+            .handle_listen_master(ListenMasterArgs {
+                source: Some("invalid_src".into()),
+                ..Default::default()
+            })
+            .expect("returns tool error result");
+        assert_eq!(bad_source.is_error, Some(true), "{bad_source:?}");
     }
 
     #[test]

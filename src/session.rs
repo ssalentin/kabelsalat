@@ -750,7 +750,10 @@ impl Session {
         let mut setlist = self.setlist.clone();
         stage_package(package, "session", |staging| {
             backings::stage(&mut setlist, staging, package, collect)?;
-            let extended = setlist.songs.iter().any(|song| song.is_embedded() || !song.chart_timing.is_empty());
+            // A v1 writer would drop the score or the sound selection. It
+            // could also delete audio during its next whole-package swap.
+            let extended = setlist.songs.iter().any(|song|
+                song.is_embedded() || !song.chart_timing.is_empty() || !song.sound_variants.is_empty());
             self.write_to_dir(staging, &setlist, if extended { FORMAT_VERSION } else { 1 })
         })?;
         Ok(setlist)

@@ -118,7 +118,10 @@ fn musician_view_fits_the_whole_playing_chord_with_sounds_and_transport() {
     let mut app = keyboards(StageLayout::Musician, &["Dream Keys", "Pocket Rhodes", "Poly Brass", "Night Bell"]);
     app.player.ab = Some((1.125, 4.125));
     let ctx = egui::Context::default();
-    for size in [Vec2::new(812.0, 540.0), Vec2::new(1024.0, 600.0), Vec2::new(1600.0, 1000.0)] {
+    for size in [
+        Vec2::new(800.0, 480.0), Vec2::new(760.0, 520.0), Vec2::new(812.0, 540.0),
+        Vec2::new(1024.0, 600.0), Vec2::new(1600.0, 1000.0)
+    ] {
         settle(&mut app, &ctx, size);
         for index in [1, 26, 43, 79] {
             app.player.pos = index as f64 + 0.125;

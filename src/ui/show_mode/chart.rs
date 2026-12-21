@@ -461,13 +461,29 @@ impl ShowMode {
             24.0
         };
         let inner = rect.shrink(pad);
-        let heading = caption(&p, inner.min, "Song notes", 14.0, theme::CREAM_MID);
+        // A short landscape window can have room for exactly one full
+        // line of music. Put Follow and the bar next to it in that case.
+        let beside = at.is_some() && inner.height() < 90.0 && inner.width() > 440.0;
+        let heading = if beside {
+            Vec2::ZERO
+        } else {
+            caption(&p, inner.min, "Song notes", 14.0, theme::CREAM_MID)
+        };
+        let body = if beside {
+            inner.with_max_x(inner.right() - 142.0)
+        } else {
+            inner.with_min_y(inner.top() + heading.y + 12.0)
+        };
         let chart = &mut self.chart;
         if let Some(at) = at {
             let label = if chart.detached { "Follow" } else { "Following" };
             let w = theme::chip_button_width(ui, label);
-            let right = inner.right() - w;
-            let button = Rect::from_min_size(Pos2::new(right, inner.top() - 4.0), Vec2::new(w, 27.0));
+            let button_at = if beside {
+                Pos2::new(body.right() + 10.0, inner.center().y + 1.0)
+            } else {
+                Pos2::new(inner.right() - w, inner.top() - 4.0)
+            };
+            let button = Rect::from_min_size(button_at, Vec2::new(w, 27.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(button), |ui| {
                 if theme::chip_button(ui, label, !chart.detached)
                     .on_hover_text("Follow the current chord or scroll the chart independently")
@@ -476,7 +492,11 @@ impl ShowMode {
                     if chart.detached { chart.resume_follow(); } else { chart.manual_scroll(); }
                 }
             });
-            let left = inner.left() + heading.x + 14.0;
+            let (left, right, y) = if beside {
+                (button_at.x, inner.right(), inner.center().y - 24.0)
+            } else {
+                (inner.left() + heading.x + 14.0, button_at.x, inner.top())
+            };
             if right - left > 85.0 {
                 let status = if right - left > 330.0 {
                     let hint = match self.pick {
@@ -491,14 +511,13 @@ impl ShowMode {
                     at.written.replacen("Chart bar ", "Bar ", 1).replace("  ·  ", " · ")
                 } else { at.written.clone() };
                 let g = fitted(&p, &status, 16.0, 11.0, right - left - 12.0, theme::CREAM_META);
-                p.galley(Pos2::new(left, inner.top()), g, theme::CREAM_META);
+                p.galley(Pos2::new(left, y), g, theme::CREAM_META);
             }
         } else if let Some(message) = warning {
             let left = inner.left() + heading.x + 14.0;
             let g = fitted(&p, message, 14.0, 11.0, inner.right() - left, theme::CABLE_AMBER);
             p.galley(Pos2::new(left, inner.top()), g, theme::CABLE_AMBER);
         }
-        let body = Rect::from_min_max(inner.min + Vec2::new(0.0, heading.y + 12.0), inner.max);
         if body.width() <= 40.0 || body.height() <= 24.0 {
             return None;
         }

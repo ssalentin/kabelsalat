@@ -190,15 +190,9 @@ fn to_tsv(cues: &[ChartCue]) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    const NOTES: &str = "[G7]\n{c: Theme}\n| [C] @3 [Am] @4 [G] | [C] |";
-    const JSON: &str = r#"{"version":1,"events":[
-        {"ms":0,"bar":0,"beat":4,"chord":1,"section":"Pickup"},
-        {"ms":435,"bar":1,"beat":1,"chord":2},
-        {"ms":1304,"bar":1,"beat":3,"chord":3},
-        {"ms":1739,"bar":1,"beat":4,"chord":4},
-        {"ms":2111,"rest":true},
-        {"ms":2250,"bar":2,"beat":1,"chord":5},
-        {"ms":3960,"bar":3,"beat":1,"rest":true}]}"#;
+    const NOTES: &str = include_str!("../../../docs/examples/upbeat.cho");
+    const JSON: &str = include_str!("../../../docs/examples/upbeat.json");
+    const TSV: &str = include_str!("../../../docs/examples/upbeat.tsv");
 
     #[test]
     fn timing_json_and_tsv_round_trip_unchanged_chordpro_with_untagged_rests() {
@@ -206,6 +200,10 @@ mod tests {
             .unwrap()
             .resolve(NOTES)
             .unwrap();
+        assert_eq!(
+            ChartTimingInput::Tsv(TSV.into()).resolve(NOTES).unwrap(),
+            cues
+        );
         assert_eq!(cues[0].bar, Some(0));
         assert_eq!((cues[2].seconds, cues[2].beat), (1.304, Some(3)));
         assert!(cues[4].is_rest() && cues[6].is_rest());

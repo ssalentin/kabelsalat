@@ -1,0 +1,9 @@
+{"version":1,"events":[
+    {"ms":0,"bar":0,"beat":4,"chord":1,"section":"Pickup"},
+    {"ms":435,"bar":1,"beat":1,"chord":2},
+    {"ms":1304,"bar":1,"beat":3,"chord":3},
+    {"ms":1739,"bar":1,"beat":4,"chord":4},
+    {"ms":2111,"rest":true},
+    {"ms":2250,"bar":2,"beat":1,"chord":5},
+    {"ms":3960,"bar":3,"beat":1,"rest":true}
+]}

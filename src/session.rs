@@ -1463,18 +1463,12 @@ struct RigPresetFile {
 
 /// Default directory for saved rig presets (sibling to `~/kabelsalat-sessions`).
 pub fn rig_presets_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(home).join("kabelsalat-rig-presets");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    crate::config::libraries::Library::Racks.load()
 }
 
 /// Default directory for saved FX chains (#429), beside the rig presets.
 pub fn fx_chains_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(home).join("kabelsalat-fx-chains");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    crate::config::libraries::Library::Fx.load()
 }
 
 /// The package path of the saved FX chain `name` in `dir`.

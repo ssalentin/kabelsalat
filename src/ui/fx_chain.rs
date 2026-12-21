@@ -15,6 +15,20 @@ use crate::session::RigPreset;
 /// Longest saved chain name the dialog takes.
 const NAME_MAX: usize = 48;
 
+pub(crate) fn list_chain_units(dir: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    crate::session::list_fx_chains(dir).into_iter().map(|name| {
+        let units = DemoApp::load_fx_chain_from_dir(dir, &name).ok()
+            .map(|p| {
+                p.fx_chain_order().unwrap_or_default().iter()
+                    .filter_map(|id| p.session.graph.node(*id))
+                    .map(|n| sentence_case(&name_str(&n.name)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (name, units)
+    }).collect()
+}
+
 impl DemoApp {
     #[cfg(test)]
     pub(super) fn default_fx_chains_dir() -> std::path::PathBuf {
@@ -189,17 +203,7 @@ impl DemoApp {
 
     /// Names and unit lists of the saved chains, for lists and tools.
     pub(super) fn fx_chain_listing(&self) -> Vec<(String, Vec<String>)> {
-        crate::session::list_fx_chains(&self.fx_chains_dir).into_iter().map(|name| {
-            let units = Self::load_fx_chain_from_dir(&self.fx_chains_dir, &name).ok()
-                .map(|p| {
-                    p.fx_chain_order().unwrap_or_default().iter()
-                        .filter_map(|id| p.session.graph.node(*id))
-                        .map(|n| sentence_case(&name_str(&n.name)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            (name, units)
-        }).collect()
+        list_chain_units(&self.fx_chains_dir)
     }
 
     /// The agent's chain tools (save_fx_chain, list_fx_chains, insert_fx_chain).

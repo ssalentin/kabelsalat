@@ -107,6 +107,7 @@ struct State {
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
     sessions_dir: std::path::PathBuf,
+    fx_chains_dir: std::path::PathBuf,
     /// Each rig's instrument-type mark by rig index (#198, headless
     /// mirror of the app's); `None` = the rig follows its instrument.
     rig_types: Vec<Option<crate::keyboard::KeyboardType>>,
@@ -139,8 +140,7 @@ struct McpServer {
 
 /// Default folder for saved session packages (`~/kabelsalat-sessions`).
 fn default_sessions_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-        .join("kabelsalat-sessions")
+    crate::config::libraries::Library::Sessions.load()
 }
 
 /// List saved `.ksalat` session names inside `dir` (sorted alphabetically).
@@ -954,7 +954,16 @@ struct AudioSettingsArgs {
     /// `set_config`: autosave open session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     autosave: Option<bool>,
-    /// `set_config`: reopen last session on startup.
+    /// Existing absolute sessions folder. Null restores the default.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    sessions_dir: Option<Option<String>>,
+    /// Existing absolute rack preset folder. Null restores the default.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    rig_presets_dir: Option<Option<String>>,
+    /// Existing absolute FX chain folder. Null restores the default.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    fx_chains_dir: Option<Option<String>>,
+    /// Reopen last session on startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reopen_last_session: Option<bool>,
     /// `set_config`: reopen last rack on startup.
@@ -1292,6 +1301,9 @@ fn headless_config_json(st: &State) -> Value {
         "show_controls": headless_show_controls(st),
         "session": {
             "autosave": st.autosave,
+            "sessions_dir": st.sessions_dir,
+            "rig_presets_dir": st.rig_presets_dir,
+            "fx_chains_dir": st.fx_chains_dir,
             "reopen_last_session": st.reopen_last_session,
             "last_session": crate::config::load_last_session(),
             "reopen_last_rig": st.reopen_last_rig,
@@ -1456,6 +1468,15 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     };
 
     let mut changed: Vec<&'static str> = Vec::new();
+    for (lib, path) in crate::config::libraries::apply(obj)? {
+        use crate::config::libraries::Library;
+        match lib {
+            Library::Sessions => st.sessions_dir = path,
+            Library::Racks => st.rig_presets_dir = path,
+            Library::Fx => st.fx_chains_dir = path,
+        }
+        changed.push(lib.field());
+    }
     let mut show_mode_dirty = false;
     if let Some(secs) = leave_hold {
         st.show_mode_cfg.leave_hold_secs = secs;
@@ -4765,9 +4786,15 @@ impl McpServer {
 
     /// List saved FX chains (#429).
     fn list_fx_chains(&self) -> Result<CallToolResult, McpError> {
-        if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
-            return tool_err("inspect(what='fx_chains') needs the running app (kabelsalat mcp --attach)");
+        let st = self.state.lock().unwrap();
+        if !matches!(st.backend, Backend::Remote) {
+            let dir = st.fx_chains_dir.clone();
+            drop(st);
+            let chains: Vec<_> = crate::ui::list_chain_units(&dir).into_iter()
+                .map(|(name, units)| json!({"name": name, "units": units})).collect();
+            return ok_json(json!({"chains": chains}));
         }
+        drop(st);
         Self::ui_bridge_tool("inspect", json!({"what": "fx_chains"}))
     }
 
@@ -7253,6 +7280,7 @@ pub fn run() -> anyhow::Result<()> {
         hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
+        fx_chains_dir: crate::session::fx_chains_dir(),
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
         show_mode_cfg: crate::config::load_show_mode(),
@@ -7303,6 +7331,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
+        fx_chains_dir: crate::session::fx_chains_dir(),
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
         show_mode_cfg: crate::config::load_show_mode(),
@@ -7425,6 +7454,7 @@ mod tests {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
                 .join(format!("test-mcp-rig-presets-{}", std::process::id())),
+            fx_chains_dir: crate::config::libraries::Library::Fx.default_dir(),
             sessions_dir: {
                 static SESS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let dir = std::env::var_os("CARGO_TARGET_DIR")
@@ -8527,6 +8557,27 @@ mod tests {
         })));
         assert!(listed.get("vst3").is_some(), "{listed}");
         assert!(listed.get("vst3_count").is_some(), "{listed}");
+    }
+
+    #[test]
+    fn library_folders_govern_headless_saves_and_listings() {
+        let (server, _engine) = local_server();
+        let base = server.state.lock().unwrap().sessions_dir.clone();
+        let [sessions, racks, fx] = ["sessions", "racks", "fx"].map(|s| base.join(s));
+        for dir in [&sessions, &racks, &fx] { std::fs::create_dir_all(dir).unwrap(); }
+        let args: AudioSettingsArgs = serde_json::from_value(json!({
+            "action":"set_config", "sessions_dir": sessions, "rig_presets_dir": racks, "fx_chains_dir": fx
+        })).unwrap();
+        tool_json(&server.audio_settings(Parameters(args)));
+        let config = tool_json(&server.inspect(Parameters(InspectArgs::what("config"))));
+        assert_eq!(config["session"]["rig_presets_dir"], json!(racks));
+        assert_eq!(config["session"]["fx_chains_dir"], json!(fx));
+        let result = tool_json(&server.manage_session(Parameters(ManageSessionArgs {
+            action: "save".into(), name: Some("Session".into()), ..Default::default()
+        })));
+        assert_eq!(result["path"], json!(sessions.join("Session.ksalat")));
+        assert_eq!(tool_json(&server.inspect(Parameters(InspectArgs::what("fx_chains"))))["chains"], json!([]));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

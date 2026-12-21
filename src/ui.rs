@@ -186,11 +186,13 @@ mod instruments;
 mod stage_outputs;
 mod audio_doctor;
 mod plugin_folders;
+mod libraries;
 mod shared;
 mod hotplug;
 pub(crate) use hotplug::midi_selftest as hotplug_midi_selftest;
 mod quick_add;
 mod fx_chain;
+pub(crate) use fx_chain::list_chain_units;
 mod midi_inputs;
 
 fn dist_sq_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -3676,6 +3678,8 @@ struct DemoApp {
     /// The saved session the rack came from or was last saved as; autosave
     /// writes there (`AUTOSAVE_NAME` while None).
     open_session: Option<String>,
+    open_session_dir: Option<std::path::PathBuf>,
+    library_edit: Option<(crate::config::libraries::Library, String)>,
     autosave: Autosave,
     /// Device loss and return (#402): notices, Show-mode flags, input retries.
     hotplug: hotplug::Hotplug,
@@ -4147,7 +4151,7 @@ struct DemoApp {
     session_popover_rect: Rect,
     rail_toggle_rect: Rect,
     settings_btn_rect: Rect,
-    /// Optional sessions directory override for deterministic UI tests.
+    /// Current root for browsing sessions. The open document remembers its own root.
     sessions_dir_override: Option<std::path::PathBuf>,
     /// Last adopted `GraphPub::mix_rev` (engine mixer publication).
     last_mix_rev: u64,
@@ -4462,6 +4466,8 @@ impl DemoApp {
             show_stats: false,
             session_name: String::new(),
             open_session: None,
+            open_session_dir: None,
+            library_edit: None,
             autosave: Autosave {
                 enabled: crate::config::load_session_autosave(),
                 due: AUTOSAVE_SETTLE,
@@ -4723,7 +4729,7 @@ impl DemoApp {
             session_popover_rect: Rect::NOTHING,
             rail_toggle_rect: Rect::NOTHING,
             settings_btn_rect: Rect::NOTHING,
-            sessions_dir_override: None,
+            sessions_dir_override: Some(Self::sessions_dir()),
             last_mix_rev: 0,
             strip_latency: Vec::new(),
             last_latency_rev: 0,
@@ -7133,13 +7139,7 @@ impl DemoApp {
     }
 
     fn sessions_dir() -> std::path::PathBuf {
-        // Tests never read or write the user's sessions (rule 37, 169).
-        #[cfg(test)]
-        let dir = std::env::temp_dir().join(format!("kabelsalat-test-sessions-{}", std::process::id()));
-        #[cfg(not(test))]
-        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("kabelsalat-sessions");
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        crate::config::libraries::Library::Sessions.load()
     }
 
     fn list_saved_sessions(dir: &std::path::Path) -> Vec<String> {
@@ -9948,20 +9948,20 @@ impl DemoApp {
             }
             "save_session" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled");
-                match self.save_session_as(&Self::sessions_dir(), name) {
+                match self.save_session_as(&self.effective_sessions_dir(), name) {
                     Ok(p) => format!("saved session '{}' to {}", name, p.display()),
                     Err(e) => e.to_lowercase(),
                 }
             }
             "load_session" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled");
-                match self.open_saved_session(&Self::sessions_dir(), name) {
+                match self.open_saved_session(&self.effective_sessions_dir(), name) {
                     Ok(()) => format!("loaded session '{}' — knobs + plugin state restored", name),
                     Err(e) => e.to_lowercase(),
                 }
             }
             "list_sessions" => {
-                let names = Self::list_saved_sessions(&Self::sessions_dir());
+                let names = Self::list_saved_sessions(&self.effective_sessions_dir());
                 if names.is_empty() {
                     "no saved sessions yet".into()
                 } else {
@@ -15604,7 +15604,7 @@ impl DemoApp {
         let active_rig_name = self.rig_name(active_rig);
         let sessions_dir = self.effective_sessions_dir();
         let presets_dir = self.rig_presets_dir.clone();
-        let open_session = self.open_session.clone();
+        let open_session = self.open_session.clone().filter(|_| self.open_session_dir.as_deref() == Some(&sessions_dir));
         let autosave_enabled = self.autosave.enabled;
         let autosave_target = self.autosave_target();
         let session_msg = self.session_msg.clone();
@@ -16319,7 +16319,7 @@ impl DemoApp {
             self.confirm_session = None;
             self.session_msg = match Self::delete_saved_session(&sessions_dir, &name) {
                 Ok(()) => {
-                    if self.open_session.as_deref() == Some(name.as_str()) {
+                    if self.open_session.as_deref() == Some(name.as_str()) && self.open_session_dir.as_deref() == Some(&sessions_dir) {
                         self.open_session = None;
                     }
                     format!("Deleted '{name}'")
@@ -16464,7 +16464,7 @@ impl DemoApp {
         let width = WIDTH.min(screen.width() - 16.0 - MARGIN * 2.0).max(220.0);
         let dir = self.effective_sessions_dir();
         let names = Self::list_saved_sessions(&dir);
-        let open_session = self.open_session.clone();
+        let open_session = self.open_session.clone().filter(|_| self.open_session_dir.as_deref() == Some(&dir));
         let rig_count = self.rig_count();
         let autosave_note = if !self.session_msg.is_empty() {
             self.session_msg.clone()
@@ -16676,7 +16676,7 @@ impl DemoApp {
             self.confirm_session = None;
             self.session_msg = match Self::delete_saved_session(&dir, &name) {
                 Ok(()) => {
-                    if self.open_session.as_deref() == Some(name.as_str()) {
+                    if self.open_session.as_deref() == Some(name.as_str()) && self.open_session_dir.as_deref() == Some(&dir) {
                         self.open_session = None;
                     }
                     format!("Deleted '{name}'")
@@ -18230,7 +18230,8 @@ impl DemoApp {
             self.session_name.trim().to_string()
         };
         self.confirm_session = None;
-        self.session_msg = match self.save_session_as(dir, &name) {
+        let root = self.save_root(dir, &name).to_path_buf();
+        self.session_msg = match self.save_session_as(&root, &name) {
             Ok(_) => format!("Saved '{name}'"),
             Err(e) => e,
         };
@@ -18244,10 +18245,7 @@ impl DemoApp {
             .and_then(|p| s.save(&p).map(|_| p))
             .map_err(|e| format!("Save failed: {e}"))?;
         self.session_name = name.to_string();
-        self.open_session = Some(name.to_string());
-        if name != AUTOSAVE_NAME {
-            let _ = crate::config::save_last_session(Some(name));
-        }
+        self.remember_session(dir, name);
         self.autosave.saved = Some(s);
         Ok(path)
     }
@@ -18259,10 +18257,7 @@ impl DemoApp {
             .map_err(|e| format!("Load failed: {e}"))?;
         self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
         self.session_name = name.to_string();
-        self.open_session = Some(name.to_string());
-        if name != AUTOSAVE_NAME {
-            let _ = crate::config::save_last_session(Some(name));
-        }
+        self.remember_session(dir, name);
         self.autosave_rebase();
         Ok(())
     }
@@ -18300,7 +18295,8 @@ impl DemoApp {
             None => self.autosave.saved = Some(s),
             Some(prev) if prev.same_content(&s) => {}
             Some(_) => {
-                match crate::session::Session::package_path(dir, &name).and_then(|p| s.save(&p)) {
+                let root = self.save_root(dir, &name);
+                match crate::session::Session::package_path(root, &name).and_then(|p| s.save(&p)) {
                     Ok(()) => {
                         self.session_msg = format!("Autosaved '{name}'");
                         self.autosave.saved = Some(s);
@@ -19333,7 +19329,7 @@ impl DemoApp {
     }
 
     fn sessions_stage(&mut self, ui: &mut egui::Ui) {
-        let dir = Self::sessions_dir();
+        let dir = self.effective_sessions_dir();
         self.sessions_stage_in(ui, &dir);
     }
 
@@ -19377,7 +19373,7 @@ impl DemoApp {
                 let mut load_session: Option<String> = None;
                 let mut delete_session: Option<String> = None;
                 let mut overwrite_session: Option<String> = None;
-                let open_session = self.open_session.clone();
+                let open_session = self.open_session.clone().filter(|_| self.open_session_dir.as_deref() == Some(dir));
                 let autosave_line = if self.autosave.enabled {
                     format!("Autosave on: changes go to '{}' every {} s.", self.autosave_target(), AUTOSAVE_INTERVAL as u32)
                 } else {
@@ -19683,7 +19679,7 @@ impl DemoApp {
                 }
                 if let Some(name) = delete_session {
                     self.confirm_session = None;
-                    if self.open_session.as_deref() == Some(name.as_str()) {
+                    if self.open_session.as_deref() == Some(name.as_str()) && self.open_session_dir.as_deref() == Some(dir) {
                         self.open_session = None;
                         self.autosave_rebase();
                     }
@@ -21169,6 +21165,7 @@ impl DemoApp {
         });
         Self::settings_gap(ui);
         self.settings_time_sig_row(ui, actions);
+        self.settings_libraries(ui);
     }
 
     /// Time signature (#87): beats per bar over the note value of a beat.
@@ -24265,7 +24262,7 @@ impl DemoApp {
             }
         }
         if self.autosave_due(dt) {
-            self.autosave_now(&Self::sessions_dir());
+            self.autosave_now(&self.effective_sessions_dir());
         }
         // Audio In tuner: drain each open capture's tuner ring and run YIN.
         if !self.audio_in_tuners.is_empty() {
@@ -28563,7 +28560,7 @@ impl DemoApp {
         let last_rig = crate::config::load_last_rig();
         let rig_dir = self.rig_presets_dir.clone();
         self.apply_startup_preferences_with(
-            &Self::sessions_dir(),
+            &self.startup_session_dir(),
             last.as_deref(),
             &rig_dir,
             last_rig.as_deref(),
@@ -28607,6 +28604,9 @@ impl DemoApp {
             "show_controls": self.show_controls_json(),
             "session": {
                 "autosave": self.autosave.enabled,
+                "sessions_dir": self.effective_sessions_dir(),
+                "rig_presets_dir": self.rig_presets_dir,
+                "fx_chains_dir": self.fx_chains_dir,
                 "reopen_last_session": self.reopen_last_session,
                 "last_session": self.open_session.clone().or_else(crate::config::load_last_session),
                 "reopen_last_rig": self.reopen_last_rig,
@@ -28747,6 +28747,7 @@ impl DemoApp {
             ),
         };
 
+        self.apply_library_folders(obj, &mut changed)?;
         let mut show_mode_dirty = false;
         if let Some(secs) = leave_hold {
             self.show_mode_cfg.leave_hold_secs = secs;
@@ -33130,7 +33131,7 @@ impl eframe::App for DemoApp {
         crate::bridge::clear_ui_waker();
         crate::bridge::UI_ATTACHED.store(false, Ordering::Relaxed);
         if self.autosave.enabled {
-            self.autosave_now(&Self::sessions_dir());
+            self.autosave_now(&self.effective_sessions_dir());
         }
         // Close any open native plugin GUI windows before teardown.
         for (_, mut handle) in self.lv2_guis.drain(..) {

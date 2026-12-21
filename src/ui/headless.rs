@@ -96,7 +96,7 @@ impl Headless {
                 let (song, part) = (n.next().ok_or("select <song> <part>")??, n.next().ok_or("select <song> <part>")??);
                 self.app.select_setlist(song, part)?;
             }
-            "autosave" => self.app.autosave_now(&DemoApp::sessions_dir()),
+            "autosave" => self.app.autosave_now(&self.app.effective_sessions_dir()),
             "state" => {}
             "play" => {
                 self.app.master_transport(true);

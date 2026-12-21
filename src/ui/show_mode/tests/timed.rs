@@ -148,7 +148,7 @@ fn two_click_loop_takes_a_whole_bar_and_an_inside_chord_without_unlocking_jumps(
         let mut app = timed(layout);
         let song = &mut app.setlist.songs[0];
         song.notes = "{c: Verse}\n| [Am] | [G] @3 [F] |".into();
-        song.chart_timing = ChartTimingInput::Tsv("seconds\tchord\tbar\tbeat\n0.1\tAm\t1\t1\n0.5\tG\t2\t1\n0.75\tF\t2\t3".into()).resolve(&song.notes).unwrap();
+        song.chart_timing = ChartTimingInput::Tsv("seconds\tchord\tbar\tbeat\trest\n0.1\tAm\t1\t1\t\n0.3\t\t1\t4\ttrue\n0.5\tG\t2\t1\t\n0.75\tF\t2\t3\t".into()).resolve(&song.notes).unwrap();
         let mut engine = Rig::new();
         let mut data = sine_loop();
         data.id = 19;
@@ -162,6 +162,8 @@ fn two_click_loop_takes_a_whole_bar_and_an_inside_chord_without_unlocking_jumps(
         let before = protected(&mut app);
         app.player.pos = 0.1;
         let first = highlight(&mut app,&ctx,WIDE).unwrap();
+        app.player.pos = 0.3;
+        assert!(highlight(&mut app,&ctx,WIDE).is_none(), "an unprinted rest clears the highlight");
         app.player.pos = 0.75;
         let inside = highlight(&mut app,&ctx,WIDE).unwrap();
         let render = |app: &mut DemoApp, engine: &mut Rig| {

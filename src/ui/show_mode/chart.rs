@@ -341,7 +341,7 @@ impl Chart {
     }
 
     fn paint(&self, ui: &mut egui::Ui, viewport: Rect, song: &crate::setlist::Song, at: Option<&Position>,
-        jumps: bool, pick: Pick) -> Option<usize> {
+        jumps: bool, pick: Pick, tag_events: &[usize]) -> Option<usize> {
         let origin = ui.min_rect().min;
         ui.set_min_height(self.height);
         let (first, split) = self.columns(viewport);
@@ -375,7 +375,8 @@ impl Chart {
                 };
                 let unlocked = jumps || pick != Pick::Idle;
                 for (area, index) in row.bars.iter().filter(|_| unlocked) {
-                    let cue = &song.chart_timing[*index];
+                    let event = tag_events[*index];
+                    let cue = &song.chart_timing[event];
                     let rect = area.translate(pos.to_vec2()).intersect(ui.clip_rect());
                     if !rect.is_positive() { continue; }
                     let id = ui.id().with(("measure", at.file, index, cue.seconds.to_bits()));
@@ -383,11 +384,12 @@ impl Chart {
                     if ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(format!("{action} {label} · {:.3} s", cue.seconds)).clicked()
                     {
-                        clicked = Some(*index);
+                        clicked = Some(event);
                     }
                 }
                 for (fragment, hit) in row.hits.iter().enumerate() {
-                    let cue = &song.chart_timing[hit.cue];
+                    let event = tag_events[hit.cue];
+                    let cue = &song.chart_timing[event];
                     let r = hit.rect.translate(pos.to_vec2()).expand2(Vec2::new(3.0, 0.0));
                     let target = r.intersect(ui.clip_rect());
                     if !target.is_positive() { continue; }
@@ -398,11 +400,11 @@ impl Chart {
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(format!("{action} {} · {:.3} s", cue.chord, cue.seconds));
                         if response.clicked() && response.contains_pointer() {
-                            clicked = Some(hit.cue);
+                            clicked = Some(event);
                         }
                         hovered = response.hovered();
                     }
-                    if matches!(pick, Pick::B { first } if first == hit.cue)
+                    if matches!(pick, Pick::B { first } if first == event)
                         || at.ab.is_some_and(|(a,b)| (a..b).contains(&cue.seconds))
                     {
                         p.rect_stroke(r.expand(2.0), 5.0, Stroke::new(1.7, theme::CABLE_AMBER), egui::StrokeKind::Outside);
@@ -519,7 +521,7 @@ impl ShowMode {
                 .vertical_scroll_offset(self.notes_scroll_y)
                 .max_height(body.height())
                 .auto_shrink([false, false])
-                .show_viewport(ui, |ui, viewport| chart.paint(ui, viewport, song, at, self.jumps_enabled, self.pick));
+                .show_viewport(ui, |ui, viewport| chart.paint(ui, viewport, song, at, self.jumps_enabled, self.pick, &self.timeline.tag_events));
             let offset = out.state.clamped_offset().y;
             if (self.notes_scroll_y - offset).abs() > 0.5 {
                 chart.manual_scroll();

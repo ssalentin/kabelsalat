@@ -639,7 +639,8 @@ struct ManageSetlistArgs {
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     notes: Option<Option<String>>,
     /// `set_song`: one {seconds, chord, bar?, beat?, section?} per ChordPro tag
-    /// in order, or TSV text with seconds/chord columns. Null or [] clears.
+    /// in order, TSV text, or {version:1, events:[{ms, chord?, rest?, bar?, beat?, section?}]}.
+    /// JSON chord numbers start at 1. Null or [] clears.
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     chart_timing: Option<Option<crate::setlist::ChartTimingInput>>,
     /// `set_song`: mutually exclusive preloaded sounds per hardware input. [] clears.
@@ -8218,7 +8219,7 @@ mod tests {
     }
 
     #[test]
-    fn chart_timing_mcp_accepts_tsv_and_arrays_and_rejects_partial_updates() {
+    fn chart_timing_mcp_accepts_tsv_json_and_arrays_and_rejects_partial_updates() {
         let (server, _engine) = local_server();
         let edit = |v| server.manage_setlist(Parameters(serde_json::from_value(v).unwrap()));
         let added = tool_json(&edit(json!({
@@ -8233,6 +8234,21 @@ mod tests {
         assert_eq!(bad.is_error, Some(true));
         let saved = tool_json(&server.get_setlist());
         assert_eq!(saved["songs"], added["songs"]);
+        let versioned = tool_json(&edit(json!({
+            "action":"set_song","song":0,
+            "chart_timing":{"version":1,"events":[
+                {"ms":100,"chord":1},{"ms":250,"rest":true},{"ms":435,"chord":2}
+            ]}
+        })));
+        let track = &versioned["songs"][0]["chart_timing"];
+        assert_eq!(track[1]["chord"], "");
+        assert_eq!(track[2]["seconds"], 0.435);
+        let invalid = edit(json!({
+            "action":"set_song","song":0,"notes":"[B]",
+            "chart_timing":{"version":1,"events":[{"ms":0,"chord":2}]}
+        })).unwrap();
+        assert_eq!(invalid.is_error, Some(true));
+        assert_eq!(tool_json(&server.get_setlist())["songs"], versioned["songs"]);
         let updated = tool_json(&edit(json!({
             "action":"set_song","song":0,"notes":"[Bm]",
             "chart_timing":[{"seconds":0.4,"chord":"Bm"}]

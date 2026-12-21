@@ -16859,7 +16859,7 @@ impl DemoApp {
         for file in dropped {
             let path = file.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if name.ends_with(".tsv") && self.stage_view == StageView::Setlist {
+            if (name.ends_with(".tsv") || name.ends_with(".json")) && self.stage_view == StageView::Setlist {
                 if let Some(si) = self.setlist_edit_song {
                     self.set_chart_timing(si, Some(path));
                 }
@@ -19321,8 +19321,8 @@ impl DemoApp {
             self.setlist_timing = Default::default();
             self.confirm_remove_part = None;
         }
-        if let Some((si, path)) = self.setlist_timing.pending.take() {
-            self.set_chart_timing(si, path.as_deref());
+        if let Some((si, task)) = self.setlist_timing.pending.take() {
+            self.apply_timing_action(si, task);
         }
         if let Some((si, groups)) = sounds.pending {
             self.edit_song_sounds(si, groups);

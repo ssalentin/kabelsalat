@@ -3,11 +3,14 @@
 use super::{parse_chart, ChartLine, ChartSegment};
 use serde::{Deserialize, Serialize};
 
+mod open;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChartCue {
-    /// Start in the backing WAV, in strictly increasing, non-negative seconds.
+    /// Start in the backing track, in strictly increasing, non-negative seconds.
     pub seconds: f64,
     /// Exact text inside the corresponding [tag], without brackets.
+    /// Empty only for an unprinted rest imported from the time track.
     pub chord: String,
     /// Written bar number (zero is a pickup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -19,11 +22,21 @@ pub struct ChartCue {
     pub section: Option<String>,
 }
 
-/// The session always stores the array. Editors may also supply TSV text.
+impl ChartCue {
+    pub fn is_rest(&self) -> bool { self.chord.is_empty() }
+
+    pub fn label(&self) -> &str {
+        if self.is_rest() { "Rest" } else { &self.chord }
+    }
+}
+
+/// The session always stores the resolved array. Editors may also supply
+/// open TSV text or a versioned JSON object with 1-based chord occurrences.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub(crate) enum ChartTimingInput {
     Cues(Vec<ChartCue>),
+    Json(open::TimingFile),
     Tsv(String),
 }
 
@@ -31,6 +44,7 @@ impl ChartTimingInput {
     pub fn resolve(self, notes: &str) -> Result<Vec<ChartCue>, String> {
         let cues = match self {
             Self::Cues(cues) => cues,
+            Self::Json(file) => file.resolve(notes)?,
             Self::Tsv(text) => parse_tsv(&text)?,
         };
         if !cues.is_empty() {
@@ -40,21 +54,26 @@ impl ChartTimingInput {
     }
 }
 
-/// Validate the entire correspondence before replacing a working track.
-/// Recheck at display time too: the notes can be edited independently.
-pub(crate) fn validate_chart_timing(cues: &[ChartCue], lines: &[ChartLine]) -> Result<(), String> {
-    let tags = lines.iter().filter_map(|line| match line {
+fn chords(lines: &[ChartLine]) -> impl Iterator<Item = &str> + Clone {
+    lines.iter().filter_map(|line| match line {
         ChartLine::Line(segments) => Some(segments),
         _ => None,
     }).flatten().filter_map(|segment| match segment {
-        ChartSegment::Chord(chord) => Some(chord),
+        ChartSegment::Chord(chord) => Some(chord.as_str()),
         _ => None,
-    });
+    })
+}
+
+/// Validate the entire correspondence before replacing a working track.
+/// Recheck at display time too: the notes can be edited independently.
+pub(crate) fn validate_chart_timing(cues: &[ChartCue], lines: &[ChartLine]) -> Result<(), String> {
+    let mut tags = chords(lines);
     let count = tags.clone().count();
-    if cues.len() != count {
-        return Err(format!("Timing has {} entries for {count} chord tags. Include repeats and rests.", cues.len()));
+    let printed = cues.iter().filter(|c| !c.is_rest()).count();
+    if printed != count || count == 0 {
+        return Err(format!("Timing has {printed} printed chords for {count} chord tags. Include each occurrence."));
     }
-    for (i, (cue, tag)) in cues.iter().zip(tags).enumerate() {
+    for (i, cue) in cues.iter().enumerate() {
         let n = i + 1;
         if !cue.seconds.is_finite() || cue.seconds < 0.0 || (i > 0 && cue.seconds <= cues[i - 1].seconds) {
             return Err(format!("Timing {n}: seconds must be finite, non-negative and strictly increasing."));
@@ -62,8 +81,11 @@ pub(crate) fn validate_chart_timing(cues: &[ChartCue], lines: &[ChartLine]) -> R
         if cue.beat == Some(0) {
             return Err(format!("Timing {n}: beats start at 1."));
         }
-        if *tag != cue.chord {
-            return Err(format!("Timing {n}: expected [{tag}], found [{}].", cue.chord));
+        if !cue.is_rest() {
+            let tag = tags.next().expect("checked number of chord occurrences");
+            if tag != cue.chord {
+                return Err(format!("Timing {n}: expected [{tag}], found [{}].", cue.chord));
+            }
         }
     }
     Ok(())
@@ -86,6 +108,7 @@ fn parse_tsv(text: &str) -> Result<Vec<ChartCue>, String> {
     let bar = column("bar", "takt")?;
     let beat = column("beat", "schlag")?;
     let section = column("section", "abschnitt")?;
+    let rest = column("rest", "pause")?;
     let mut cues = Vec::new();
     for (line, row) in lines {
         let n = line + 1;
@@ -96,6 +119,14 @@ fn parse_tsv(text: &str) -> Result<Vec<ChartCue>, String> {
         let optional = |col: Option<usize>| col.map(|i| cells[i]).filter(|s| !s.is_empty());
         let number = |col, name| optional(col).map(|s| s.parse::<u32>()
             .map_err(|_| format!("Timing TSV line {n}: invalid {name}."))).transpose();
+        let silent = match optional(rest) {
+            Some("true" | "1") => true,
+            Some("false" | "0") | None => false,
+            _ => return Err(format!("Timing TSV line {n}: rest must be true or false.")),
+        };
+        if silent != cells[chord].is_empty() {
+            return Err(format!("Timing TSV line {n}: provide a chord or mark an empty chord as a rest."));
+        }
         cues.push(ChartCue {
             seconds: cells[seconds].parse().map_err(|_| format!("Timing TSV line {n}: invalid seconds."))?,
             chord: cells[chord].to_owned(),

@@ -8,6 +8,8 @@ use crate::setlist::{parse_chart, validate_chart_timing, ChartCue, ChartDirectiv
 pub(super) struct Timeline {
     notes: String,
     cues: Vec<ChartCue>,
+    /// Printed chord ordinal → time-track event. A rest need not be printed.
+    pub(super) tag_events: Vec<usize>,
     sections: Vec<Section>,
     invalid: bool,
 }
@@ -54,13 +56,16 @@ impl Timeline {
         self.notes.clone_from(&song.notes);
         self.cues.clone_from(&song.chart_timing);
         self.sections.clear();
+        self.tag_events.clear();
         let lines = parse_chart(&song.notes);
         self.invalid = validate_chart_timing(&self.cues, &lines).is_err();
         if self.invalid || self.cues.is_empty() {
             return;
         }
+        self.tag_events.extend(self.cues.iter().enumerate().filter_map(|(i, c)| (!c.is_rest()).then_some(i)));
+        let mut headings = vec![None; self.cues.len()];
         let mut heading = None;
-        let mut i = 0;
+        let mut printed = self.tag_events.iter();
         // Row numbers match Chart::layout, which skips blank lines.
         for (row, line) in lines.into_iter().filter(|l| *l != ChartLine::Blank).enumerate() {
             match line {
@@ -68,27 +73,29 @@ impl Timeline {
                 ChartLine::Line(segments) => {
                     for segment in segments {
                         if !matches!(segment, ChartSegment::Chord(_)) { continue; }
-                        let cue = &self.cues[i];
-                        let label = cue.section.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                        let changed = self.sections.last().is_none_or(|s| label.is_some_and(|l| l != s.name));
-                        if heading.is_some() || changed {
-                            let name = label.or_else(|| heading.as_ref().map(|(_, t)| t.as_str())).unwrap_or("");
-                            self.sections.push(Section {
-                                first: i,
-                                name: name.to_owned(),
-                                heading: heading.take().map(|(r, _)| r),
-                                bars: cue.bar.map(|bar| (bar, bar)),
-                            });
-                        } else if let Some(section) = self.sections.last_mut() {
-                            section.bars = match (section.bars, cue.bar) {
-                                (Some((first, last)), Some(bar)) if bar >= last => Some((first, bar)),
-                                _ => None,
-                            };
-                        }
-                        i += 1;
+                        if let Some(&event) = printed.next() { headings[event] = heading.take(); }
                     }
                 }
                 _ => {}
+            }
+        }
+        for (i, (cue, heading)) in self.cues.iter().zip(headings).enumerate() {
+            let label = cue.section.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let changed = self.sections.last().is_none_or(|s| label.is_some_and(|l| l != s.name));
+            if heading.is_some() || changed {
+                let name = label.or_else(|| heading.as_ref().map(|(_, t)| t.as_str())).unwrap_or("");
+                self.sections.push(Section {
+                    first: i,
+                    name: name.to_owned(),
+                    heading: heading.map(|(r, _)| r),
+                    bars: cue.bar.map(|bar| (bar, bar)),
+                });
+            } else if let Some(section) = self.sections.last_mut() {
+                if cue.is_rest() && cue.bar.is_none() { continue; }
+                section.bars = match (section.bars, cue.bar) {
+                    (Some((first, last)), Some(bar)) if bar >= last => Some((first, bar)),
+                    _ => None,
+                };
             }
         }
     }
@@ -165,16 +172,16 @@ impl Timeline {
         Ok(Position {
             file: p.file,
             ab: p.ab,
-            index,
+            index: index.and_then(|event| self.tag_events.binary_search(&event).ok()),
             heading: section.and_then(|s| s.heading),
             first: section.map(|s| s.first),
             written,
             section: section.map(|s| s.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(&song.name).to_owned(),
             location,
-            chord: cue.map_or("—", |c| &c.chord).to_owned(),
+            chord: cue.map_or("—", ChartCue::label).to_owned(),
             state: if ended { "End" } else if p.pending { "Waiting" } else if p.paused { "Paused" } else if !p.playing { "Stopped" } else { "Now" },
             progress,
-            next_chord: next_chord.map_or("—", |c| &c.chord).to_owned(),
+            next_chord: next_chord.map_or("—", ChartCue::label).to_owned(),
             chord_wait: next_chord.map_or_else(String::new, |c|
                 until(if next.is_some() { c.seconds } else { b + (c.seconds - a).max(0.0) })),
             next_section: upcoming.map(|s| if s.name.is_empty() { &song.name } else { &s.name }).cloned()
@@ -262,6 +269,26 @@ impl Position {
 mod tests {
     use super::*;
     use crate::setlist::ChartTimingInput;
+
+    #[test]
+    fn unprinted_rests_do_not_shift_tag_highlights_or_section_headings() {
+        let mut song = Song::new("Clock", vec![]);
+        song.notes = "{c: Start}\n[G]\n{c: Theme}\n[Am]".into();
+        song.chart_timing = ChartTimingInput::Tsv(
+            "seconds\tchord\trest\n0\tG\t\n0.2\t\ttrue\n0.5\tAm\t\n1\t\ttrue".into()
+        ).resolve(&song.notes).unwrap();
+        let mut timeline = Timeline::default();
+        timeline.update(&song);
+        let at = |pos| timeline.position(Some(PlayerPub { pos, duration: 1.5, playing: true, ..Default::default() }), &song, 138.0).unwrap();
+        assert_eq!(timeline.tag_events, vec![0, 2]);
+        let rest = at(0.2);
+        assert_eq!((rest.index, rest.chord.as_str(), rest.next_chord.as_str()), (None, "Rest", "Am"));
+        let theme = at(0.5);
+        assert_eq!((theme.index, theme.section.as_str(), theme.heading), (Some(1), "Theme", Some(2)));
+        let end = at(1.0);
+        assert_eq!((end.index, end.chord.as_str(), end.next_chord.as_str()), (None, "Rest", "—"));
+        assert_eq!(at(1.5).state, "End");
+    }
 
     #[test]
     fn ab_readout_previews_a_instead_of_b_and_pauses_countdowns() {

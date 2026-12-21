@@ -219,7 +219,7 @@ pub struct Song {
     /// Optional lyrics or ChordPro chart shown in Show mode.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// One absolute WAV timestamp per ChordPro tag, including repeats and rests.
+    /// One source timestamp per ChordPro tag plus optional silent intervals.
     /// Independent of the live parts, which may change the rack mix and routing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chart_timing: Vec<ChartCue>,

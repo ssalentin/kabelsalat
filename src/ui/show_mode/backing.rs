@@ -111,9 +111,8 @@ impl DemoApp {
         match show.pick {
             Pick::Idle => self.seek_chord(song, file, index).map(|_| ()),
             Pick::A => {
-                let score = &self.setlist.songs[song].chart_timing;
-                if index + 1 >= score.len() {
-                    return Err("Choose a start with a later chord for B.".into());
+                if index >= self.setlist.songs[song].chart_timing.len() {
+                    return Err("The chart changed.".into());
                 }
                 let show = self.show_mode.as_mut().unwrap();
                 show.pick = Pick::B { first: index };
@@ -122,15 +121,33 @@ impl DemoApp {
             }
             Pick::B { first } => {
                 let score = &self.setlist.songs[song].chart_timing;
-                let start = score.get(first).ok_or("The chart changed.")?.seconds;
                 let end = score.get(index).ok_or("The chart changed.")?.seconds;
-                self.player_action(file, PlayerAction::SetLoop { start, end })?;
-                let show = self.show_mode.as_mut().unwrap();
-                show.pick = Pick::Idle;
-                show.chart.resume_follow();
-                Ok(())
+                self.finish_loop(song, file, first, end)
             }
         }
+    }
+
+    fn finish_loop(
+        &mut self,
+        song: usize,
+        file: u64,
+        first: usize,
+        end: f64,
+    ) -> Result<(), String> {
+        let start = self
+            .setlist
+            .songs
+            .get(song)
+            .and_then(|s| s.chart_timing.get(first))
+            .ok_or("The chart changed.")?
+            .seconds;
+        self.player_action(file, PlayerAction::SetLoop { start, end })?;
+        if let Some(show) = &mut self.show_mode {
+            show.pick = Pick::Idle;
+            show.error = None;
+            show.chart.resume_follow();
+        }
+        Ok(())
     }
 
     pub(super) fn backing_bar(&mut self, ui: &mut egui::Ui, hero: &mut Rect, timed: bool) {
@@ -301,8 +318,20 @@ impl DemoApp {
         let pick = show.pick;
         let key = show.file_song;
         let mut toggle_jumps = false;
+        let mut to_end = None;
         let mut picking = None;
-        if timed {
+        if let (Pick::B { first }, Some((song, file))) = (pick, key) {
+            if button(
+                ui,
+                from_right(width * 1.15),
+                "end",
+                "B at end",
+                State::Normal,
+                "Repeat from A to the end of the recording, including the final rest.",
+            ) {
+                to_end = Some((song, file, first));
+            }
+        } else if timed {
             let label = if jumps { "Jumps on" } else { "Jumps off" };
             toggle_jumps = button(
                 ui,
@@ -354,6 +383,8 @@ impl DemoApp {
 
         let result = if let Some(action) = command {
             self.player_action(player.file, action)
+        } else if let Some((song, file, first)) = to_end {
+            self.finish_loop(song, file, first, player.duration)
         } else if let Some(pick) = picking {
             let show = self.show_mode.as_mut().unwrap();
             if pick == Pick::A {
@@ -380,7 +411,7 @@ impl DemoApp {
             Ok(())
         };
         if let Err(message) = result {
-            self.notify_patch(&message);
+            self.show_error(message);
         }
     }
 }
@@ -507,7 +538,15 @@ fn paint_position(p: &egui::Painter, rect: Rect, name: &str, player: PlayerPub, 
     p.galley(Pos2::new(end, rect.top()), time, theme::CREAM);
     if end - rect.left() > 55.0 {
         let title = if let Some((a, b)) = player.ab {
-            format!("A/B    {} – {}", timeline::clock(a), timeline::clock(b))
+            let cue = |s: f64| {
+                let ms = (s * 1000.0).round() as u64;
+                format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+            };
+            if end - rect.left() > 162.0 {
+                format!("A/B    {} – {}", cue(a), cue(b))
+            } else {
+                format!("A/B  {:.3} s", b - a)
+            }
         } else if end - rect.left() > 150.0 {
             format!("Backing    ·    {name}")
         } else {

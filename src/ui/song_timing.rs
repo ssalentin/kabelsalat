@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub(super) struct TimingEditor {
     pub(super) path: Option<(usize, String)>,
     exporting: bool,
+    focus: bool,
     pub(super) pending: Option<(usize, TimingAction)>,
 }
 
@@ -29,6 +30,7 @@ impl TimingEditor {
         {
             self.path = (!importing).then(|| (index, String::new()));
             self.exporting = false;
+            self.focus = true;
         }
         if !song.chart_timing.is_empty() {
             let count = song.chart_timing.len();
@@ -46,6 +48,7 @@ impl TimingEditor {
             {
                 self.path = (!exporting).then(|| (index, String::new()));
                 self.exporting = true;
+                self.focus = true;
             }
             if theme::wrapped_chip_button(ui, "Clear timing", false).clicked() {
                 self.pending = Some((index, TimingAction::Import(None)));
@@ -60,6 +63,9 @@ impl TimingEditor {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 84.0).clamp(100.0, 420.0);
             let edit = DemoApp::recessed_input(ui, path, width, "/path/to/timing.tsv or .json");
+            if std::mem::take(&mut self.focus) {
+                edit.request_focus();
+            }
             let label = if self.exporting { "Export" } else { "Import" };
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if (theme::chip_button(ui, label, false).clicked() || enter) && !path.trim().is_empty()

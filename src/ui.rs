@@ -18566,7 +18566,10 @@ impl DemoApp {
                                 step_action = Some("prev_part");
                             }
                         }
-                        if let Some((s, p, pos)) = self.setlist.current() {
+                        if let Some(message) = &patch_notice {
+                            ui.add(egui::Label::new(egui::RichText::new(message).size(12.5)
+                                .color(theme::CABLE_AMBER)).truncate()).on_hover_text(message);
+                        } else if let Some((s, p, pos)) = self.setlist.current() {
                             let (live_txt, live_col) = (format!("LIVE  {}. {} · {}", pos.song + 1, s.name, p.name), theme::LIVE_TEAL);
                             let max_live_w = (ui.available_width() - 24.0).max(60.0);
                             ui.add_sized(
@@ -18579,11 +18582,9 @@ impl DemoApp {
                                 ).truncate(),
                             );
                         }
-                        if ui.available_width() >= 48.0 {
+                        if patch_notice.is_none() && ui.available_width() >= 48.0 {
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let (subtitle, sub_col) = if let Some(notice) = &patch_notice {
-                                    (notice.clone(), theme::ACCENT_BRIGHT)
-                                } else if show_instances.hosted > 0 {
+                                let (subtitle, sub_col) = if show_instances.hosted > 0 {
                                     (format!("{instances_badge} · PageUp/Dn step · F12: rack"), theme::INK_2)
                                 } else {
                                     ("songs & parts over loaded racks · PageUp/Dn step · F12: rack".to_string(), theme::INK_2)
@@ -18898,13 +18899,21 @@ impl DemoApp {
                         let has_track = song.backing.is_some();
                         ui.label(egui::RichText::new(&track_lbl).size(12.0).color(if has_track { theme::LIVE_TEAL } else { theme::INK_2 }))
                             .on_hover_text(song.backing.as_deref().unwrap_or("No backing track — drop a WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF file here"));
+                        if has_track {
+                            let (source, hint) = if song.is_embedded() {
+                                ("In session", "This track travels with the .ksalat folder.")
+                            } else {
+                                ("External", "Choose Save with audio in the session menu to include this track.")
+                            };
+                            ui.label(egui::RichText::new(source).size(11.5).color(theme::INK_2)).on_hover_text(hint);
+                        }
                         let picking = *backing_open == Some(si);
                         if theme::wrapped_chip_button(ui, if picking { "Pick audio ▴" } else { "Pick audio…" }, picking).clicked() {
                             if picking {
                                 *backing_open = None;
                             } else {
                                 *backing_open = Some(si);
-                                *backing_input = song.backing.clone().unwrap_or_default();
+                                *backing_input = song.backing.clone().filter(|_| !song.is_embedded()).unwrap_or_default();
                             }
                         }
                         if has_track && theme::wrapped_chip_button(ui, "Clear", false).clicked() {
@@ -18922,7 +18931,7 @@ impl DemoApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let fw = (ui.available_width() - 72.0).clamp(100.0, 320.0);
-                                    let ed = Self::recessed_input(ui, backing_input, fw, "/abs/path/to/track.wav");
+                                    let ed = Self::recessed_input(ui, backing_input, fw, "/path/to/track.mp3 or .wav");
                                     let enter = ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                     if (theme::chip_button(ui, "Apply", false).clicked() || enter) && !backing_input.trim().is_empty() {
                                         *set_backing = Some((si, Some(backing_input.trim().to_string())));

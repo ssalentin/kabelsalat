@@ -50,6 +50,7 @@ impl DemoApp {
             ui.add_space(8.0);
             ui.push_id(lib.field(), |ui| {
                 let mut next = None;
+                let mut focus = false;
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(lib.label())
@@ -68,13 +69,26 @@ impl DemoApp {
                             .clicked()
                         {
                             self.library_edit = (!open).then(|| (lib, dir.display().to_string()));
+                            focus = !open;
+                            self.settings_msg.clear();
                         }
                     });
                 });
                 if let Some((_, text)) = self.library_edit.as_mut().filter(|(key, _)| *key == lib) {
                     ui.horizontal(|ui| {
-                        let width = (ui.available_width() - 70.0).max(64.0);
+                        let width = (ui.available_width() - 86.0).max(64.0);
                         let entry = Self::recessed_input(ui, text, width, "/path/to/library");
+                        if focus {
+                            use egui::text::{CCursor, CCursorRange};
+                            entry.request_focus();
+                            let mut state =
+                                egui::TextEdit::load_state(ui.ctx(), entry.id).unwrap_or_default();
+                            state.cursor.set_char_range(Some(CCursorRange::two(
+                                CCursor::new(0),
+                                CCursor::new(text.chars().count()),
+                            )));
+                            egui::TextEdit::store_state(ui.ctx(), entry.id, state);
+                        }
                         if theme::chip_button(ui, "Apply", false).clicked()
                             || entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                         {

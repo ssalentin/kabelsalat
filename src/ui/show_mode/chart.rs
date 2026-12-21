@@ -465,7 +465,7 @@ impl ShowMode {
                 let status = if right - left > 330.0 {
                     let hint = match self.pick {
                         Pick::A => "Choose A on a chord or bar",
-                        Pick::B { .. } => "Choose B after A · B is excluded",
+                        Pick::B { .. } => "Choose the first chord after the loop or B at end",
                         Pick::Idle if chart.detached => "Manual scroll",
                         Pick::Idle if self.jumps_enabled => "Click a chord or bar to jump",
                         Pick::Idle => "Enable Jumps to seek",

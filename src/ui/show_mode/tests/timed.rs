@@ -177,6 +177,33 @@ fn jump_permission_survives_part_changes_only_and_esc_cancels_loop_selection() {
 }
 
 #[test]
+fn last_chord_can_repeat_through_the_final_rest_without_unlocking_jumps() {
+    let mut app = timed(StageLayout::Musician);
+    let song = &mut app.setlist.songs[0];
+    song.notes = "[D] [Bm]".into();
+    song.chart_timing = ChartTimingInput::Tsv(
+        "seconds\tchord\trest\n0\tD\t\n1.125\tBm\t\n1.95\t\ttrue".into()
+    ).resolve(&song.notes).unwrap();
+    app.player.duration = 2.45;
+    app.player.pos = 1.125;
+    let ctx = egui::Context::default();
+    let (bus, mut drain) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(bus)));
+    settle(&mut app, &ctx, WIDE);
+    let last = highlight(&mut app, &ctx, WIDE).unwrap().center();
+    click_player(&mut app, &ctx, WIDE, "A/B loop");
+    click(&mut app, &ctx, WIDE, last, egui::PointerButton::Primary);
+    click_player(&mut app, &ctx, WIDE, "B at end");
+    assert_eq!(app.show_mode.as_ref().unwrap().pick, Pick::Idle);
+    assert!(!app.show_mode.as_ref().unwrap().jumps_enabled);
+    let mut events = Vec::new();
+    drain.drain(|c| if let Command::PlayerTransport { file, action: crate::control::PlayerAction::SetLoop { start, end } } = c {
+        events.push((file, start, end));
+    });
+    assert_eq!(events, vec![(19, 1.125, 2.45)]);
+}
+
+#[test]
 fn two_click_loop_takes_a_whole_bar_and_an_inside_chord_without_unlocking_jumps() {
     for layout in [StageLayout::Split, StageLayout::Musician] {
         let mut app = timed(layout);
@@ -216,9 +243,13 @@ fn two_click_loop_takes_a_whole_bar_and_an_inside_chord_without_unlocking_jumps(
         assert_eq!(app.show_mode.as_ref().unwrap().pick, Pick::B { first:0 });
         click(&mut app, &ctx, WIDE, first.center(), egui::PointerButton::Primary);
         assert_eq!(app.show_mode.as_ref().unwrap().pick, Pick::B { first:0 }, "B must be later");
+        let labels = frame(&mut app, &ctx, WIDE, vec![]);
+        assert!(labels.iter().any(|(t, _)| t.contains("Choose A before B")));
         click(&mut app, &ctx, WIDE, inside.center(), egui::PointerButton::Primary);
         render(&mut app, &mut engine);
         assert_eq!(app.player.ab, Some((0.1, 0.75)), "{layout:?}");
+        let labels = frame(&mut app, &ctx, WIDE, vec![]);
+        assert!(labels.iter().any(|(t, _)| t.contains("0:00.100") && t.contains("0:00.750")));
         assert!(app.player.paused && (app.player.pos - 0.1).abs() < 1e-8);
         assert!(!app.show_mode.as_ref().unwrap().jumps_enabled);
         click_player(&mut app, &ctx, WIDE, "Resume");

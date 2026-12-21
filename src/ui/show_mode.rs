@@ -101,9 +101,12 @@ struct Regions {
 
 fn regions(screen: Rect, meter_rows: usize) -> Regions {
     let margin = if screen.width() < 900.0 { 16.0 } else { 24.0 };
-    let gap = 16.0;
-    let r = screen.shrink(margin);
-    let (top_h, next_h, bottom_h) = (48.0, 64.0, 80.0);
+    // At practice-window heights, reclaim spacing before shrinking the
+    // playing chord. The full transport and two sound groups can coexist.
+    let short = screen.height() < 650.0;
+    let gap = if short { 8.0 } else { 16.0 };
+    let r = screen.shrink2(Vec2::new(margin, if short { 10.0 } else { margin }));
+    let (top_h, next_h, bottom_h) = if short { (40.0, 46.0, 80.0) } else { (48.0, 64.0, 80.0) };
     let meters_h = meter_rows as f32 * (METER_ROW_H + METER_GAP) - METER_GAP;
     let top = Rect::from_min_size(r.min, Vec2::new(r.width(), top_h));
     let bottom = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - bottom_h), r.max);

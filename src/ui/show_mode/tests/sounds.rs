@@ -114,6 +114,33 @@ fn sound_buttons_shorten_only_a_shared_prefix_and_meters_keep_the_rack_name() {
 }
 
 #[test]
+fn musician_view_fits_the_whole_playing_chord_with_sounds_and_transport() {
+    let mut app = keyboards(StageLayout::Musician, &["Dream Keys", "Pocket Rhodes", "Poly Brass", "Night Bell"]);
+    app.player.ab = Some((1.125, 4.125));
+    let ctx = egui::Context::default();
+    for size in [Vec2::new(812.0, 540.0), Vec2::new(1024.0, 600.0), Vec2::new(1600.0, 1000.0)] {
+        settle(&mut app, &ctx, size);
+        for index in [1, 26, 43, 79] {
+            app.player.pos = index as f64 + 0.125;
+            app.player.ab = Some((app.player.pos, app.player.pos + 3.0));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), focused: true, ..Default::default()
+            };
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+            let (mark, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == theme::ACCENT && r.rect.height() > 10.0 && r.rect.width() > 10.0 =>
+                    Some((r.rect, s.clip_rect)),
+                _ => None,
+            }).expect("active chord");
+            assert!(clip.expand(0.5).contains_rect(mark), "clipped chord {index} at {size:?}: {mark:?} / {clip:?}");
+            assert!(mark.height() > 22.0);
+        }
+    }
+}
+
+#[test]
 fn sound_strip_leaves_the_countdown_and_location_readable_on_short_displays() {
     let mut app = keyboards(
         StageLayout::Split,

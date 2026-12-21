@@ -364,6 +364,14 @@ impl Chart {
             if y > viewport.bottom() {
                 break;
             }
+            // While following, avoid a sliver of the next row at the page
+            // edge. Manual scroll still exposes partial rows as usual.
+            if at.is_some() && !self.detached && y > viewport.top()
+                && y + (row.bottom - row.y) > viewport.bottom() + 0.5
+                && at.and_then(|a| a.index).is_none_or(|j| !row.hits.iter().any(|h| h.cue == j))
+            {
+                continue;
+            }
             let p = ui.painter().clone();
             let pos = origin + Vec2::new(8.0 + x, y);
             let mut job = row.job.clone();

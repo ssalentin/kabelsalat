@@ -20,12 +20,13 @@ impl Regions {
     /// Leave room above the chart for the transport. On short screens use
     /// part of the generous exit row to keep the notes legible.
     pub(super) fn sound_strip(&mut self) -> Rect {
-        let compact = self.hero.height() < 320.0;
+        let compact = self.hero.height() < 320.0 || self.bottom.bottom() < 650.0;
         let height = if compact { 56.0 } else { 72.0 };
         let gap = if compact { 6.0 } else { 12.0 };
         if compact {
             self.bottom.min.y += 24.0;
-            self.meters = self.meters.translate(Vec2::new(0.0, 30.0));
+            let shift = self.bottom.top() - self.meters.bottom() - 8.0;
+            self.meters = self.meters.translate(Vec2::new(0.0, shift));
         }
         let bottom = self.meters.top() - gap;
         let strip =

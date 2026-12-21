@@ -167,6 +167,8 @@ fn sound_strip_leaves_the_countdown_and_location_readable_on_short_displays() {
         }
         if size.x > 1000.0 {
             assert!(visible("Piano - Pocket Rhodes"), "full name in the meter");
+        } else {
+            assert!(visible("Bar 2 · Beat 1"), "bar and beat must both fit in the compact header");
         }
     }
 }

@@ -370,11 +370,13 @@ impl Chart {
             if y > viewport.bottom() {
                 break;
             }
-            // While following, avoid a sliver of the next row at the page
-            // edge. Manual scroll still exposes partial rows as usual.
-            if at.is_some() && !self.detached && y > viewport.top()
-                && y + (row.bottom - row.y) + EDGE > viewport.bottom() + 0.5
-                && at.is_none_or(|a| !row.hits.iter().any(|h| h.cue == a.page_tag))
+            // At the end of the score the scroll range can clamp halfway
+            // through a heading. Only show partial rows while reading ahead
+            // or when a wrapped row contains the current chord itself.
+            let clipped = y < viewport.top() - 0.5
+                || y + (row.bottom - row.y) + EDGE > viewport.bottom() + 0.5;
+            if clipped && !self.detached
+                && at.is_some_and(|a| !row.hits.iter().any(|h| h.cue == a.page_tag))
             {
                 continue;
             }
@@ -485,6 +487,8 @@ impl ShowMode {
                         Pick::Idle => "Enable Jumps to seek",
                     };
                     format!("{}     ·     {hint}", at.written)
+                } else if right - left < 210.0 {
+                    at.written.replacen("Chart bar ", "Bar ", 1).replace("  ·  ", " · ")
                 } else { at.written.clone() };
                 let g = fitted(&p, &status, 16.0, 11.0, right - left - 12.0, theme::CREAM_META);
                 p.galley(Pos2::new(left, inner.top()), g, theme::CREAM_META);

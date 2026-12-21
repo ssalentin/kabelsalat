@@ -37,11 +37,13 @@ impl DemoApp {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        base.join("test-fx-chains").join(format!(
+        let dir = base.join("test-fx-chains").join(format!(
             "{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ))
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[cfg(not(test))]

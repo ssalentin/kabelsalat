@@ -8756,6 +8756,7 @@ impl DemoApp {
                 ]
             }
             None if self.setlist_backing_song.is_some() => {
+                if let Some(ctrl) = &self.player_ctrl { ctrl.cancel(); }
                 self.setlist_backing_song = None;
                 vec![Command::SetPlayerEnable { on: false }]
             }
@@ -17216,11 +17217,13 @@ impl DemoApp {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        base.join("test-rig-presets").join(format!(
+        let dir = base.join("test-rig-presets").join(format!(
             "{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ))
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[cfg(not(test))]
@@ -33754,6 +33757,7 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let (player_back_tx, player_retire_rx) = rtrb::RingBuffer::<Arc<[f32]>>::new(4);
     engine.set_player_channels(player_rx, player_back_tx);
     let player_ctrl = crate::player::start(player_tx);
+    engine.set_player_requests(player_ctrl.requests());
     let (voice_tx, voice_rx) = rtrb::RingBuffer::<VoiceMsg>::new(VOICE_RING);
     let (voice_retire_tx, voice_retire_rx) = rtrb::RingBuffer::<VoiceBack>::new(VOICE_RING);
     engine.set_voice_channels(voice_rx, voice_retire_tx);

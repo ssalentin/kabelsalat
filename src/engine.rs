@@ -2407,6 +2407,7 @@ pub struct GraphEngine {
     player_buf: Vec<f32>,
     /// Decode thread → audio: one decoded file per `play_file`.
     player_rx: Option<rtrb::Consumer<PlayerData>>,
+    player_requests: Option<Arc<AtomicU64>>,
     /// Audio → host: buffers to free off the audio thread.
     player_back: Option<rtrb::Producer<Arc<[f32]>>>,
     /// Retires waiting while the return ring is full (preallocated).
@@ -2617,6 +2618,7 @@ impl GraphEngine {
             player_gain: 0.0,
             player_buf: vec![0.0; 8192 * 2],
             player_rx: None,
+            player_requests: None,
             player_back: None,
             player_backlog: Vec::with_capacity(8),
             player_dirty: false,
@@ -3192,6 +3194,16 @@ impl GraphEngine {
         self.player_back = Some(back);
     }
 
+    /// The UI increments the sequence even when a song has no track. An
+    /// old decode can never replace a newer selection or break its silence.
+    pub fn set_player_requests(&mut self, requests: Arc<AtomicU64>) {
+        self.player_requests = Some(requests);
+    }
+
+    fn obsolete_player(&self, id: u64) -> bool {
+        self.player_requests.as_ref().is_some_and(|wanted| wanted.load(Ordering::Acquire) != id)
+    }
+
     /// The file player's own stereo output of the last rendered block, before
     /// gain and the master chain (self-tests measure the loop seam and the
     /// beat lock on it).
@@ -3360,7 +3372,17 @@ impl GraphEngine {
         let n2 = frames * 2;
         while let Some(rx) = self.player_rx.as_mut() {
             let Ok(d) = rx.pop() else { break };
-            self.load_player(d);
+            if self.obsolete_player(d.id) {
+                self.retire_player(d.samples);
+            } else {
+                self.load_player(d);
+            }
+        }
+        if self.player.as_ref().is_some_and(|p| self.obsolete_player(p.id)) {
+            if let Some(old) = self.player.take() {
+                self.retire_player(old.samples);
+                self.player_dirty = true;
+            }
         }
         self.flush_player_backlog();
         let Some(p) = self.player.as_mut() else {

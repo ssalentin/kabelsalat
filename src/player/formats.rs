@@ -12,13 +12,12 @@ pub fn is_backing_file(path: &Path) -> bool {
         .iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
-pub(super) fn decode(path: &Path) -> Result<PlayerData> {
+pub(super) fn decode(path: &Path, current: impl Fn() -> bool) -> Result<PlayerData> {
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
         hint.with_extension(ext);
     }
     let file = std::fs::File::open(path)?;
-    ensure!(file.metadata()?.is_file(), "choose a regular audio file");
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
     let mut reader = symphonia::default::get_probe()
         .probe(&hint, stream, Default::default(), Default::default())?;
@@ -32,6 +31,7 @@ pub(super) fn decode(path: &Path) -> Result<PlayerData> {
     let mut packet_buf = Vec::<f32>::new();
     let mut rate = 0;
     while let Some(packet) = reader.next_packet()? {
+        ensure!(current(), "superseded backing track");
         if packet.track_id != id { continue; }
         let audio = decoder.decode(&packet)?;
         if audio.is_empty() { continue; }

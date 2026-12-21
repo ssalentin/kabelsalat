@@ -25,6 +25,7 @@ pub use formats::is_backing_file;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtrb::{Producer, PushError};
 
@@ -48,7 +49,8 @@ pub struct FileInfo {
 #[derive(Clone)]
 pub struct PlayerControl {
     tx: Sender<PlayerMsg>,
-    next_id: Arc<std::sync::atomic::AtomicU64>,
+    requested: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
     info: Arc<std::sync::Mutex<Option<Arc<FileInfo>>>>,
 }
 
@@ -57,14 +59,28 @@ impl PlayerControl {
     /// bar line when sync is on and the transport rolls; see `load_player`).
     /// Answers the load's id.
     pub fn play(&self, path: impl Into<std::path::PathBuf>) -> u64 {
-        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let id = self.requested.fetch_add(1, Ordering::Release) + 1;
         let _ = self.tx.send(PlayerMsg::Play(path.into(), id));
         id
     }
 
+    /// Invalidate a song even when its decode is still in flight. The
+    /// callback sees the same sequence number at the next block boundary.
+    pub fn cancel(&self) {
+        self.requested.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn requests(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.requested)
+    }
+
+    pub fn failed(&self, id: u64) -> bool {
+        id != 0 && self.failed.load(Ordering::Acquire) == id
+    }
+
     /// The file loaded last, once the decode thread has read it.
     pub fn info(&self) -> Option<Arc<FileInfo>> {
-        self.info.lock().ok()?.clone()
+        self.info.try_lock().ok()?.clone()
     }
 }
 
@@ -226,11 +242,18 @@ pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
     let (tx, rx) = mpsc::channel();
     let info: Arc<std::sync::Mutex<Option<Arc<FileInfo>>>> = Default::default();
     let found = info.clone();
+    let requested = Arc::new(AtomicU64::new(0));
+    let latest = Arc::clone(&requested);
+    let failed = Arc::new(AtomicU64::new(0));
+    let error = Arc::clone(&failed);
     std::thread::Builder::new()
         .name("file-player".into())
         .spawn(move || {
             while let Ok(PlayerMsg::Play(path, id)) = rx.recv() {
-                match load_file(&path) {
+                let current = || latest.load(Ordering::Acquire) == id;
+                if !current() { continue; }
+                match decode_if_current(&path, current) {
+                    _ if !current() => continue,
                     Ok(mut data) => {
                         data.id = id;
                         let file = FileInfo { id, path, duration: data.duration() };
@@ -239,20 +262,28 @@ pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
                         }
                         push_loaded(&mut loader, data);
                     }
-                    Err(e) => eprintln!("file-player: cannot open {}: {e:#}", path.display()),
+                    Err(e) => {
+                        error.store(id, Ordering::Release);
+                        eprintln!("file-player: cannot open {}: {e:#}", path.display());
+                    }
                 }
             }
         })
         .expect("spawn file-player thread");
-    PlayerControl { tx, next_id: Default::default(), info }
+    PlayerControl { tx, requested, failed, info }
 }
 
 /// Decode in source time. All formats use the same sample-addressed transport.
 pub fn load_file(path: &Path) -> anyhow::Result<PlayerData> {
+    decode_if_current(path, || true)
+}
+
+fn decode_if_current(path: &Path, current: impl Fn() -> bool) -> anyhow::Result<PlayerData> {
+    anyhow::ensure!(path.is_file(), "choose a regular audio file");
     let mut data = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
         PlayerData::from_wav(parse_wav_bytes(&std::fs::read(path)?)?)
     } else {
-        formats::decode(path)?
+        formats::decode(path, current)?
     };
     anyhow::ensure!(data.frames() > 0, "backing track contains no audio");
     data.bpm = filename_bpm(path);
@@ -331,6 +362,7 @@ fn parse_wav_bytes(bytes: &[u8]) -> anyhow::Result<Wav> {
     if sample_rate == 0 || channels == 0 || data.is_empty() {
         anyhow::bail!("WAV missing fmt/data chunks");
     }
+    anyhow::ensure!(format != 3 || data.iter().all(|v| v.is_finite()), "invalid float samples in WAV");
     Ok(Wav { sample_rate, channels, data })
 }
 
@@ -741,6 +773,7 @@ pub fn run_test() -> anyhow::Result<()> {
     let mut r = Rig::new();
     let (dummy, _unused) = rtrb::RingBuffer::new(1);
     let ctrl = start(std::mem::replace(&mut r.load, dummy));
+    r.engine.set_player_requests(ctrl.requests());
     ctrl.play(path);
     let (mut peak, mut loaded) = (0.0f32, false);
     for _ in 0..200 {
@@ -1049,6 +1082,50 @@ mod engine_tests {
         let mut peak = 0.0f32;
         r.run(4800, 512, |p, _, _| peak = p.iter().fold(peak, |m, s| m.max(s.abs())));
         assert!(peak > 0.5 && r.state().playing, "loop on restarts it ({peak})");
+    }
+
+    #[test]
+    fn obsolete_loads_are_retired_before_they_can_sound() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut r = Rig::new();
+        let latest = std::sync::Arc::new(AtomicU64::new(1));
+        r.engine.set_player_requests(latest.clone());
+        let mut first = sine_loop();
+        first.id = 1;
+        r.load(first);
+        r.run(512, 256, |_, _, _| {});
+        assert!(r.state().playing);
+        // Song 2 is decoding, then the musician immediately selects a song
+        // without audio. Neither the old song nor the late answer may play.
+        latest.store(2, Ordering::Release);
+        r.run(512, 256, |p, _, _| assert!(p.iter().all(|x| *x == 0.0)));
+        let mut late = sine_loop();
+        late.id = 2;
+        r.load(late);
+        latest.store(3, Ordering::Release);
+        r.run(512, 256, |p, _, _| assert!(p.iter().all(|x| *x == 0.0)));
+        assert!(!r.state().loaded);
+        assert!(r.back.pop().is_ok());
+        assert!(r.back.pop().is_ok());
+        let mut current = sine_loop();
+        current.id = 3;
+        r.load(current);
+        r.run(512, 256, |_, _, _| {});
+        assert!(r.state().playing);
+    }
+
+    #[test]
+    fn missing_audio_reports_failure_for_only_the_requested_file() {
+        let (ready, _read) = rtrb::RingBuffer::new(1);
+        let ctrl = super::start(ready);
+        let id = ctrl.play(std::env::temp_dir().join(format!("missing-{}.mp3", std::process::id())));
+        let start = std::time::Instant::now();
+        while !ctrl.failed(id) && start.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(ctrl.failed(id));
+        assert!(!ctrl.failed(id + 1));
+        ctrl.cancel();
     }
 
     /// The replaced file goes back through the retire ring, never dropped on

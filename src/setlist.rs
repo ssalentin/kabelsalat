@@ -210,7 +210,7 @@ pub struct Song {
     /// Ordered sections of the song (at least one).
     #[serde(default)]
     pub parts: Vec<Part>,
-    /// The backing-track file (absolute path to a WAV) the file player
+    /// The backing-track file (absolute path to audio) the file player
     /// starts when the song is selected (#278).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<String>,
@@ -1048,7 +1048,7 @@ pub fn backing_path(path: Option<&str>) -> Result<Option<String>, String> {
     match path.map(str::trim).filter(|p| !p.is_empty()) {
         None => Ok(None),
         Some(p) if std::path::Path::new(p).is_absolute() => Ok(Some(p.to_string())),
-        Some(p) => Err(format!("backing must be the absolute path of a WAV file, not '{p}'")),
+        Some(p) => Err(format!("backing must be the absolute path of an audio file, not '{p}'")),
     }
 }
 

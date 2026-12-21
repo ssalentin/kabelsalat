@@ -627,7 +627,7 @@ struct ManageSetlistArgs {
     /// `set_song`: optional `{numerator, denominator}` (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     time_signature: Option<Option<Value>>,
-    /// `set_song`: WAV backing track path (null clears).
+    /// `set_song`: Backing track path (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     backing: Option<Option<String>>,
     /// `set_song`: song notes / ChordPro chart (null clears).
@@ -724,7 +724,7 @@ struct TransportArgs {
     /// `set_count_in`: bars (1..=4, 0 disables).
     #[serde(default)]
     bars: Option<u8>,
-    /// `play_file`: absolute path to WAV file.
+    /// `play_file`: absolute path to a WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF file.
     #[serde(default)]
     path: Option<String>,
     /// `play_file`/`set_player`: mix level 0..1.
@@ -6533,7 +6533,7 @@ impl McpServer {
     }
 
     /// Control master transport, tempo, time signature, count-in, and backing-track player.
-    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track WAV file player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | stop_file | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | stop_file | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn transport(&self, Parameters(args): Parameters<TransportArgs>) -> Result<CallToolResult, McpError> {
         self.handle_transport(args)
     }

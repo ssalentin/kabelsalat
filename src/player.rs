@@ -7,8 +7,8 @@
 //! starts at the next bar boundary while the transport rolls.
 //!
 //! Split of work:
-//! - This module's thread owns every file I/O: parse the WAV (16/24-bit PCM
-//!   or 32-bit float — the recorder's own format), upmix to stereo, and hand
+//! - This module's thread owns every file I/O: decode the file (native WAV
+//!   reader or Symphonia), upmix to stereo, and hand
 //!   the decoded buffer to the engine through a lock-free ring. It parks on
 //!   its channel between loads (rule 47).
 //! - The engine owns the clock: it reads the decoded buffer at a fractional
@@ -18,8 +18,9 @@
 //!   — a BPM change is followed within the same block, with no phase jump.
 //!   No decoding, allocation, or file I/O on the audio thread; big buffers
 //!   leave it through a retirement ring (rule 107 discipline).
-//!
-//! Compressed formats (mp3/flac/ogg via symphonia) are a follow-up.
+
+mod formats;
+pub use formats::is_backing_file;
 
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
@@ -218,7 +219,7 @@ pub fn read_frame(data: &[f32], frames: usize, pos: f64, wrap: bool) -> [f32; 2]
 }
 
 /// Spawn the decode thread; return the UI-side control. The thread parses
-/// WAVs off both the audio and UI threads and pushes each decoded buffer
+/// audio files off both the audio and UI threads and pushes each decoded buffer
 /// into `loader` (the engine pops it at block boundaries). It parks on its
 /// channel between loads and exits when the app drops the engine's ring.
 pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
@@ -246,10 +247,14 @@ pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
     PlayerControl { tx, next_id: Default::default(), info }
 }
 
-/// Decode a WAV file into a `PlayerData` (parse, upmix, filename BPM).
+/// Decode in source time. All formats use the same sample-addressed transport.
 pub fn load_file(path: &Path) -> anyhow::Result<PlayerData> {
-    let bytes = std::fs::read(path)?;
-    let mut data = PlayerData::from_wav(parse_wav_bytes(&bytes)?);
+    let mut data = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+        PlayerData::from_wav(parse_wav_bytes(&std::fs::read(path)?)?)
+    } else {
+        formats::decode(path)?
+    };
+    anyhow::ensure!(data.frames() > 0, "backing track contains no audio");
     data.bpm = filename_bpm(path);
     Ok(data)
 }

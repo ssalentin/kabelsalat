@@ -8971,7 +8971,7 @@ impl DemoApp {
         };
         let parse_backing = |v: &serde_json::Value| -> Result<Option<String>, String> {
             if !v.is_null() && !v.is_string() {
-                return Err("backing must be the path of a WAV file, or null".into());
+                return Err("backing must be the path of an audio file, or null".into());
             }
             crate::setlist::backing_path(v.as_str())
         };
@@ -10066,7 +10066,7 @@ impl DemoApp {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let gain = args.get("gain").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.0, 1.0) as f32;
                 if path.is_empty() {
-                    return "play_file needs a path to a WAV file (16/24-bit PCM or 32-bit float)".into();
+                    return "play_file needs a path to an audio file (WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF)".into();
                 }
                 if !std::path::Path::new(path).is_file() {
                     return format!("play_file: no file at '{path}'");
@@ -16775,7 +16775,7 @@ impl DemoApp {
     }
 
 
-    /// Attach WAVs or import timed chords for the edited song in Setlist.
+    /// Attach audio or import timed chords for the edited song in Setlist.
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
@@ -16785,7 +16785,7 @@ impl DemoApp {
                 if let Some(si) = self.setlist_edit_song {
                     self.set_chart_timing(si, Some(path));
                 }
-            } else if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
+            } else if crate::player::is_backing_file(path) && self.stage_view == StageView::Setlist {
                 if let Some(si) = self.setlist_edit_song {
                     let abs = path.to_string_lossy().into_owned();
                     if let Ok(Some(checked)) = crate::setlist::backing_path(Some(&abs)) {
@@ -18756,9 +18756,9 @@ impl DemoApp {
                             .unwrap_or_else(|| "None".into());
                         let has_track = song.backing.is_some();
                         ui.label(egui::RichText::new(&track_lbl).size(12.0).color(if has_track { theme::LIVE_TEAL } else { theme::INK_2 }))
-                            .on_hover_text(song.backing.as_deref().unwrap_or("No backing track — drop a WAV file onto Setlist or pick one"));
+                            .on_hover_text(song.backing.as_deref().unwrap_or("No backing track — drop a WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF file here"));
                         let picking = *backing_open == Some(si);
-                        if theme::wrapped_chip_button(ui, if picking { "Pick WAV ▴" } else { "Pick WAV…" }, picking).clicked() {
+                        if theme::wrapped_chip_button(ui, if picking { "Pick audio ▴" } else { "Pick audio…" }, picking).clicked() {
                             if picking {
                                 *backing_open = None;
                             } else {

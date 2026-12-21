@@ -47,6 +47,8 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Run the show from a pedal](#run-the-show-from-a-pedal)
   - [Permanent settings and Show controls](#permanent-settings-and-show-controls)
   - [Play along with a backing track](#play-along-with-a-backing-track)
+  - [Keep audio with a session](#keep-audio-with-a-session)
+  - [Choose library folders](#choose-library-folders)
   - [Unplug and replug mid-show](#unplug-and-replug-mid-show)
 - [Engine and audio](#engine-and-audio)
   - [Keep an eye on the engine](#keep-an-eye-on-the-engine)
@@ -575,7 +577,9 @@ shown rack plays** to use the independent switches.
 
 In [Split on a small display](shots/show-sounds-compact.png), the current
 section and the countdown stay in view when you scroll ahead. **Follow**
-returns to the playing chord and keeps both sound choices.
+returns to the playing chord and keeps both sound choices. On a
+[short landscape display](shots/show-musician-compact.png), Musician puts
+the bar and Follow beside the score to leave room for a full chord row.
 
 The optional song field `sound_variants` uses absolute zero-based session rack
 indices for both `rigs` and `selected`. Each group needs a distinct instrument
@@ -617,13 +621,14 @@ top row for a muted master or a missing audio output.
 | **C** | Controls shows live macro and morph positions, sources and output levels as space permits |
 | **↑ / ↓** | Scroll notes, or browse songs while the preview is open |
 | **Space** · **Shift+T** · **Ctrl+T** | Start or stop the transport, tap the tempo, or toggle the tuner |
-| **Esc** | Cancel the preview or close the tuner. Hold for one second by default and release to leave Show mode |
+| **Esc** | Cancel an A/B selection or song preview, or close the tuner. Hold for one second by default and release to leave Show mode |
 
 In **Setlist → Show layout**, choose the view that should open for each
 song. **Split** is the default. Press a layout key again to return to Split.
 The on-stage choice lasts through part changes. Recalling a different song
-or reopening Show mode restores the saved choice. Controls is read-only,
-so you can watch your hardware changes without risking a mix edit.
+or reopening Show mode restores the saved choice. The Controls panel shows
+read-only macro, morph and meter values. The separate backing controls and
+sound choices remain available in every layout.
 
 <p align="center"><img src="shots/show-controls-layout.png" width="85%" alt="Controls layout with hardware macro positions, source meters and left and right master output levels"/></p>
 
@@ -662,59 +667,103 @@ continues down the right column when it fills the left.
 
 ### Follow the backing track on a chord chart
 
-In **Setlist** (**F12**), attach the song’s WAV and put the ChordPro chart
-in **Notes / Chords**. Choose [**Import TSV…**](shots/setlist-timing.png) and enter a file path, or drop
-a tab-separated UTF-8 file onto the Setlist while editing that song. Save
-the session to keep the timing. You can move or delete the TSV afterwards.
+1. Open **Setlist** (**F12**), pick the song, choose **Pick audio…** and
+   paste the ChordPro text into **Edit notes**. Keep the existing brackets,
+   lyrics and section headings.
+2. Choose [**Import timing…**](shots/setlist-timing.png) and enter a path,
+   or drop a UTF-8 `.tsv` or `.json` file onto the Setlist. Save the session.
+   It now contains the timing and can open without the original timing file.
+3. Press **F2** and use Split or Musician (**N**). Press **Play** if the
+   session opened with the track stopped. The highlighted chord follows
+   the recording through tempo changes, pauses, seeks and loops. The top
+   panel shows your place within the section. **Chart bar** and **Beat**
+   identify the change in the written score.
 
-For a chart containing `[G7]`, then `{c: A}` on its own line, then
-`| [Am] | [Am] @4 [Pause] |`, a matching file would be
-
-```tsv
-seconds	bar	beat	chord	section
-0.250	0	4	G7	Pickup
-0.880	1	1	Am	A
-2.914	2	1	Am	A
-4.382	2	4	Pause	A
-```
-
-- **seconds** and **chord** are required. Use one row per bracketed tag,
-  in order, including repeated chords and rests. Copy the text inside the
-  brackets. Use finite, strictly increasing file times from zero or later,
-  with a decimal point. The first change may follow a count-in.
-- **bar**, **beat** and **section** are optional. Use whole bar numbers
-  (zero for a pickup) and beats starting at one. Use section names or
-  ChordPro headings to mark changes. A fresh heading starts a section even
-  if its name repeats. The chart counts bars within each section, or chord
-  occurrences when bars are missing. German column names `sekunden`,
-  `takt`, `schlag`, `akkord` and `abschnitt` work in any column order.
-
-Open **Show mode** (**F2**) in Split or Musician (**N**). The top panel
-keeps the current section, location and chord in view. The next chord
-and next section each have a countdown. Highlighting follows the WAV
-position through tempo changes, stops and jumps. The score turns pages
-and follows section changes without switching racks or recalling a part.
-If parts use different sounds, **Sound setup** names the one you selected.
-
-<p align="center"><img src="shots/show-timed-chart.png" width="95%" alt="Musician view at bar 11 of the response, Dm7 highlighted, G7 coming up and the next section shown below"/></p>
+<p align="center"><img src="shots/show-timed-chart.png" width="95%" alt="Musician view with Dm7 highlighted, G7 coming up and Jumps off while the backing plays"/></p>
 
 Scroll or press **↑ / ↓** to read ahead. **Follow** brings the current
-chord back into view. Click a chord to jump to that exact occurrence and
-resume following. A disabled player stays silent until enabled. A pending
-synced start still waits for the bar. A failed import keeps the previous
-timing. If the matching WAV is unavailable, the notes no longer match, or
-a timestamp reaches or exceeds the file length, the plain chart stays
-available and seeking is disabled. **Clear timing** restores ordinary
-part-based following.
+chord back into view. With **Jumps off**, tapping the score leaves the audio
+alone. Press **Jumps off** once to enable **Jumps on** for this song.
+Click a chord to go to that occurrence, or the space between bar lines to
+go to the first timed chord there. The chart resumes following. Paused and
+stopped tracks stay silent until you start them. Changing parts or layouts
+keeps the permission. Changing songs, loading another file or leaving Show
+mode resets it. Jumps leave the active part and keyboard sounds alone.
 
-The optional song field `chart_timing` in `session.json` holds an array,
-for example `[{"seconds":0.25,"chord":"G7","bar":0,"beat":4,"section":"Pickup"}]`
-for a one-tag chart. MCP `manage_setlist` with `action="set_song"` accepts the
-array or TSV text in `chart_timing`. Pass `null` or `[]` to clear it.
-`inspect(what="status")` reports `player.position_seconds`, `player.duration`
-and `player.file_id`. With an attached app, use `manage_setlist` with
-`action="seek_chord"`, the current zero-based `song` and `chord_index`, and
-that `file_id`. Stale requests for a previous load are rejected.
+#### Repeat a passage
+
+Press **A/B loop** to pick two positions on the chart. The first click sets
+A. Scroll if needed, then click the first bar or chord **after** the passage
+to set B. For two bars starting at bar 9, choose bar 9 and bar 11. Choose
+**B at end** to include the final chord and any trailing silence. This
+selection works with **Jumps off**. Press **Esc** to cancel a selection.
+
+The track returns to A and repeats up to B. Press **Play** or **Resume** if
+the player was silent. An amber outline marks the repeated chords. **Back
+to A** counts down to the return when the loop ends before the next section.
+Press **A/B on** to release the loop at the current position. Jumping outside
+the loop also releases it. **File loop** keeps its own setting throughout.
+
+<p align="center"><img src="shots/show-ab-loop.png" width="82%" alt="A 0.946 second loop from Am on beat 3 through G on beat 4, with direct jumps still locked"/></p>
+
+#### Write or export an open time track
+
+The same short example is available as [ChordPro](examples/upbeat.cho),
+[TSV](examples/upbeat.tsv) and [JSON v1](examples/upbeat.json). At about
+138 BPM it has a pickup, changes on beats 3 and 4, a short break, a slightly
+late downbeat and a final rest. A timestamp always refers to the decoded
+recording, so local tempo shifts need no tempo map.
+
+```text
+[G7]
+{c: Theme}
+| [C] @3 [Am] @4 [G] | [C] |
+```
+
+```tsv
+seconds	bar	beat	chord	section	rest
+0.000	0	4	G7	Pickup	false
+0.435	1	1	C		false
+1.304	1	3	Am		false
+1.739	1	4	G		false
+2.111					true
+2.250	2	1	C		false
+3.960	3	1			true
+```
+
+- **TSV** requires `seconds` and `chord`. Use tabs between fields, a decimal
+  point, and one row per bracketed chord in order, including duplicates.
+  Copy the text inside the brackets. Optional columns are `bar`, `beat`,
+  `section` and `rest`. German headers `sekunden`, `takt`, `schlag`, `akkord`,
+  `abschnitt` and `pause` work in any order.
+- **JSON v1** uses `{"version":1,"events":[...]}`. Each event has integer
+  milliseconds and a one-based chord occurrence. For example,
+  `{"ms":1304,"bar":1,"beat":3,"chord":3}` refers to the third printed
+  chord, Am. Use `{"ms":2111,"rest":true}` for an unprinted rest. In TSV,
+  leave the chord cell empty and mark `rest` true. A rest clears the
+  highlight without consuming a tag or pausing the recording.
+- Use strictly increasing, non-negative times. The first change may follow
+  a count-in. Bar zero denotes a pickup. Beats start at one. Use section
+  names or ChordPro headings to mark changes. A fresh heading starts a
+  section even if its name repeats.
+- **Export…** writes a new `.tsv` or `.json` file and refuses to replace
+  an existing file. Use TSV for sub-millisecond timing. A failed import
+  keeps the previous timing. If the matching audio is unavailable, the
+  tags no longer match, or a time reaches or exceeds the file length,
+  the ordinary chart stays available and seeking is disabled.
+  **Clear timing** restores part-based following.
+
+MCP `manage_setlist(action="set_song")` accepts TSV text, a JSON v1 object
+or a session cue array in `chart_timing`. The array in `session.json` uses
+seconds and names, for example `[{"seconds":0.25,"chord":"G7","bar":0,"beat":4}]`.
+A rest has an empty chord string. Pass `null` or `[]` to clear the timing.
+
+For a controller attached to the app, read `player.file_id` from
+`inspect(what="status")`. In Show mode, use `manage_setlist` with
+`action="set_jumps"`, the current zero-based `song`, that `file_id` and
+`on=true`. Then use `action="seek_chord"` with the same song and file ID
+and a zero-based `chord_index` into the **event array**, counting rests.
+The app rejects a stale file ID. `player.jumps_enabled` reports the lock.
 
 ### Run the show from a pedal
 
@@ -759,12 +808,77 @@ take precedence when set. MCP reads/updates config via `inspect` (`what:
 
 ### Play along with a backing track
 
-Attach a WAV backing track to a setlist song (**Pick WAV…** or drop a `.wav`
-file) or control the built-in file player directly via MCP (`transport`
-`play_file` / `stop_file` / `set_player`). Supports seamless looping, varispeed
-tempo sync from file BPM, loop length in beats, beat offset, and next-bar sync
-starts (`kabelsalat player-test`). Route backing tracks to dedicated stage
-outputs (e.g. Outputs 3–4) with `Stage outputs`.
+Select a song in **Setlist** and choose **Pick audio…** or drop an audio file
+onto the editor. The player reads WAV, MP3, FLAC, Ogg Vorbis (`.ogg`, `.oga`),
+M4A (AAC or ALAC), AAC and AIFF (`.aif`, `.aiff`). Decoding runs in the
+background. Use the same audio file when preparing and playing a timed
+chart. Some AAC encoders leave extra samples at the start or end.
+
+Opening a saved session prepares its active song silently and recalls its
+tempo and metre when set. Select a part first if no song is active. Switching
+to another song with a backing starts its track. Stepping through parts of
+the same song leaves it running.
+
+All Show layouts, including Musician, keep the backing controls just below
+the status line. Check position and duration, drag **Vol** to set the track
+level and use **File loop** to repeat the recording. **Pause** holds the
+position and **Resume** continues there. **Stop** returns silently to the
+start of the file or A. **Restart** plays from there. **Space** still
+controls the master transport. **Stage outputs** can route the track to a
+dedicated output pair. See [Repeat a passage](#repeat-a-passage) for A/B.
+
+An attached MCP controller can read `player.position_seconds`, `duration`,
+`paused`, `ab` and `file_id` using `inspect(what="status")`. Use `transport`
+with that file ID and `pause_file`, `resume_file`, `stop_file`, `restart_file`
+or `clear_ab_loop`. The `set_ab_loop` action takes `start_seconds` and
+`end_seconds` in the original file. The end is exclusive. Choose an interval
+of at least one source frame (`player.source_sample_rate`). The player also
+supports `play_file` and `set_player` for direct playback, varispeed tempo
+sync, loop length in beats, beat offset and next-bar starts.
+
+### Keep audio with a session
+
+Ordinary saves keep external tracks at their original absolute paths.
+To make a portable copy, open the session menu, enter a fresh name and click
+[**Save with audio**](shots/session-audio.png). Use the open name to collect
+audio in place. In **Setlist**, each track now says **In session**.
+Move or version the entire `.ksalat` folder, including `audio/`, `state/`
+and `session.json`. Plugins and their own sample libraries still need to
+be available on the destination machine.
+
+- The package stores the original audio bytes under relative names such as
+  `audio/Take.mp3`. Identical files can share a copy. Different recordings
+  with the same name get distinct names. Originals stay where they were.
+- Save, autosave and Save As preserve embedded tracks. Saving to a new name
+  creates an independent copy. If collection fails, the previous package
+  stays intact. Relink a missing track with **Pick audio…** and save again.
+- Existing format 1 sessions still open. Saving embedded audio, chart timing
+  or keyboard sound choices uses format 2 to protect those additions from
+  older writers. Other sessions still save as format 1.
+- MCP can collect audio with
+  `manage_session(action="save", name="Tour", collect_backings=true)`.
+
+### Choose library folders
+
+In **Settings → Session → Libraries**, choose **Change…** for **Sessions**,
+**Rack presets** or **FX chains**. Enter an existing absolute folder or a
+path starting with `~/`, then apply it. For example, point the three rows
+at separate folders in a Git checkout. **Default** restores one library.
+The paths are local to this machine. Changing them moves no files.
+Keep the Git checkout around your packages. Each save replaces the whole
+package folder, so Kabelsalat refuses to replace a package that is itself
+a Git checkout, a directory link or a nonempty folder missing its manifest.
+
+The open session keeps its original location for saves, autosaves and
+reopening, even if the new folder contains a session with the same name.
+Save under a fresh name to put a copy in the new sessions folder.
+
+<p align="center"><img src="shots/settings-libraries.png" width="85%" alt="Settings showing separate Sessions, Rack presets and FX chains directories under Music/Band"/></p>
+
+Use MCP `audio_settings(action="set_config")` with `sessions_dir`,
+`rig_presets_dir` or `fx_chains_dir`. Omit a field to leave it alone or pass
+`null` to restore its default. Check the effective paths in the `session`
+section of `inspect(what="config")`.
 
 ### Unplug and replug mid-show
 

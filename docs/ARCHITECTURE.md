@@ -91,9 +91,13 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   playback streams for `SystemAudio` rack nodes (honoring the strip's Mixer
   mute and equal-power pan in `engine.rs`, and resetting capture gain to `0.0`
   when removed) while excluding kabelsalat's own stream.
-- `player.rs` — background WAV decoder (`PlayerControl`) feeding a lock-free
-  ring for song backing tracks (looping, varispeed tempo sync, beat length,
-  offset, next-bar sync start).
+- `player.rs`, `player/formats.rs` — a background worker decodes WAV or
+  uses Symphonia for MP3, FLAC, Ogg Vorbis, M4A, AAC and AIFF. A request
+  ID invalidates older decodes and scopes transport commands to one file.
+  The worker passes stereo samples to the engine over a lock-free ring.
+  `engine/player_transport.rs` handles pauses, seeks and fractional A/B
+  boundaries on the source clock. A/B overrides whole-file looping until
+  cleared. Both loops support varispeed playback and quantized starts.
 - `midi.rs`, `matrix.rs`, `instruments.rs` — `midir` ALSA-seq hot-plug I/O,
   deterministic allocation-free `Matrix` routing (`route_into`: channels,
   key splits, transpose, velocity filters, CC bindings with `CcScale`), and
@@ -128,7 +132,10 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
 - `session.rs` — atomic `.ksalat/` session packages (with embedded `Setlist`),
   `.ksalat-rig` presets, `.ksalat-fxchain` chains, undo/redo `History`, and
   starter templates (`FactoryPiano`, `FactoryEpiano`, `AmbientPad`,
-  `SynthLead`, `AudioInput`).
+  `SynthLead`, `AudioInput`). `session/backings.rs` resolves package audio
+  relative to the session that supplied it. The staging directory holds
+  media, state and JSON before the swap. Embedded files, chart timing or
+  sound groups require session format 2. Other sessions still write format 1.
 - `setlist.rs`, `setlist/{controls,instances,sounds,timing}.rs`, `show.rs` — gapless setlists
   with songs, parts, per-rig key ranges/transpose/levels/pan/knobs,
   `ShowInstances` matching-instrument reuse across songs, song notes / ChordPro
@@ -141,11 +148,16 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `ShowSent` holds the old table until the UI can reclaim it. Sound selection
   leaves plugin instances, MIDI filters, mix, controllers and player untouched.
   Timed charts follow the matching player snapshot independently of the pedal
-  cursor. Seeking a chord checks the file ID again on the audio thread.
+  cursor. TSV and JSON v1 both resolve to `Song.chart_timing`. A separate
+  index maps printed tags to events so a rest needs no ChordPro edit.
+  Show mode scopes click permission to one song and file. Seeking a chord
+  checks the file ID again on the audio thread.
 - `config.rs` — permanent user settings in `~/.config/kabelsalat/config.json`
   (`ShowModeConfig`, port-keyed `ShowControlsConfig`, `audio_backend`,
   `plugin_sandbox`, `midi_through`, `reopen_last_session`, `reopen_last_rig`,
   `ui_scale`, `system_ime`, `plugin_dirs`, `plugin_favorites`, `plugin_recents`).
+  `config/libraries.rs` resolves the three machine-local library folders.
+  The open session retains its own save directory across library changes.
 - `audio_doctor.rs` & `ui/audio_doctor.rs` — non-blocking Linux audio health
   probes (PipeWire quantum/rate, `rtkit`/`RLIMIT_RTPRIO`, CPU governor, USB
   autosuspend, xruns), one-click fixes, round-trip latency test, and live
@@ -202,7 +214,7 @@ all-dark Hurricane editorial theme (`docs/design-reference-analysis.md`,
 - **MIDI I/O & Clock threads:** `midir` / `alsaseq` threads handle hardware
   MIDI input, hot-plug detection, kernel-scheduled MIDI Clock Send, and phase
   tracking without waiting on UI frames.
-- **Background worker threads:** plugin scanning, LV2 instantiation, WAV
+- **Background worker threads:** plugin scanning, LV2 instantiation, backing audio
   decoding (`player.rs`), `AudioIn`/`CaptureFeed` readers, stream recovery
   (`audio_recover.rs`), and Audio Doctor checks run off the UI and audio
   threads and communicate over `rtrb` rings or `mpsc` channels.

@@ -9,6 +9,8 @@
 //!   session.json        # format version, name, graph, params, matrix, state refs
 //!   state/
 //!     node-1.bin        # opaque plugin blobs, one file per Clap node
+//!   audio/
+//!     backing.mp3       # optional, original bytes for portable songs
 //! ```
 //!
 //! Blobs are captured by the caller on the main thread via
@@ -746,10 +748,18 @@ impl Session {
     /// Return the relocated references only after the swap succeeds. This
     /// also makes Save As independent of subsequent edits to the source.
     pub fn save_with_backings(&self, package: &Path, collect: bool) -> Result<crate::setlist::Setlist> {
+        self.save_with_history(package, collect, std::iter::empty())
+    }
+
+    /// Only keep historical audio already in the destination package. A
+    /// fresh Save As includes just the songs being saved, never undo data.
+    pub(crate) fn save_with_history<'a>(
+        &self, package: &Path, collect: bool, history: impl Iterator<Item = &'a crate::setlist::Song>,
+    ) -> Result<crate::setlist::Setlist> {
         self.validate()?;
         let mut setlist = self.setlist.clone();
         stage_package(package, "session", |staging| {
-            backings::stage(&mut setlist, staging, package, collect)?;
+            backings::stage(&mut setlist, staging, package, collect, history)?;
             // A v1 writer would drop the score or the sound selection. It
             // could also delete audio during its next whole-package swap.
             let extended = setlist.songs.iter().any(|song|

@@ -64,21 +64,16 @@ pub(super) fn bind(setlist: &mut Setlist, package: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stream the copy and fingerprint together. No full-size extra buffer,
-/// and no link back to a mutable source file outside the new package.
-fn copy_unique(
-    source: &Path,
-    audio: &Path,
-    known: &mut HashMap<[u8; 32], String>,
-) -> Result<String> {
+/// Stream and fingerprint in one pass. Check both the number of bytes and
+/// the source's modification time before allowing the package to commit.
+fn fingerprint(source: &Path, mut output: impl Write) -> Result<[u8; 32]> {
     let mut input = File::open(source)?;
     let meta = input.metadata()?;
     ensure!(
         meta.is_file() && meta.len() > 0,
         "not a non-empty audio file"
     );
-    let tmp = audio.join(format!(".copy-{}", unique_suffix()));
-    let mut output = File::create_new(&tmp)?;
+    let mut bytes = 0;
     let mut hash = Sha256::new();
     let mut buf = vec![0; 128 * 1024];
     loop {
@@ -87,13 +82,24 @@ fn copy_unique(
             break;
         }
         output.write_all(&buf[..n])?;
+        bytes += n as u64;
         hash.update(&buf[..n]);
     }
     ensure!(
-        output.metadata()?.len() == meta.len(),
+        bytes == meta.len() && input.metadata()?.modified().ok() == meta.modified().ok(),
         "source changed during copy"
     );
-    let key = hash.finalize().into();
+    Ok(hash.finalize().into())
+}
+
+fn copy_unique(
+    source: &Path,
+    audio: &Path,
+    known: &mut HashMap<[u8; 32], String>,
+) -> Result<String> {
+    let tmp = audio.join(format!(".copy-{}", unique_suffix()));
+    let mut output = File::create_new(&tmp)?;
+    let key = fingerprint(source, &mut output)?;
     if let Some(existing) = known.get(&key) {
         fs::remove_file(tmp)?;
         return Ok(existing.clone());
@@ -121,17 +127,49 @@ fn copy_unique(
     Ok(relative)
 }
 
-pub(super) fn stage(
+pub(super) fn stage<'a>(
     list: &mut Setlist,
     staging: &Path,
     target: &Path,
     collect: bool,
+    history: impl Iterator<Item = &'a Song>,
 ) -> Result<()> {
     let target = std::path::absolute(target)?;
     let audio = staging.join("audio");
     let resolved_target = fs::canonicalize(&target).ok();
     let mut by_source = HashMap::<PathBuf, String>::new();
     let mut by_content = HashMap::new();
+    // Reserve the names of all media still needed by this open document
+    // before collecting an external replacement with the same filename.
+    // This also allows undo/redo across an autosave after clearing a song.
+    for song in history {
+        if song.backing_package.as_deref() != Some(&target) || !song.is_embedded() {
+            continue;
+        }
+        let Some(reference) = song.backing.as_deref() else {
+            continue;
+        };
+        if by_source.contains_key(&target.join(reference)) {
+            continue;
+        }
+        // A missing file in an old undo entry must not prevent relinking
+        // the current song. Its actual references are checked below.
+        let Ok(Some(source)) = song.backing_file() else {
+            continue;
+        };
+        if !source.is_file() {
+            continue;
+        }
+        if by_source.is_empty() {
+            fs::create_dir(&audio)?;
+        }
+        let dest = staging.join(reference);
+        preserve(&source, &dest, true)?;
+        if collect {
+            by_content.insert(fingerprint(&dest, std::io::sink())?, reference.to_owned());
+        }
+        by_source.insert(source, reference.to_owned());
+    }
     for song in &mut list.songs {
         let Some(source) = song.backing_file()? else {
             continue;
@@ -175,14 +213,11 @@ pub(super) fn stage(
                 if dest.try_exists()? {
                     bail!("Conflicting backing file {relative}");
                 }
-                // In-place autosaves only need to move the inode through
-                // the atomic swap. Save As must be an independent copy.
-                if song.backing_package.as_deref() != Some(&target)
-                    || fs::hard_link(&source, &dest).is_err()
-                {
-                    fs::copy(&source, &dest)?;
-                    File::open(&dest)?.sync_all()?;
-                }
+                preserve(
+                    &source,
+                    &dest,
+                    song.backing_package.as_deref() == Some(&target),
+                )?;
                 relative
             };
             by_source.insert(source, reference.clone());
@@ -193,6 +228,21 @@ pub(super) fn stage(
     }
     if !by_source.is_empty() {
         sync_dir(&audio);
+    }
+    Ok(())
+}
+
+// In-place autosaves can move the inode through the swap. Save As must
+// be an independent copy even on the same filesystem.
+fn preserve(source: &Path, dest: &Path, in_place: bool) -> Result<()> {
+    if !in_place || fs::hard_link(source, dest).is_err() {
+        let before = fs::metadata(source)?;
+        let n = fs::copy(source, dest)?;
+        ensure!(
+            n == before.len() && fs::metadata(source)?.modified().ok() == before.modified().ok(),
+            "source changed during copy"
+        );
+        File::open(dest)?.sync_all()?;
     }
     Ok(())
 }

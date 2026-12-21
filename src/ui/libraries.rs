@@ -5,6 +5,13 @@ use crate::config::libraries::{self, Library};
 use std::path::{Path, PathBuf};
 
 impl DemoApp {
+    pub(super) fn undo_songs(&self) -> impl Iterator<Item = &crate::setlist::Song> {
+        self.undo_past
+            .iter()
+            .chain(&self.undo_future)
+            .flat_map(|snap| snap.session.setlist.songs.iter())
+    }
+
     pub(super) fn apply_library_folders(
         &mut self,
         obj: &serde_json::Map<String, serde_json::Value>,
@@ -151,6 +158,73 @@ impl DemoApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_backings_remain_undoable_after_clear_autosave_and_same_name_replacement() {
+        let dir = std::env::temp_dir().join(format!("ksalat-undo-audio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("song.wav");
+        let wave = |v| {
+            crate::analysis::Clip {
+                channels: 1,
+                sample_rate: 48000,
+                samples: vec![v; 480],
+            }
+            .wav()
+        };
+        std::fs::write(&track, wave(0.1)).unwrap();
+        let mut app = DemoApp::new_with_sink(None);
+        let mut song =
+            crate::setlist::Song::new("Live", vec![crate::setlist::Part::new("Intro", vec![])]);
+        song.backing = Some(track.display().to_string());
+        app.setlist.songs.push(song);
+        app.setlist.select(0, 0).unwrap();
+        app.save_session_backings(&dir, "Live", true).unwrap();
+        let original = dir.join("Live.ksalat/audio/song.wav");
+        app.push_user_undo();
+        app.setlist.songs[0].backing = None;
+        app.setlist.songs[0].backing_package = None;
+        app.autosave_now(&dir);
+        assert!(crate::session::Session::load(&dir.join("Live.ksalat"))
+            .unwrap()
+            .setlist
+            .songs[0]
+            .backing
+            .is_none());
+        assert_eq!(std::fs::read(&original).unwrap(), wave(0.1));
+        app.undo_agent(true).unwrap();
+        assert_eq!(
+            app.active_backing().unwrap().1,
+            original.display().to_string()
+        );
+        app.push_user_undo();
+        std::fs::write(&track, wave(0.8)).unwrap();
+        app.setlist.songs[0].backing = Some(track.display().to_string());
+        app.setlist.songs[0].backing_package = None;
+        app.save_session_backings(&dir, "Live", true).unwrap();
+        let replacement = app.active_backing().unwrap().1;
+        assert!(replacement.ends_with("audio/song-2.wav"));
+        app.undo_agent(true).unwrap();
+        assert_eq!(
+            std::fs::read(app.active_backing().unwrap().1).unwrap(),
+            wave(0.1)
+        );
+        app.autosave_now(&dir);
+        app.undo_agent(false).unwrap();
+        assert_eq!(
+            std::fs::read(app.active_backing().unwrap().1).unwrap(),
+            wave(0.8)
+        );
+        app.save_session_as(&dir, "Tour").unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.join("Tour.ksalat/audio"))
+                .unwrap()
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn ui_portable_backings_survive_save_as_and_unavailable_libraries() {
         let dir = std::env::temp_dir().join(format!("ksalat-portable-ui-{}", std::process::id()));
@@ -173,7 +247,14 @@ mod tests {
         song.backing = Some(track.display().to_string());
         app.setlist.songs.push(song);
         app.session_name = "Gig".into();
+        // A previous selection may still be playing while a new backing is
+        // assigned to this song. Saving must not relabel the old playback.
+        let previous = dir.join("old.wav").display().to_string();
+        app.setlist_backing_song = Some((0, previous.clone()));
+        app.player_request = Some((17, previous.clone()));
         app.save_portable_session(&dir);
+        assert_eq!(app.setlist_backing_song, Some((0, previous.clone())));
+        assert_eq!(app.player_request, Some((17, previous)));
         assert!(app.setlist.songs[0].is_embedded(), "{}", app.session_msg);
         std::fs::remove_file(track).unwrap();
         app.master_mute = true;

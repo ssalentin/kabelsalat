@@ -8204,6 +8204,11 @@ impl DemoApp {
         let active = snap.active.min(list.len().saturating_sub(1));
         self.load_as_rigs = Some((list.clone(), active));
         self.apply_session(&snap.session)?;
+        // A restored track may have been cleared or replaced since the
+        // snapshot. Leave a matching live backing completely untouched.
+        if self.setlist_backing_song != self.active_backing() {
+            self.load_song_backing(false);
+        }
         if let Ok(mut s) = self.rig_snapshot.lock() {
             s.rigs = list.iter().map(|r| crate::control::RigMeta { name: r.name.clone(), midi_device: r.midi_device }).collect();
             s.active = active;
@@ -8756,12 +8761,15 @@ impl DemoApp {
         self.load_song_backing(true);
     }
 
-    fn load_song_backing(&mut self, autoplay: bool) {
-        let track = self.setlist.active.and_then(|p| {
+    fn active_backing(&self) -> Option<(usize, String)> {
+        self.setlist.active.and_then(|p| {
             let path = self.setlist.songs.get(p.song)?.backing_file().ok()??;
             Some((p.song, path.to_string_lossy().into_owned()))
-        });
-        let cmds: Vec<Command> = match track {
+        })
+    }
+
+    fn load_song_backing(&mut self, autoplay: bool) {
+        let cmds: Vec<Command> = match self.active_backing() {
             Some(t) if !autoplay || self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
                 let id = if autoplay { pc.play(&t.1) } else { pc.prepare(&t.1) };
@@ -18363,12 +18371,12 @@ impl DemoApp {
         crate::config::libraries::check_folder(dir).map_err(|e| format!("Save failed: {e}"))?;
         let mut s = self.capture_session(name).map_err(|e| format!("Capture failed: {e}"))?;
         let path = crate::session::Session::package_path(dir, name).map_err(|e| format!("Save failed: {e}"))?;
-        let updated = s.save_with_backings(&path, collect).map_err(|e| format!("Save failed: {e:#}"))?;
+        let updated = s.save_with_history(&path, collect, self.undo_songs()).map_err(|e| format!("Save failed: {e:#}"))?;
         // A relocation of the same bytes must not restart a live backing.
         for (index, (song, saved)) in self.setlist.songs.iter_mut().zip(&updated.songs).enumerate() {
             if saved.is_embedded() {
                 if let Some((si, playing)) = &mut self.setlist_backing_song {
-                    if *si == index {
+                    if *si == index && song.backing_file().ok().flatten().is_some_and(|p| p == std::path::Path::new(playing)) {
                         if let Ok(Some(file)) = saved.backing_file() {
                             let new_path = file.to_string_lossy().into_owned();
                             if let Some((_, requested)) = self.player_request.as_mut().filter(|(_, file)| file == playing) {
@@ -18441,8 +18449,10 @@ impl DemoApp {
                     self.session_msg = format!("Autosave failed: {e}");
                     return;
                 }
-                match crate::session::Session::package_path(root, &name).and_then(|p| s.save(&p)) {
-                    Ok(()) => {
+                let saved = crate::session::Session::package_path(root, &name)
+                    .and_then(|p| s.save_with_history(&p, false, self.undo_songs()));
+                match saved {
+                    Ok(_) => {
                         self.session_msg = format!("Autosaved '{name}'");
                         self.autosave.saved = Some(s);
                     }

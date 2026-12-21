@@ -79,6 +79,165 @@ pub(super) fn timed(layout: StageLayout) -> DemoApp {
     app
 }
 
+fn click_player(app: &mut DemoApp, ctx: &egui::Context, size: Vec2, label: &str) {
+    let labels = frame(app, ctx, size, vec![]);
+    let rect = labels.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("missing {label} at {size:?}: {labels:?}")).1;
+    click(app, ctx, size, rect.center(), egui::PointerButton::Primary);
+}
+
+#[test]
+fn backing_row_is_available_with_or_without_timing_in_every_stage_layout() {
+    for layout in [StageLayout::Musician, StageLayout::Split, StageLayout::Performance, StageLayout::Controls] {
+        let mut app = timed(layout);
+        let ctx = egui::Context::default();
+        for size in [WIDE, TALL, Vec2::new(810.0, 600.0), Vec2::new(600.0, 800.0)] {
+            settle(&mut app, &ctx, size);
+            let labels = frame(&mut app, &ctx, size, vec![]);
+            let mut cells = Vec::new();
+            for label in ["Pause", "Stop", "Restart", "File loop", "0:01 / 3:52"] {
+                let r = labels.iter().find(|(t, _)| t == label)
+                    .unwrap_or_else(|| panic!("{size:?}/{layout:?} missing {label}: {labels:?}")).1;
+                assert!(r.left() >= 0.0 && r.right() <= size.x, "{label} {r:?}");
+                cells.push(r);
+            }
+            assert!(labels.iter().any(|(t, _)| t.contains("Vol ")));
+            for (i, a) in cells.iter().enumerate() {
+                assert!(cells[i+1..].iter().all(|b| !a.intersects(*b)), "{size:?}/{layout:?} {cells:?}");
+            }
+        }
+        app.setlist.songs[0].chart_timing.clear();
+        let labels = frame(&mut app, &ctx, WIDE, vec![]);
+        assert!(labels.iter().any(|(t, _)| t == "Pause"));
+        assert!(!labels.iter().any(|(t, _)| t.starts_with("Jumps") || t.starts_with("A/B")));
+    }
+}
+
+#[test]
+fn jump_permission_survives_part_changes_only_and_esc_cancels_loop_selection() {
+    let mut app = timed(StageLayout::Musician);
+    let ctx = egui::Context::default();
+    let (bus, mut drain) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(bus)));
+    settle(&mut app, &ctx, WIDE);
+    click_player(&mut app, &ctx, WIDE, "Jumps off");
+    app.select_setlist(0, 1).unwrap();
+    settle(&mut app, &ctx, WIDE);
+    assert!(app.show_mode.as_ref().unwrap().jumps_enabled);
+    click_player(&mut app, &ctx, WIDE, "A/B loop");
+    assert_eq!(app.show_mode.as_ref().unwrap().pick, Pick::A);
+    tap(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+    assert_eq!(app.show_mode.as_ref().unwrap().pick, Pick::Idle);
+    assert!(!app.show_mode.as_ref().unwrap().chart.detached);
+    app.select_setlist(1, 0).unwrap();
+    settle(&mut app, &ctx, WIDE);
+    assert!(!app.show_mode.as_ref().unwrap().jumps_enabled);
+    app.select_setlist(0, 0).unwrap();
+    settle(&mut app, &ctx, WIDE);
+    assert!(app.seek_chord(0, 19, 0).is_err());
+    app.set_show_jumps(0, 19, true).unwrap();
+    app.set_show_mode(false);
+    app.set_show_mode(true);
+    assert!(!app.show_mode.as_ref().unwrap().jumps_enabled);
+    assert!(app.seek_chord(0, 19, 0).is_err());
+    drain.drain(|c| assert!(!matches!(c, Command::SeekPlayer{..})));
+}
+
+#[test]
+fn two_click_loop_takes_a_whole_bar_and_an_inside_chord_without_unlocking_jumps() {
+    for layout in [StageLayout::Split, StageLayout::Musician] {
+        let mut app = timed(layout);
+        let song = &mut app.setlist.songs[0];
+        song.notes = "{c: Verse}\n| [Am] | [G] @3 [F] |".into();
+        song.chart_timing = ChartTimingInput::Tsv("seconds\tchord\tbar\tbeat\n0.1\tAm\t1\t1\n0.5\tG\t2\t1\n0.75\tF\t2\t3".into()).resolve(&song.notes).unwrap();
+        let mut engine = Rig::new();
+        let mut data = sine_loop();
+        data.id = 19;
+        engine.load(data);
+        engine.run(512, 127, |_,_,_|{});
+        let bus = std::mem::replace(&mut engine.bus, crate::control::command_bus().0);
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+        let ctx = egui::Context::default();
+        app.player = engine.state();
+        settle(&mut app, &ctx, WIDE);
+        let before = protected(&mut app);
+        app.player.pos = 0.1;
+        let first = highlight(&mut app,&ctx,WIDE).unwrap();
+        app.player.pos = 0.75;
+        let inside = highlight(&mut app,&ctx,WIDE).unwrap();
+        let render = |app: &mut DemoApp, engine: &mut Rig| {
+            engine.run(512, 127, |_,_,_|{});
+            app.player = engine.state();
+        };
+        click_player(&mut app, &ctx, WIDE, "Pause");
+        render(&mut app, &mut engine);
+        assert!(app.player.paused);
+        click_player(&mut app, &ctx, WIDE, "File loop");
+        render(&mut app, &mut engine);
+        assert!(app.player.loop_on);
+        click_player(&mut app, &ctx, WIDE, "A/B loop");
+        let blank = first.left_center() - Vec2::new(14.0,0.0);
+        click(&mut app, &ctx, WIDE, blank, egui::PointerButton::Primary);
+        assert_eq!(app.show_mode.as_ref().unwrap().pick, Pick::B { first:0 });
+        click(&mut app, &ctx, WIDE, first.center(), egui::PointerButton::Primary);
+        assert_eq!(app.show_mode.as_ref().unwrap().pick, Pick::B { first:0 }, "B must be later");
+        click(&mut app, &ctx, WIDE, inside.center(), egui::PointerButton::Primary);
+        render(&mut app, &mut engine);
+        assert_eq!(app.player.ab, Some((0.1, 0.75)), "{layout:?}");
+        assert!(app.player.paused && (app.player.pos - 0.1).abs() < 1e-8);
+        assert!(!app.show_mode.as_ref().unwrap().jumps_enabled);
+        click_player(&mut app, &ctx, WIDE, "Resume");
+        engine.run(31_200 + 4800, 137, |_,_,_|{});
+        app.player = engine.engine.player_pub();
+        assert!((app.player.pos - 0.2).abs() < 1e-8);
+        click_player(&mut app, &ctx, WIDE, "A/B on");
+        render(&mut app, &mut engine);
+        assert!(app.player.ab.is_none() && app.player.loop_on);
+        click_player(&mut app, &ctx, WIDE, "Stop");
+        render(&mut app, &mut engine);
+        assert!(!app.player.paused && !app.player.playing && app.player.pos == 0.0);
+        click_player(&mut app, &ctx, WIDE, "Restart");
+        render(&mut app, &mut engine);
+        assert!(app.player.playing);
+        assert_eq!(before, protected(&mut app));
+    }
+}
+
+#[test]
+fn attached_controls_require_current_identity_and_honor_the_show_lock() {
+    use serde_json::json;
+    let mut app = timed(StageLayout::Musician);
+    let (bus, mut drain) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(bus)));
+    app.set_rack_locked(true);
+    let seek = json!({"action":"seek_chord","song":0,"file_id":19,"chord_index":1});
+    let jumps = json!({"action":"set_jumps","song":0,"file_id":19,"on":true});
+    assert!(app.exec_tool("manage_setlist", &seek).starts_with("error"));
+    assert!(tool_action_changes_only_system("manage_setlist", &jumps));
+    assert!(!tool_action_is_read_only("manage_setlist", &jumps));
+    assert!(!app.exec_tool("manage_setlist", &jumps).starts_with("error"));
+    let status: serde_json::Value = serde_json::from_str(&app.exec_tool("inspect", &json!({"what":"status"}))).unwrap();
+    assert_eq!(status["player"]["jumps_enabled"], true);
+    assert!(!app.exec_tool("manage_setlist", &seek).starts_with("error"));
+    for action in ["pause_file","resume_file","restart_file","set_ab_loop","clear_ab_loop","stop_file"] {
+        let mut args = json!({"action":action,"file_id":18,"start_seconds":1.125,"end_seconds":3.125});
+        assert!(tool_action_changes_only_system("transport", &args));
+        assert!(!tool_action_is_read_only("transport", &args));
+        assert!(crate::bridge::refused_while_paused(&json!({"op":"ui","tool":"transport","args":args})));
+        assert!(app.exec_tool("transport",&args).starts_with("error"));
+        args["file_id"] = json!(19);
+        let reply = app.exec_tool("transport", &args);
+        assert!(!reply.starts_with("error"), "{reply}");
+    }
+    let bad = json!({"action":"set_ab_loop","file_id":19,"start_seconds":3.125,"end_seconds":1.125});
+    assert!(app.exec_tool("transport",&bad).starts_with("error"));
+    let mut actions = vec![];
+    drain.drain(|c| if let Command::PlayerTransport { file, action } = c {
+        assert_eq!(file,19);
+        actions.push(action);
+    });
+    assert_eq!(actions.len(),7);
+}
+
 /// Find the coloured chord *in the chart* from the actual paint output,
 /// ignoring the thin progress and section marks.
 fn highlight(app: &mut DemoApp, ctx: &egui::Context, size: Vec2) -> Option<Rect> {
@@ -192,6 +351,13 @@ fn clicking_the_second_repeat_seeks_the_actual_player_and_restores_follow() {
         let first = highlight(&mut app, &ctx, WIDE).unwrap();
         assert!(first.right() < target.left());
         let before = protected(&mut app);
+        click(&mut app, &ctx, WIDE, target.center(), egui::PointerButton::Primary);
+        engine.run(128, 128, |_, _, _| {});
+        assert!(engine.state().pos < 0.1, "a locked click moved the file");
+        let labels = frame(&mut app, &ctx, WIDE, vec![]);
+        let button = labels.iter().find(|(t, _)| t == "Jumps off").unwrap().1;
+        click(&mut app, &ctx, WIDE, button.center(), egui::PointerButton::Primary);
+        assert!(app.show_mode.as_ref().unwrap().jumps_enabled);
         app.show_mode.as_mut().unwrap().chart.manual_scroll();
         click(&mut app, &ctx, WIDE, target.center(), egui::PointerButton::Primary);
         engine.run(128, 128, |_, _, _| {});
@@ -214,6 +380,7 @@ fn no_mark_or_seek_for_a_wrong_pending_decode_stale_song_or_invalid_chart() {
     app.bus = Some(Arc::new(Mutex::new(bus)));
     let ctx = egui::Context::default();
     settle(&mut app, &ctx, WIDE);
+    app.set_show_jumps(0, 19, true).unwrap();
     assert!(app.seek_chord(1, 19, 0).is_err());
     assert!(app.seek_chord(0, 20, 0).is_err());
     assert!(app.seek_chord(0, 19, usize::MAX).is_err());

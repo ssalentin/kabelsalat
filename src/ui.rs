@@ -3327,7 +3327,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
         "manage_session" => matches!(act, "save" | "set_rack_locked"),
         "route_midi" => matches!(act, "set_device_instrument" | "set_input_name"),
         "manage_setlist" => match act {
-            "set_show_mode" | "seek_chord" => true,
+            "set_show_mode" | "seek_chord" | "set_jumps" => true,
             "set_show_control" => {
                 args.get("scope")
                     .and_then(|v| v.as_str())
@@ -3351,6 +3351,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
                 | "set_count_in"
                 | "play_file"
                 | "stop_file"
+                | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop"
                 | "set_player"
                 | "tap_tempo"
         ),
@@ -3382,6 +3383,7 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_octave"
             | "set_show_mode"
             | "seek_chord"
+            | "set_jumps"
             | "set_rack_locked"
             | "set_plugin_favorite"
             | "panic"
@@ -3395,6 +3397,7 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_count_in"
             | "play_file"
             | "stop_file"
+            | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop"
             | "set_player"
             | "tap_tempo"
     )
@@ -9583,6 +9586,7 @@ impl DemoApp {
                     "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
                     "select_sound" => Ok(("select_sound", Cow::Borrowed(args))),
                     "seek_chord" => Ok(("seek_chord", Cow::Borrowed(args))),
+                    "set_jumps" => Ok(("set_jumps", Cow::Borrowed(args))),
                     "select_part" => {
                         let mut fwd = args.clone();
                         if let Some(obj) = fwd.as_object_mut() {
@@ -9613,6 +9617,11 @@ impl DemoApp {
                 let legacy = match act {
                     "play_file" => "play_file",
                     "stop_file" => "stop_file",
+                    "pause_file" => "pause_file",
+                    "resume_file" => "resume_file",
+                    "restart_file" => "restart_file",
+                    "set_ab_loop" => "set_ab_loop",
+                    "clear_ab_loop" => "clear_ab_loop",
                     "play" => "transport_play",
                     "stop" => "transport_stop",
                     "set_node_playing" => "set_node_playing",
@@ -9689,7 +9698,9 @@ impl DemoApp {
                 "count_in_bars": self.count_in_bars,
                 "time_signature": self.time_sig.to_json(),
                 "bpm": self.bpm,
-                "player": self.player,
+                "player": (crate::engine::PlayerPub {
+                    jumps_enabled: self.show_mode.as_ref().is_some_and(|s| s.jumps_enabled), ..self.player
+                }),
                 "cables": self.cables.len(),
                 "fps": self.fps,
                 "buffer_frames": self.engine_counters().buffer_frames(),
@@ -9788,6 +9799,15 @@ impl DemoApp {
                 };
                 match self.select_song_sound(song as usize, instrument, rig) {
                     Ok(()) => self.setlist_json().to_string(),
+                    Err(e) => format!("error: {e}"),
+                }
+            }
+            "set_jumps" => {
+                let (Some(song), Some(file), Some(on)) = (args["song"].as_u64(), args["file_id"].as_u64(), args["on"].as_bool()) else {
+                    return "error: set_jumps needs song, file_id and on".into();
+                };
+                match self.set_show_jumps(song as usize, file, on) {
+                    Ok(()) => serde_json::json!({"song":song, "file_id":file, "jumps_enabled":on}).to_string(),
                     Err(e) => format!("error: {e}"),
                 }
             }
@@ -10110,13 +10130,41 @@ impl DemoApp {
                     "file player unavailable (no audio)".into()
                 }
             }
-            "stop_file" => {
-                if let Some(bus) = &self.bus {
-                    // Disable the play-enable; the file and its settings stay
-                    // (play_file or the take button restart at the start).
-                    let _ = bus.lock().unwrap().send(Command::SetPlayerEnable { on: false });
+            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "stop_file" => {
+                use crate::control::PlayerAction;
+                let file = match (name, args.get("file_id")) {
+                    ("stop_file", None) => self.player.file,
+                    (_, Some(id)) if id.as_u64().is_some_and(|id| id > 0) => id.as_u64().unwrap(),
+                    _ => return format!("error: {name} needs the current file_id from inspect status"),
+                };
+                let action = match name {
+                    "pause_file" => PlayerAction::Pause,
+                    "resume_file" => PlayerAction::Play,
+                    "restart_file" => PlayerAction::Restart,
+                    "set_ab_loop" => {
+                        let (Some(start), Some(end)) = (args["start_seconds"].as_f64(), args["end_seconds"].as_f64()) else {
+                            return "error: set_ab_loop needs start_seconds and end_seconds".into();
+                        };
+                        PlayerAction::SetLoop { start, end }
+                    }
+                    "clear_ab_loop" => PlayerAction::ClearLoop,
+                    _ => PlayerAction::Stop,
+                };
+                // Legacy stop_file can also cancel a load still in flight.
+                if name == "stop_file" && args.get("file_id").is_none()
+                    && (!self.player.loaded || self.player_request.as_ref().is_some_and(|(id, _)| *id != file))
+                {
+                    if let Some(ctrl) = &self.player_ctrl { ctrl.cancel(); }
+                    self.player_request = None;
+                    self.setlist_backing_song = None;
+                    let _ = self.send_player(Command::SetPlayerEnable { on: false });
+                    return "file player stopped".into();
                 }
-                "file player stopped".into()
+                match self.player_action(file, action) {
+                    Ok(()) if name == "stop_file" => "file player stopped".into(),
+                    Ok(()) => serde_json::json!({"file_id":file,"action":name}).to_string(),
+                    Err(e) => format!("error: {e}"),
+                }
             }
             "set_player" => {
                 let gain = args.get("gain").and_then(|v| v.as_f64()).map(|g| g.clamp(0.0, 1.0) as f32);

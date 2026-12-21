@@ -15,6 +15,8 @@ use super::*;
 use crate::setlist::StageLayout;
 mod controls;
 
+mod backing;
+use backing::Pick;
 mod chart;
 mod jump;
 mod sounds;
@@ -47,6 +49,11 @@ pub(super) struct ShowMode {
     notes_scroll_y: f32,
     /// Song index that `notes_scroll_y` belongs to (resets on song switch).
     notes_song: Option<usize>,
+    /// Never persisted. Permission is valid only for this song and decode.
+    pub(super) jumps_enabled: bool,
+    file_song: Option<(usize, u64)>,
+    pick: Pick,
+    pick_was_following: bool,
     chart: chart::Chart,
     timeline: timeline::Timeline,
     layout_override: Option<StageLayout>,
@@ -311,7 +318,11 @@ impl DemoApp {
             self.cc_learn = None;
             self.show_learn = None;
             self.show_mode = Some(ShowMode::default());
+            self.sync_show_backing();
         } else {
+            if let Some((_, file)) = self.show_mode.as_ref().filter(|s| s.jumps_enabled).and_then(|s| s.file_song) {
+                let _ = self.player_action(file, crate::control::PlayerAction::SetJumps { enabled: false });
+            }
             self.show_mode = None;
         }
     }
@@ -423,8 +434,9 @@ impl DemoApp {
             let was_down = show.esc_since.is_some();
             let held_out = show.esc_since.is_some_and(|t| now - t >= hold_secs);
             show.esc_since = if esc { Some(show.esc_since.unwrap_or(now)) } else { None };
-            if !esc && (was_down || esc_released) && !held_out && self.tuner_on {
-                close_tuner = true;
+            if !esc && (was_down || esc_released) && !held_out {
+                if self.tuner_on { close_tuner = true; }
+                else { show.cancel_pick(); }
             }
             !esc && held_out
         });
@@ -463,21 +475,22 @@ impl DemoApp {
             .then_some(p)
     }
 
-    /// Only the WAV clock changes. The engine checks the load id again when
+    /// Only the backing clock changes. The engine checks the load id again when
     /// the request reaches the render block, even if a new file just arrived.
     pub(super) fn seek_chord(&mut self, song_index: usize, file: u64, index: usize) -> Result<f64, String> {
+        self.sync_show_backing();
+        if self.show_mode.as_ref().is_some_and(|s| !s.jumps_enabled || s.file_song != Some((song_index, file))) {
+            return Err("Turn on Jumps for this song first.".into());
+        }
         let (song, _, pos) = self.setlist.current().ok_or("Select a song first.")?;
         let player = self.song_player().filter(|p| p.file == file && pos.song == song_index)
             .ok_or("The song's backing track is not loaded.")?;
         crate::setlist::validate_chart_timing(&song.chart_timing, &crate::setlist::parse_chart(&song.notes))?;
         if song.chart_timing.last().is_some_and(|c| c.seconds >= player.duration) {
-            return Err("Timing exceeds WAV duration.".into());
+            return Err("Timing exceeds track duration.".into());
         }
         let seconds = song.chart_timing.get(index).ok_or("No such timed chord.")?.seconds;
-        let bus = self.bus.as_ref().ok_or("File player unavailable.")?;
-        if !bus.lock().unwrap_or_else(|e| e.into_inner()).send(Command::SeekPlayer { file, seconds }) {
-            return Err("Player busy. Try again.".into());
-        }
+        self.send_player(Command::SeekPlayer { file, seconds })?;
         if let Some(show) = &mut self.show_mode {
             show.chart.resume_follow();
         }
@@ -622,6 +635,7 @@ impl DemoApp {
         let jumping = self.show_mode.as_ref().is_some_and(|s| s.jump.is_some());
         let controls = !jumping && layout == StageLayout::Controls;
         let large = controls || (!jumping && board.has_notes && layout == StageLayout::Musician);
+        self.sync_show_backing();
         let player = self.song_player();
         let mut position = None;
         let mut timing_warning = None;
@@ -643,6 +657,10 @@ impl DemoApp {
                 }
             }
         }
+        if position.is_none() {
+            if let Some(show) = &mut self.show_mode { show.cancel_pick(); }
+        }
+        self.backing_bar(ui, &mut reg.hero, position.is_some());
         let (mut hero, notes_rect) = if large || ((jumping || board.has_notes) && reg.hero.width() < 760.0 && reg.hero.height() < 280.0) {
             let header = Rect::from_min_size(reg.hero.min, Vec2::new(reg.hero.width(), (reg.hero.height() * 0.32).min(118.0)));
             (header, Some(Rect::from_min_max(Pos2::new(reg.hero.left(), header.bottom() + 10.0), reg.hero.max)))
@@ -690,7 +708,7 @@ impl DemoApp {
             }
         }
         if let (Some((song, index)), Some(at)) = (seek, &position) {
-            if let Err(message) = self.seek_chord(song, at.file, index) {
+            if let Err(message) = self.chart_gesture(song, at.file, index) {
                 self.show_error(message);
             }
         }
@@ -837,6 +855,7 @@ impl DemoApp {
         let b = self.board();
         serde_json::json!({
             "show_mode": self.show_mode.is_some(),
+            "jumps_enabled": self.show_mode.as_ref().is_some_and(|s| s.jumps_enabled),
             "stage_layout": self.stage_layout(),
             "song": b.song,
             "part": b.part,

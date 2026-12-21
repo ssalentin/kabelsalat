@@ -22,10 +22,11 @@ struct Section {
 /// One frame. The pinned readout and the scrollable chart use the same cue.
 pub(super) struct Position {
     pub file: u64,
+    pub ab: Option<(f64, f64)>,
     pub index: Option<usize>,
     pub heading: Option<usize>,
     pub first: Option<usize>,
-    pub clock: String,
+    pub written: String,
     section: String,
     location: String,
     chord: String,
@@ -94,11 +95,13 @@ impl Timeline {
 
     pub fn position(&self, player: Option<PlayerPub>, song: &Song, bpm: f32) -> Result<Position, &'static str> {
         if self.invalid { return Err("Check chord timing"); }
-        let p = player.ok_or("Song WAV not loaded")?;
+        let p = player.ok_or("Backing not loaded")?;
         if self.cues.last().is_none_or(|cue| cue.seconds >= p.duration) {
-            return Err("Timing exceeds WAV");
+            return Err("Timing exceeds track");
         }
-        let ended = p.pos >= p.duration && !p.loop_on;
+        let looping = p.loop_on || p.ab.is_some();
+        let (a, b) = p.ab.unwrap_or((0.0, p.duration));
+        let ended = p.pos >= p.duration && !looping;
         let pos = if p.loop_on { p.pos.rem_euclid(p.duration) } else { p.pos };
         // Conversion to and from fractional file frames can put a freshly
         // cued position one floating point step below the exact timestamp.
@@ -108,7 +111,7 @@ impl Timeline {
         let section_end = self.sections.partition_point(|s| s.first < after);
         let section = section_end.checked_sub(1).map(|i| &self.sections[i]).filter(|_| !ended);
         let next_section = self.sections.get(section_end);
-        let next = self.cues.get(after);
+        let next = self.cues.get(after).filter(|c| c.seconds < b);
         let location = match (section, cue, index) {
             (Some(s), Some(c), Some(i)) => {
                 let mut text = match (s.bars, c.bar) {
@@ -129,7 +132,7 @@ impl Timeline {
             _ => "Before first chord".into(),
         };
         let until = |t: f64| {
-            if ended || p.pending { return String::new(); }
+            if ended || p.pending || p.paused || !p.playing { return String::new(); }
             // Only countdowns depend on the playback rate. Cue choice always
             // uses the actual file clock, including after a jump or loop.
             let rate = if p.sync && p.eff_bpm > 0.0 && bpm > 0.0 { f64::from(bpm) / f64::from(p.eff_bpm) } else { 1.0 };
@@ -137,27 +140,43 @@ impl Timeline {
             if left < 10.0 { format!("in {:.1} s", (left * 10.0).ceil() / 10.0) }
             else { format!("in {}", clock(left.ceil())) }
         };
-        // A loop may start with silence before the first tag. Count that
-        // gap too, without extending the last chord's highlight past EOF.
-        let end = next.map_or(p.duration, |c| c.seconds);
+        // A/B takes precedence over File loop. Show what actually sounds
+        // after B, not the next printed chord or a later section.
+        let end = next.map_or(b, |c| c.seconds);
         let progress = cue.map_or(0.0, |c| ((pos - c.seconds) / (end - c.seconds)).clamp(0.0, 1.0) as f32);
-        let next_chord = next.or_else(|| p.loop_on.then(|| &self.cues[0]));
-        let upcoming = next_section.or_else(|| p.loop_on.then(|| &self.sections[0]));
-        let change = upcoming.map_or(p.duration, |s| self.cues[s.first].seconds
-            + if next_section.is_none() { p.duration } else { 0.0 });
+        let restart = self.cues.partition_point(|c| c.seconds <= a.next_up()).saturating_sub(1);
+        let next_chord = next.or_else(|| looping.then(|| &self.cues[restart]).filter(|c| c.seconds < b));
+        let restart_section = self.sections.partition_point(|s| s.first <= restart).saturating_sub(1);
+        let direct = next_section.filter(|s| self.cues[s.first].seconds < b);
+        let upcoming = direct.or_else(|| looping.then(|| &self.sections[restart_section])
+            .filter(|s| self.cues[s.first].seconds < b));
+        let change = upcoming.map_or(b, |s| {
+            let time = self.cues[s.first].seconds;
+            if direct.is_some() { time } else { b + (time - a).max(0.0) }
+        });
+        let written = match cue {
+            Some(c) if c.bar.is_some() => {
+                let mut bar = match c.bar { Some(0) => "Pickup".to_owned(), Some(n) => format!("Bar {n}"), None => unreachable!() };
+                if let Some(beat) = c.beat { bar.push_str(&format!("  ·  Beat {beat}")); }
+                bar
+            }
+            _ => format!("{} / {}", clock(pos), clock(p.duration)),
+        };
         Ok(Position {
             file: p.file,
+            ab: p.ab,
             index,
             heading: section.and_then(|s| s.heading),
             first: section.map(|s| s.first),
-            clock: format!("{} / {}", clock(pos), clock(p.duration)),
+            written,
             section: section.map(|s| s.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(&song.name).to_owned(),
             location,
             chord: cue.map_or("—", |c| &c.chord).to_owned(),
-            state: if ended { "End" } else if p.pending { "Waiting" } else if !p.playing { "Stopped" } else { "Now" },
+            state: if ended { "End" } else if p.pending { "Waiting" } else if p.paused { "Paused" } else if !p.playing { "Stopped" } else { "Now" },
             progress,
             next_chord: next_chord.map_or("—", |c| &c.chord).to_owned(),
-            chord_wait: next_chord.map_or_else(String::new, |c| until(c.seconds + if next.is_none() { p.duration } else { 0.0 })),
+            chord_wait: next_chord.map_or_else(String::new, |c|
+                until(if next.is_some() { c.seconds } else { b + (c.seconds - a).max(0.0) })),
             next_section: upcoming.map(|s| if s.name.is_empty() { &song.name } else { &s.name }).cloned()
                 .unwrap_or_else(|| if ended { "—" } else { "End of track" }.into()),
             section_wait: until(change),
@@ -243,6 +262,33 @@ impl Position {
 mod tests {
     use super::*;
     use crate::setlist::ChartTimingInput;
+
+    #[test]
+    fn ab_readout_previews_a_instead_of_b_and_pauses_countdowns() {
+        let mut song = Song::new("Clock", vec![]);
+        song.notes = "{c: Verse}\n[C][G][Am]\n{c: Chorus}\n[F]".into();
+        song.chart_timing = ChartTimingInput::Tsv(
+            "seconds\tchord\tbar\tbeat\n0\tC\t0\t4\n0.435\tG\t1\t1\n1.304\tAm\t1\t3\n1.739\tF\t1\t4".into()
+        ).resolve(&song.notes).unwrap();
+        let mut timeline = Timeline::default();
+        timeline.update(&song);
+        let mut p = PlayerPub { pos: 1.5, duration: 2.5, playing:true, ab: Some((0.435,1.739)), ..Default::default() };
+        for file_loop in [false, true] {
+            p.loop_on = file_loop;
+            let at = timeline.position(Some(p), &song, 138.0).unwrap();
+            assert_eq!(at.chord, "Am");
+            assert_eq!(at.written, "Bar 1  ·  Beat 3");
+            assert_eq!(at.next_chord, "G");
+            assert_eq!(at.next_section, "Verse");
+            assert_eq!(at.chord_wait, "in 0.3 s");
+        }
+        p.playing = false;
+        p.paused = true;
+        let paused = timeline.position(Some(p), &song, 138.0).unwrap();
+        assert_eq!(paused.chord, "Am");
+        assert_eq!(paused.state, "Paused");
+        assert!(paused.chord_wait.is_empty() && paused.section_wait.is_empty());
+    }
 
     #[test]
     fn file_seconds_locate_pickup_rests_repeated_sections_and_tempo_changes() {

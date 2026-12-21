@@ -13,6 +13,7 @@ struct Row {
     /// Exclusive chord index at the end of this row.
     after: usize,
     hits: Vec<ChordHit>,
+    bars: Vec<(Rect, usize)>,
 }
 
 struct ChordHit {
@@ -49,6 +50,26 @@ fn chord_hits(text: &egui::Galley, sections: &[usize], first: usize) -> Vec<Chor
     hits
 }
 
+/// A click in the space around a measure selects its first chord. Keep
+/// chord glyphs as the more specific targets, including changes on beat 3/4.
+fn bar_hits(text: &egui::Galley, hits: &[ChordHit]) -> Vec<(Rect, usize)> {
+    let mut bars = Vec::new();
+    for row in &text.rows {
+        let mut start = None;
+        for g in row.glyphs.iter().filter(|g| g.chr == '|') {
+            let rule = g.logical_rect().translate(row.pos.to_vec2());
+            if let Some(left) = start {
+                let cell = Rect::from_min_max(Pos2::new(left, rule.top()), Pos2::new(rule.center().x, rule.bottom()));
+                if let Some(hit) = hits.iter().find(|h| cell.contains(h.rect.center())) {
+                    bars.push((cell, hit.cue));
+                }
+            }
+            start = Some(rule.center().x);
+        }
+    }
+    bars
+}
+
 #[derive(Default)]
 pub(super) struct Chart {
     source: String,
@@ -61,7 +82,7 @@ pub(super) struct Chart {
     part: Option<(usize, String)>,
     active: Option<usize>,
     file: Option<u64>,
-    detached: bool,
+    pub(super) detached: bool,
     followed_section: Option<usize>,
 }
 
@@ -244,7 +265,8 @@ impl Chart {
             let hits = chord_hits(&text, &chord_sections, after);
             after += chord_sections.len();
             self.height = bottom + size * 0.25;
-            self.rows.push(Row { y, bottom, job, section, after, hits });
+            let bars = if timed { bar_hits(&text, &hits) } else { Vec::new() };
+            self.rows.push(Row { y, bottom, job, section, after, hits, bars });
         }
     }
 
@@ -318,7 +340,8 @@ impl Chart {
         }
     }
 
-    fn paint(&self, ui: &mut egui::Ui, viewport: Rect, song: &crate::setlist::Song, at: Option<&Position>) -> Option<usize> {
+    fn paint(&self, ui: &mut egui::Ui, viewport: Rect, song: &crate::setlist::Song, at: Option<&Position>,
+        jumps: bool, pick: Pick) -> Option<usize> {
         let origin = ui.min_rect().min;
         ui.set_min_height(self.height);
         let (first, split) = self.columns(viewport);
@@ -345,22 +368,49 @@ impl Chart {
             let pos = origin + Vec2::new(8.0 + x, y);
             let mut job = row.job.clone();
             if let Some(at) = at {
+                let action = match pick {
+                    Pick::A => "Start loop at",
+                    Pick::B { .. } => "Loop until",
+                    Pick::Idle => "Jump to",
+                };
+                let unlocked = jumps || pick != Pick::Idle;
+                for (area, index) in row.bars.iter().filter(|_| unlocked) {
+                    let cue = &song.chart_timing[*index];
+                    let rect = area.translate(pos.to_vec2()).intersect(ui.clip_rect());
+                    if !rect.is_positive() { continue; }
+                    let id = ui.id().with(("measure", at.file, index, cue.seconds.to_bits()));
+                    let label = cue.bar.map_or_else(|| cue.chord.clone(), |n| format!("bar {n}"));
+                    if ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(format!("{action} {label} · {:.3} s", cue.seconds)).clicked()
+                    {
+                        clicked = Some(*index);
+                    }
+                }
                 for (fragment, hit) in row.hits.iter().enumerate() {
                     let cue = &song.chart_timing[hit.cue];
                     let r = hit.rect.translate(pos.to_vec2()).expand2(Vec2::new(3.0, 0.0));
                     let target = r.intersect(ui.clip_rect());
                     if !target.is_positive() { continue; }
-                    let id = ui.id().with(("chord", at.file, hit.cue, cue.seconds.to_bits(), fragment));
-                    let response = ui.interact(target, id, egui::Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!("Jump to {} · {:.3} s", cue.chord, cue.seconds));
-                    if response.clicked() && response.contains_pointer() {
-                        clicked = Some(hit.cue);
+                    let mut hovered = false;
+                    if unlocked {
+                        let id = ui.id().with(("chord", at.file, hit.cue, cue.seconds.to_bits(), fragment));
+                        let response = ui.interact(target, id, egui::Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!("{action} {} · {:.3} s", cue.chord, cue.seconds));
+                        if response.clicked() && response.contains_pointer() {
+                            clicked = Some(hit.cue);
+                        }
+                        hovered = response.hovered();
+                    }
+                    if matches!(pick, Pick::B { first } if first == hit.cue)
+                        || at.ab.is_some_and(|(a,b)| (a..b).contains(&cue.seconds))
+                    {
+                        p.rect_stroke(r.expand(2.0), 5.0, Stroke::new(1.7, theme::CABLE_AMBER), egui::StrokeKind::Outside);
                     }
                     if at.index == Some(hit.cue) {
                         p.rect_filled(r, 4.0, theme::ACCENT);
                         job.sections[hit.section].format.color = theme::PAPER_SINK;
-                    } else if response.hovered() {
+                    } else if hovered {
                         p.rect_filled(r, 4.0, theme::HAIRLINE);
                     }
                 }
@@ -411,9 +461,15 @@ impl ShowMode {
             let left = inner.left() + heading.x + 14.0;
             if right - left > 85.0 {
                 let status = if right - left > 330.0 {
-                    let hint = if chart.detached { "Manual scroll" } else { "Click a chord to jump" };
-                    format!("{}     ·     {hint}", at.clock)
-                } else { at.clock.clone() };
+                    let hint = match self.pick {
+                        Pick::A => "Choose A on a chord or bar",
+                        Pick::B { .. } => "Choose B after A · B is excluded",
+                        Pick::Idle if chart.detached => "Manual scroll",
+                        Pick::Idle if self.jumps_enabled => "Click a chord or bar to jump",
+                        Pick::Idle => "Enable Jumps to seek",
+                    };
+                    format!("{}     ·     {hint}", at.written)
+                } else { at.written.clone() };
                 let g = fitted(&p, &status, 16.0, 11.0, right - left - 12.0, theme::CREAM_META);
                 p.galley(Pos2::new(left, inner.top()), g, theme::CREAM_META);
             }
@@ -463,7 +519,7 @@ impl ShowMode {
                 .vertical_scroll_offset(self.notes_scroll_y)
                 .max_height(body.height())
                 .auto_shrink([false, false])
-                .show_viewport(ui, |ui, viewport| chart.paint(ui, viewport, song, at));
+                .show_viewport(ui, |ui, viewport| chart.paint(ui, viewport, song, at, self.jumps_enabled, self.pick));
             let offset = out.state.clamped_offset().y;
             if (self.notes_scroll_y - offset).abs() > 0.5 {
                 chart.manual_scroll();

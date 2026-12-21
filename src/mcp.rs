@@ -606,7 +606,7 @@ impl RouteMidiArgs {
 /// Arguments for `manage_setlist`.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ManageSetlistArgs {
-    /// Setlist action: `set_song` | `select_part` | `select_sound` | `seek_chord` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
+    /// Setlist action: `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
     action: String,
     /// 0-based song index (`set_song`, `select_part`, `select_sound`, `seek_chord`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -654,7 +654,7 @@ struct ManageSetlistArgs {
     /// `seek_chord`: 0-based index into the active song's chart_timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chord_index: Option<usize>,
-    /// `seek_chord`: player.file_id from inspect(what="status").
+    /// `seek_chord` / `set_jumps`: player.file_id from inspect(what="status").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_id: Option<u64>,
     /// Initial Show mode layout for this song (split, performance, musician or controls).
@@ -669,7 +669,7 @@ struct ManageSetlistArgs {
     /// `add_song_from_session`: share matching instrument instances (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     share: Option<bool>,
-    /// `set_show_mode`: true opens Show mode; `set_show_control(show_action="song_of_program")`: enable/disable.
+    /// `set_show_mode` opens Show. `set_jumps` arms chart jumps for this song and file. `set_show_control(show_action="song_of_program")`: enable/disable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on: Option<bool>,
     /// `set_show_control`: `next_song` | `prev_song` | `next_part` | `prev_part` | `panic` |
@@ -706,8 +706,18 @@ struct ManageSetlistArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct TransportArgs {
     /// Transport action: `play` | `stop` | `set_node_playing` | `set_bpm` |
-    /// `set_time_signature` | `set_count_in` | `play_file` | `stop_file` | `set_player`.
+    /// `set_time_signature` | `set_count_in` | `play_file` | `pause_file` | `resume_file` | `stop_file` | `restart_file` | `set_ab_loop` | `clear_ab_loop` | `set_player`.
     action: String,
+    /// Current player.file_id from inspect status. Required for pause_file,
+    /// resume_file, restart_file, set_ab_loop and clear_ab_loop.
+    #[serde(default)]
+    file_id: Option<u64>,
+    /// set_ab_loop: first included position in the original file.
+    #[serde(default)]
+    start_seconds: Option<f64>,
+    /// set_ab_loop: first excluded position in the original file.
+    #[serde(default)]
+    end_seconds: Option<f64>,
     /// `set_node_playing`: metronome node id.
     #[serde(default)]
     node: Option<NodeId>,
@@ -6343,9 +6353,9 @@ impl McpServer {
                 }
                 ok_json(setlist_json(&st))
             }
-            "seek_chord" => {
+            "seek_chord" | "set_jumps" => {
                 if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
-                    return tool_err("seek_chord needs the running app (kabelsalat mcp --attach)");
+                    return tool_err(format!("{} needs the running app (kabelsalat mcp --attach)", args.action));
                 }
                 Self::ui_bridge_tool("manage_setlist", json!(args))
             }
@@ -6364,7 +6374,7 @@ impl McpServer {
             }
             "set_show_control" => self.set_show_control(&args),
             other => tool_err(format!(
-                "unknown manage_setlist action '{other}' (use set_song|select_part|select_sound|seek_chord|add_song_from_session|set_show_mode|set_show_control)"
+                "unknown manage_setlist action '{other}' (use set_song|select_part|select_sound|seek_chord|set_jumps|add_song_from_session|set_show_mode|set_show_control)"
             )),
         }
     }
@@ -6398,10 +6408,22 @@ impl McpServer {
                 };
                 self.play_file(path, args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm)
             }
-            "stop_file" => self.stop_file(),
+            "stop_file" if args.file_id.is_none() => self.stop_file(),
+            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "stop_file" => {
+                if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                    return tool_err(format!("{} needs the running app (kabelsalat mcp --attach)", args.action));
+                }
+                let Some(file) = args.file_id.filter(|id| *id != 0) else {
+                    return tool_err("Use the current player.file_id from inspect status");
+                };
+                Self::ui_bridge_tool("transport", json!({
+                    "action":args.action.trim(), "file_id":file,
+                    "start_seconds":args.start_seconds, "end_seconds":args.end_seconds
+                }))
+            }
             "set_player" => self.set_player(args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm),
             other => tool_err(format!(
-                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|stop_file|set_player)"
+                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|pause_file|resume_file|stop_file|restart_file|set_ab_loop|clear_ab_loop|set_player)"
             )),
         }
     }
@@ -6574,13 +6596,13 @@ impl McpServer {
     }
 
     /// Manage live setlist songs/parts, Show mode, and pedal/MIDI show controls.
-    #[tool(name = "manage_setlist", description = "Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: set_song | select_part | select_sound | seek_chord | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_setlist", description = "Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_setlist(&self, Parameters(args): Parameters<ManageSetlistArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_setlist(args)
     }
 
     /// Control master transport, tempo, time signature, count-in, and backing-track player.
-    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | stop_file | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | pause_file | resume_file | stop_file | restart_file | set_ab_loop | clear_ab_loop | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn transport(&self, Parameters(args): Parameters<TransportArgs>) -> Result<CallToolResult, McpError> {
         self.handle_transport(args)
     }
@@ -6657,10 +6679,10 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `collapse_strip`, `set_strip_knob`.
 - **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, \
 `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name`.
-- **`manage_setlist`**: `set_song`, `select_part`, `select_sound`, `seek_chord`, `add_song_from_session`, `set_show_mode`, \
+- **`manage_setlist`**: `set_song`, `select_part`, `select_sound`, `seek_chord`, `set_jumps`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
-`set_count_in`, `play_file`, `stop_file`, `set_player`.
+`set_count_in`, `play_file`, `pause_file`, `resume_file`, `stop_file`, `restart_file`, `set_ab_loop`, `clear_ab_loop`, `set_player`.
 - **`play_notes`**: `play_note`, `note_on`, `note_off`, `panic`, `set_octave`, \
 `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`.
 - **`macros`**: `set`, `delete`, `set_morph` (`--attach` only).

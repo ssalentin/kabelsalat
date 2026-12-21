@@ -66,6 +66,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stereo_mp3_seeks_and_loops_in_decoded_file_time() {
+        use crate::control::{Command, PlayerAction};
+        use crate::player::selftest::Rig;
+        // A left-only first half and right-only second half make a stale
+        // seek, channel collapse or a loop leaking past B audible in PCM.
+        let path = std::env::temp_dir().join(format!("ksalat-stereo-{}.mp3", std::process::id()));
+        let output = std::process::Command::new("ffmpeg").args([
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "aevalsrc=sin(2*PI*440*t)*lt(t\\,0.5)|sin(2*PI*660*t)*gte(t\\,0.5):s=44100:d=1",
+            "-c:a", "libmp3lame",
+        ]).arg(&path).output();
+        let Ok(out) = output else { return };
+        let errors = String::from_utf8_lossy(&out.stderr);
+        if errors.contains("Unknown encoder") || errors.contains("not found") { return; }
+        assert!(out.status.success(), "{errors}");
+        let mut data = super::super::load_file(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(data.frames(), 44_100, "trim the MP3 encoder delay and padding");
+        data.id = 19;
+        data.autoplay = false;
+        let mut r = Rig::new();
+        r.load(data);
+        r.run(128, 128, |p, _, _| assert!(p.iter().all(|&x| x == 0.0)));
+        r.send(Command::SeekPlayer { file: 19, seconds: 0.7 });
+        r.send(Command::PlayerTransport { file: 19, action: PlayerAction::Play });
+        let peak = |p: &[f32], ch| p.iter().skip(ch).step_by(2).fold(0.0_f32, |v, x| v.max(x.abs()));
+        r.run(4800, 240, |p, _, _| {
+            assert!(peak(p, 0) < 0.01 && peak(p, 1) > 0.5);
+        });
+        let ab = PlayerAction::SetLoop { start: 0.123, end: 0.423 };
+        r.send(Command::PlayerTransport { file: 19, action: ab });
+        r.run(480, 120, |_, _, _| {}); // let the outgoing channel fade
+        r.run(48_000, 240, |p, _, _| {
+            assert!(peak(p, 1) < 0.01 && peak(p, 0) > 0.5);
+        });
+        assert_eq!(r.state().ab, Some((0.123, 0.423)));
+    }
+
     /// FFmpeg is a fixture generator only. Playback never spawns a process.
     #[test]
     fn encoded_fixtures_keep_source_time_and_mono_channels() {

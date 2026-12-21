@@ -758,7 +758,7 @@ impl Session {
     ) -> Result<crate::setlist::Setlist> {
         self.validate()?;
         let mut setlist = self.setlist.clone();
-        stage_package(package, "session", |staging| {
+        stage_package(package, "session", SESSION_FILE, |staging| {
             backings::stage(&mut setlist, staging, package, collect, history)?;
             // A v1 writer would drop the score or the sound selection. It
             // could also delete audio during its next whole-package swap.
@@ -885,7 +885,36 @@ fn validate_package_path(parent: &Path, name: &str, ext: &str, kind: &str) -> Re
     Ok(parent.join(format!("{trimmed}.{ext}")))
 }
 
-fn stage_package(package: &Path, kind: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+/// A custom library can also contain unrelated folders or a Git checkout.
+/// A suffix alone is insufficient authority to replace an entire directory.
+/// Follow links in the library path, but never replace a linked package.
+fn package_identity(package: &Path, manifest: &str, allow_empty: bool) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match fs::symlink_metadata(package) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_dir() || package.join(".git").try_exists()? {
+        bail!("Cannot replace {}. Choose a separate package name.", package.display());
+    }
+    if !fs::symlink_metadata(package.join(manifest)).is_ok_and(|m| m.is_file())
+        && (!allow_empty || fs::read_dir(package)?.next().transpose()?.is_some())
+    {
+        bail!("Cannot replace {} without a regular {manifest}.", package.display());
+    }
+    Ok(Some((meta.dev(), meta.ino())))
+}
+
+pub(crate) fn remove_package(package: &Path, manifest: &str) -> Result<()> {
+    if package_identity(package, manifest, false)?.is_none() {
+        bail!("{} does not exist", package.display());
+    }
+    fs::remove_dir_all(package)?;
+    Ok(())
+}
+
+fn stage_package(package: &Path, kind: &str, manifest: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let basename = package
         .file_name()
         .and_then(|s| s.to_str())
@@ -893,16 +922,18 @@ fn stage_package(package: &Path, kind: &str, write: impl FnOnce(&Path) -> Result
     let parent = package.parent().unwrap_or(Path::new(""));
     fs::create_dir_all(parent)
         .with_context(|| format!("Could not create the folder {}.", parent.display()))?;
-    if package.exists() && !package.is_dir() {
-        bail!(
-            "{} already exists and is not a {kind} package — choose another name.",
-            package.display()
-        );
-    }
+    let previous = package_identity(package, manifest, true)?;
     let staging = parent.join(format!(".{basename}.staging-{}", unique_suffix()));
     fs::create_dir(&staging)
         .with_context(|| format!("Could not stage the {kind} at {}.", staging.display()))?;
-    let result = write(&staging).and_then(|()| swap_package(package, &staging));
+    let result = write(&staging).and_then(|()| {
+        // A media copy may take a while. Another instance could have
+        // published a newer version while this one was staging its files.
+        if package_identity(package, manifest, true)? != previous {
+            bail!("{} changed during save. Reload or save under a new name.", package.display());
+        }
+        swap_package(package, &staging)
+    });
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
@@ -1222,7 +1253,7 @@ impl MultiRigSession {
     /// previous package untouched on any error.
     pub fn save(&self, package: &Path) -> Result<()> {
         self.validate()?;
-        stage_package(package, "session", |staging| {
+        stage_package(package, "session", MULTI_RIG_FILE, |staging| {
             let manifest = MultiRigFile {
                 format: MULTI_RIG_FORMAT_VERSION,
                 session: self.clone(),
@@ -1379,7 +1410,7 @@ impl RigPreset {
 
     pub fn save(&self, package: &Path) -> Result<()> {
         self.validate()?;
-        stage_package(package, "saved rack", |staging| {
+        stage_package(package, "saved rack", RIG_PRESET_FILE, |staging| {
             let refs = write_state_files(staging, self.session.plugin_states())?;
             let manifest = RigPresetFile {
                 format: RIG_PRESET_FORMAT_VERSION,
@@ -1510,11 +1541,7 @@ pub fn list_fx_chains(dir: &Path) -> Vec<String> {
 /// Delete a saved FX chain by name.
 pub fn delete_fx_chain(dir: &Path, name: &str) -> Result<()> {
     let path = fx_chain_path(dir, name)?;
-    if !path.exists() {
-        bail!("FX chain '{name}' does not exist");
-    }
-    fs::remove_dir_all(&path)?;
-    Ok(())
+    remove_package(&path, RIG_PRESET_FILE)
 }
 
 /// Sorted list of saved rig preset names in `dir`.
@@ -1589,11 +1616,7 @@ pub fn rig_preset_summaries(dir: &Path) -> Vec<RigPresetSummary> {
 /// Delete a saved rig preset package by name from `dir`.
 pub fn delete_rig_preset(dir: &Path, name: &str) -> Result<()> {
     let path = RigPreset::package_path(dir, name)?;
-    if !path.exists() {
-        bail!("saved rack '{name}' does not exist");
-    }
-    fs::remove_dir_all(&path)?;
-    Ok(())
+    remove_package(&path, RIG_PRESET_FILE)
 }
 
 // ---------------------------------------------------------------------------
@@ -2102,6 +2125,60 @@ mod tests {
         symlink(&dir, pkg.join("audio")).unwrap();
         assert!(Session::load(&pkg).is_err());
         assert_eq!(fs::read(original).unwrap(), test_recording(0.5));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_writes_preserve_unrelated_folders_linked_packages_and_repositories() {
+        use std::os::unix::fs::symlink;
+        let dir = test_dir("library-collisions");
+        let linked = dir.join("linked-root");
+        let root = dir.join("Band");
+        fs::create_dir(&root).unwrap();
+        symlink(&root, &linked).unwrap();
+        let s = sample_session();
+        let pkg = linked.join("Live.ksalat");
+        s.save(&pkg).unwrap();
+        s.save(&pkg).unwrap();
+        let original = fs::read(pkg.join(SESSION_FILE)).unwrap();
+        let alias = linked.join("Shortcut.ksalat");
+        symlink(&pkg, &alias).unwrap();
+        let unrelated = linked.join("Photos.ksalat");
+        fs::create_dir(&unrelated).unwrap();
+        assert!(remove_package(&unrelated, SESSION_FILE).is_err());
+        fs::write(unrelated.join("keep"), b"unrelated").unwrap();
+        fs::create_dir(pkg.join(".git")).unwrap();
+        for path in [&alias, &unrelated, &pkg] {
+            assert!(s.save_with_backings(path, true).is_err());
+            assert!(remove_package(path, SESSION_FILE).is_err());
+        }
+        assert!(alias.is_symlink() && pkg.join(".git").is_dir());
+        assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"unrelated");
+        assert_eq!(fs::read(pkg.join(SESSION_FILE)).unwrap(), original);
+        for ext in [RIG_PRESET_EXT, FX_CHAIN_EXT] {
+            let package = linked.join(format!("Photo.{ext}"));
+            fs::create_dir(&package).unwrap();
+            fs::write(package.join("keep"), b"private").unwrap();
+            assert!(remove_package(&package, RIG_PRESET_FILE).is_err());
+            assert_eq!(fs::read(package.join("keep")).unwrap(), b"private");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_write_does_not_replace_a_concurrent_save_during_collection() {
+        let dir = test_dir("library-interleaved");
+        let pkg = dir.join("Live.ksalat");
+        let mut s = sample_session();
+        s.save(&pkg).unwrap();
+        let result = stage_package(&pkg, "session", SESSION_FILE, |staging| {
+            fs::write(staging.join(SESSION_FILE), b"stale")?;
+            s.name = "Concurrent".to_owned();
+            s.save(&pkg)
+        });
+        assert!(result.unwrap_err().to_string().contains("changed during save"));
+        assert_eq!(Session::load(&pkg).unwrap().name, "Concurrent");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

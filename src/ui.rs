@@ -7166,10 +7166,7 @@ impl DemoApp {
 
     fn delete_saved_session(dir: &std::path::Path, name: &str) -> Result<(), String> {
         let path = crate::session::Session::package_path(dir, name).map_err(|e| e.to_string())?;
-        if !path.exists() {
-            return Err(format!("session '{name}' does not exist"));
-        }
-        std::fs::remove_dir_all(&path).map_err(|e| e.to_string())
+        crate::session::remove_package(&path, crate::session::SESSION_FILE).map_err(|e| e.to_string())
     }
 
     fn toggle_stage(&mut self, view: StageView) {

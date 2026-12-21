@@ -165,7 +165,7 @@ impl ShowControl {
 pub struct ShowPart {
     /// Its song's index: stepping stays inside a song before it moves on.
     pub song: usize,
-    /// What every rig takes in this part (`Part::zones`).
+    /// What every rig takes in this part (`Song::zones_for`).
     pub zones: [RigZone; MAX_RIGS],
 }
 
@@ -270,6 +270,10 @@ impl Show {
 
     pub fn set_parts(&mut self, parts: ShowParts) {
         self.parts = Some(parts);
+    }
+
+    pub fn current_zones(&self) -> Option<[RigZone; MAX_RIGS]> {
+        Some(self.parts.as_ref()?.0.get(self.part?)?.zones)
     }
 
     pub fn set_part(&mut self, part: Option<usize>) {
@@ -415,6 +419,17 @@ pub struct ShowSent {
 }
 
 impl ShowSent {
+    /// Publish all affected parts and refresh the currently sounding gates
+    /// in a single command. Keep ownership here until the engine lets go.
+    pub fn change_sounds(&mut self, setlist: &crate::setlist::Setlist, send: impl FnOnce(Command) -> bool) -> bool {
+        let parts = ShowParts::new(setlist.show_parts());
+        if !send(Command::SetShowSounds { parts: parts.clone() }) {
+            return false;
+        }
+        self.parts.push(parts);
+        true
+    }
+
     /// Send what changed; a command `send` refuses (bus full) is sent again
     /// next time. A part table the engine let go of is freed here.
     pub fn publish(&mut self, setlist: &crate::setlist::Setlist, send: impl FnMut(Command) -> bool) {
@@ -606,6 +621,40 @@ mod tests {
         publish(&mut sent, &sl);
         assert_eq!(first.strong_count(), 0, "the app freed it on its next publish");
         assert_eq!(sent.parts.len(), 1, "and keeps the table the engine holds");
+    }
+
+    #[test]
+    fn sound_choices_keep_the_old_table_until_the_audio_thread_has_replaced_it() {
+        use crate::setlist::{Part, PartRig, Setlist, Song, SoundGroup};
+        let mut sl = Setlist::default();
+        let mut song = Song::new("One", vec![Part::new("Verse", vec![PartRig::new(0)])]);
+        song.sound_variants.push(SoundGroup { instrument: "Keys".into(), rigs: vec![0, 1], selected: 0 });
+        sl.songs.push(song);
+        sl.select(0, 0);
+        let mut engine = Show::default();
+        let mut sent = ShowSent::default();
+        sent.publish(&sl, |cmd| {
+            match cmd {
+                Command::SetShowParts { parts } => engine.set_parts(parts),
+                Command::SetShowPart { part } => engine.set_part(part),
+                _ => {}
+            }
+            true
+        });
+        let first = Arc::downgrade(&sent.parts[0].0);
+        sl.songs[0].sound_variants[0].selected = 1;
+        assert!(!sent.change_sounds(&sl, |_| false));
+        assert_eq!(sent.parts.len(), 1);
+        assert!(sent.change_sounds(&sl, |cmd| {
+            let Command::SetShowSounds { parts } = cmd else { panic!("expected one sound update") };
+            engine.set_parts(parts);
+            true
+        }));
+        assert_eq!(first.strong_count(), 1);
+        assert_eq!(engine.current_zones(), Some(sl.active_zones()));
+        sent.publish(&sl, |_| panic!("no duplicate part recall or table update"));
+        assert_eq!(first.strong_count(), 0);
+        assert_eq!(Arc::strong_count(&sent.parts[0].0), 2);
     }
 
     #[test]

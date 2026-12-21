@@ -26,6 +26,9 @@ use crate::host::ClapVoice;
 use crate::matrix::{CcMapping, CcTarget, Matrix, MidiMsg, Rule, SourceId};
 use crate::capture::SystemCapture;
 use crate::player::{read_frame, PlayerCfg, PlayerData};
+
+mod player_transport;
+use player_transport::Section;
 use crate::transport::{next_bar_beats, CountInConfig, MasterClock, TimeSig, Transport};
 
 /// Max hardware MIDI device ids pre-routed in the matrix (per-rig filter selects).
@@ -1812,7 +1815,7 @@ impl Default for TransportPub {
 /// Published file-player state (issue #84): what the engine is playing and
 /// how — frontends (UI mirror, bridge get_status, MCP) read it under
 /// `player_rev`. Copied under `try_lock`, zero allocation.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct PlayerPub {
     /// A file is loaded.
     pub loaded: bool,
@@ -1820,8 +1823,14 @@ pub struct PlayerPub {
     pub enabled: bool,
     /// Enabled but waiting for the bar line (sync on, transport rolling).
     pub pending: bool,
+    /// Paused at a resumable source position.
+    pub paused: bool,
+    /// Optional [A, B) in source seconds. The whole-file loop stays separate.
+    pub ab: Option<(f64, f64)>,
+    pub jumps_enabled: bool,
     /// Sounding right now (enabled, started, not finished).
     pub playing: bool,
+    #[serde(rename = "loop")]
     pub loop_on: bool,
     pub sync: bool,
     /// Number of Beats setting (0 = unset).
@@ -1834,14 +1843,18 @@ pub struct PlayerPub {
     /// are on, otherwise the original BPM.
     pub eff_bpm: f32,
     /// File length in seconds.
-    pub duration: f32,
+    pub duration: f64,
+    /// Rate of the decoded recording, independent of the output device.
+    pub source_sample_rate: u32,
     /// Mix gain (0..1).
     pub gain: f32,
     /// Which load plays (`PlayerControl::play`'s id).
+    #[serde(rename = "file_id")]
     pub file: u64,
     /// Play position in seconds, as of the last publication (about twenty
     /// a second while the file plays).
-    pub pos: f32,
+    #[serde(rename = "position_seconds")]
+    pub pos: f64,
 }
 
 impl Default for PlayerPub {
@@ -1850,6 +1863,9 @@ impl Default for PlayerPub {
             loaded: false,
             enabled: false,
             pending: false,
+            paused: false,
+            ab: None,
+            jumps_enabled: false,
             playing: false,
             loop_on: false,
             sync: false,
@@ -1858,6 +1874,7 @@ impl Default for PlayerPub {
             bpm: crate::player::DEFAULT_BPM,
             eff_bpm: 0.0,
             duration: 0.0,
+            source_sample_rate: 0,
             gain: 0.0,
             file: 0,
             pos: 0.0,
@@ -2027,11 +2044,20 @@ struct PlayerFile {
     enabled: bool,
     /// Enabled but waiting for the bar line (sync on, transport active).
     pending: bool,
+    paused: bool,
+    section: Option<Section>,
+    jumps_enabled: bool,
     /// Song beat the pending start waits for.
     target_beats: f64,
     /// Play position in file frames. Authoritative in free-run; the sync
     /// path re-derives it from the anchors every frame and mirrors it here.
     pos: f64,
+    /// A seek while stopped or waiting for the bar is a one-shot cue.
+    cue_seconds: Option<f64>,
+    /// Crossfade a live jump over the same short ramp as mixer changes.
+    seek_from: f64,
+    seek_section: Option<Section>,
+    seek_fade: gain_ramp::GainRamp,
     /// The song-clock mapping: file beats ↔ song beats while synced.
     anchor_song_beats: f64,
     anchor_file_beats: f64,
@@ -2045,9 +2071,15 @@ struct PlayerFile {
 /// song clock at `song_beats`. Returns the start position in file frames.
 fn player_start_now(p: &mut PlayerFile, cfg: PlayerCfg, song_beats: f64) -> f64 {
     let ref_bpm = cfg.ref_bpm(p.duration);
-    let start_beats = cfg.start_beats(ref_bpm, p.duration);
-    let pos = start_beats * 60.0 / ref_bpm * p.file_sr;
+    let cue = p.cue_seconds.take().or_else(|| p.section.map(Section::start));
+    let (start_beats, pos) = if let Some(seconds) = cue {
+        (seconds * ref_bpm / 60.0, seconds * p.file_sr)
+    } else {
+        let beats = cfg.start_beats(ref_bpm, p.duration);
+        (beats, beats * 60.0 / ref_bpm * p.file_sr)
+    };
     p.pending = false;
+    p.paused = false;
     p.finished = false;
     p.pos = pos;
     p.anchor_file_beats = start_beats;
@@ -2392,9 +2424,11 @@ pub struct GraphEngine {
     /// Frames played since the position was last published.
     player_pub_frames: usize,
     player_gain: f32,
+    player_gain_ramp: gain_ramp::GainRamp,
     player_buf: Vec<f32>,
     /// Decode thread → audio: one decoded file per `play_file`.
     player_rx: Option<rtrb::Consumer<PlayerData>>,
+    player_requests: Option<Arc<AtomicU64>>,
     /// Audio → host: buffers to free off the audio thread.
     player_back: Option<rtrb::Producer<Arc<[f32]>>>,
     /// Retires waiting while the return ring is full (preallocated).
@@ -2603,8 +2637,10 @@ impl GraphEngine {
             player_cfg: PlayerCfg::default(),
             player_pub_frames: 0,
             player_gain: 0.0,
+            player_gain_ramp: gain_ramp::GainRamp::at(0.0),
             player_buf: vec![0.0; 8192 * 2],
             player_rx: None,
+            player_requests: None,
             player_back: None,
             player_backlog: Vec::with_capacity(8),
             player_dirty: false,
@@ -3180,6 +3216,16 @@ impl GraphEngine {
         self.player_back = Some(back);
     }
 
+    /// The UI increments the sequence even when a song has no track. An
+    /// old decode can never replace a newer selection or break its silence.
+    pub fn set_player_requests(&mut self, requests: Arc<AtomicU64>) {
+        self.player_requests = Some(requests);
+    }
+
+    fn obsolete_player(&self, id: u64) -> bool {
+        self.player_requests.as_ref().is_some_and(|wanted| wanted.load(Ordering::Acquire) != id)
+    }
+
     /// The file player's own stereo output of the last rendered block, before
     /// gain and the master chain (self-tests measure the loop seam and the
     /// beat lock on it).
@@ -3196,6 +3242,9 @@ impl GraphEngine {
             loaded: p.is_some(),
             enabled: p.map_or(false, |p| p.enabled),
             pending: p.map_or(false, |p| p.pending),
+            paused: p.is_some_and(|p| p.paused),
+            ab: p.and_then(|p| p.section.map(|s| s.seconds)),
+            jumps_enabled: p.is_some_and(|p| p.jumps_enabled),
             playing: p.map_or(false, |p| p.enabled && !p.pending && !p.finished),
             loop_on: cfg.loop_on,
             sync: cfg.sync,
@@ -3203,10 +3252,11 @@ impl GraphEngine {
             offset: cfg.offset,
             bpm: cfg.bpm,
             eff_bpm: p.map_or(0.0, |p| cfg.ref_bpm(p.duration) as f32),
-            duration: p.map_or(0.0, |p| p.duration as f32),
+            duration: p.map_or(0.0, |p| p.duration),
+            source_sample_rate: p.map_or(0, |p| p.file_sr as u32),
             gain: self.player_gain,
             file: p.map_or(0, |p| p.id),
-            pos: p.map_or(0.0, |p| (p.pos / p.file_sr).clamp(0.0, p.duration) as f32),
+            pos: p.map_or(0.0, |p| (p.pos / p.file_sr).clamp(0.0, p.duration)),
         }
     }
 
@@ -3225,16 +3275,25 @@ impl GraphEngine {
             file_sr: d.sample_rate.max(1) as f64,
             duration: frames as f64 / d.sample_rate.max(1) as f64,
             frames,
-            enabled: true,
+            enabled: d.autoplay,
             pending: false,
+            paused: false,
+            section: None,
+            jumps_enabled: false,
             target_beats: 0.0,
             pos: 0.0,
+            cue_seconds: None,
+            seek_from: 0.0,
+            seek_section: None,
+            seek_fade: gain_ramp::GainRamp::UNITY,
             anchor_song_beats: 0.0,
             anchor_file_beats: 0.0,
             finished: false,
             id: d.id,
         };
-        if self.player_cfg.sync && self.master_clock.is_active() {
+        if !d.autoplay {
+            p.cue_seconds = Some(0.0);
+        } else if self.player_cfg.sync && self.master_clock.is_active() {
             p.pending = true;
             p.target_beats = self.player_target_beats();
         } else {
@@ -3251,6 +3310,7 @@ impl GraphEngine {
     fn set_player_enable(&mut self, on: bool) {
         let target = self.player_target_beats();
         let Some(p) = self.player.as_mut() else { return };
+        p.paused = false;
         if on {
             p.enabled = true;
             if self.player_cfg.sync && self.master_clock.is_active() {
@@ -3265,6 +3325,37 @@ impl GraphEngine {
         } else {
             p.enabled = false;
             p.pending = false;
+            p.seek_fade.settle();
+        }
+        self.player_dirty = true;
+    }
+
+    /// A chart jump only moves the file clock. Re-anchor varispeed at the
+    /// next output frame without touching transport, loop, offset or zones.
+    fn seek_player(&mut self, file: u64, seconds: f64) {
+        self.seek_player_into(file, seconds, None);
+    }
+
+    fn seek_player_into(&mut self, file: u64, seconds: f64, new_section: Option<Section>) {
+        let Some(p) = self.player.as_mut() else { return };
+        if file == 0 || p.id != file || !(0.0..p.duration).contains(&seconds) {
+            return;
+        }
+        let previous = p.section;
+        p.section = new_section.or_else(|| previous.filter(|s| (s.seconds.0..s.seconds.1).contains(&seconds)));
+        p.cue_seconds = Some(seconds);
+        if p.pending || !p.enabled {
+            p.pos = seconds * p.file_sr;
+        } else {
+            if !p.finished {
+                p.seek_from = p.pos;
+                // Fade from what was actually sounding before this command,
+                // even if the new selection excludes the old playhead.
+                p.seek_section = previous;
+                p.seek_fade = gain_ramp::GainRamp::at(0.0);
+                p.seek_fade.set((1.0, 1.0), (gain_ramp::RAMP_S * self.sample_rate) as u32);
+            }
+            player_start_now(p, self.player_cfg, self.transport.beats);
         }
         self.player_dirty = true;
     }
@@ -3323,7 +3414,17 @@ impl GraphEngine {
         let n2 = frames * 2;
         while let Some(rx) = self.player_rx.as_mut() {
             let Ok(d) = rx.pop() else { break };
-            self.load_player(d);
+            if self.obsolete_player(d.id) {
+                self.retire_player(d.samples);
+            } else {
+                self.load_player(d);
+            }
+        }
+        if self.player.as_ref().is_some_and(|p| self.obsolete_player(p.id)) {
+            if let Some(old) = self.player.take() {
+                self.retire_player(old.samples);
+                self.player_dirty = true;
+            }
         }
         self.flush_player_backlog();
         let Some(p) = self.player.as_mut() else {
@@ -3378,17 +3479,11 @@ impl GraphEngine {
                     // pass lasts exactly its beats in song beats and a
                     // tempo change is followed without a phase jump.
                     let file_beats = p.anchor_file_beats + (song_b - p.anchor_song_beats);
-                    let b = if cfg.loop_on { file_beats.rem_euclid(total_beats) } else { file_beats };
+                    let b = if cfg.loop_on && p.section.is_none() { file_beats.rem_euclid(total_beats) } else { file_beats };
                     let x = b * 60.0 / ref_bpm * p.file_sr;
                     pos = Some(x);
-                    p.pos = x; // coherent handover to free-run
                 } else {
-                    // Free-run: read at the current position, then advance.
-                    if cfg.loop_on {
-                        p.pos = p.pos.rem_euclid(frames_f);
-                    }
                     pos = Some(p.pos);
-                    p.pos += step;
                 }
             }
             if pos.is_some_and(|x| !x.is_finite()) {
@@ -3396,20 +3491,45 @@ impl GraphEngine {
                 // instead of seeding NaNs into the mix.
                 pos = Some(player_start_now(p, cfg, song_b)).filter(|x| x.is_finite());
             }
-            if let Some(x) = pos.filter(|&x| !cfg.loop_on && x >= frames_f) {
+            if let Some(x) = pos.filter(|&x| p.section.is_none() && !cfg.loop_on && x >= frames_f) {
                 // A one-shot played past its end.
                 p.pos = x;
                 p.finished = true;
+                p.seek_fade.settle();
                 pos = None;
                 dirty = true;
             }
             let mut out = [0.0f32; 2];
             if let Some(x) = pos {
-                // A looped position sitting exactly on the end (float
-                // rounding at the seam) wraps; it must never re-anchor.
-                let x = if cfg.loop_on && x >= frames_f { x.rem_euclid(frames_f) } else { x };
-                if (0.0..frames_f).contains(&x) {
-                    out = read_frame(&p.samples, p.frames, x, cfg.loop_on);
+                // Keep the *next* source frame, both for pause/resume and for
+                // transitions between transport sync and free-running playback.
+                if let Some(section) = p.section {
+                    let x = section.wrap(x);
+                    out = section.read(&p.samples, x);
+                    p.pos = section.wrap(x + step);
+                    dirty |= p.pos < x;
+                } else {
+                    let x = if cfg.loop_on && x >= frames_f { x.rem_euclid(frames_f) } else { x };
+                    if (0.0..frames_f).contains(&x) {
+                        out = read_frame(&p.samples, p.frames, x, cfg.loop_on);
+                    }
+                    p.pos = x + step;
+                    if cfg.loop_on && p.pos >= frames_f {
+                        p.pos = p.pos.rem_euclid(frames_f);
+                        dirty = true;
+                    }
+                }
+            }
+            if p.seek_fade.is_ramping() && p.enabled && !p.pending {
+                let old = if let Some(section) = p.seek_section {
+                    section.read(&p.samples, section.wrap(p.seek_from))
+                } else {
+                    read_frame(&p.samples, p.frames, p.seek_from, cfg.loop_on)
+                };
+                p.seek_from += step;
+                let wet = p.seek_fade.tick().0;
+                for ch in 0..2 {
+                    out[ch] = old[ch] + wet * (out[ch] - old[ch]);
                 }
             }
             self.player_buf[i * 2] = out[0];
@@ -6836,6 +6956,12 @@ impl GraphEngine {
             Command::SetFocusRig { rig } => self.set_focus_rig(rig),
             Command::SetShowControls { controls } => self.show.set_controls(controls),
             Command::SetShowParts { parts } => self.show.set_parts(parts),
+            Command::SetShowSounds { parts } => {
+                self.show.set_parts(parts);
+                if let Some(zones) = self.show.current_zones() {
+                    self.set_rig_zones(zones);
+                }
+            }
             Command::SetShowPart { part } => self.show.set_part(part),
             Command::SetStripMix { node, pan, mute, solo } => {
                 self.set_strip_mix(node, crate::matrix::MixEdit { vol: None, pan, mute, solo, send: None });
@@ -7279,6 +7405,7 @@ impl GraphEngine {
                 let gain = gain.clamp(0.0, 1.0);
                 if (self.player_gain - gain).abs() > 1e-9 {
                     self.player_gain = gain;
+                    self.player_gain_ramp.set((gain, gain), (gain_ramp::RAMP_S * self.sample_rate) as u32);
                     self.player_dirty = true;
                 }
             }
@@ -7314,20 +7441,21 @@ impl GraphEngine {
                     } else if p.enabled
                         && !p.pending
                         && !p.finished
-                        && old.sync != self.player_cfg.sync
+                        && (old.sync != self.player_cfg.sync
+                            || old.ref_bpm(p.duration) != self.player_cfg.ref_bpm(p.duration)
+                            || old.loop_on != self.player_cfg.loop_on)
                         && self.master_clock == MasterClock::Playing
                     {
                         // Toggle sync mid-play without a jump: re-anchor
                         // the song-clock mapping at the current position.
-                        let ref_bpm = self.player_cfg.ref_bpm(p.duration);
-                        let t = (p.pos / p.file_sr).clamp(0.0, p.duration);
-                        p.anchor_file_beats = t * ref_bpm / 60.0;
-                        p.anchor_song_beats = self.transport.beats;
+                        p.reanchor(self.player_cfg.ref_bpm(p.duration), self.transport.beats);
                     }
                 }
                 self.player_dirty = true;
             }
             Command::SetPlayerEnable { on } => self.set_player_enable(on),
+            Command::SeekPlayer { file, seconds } => self.seek_player(file, seconds),
+            Command::PlayerTransport { file, action } => self.player_transport(file, action),
             // Global transport = MASTER: fan out to every transport-capable
             // node (all start together on the downbeat). Per-node
             // SetNodePlaying overrides individually afterwards and never
@@ -7912,7 +8040,7 @@ impl GraphEngine {
             cap.read(&mut self.system_buf[..n2]);
         }
         self.fill_player(frames, block_start_beats, beat_inc);
-        let ply = self.player.is_some() && self.player_gain > 0.0;
+        let ply = self.player.is_some() && !self.player_gain_ramp.is_silent();
         let mut peak = 0.0f32;
         let mut acc_v = std::mem::take(&mut self.lv2_in);
         let mut rig_v = std::mem::take(&mut self.rig_buf);
@@ -8090,13 +8218,14 @@ impl GraphEngine {
                 }
             }
             if ply {
-                let g = self.player_gain;
                 let dest = match self.route_slot(OutSource::Player) {
                     Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
                     None => &mut acc[..],
                 };
-                for (d, s) in dest.iter_mut().zip(self.player_buf[..n2].iter()) {
-                    *d += *s * g;
+                for (d, s) in dest.chunks_exact_mut(2).zip(self.player_buf[..n2].chunks_exact(2)) {
+                    let g = self.player_gain_ramp.tick().0;
+                    d[0] += s[0] * g;
+                    d[1] += s[1] * g;
                 }
             }
             let insert_ramp = (gain_ramp::RAMP_S * self.sample_rate) as u32;
@@ -10667,6 +10796,72 @@ mod tests {
     /// The synth of rig `rig` in a `load_two_rigs` engine.
     fn synth_of(e: &super::GraphEngine, rig: u8) -> u32 {
         e.graph().nodes.iter().find(|n| n.rig == rig && matches!(n.kind, NodeKind::Clap { .. })).expect("each rig has a synth").id
+    }
+
+    #[test]
+    fn sound_choices_keep_the_other_keyboard_held_notes_pedal_and_player_running() {
+        use crate::player::selftest::{sine_loop, Rig as PlayerRig, OUT_SR};
+        use crate::setlist::{Part, PartRig, Setlist, Song, SoundGroup};
+        use crate::show::{ShowAction, ShowMsg, ShowSent};
+        let mut player = PlayerRig::new();
+        let mut file = sine_loop();
+        file.id = 42;
+        player.load(file);
+        let racks = [2, 7, 2, 7, 7].into_iter().enumerate()
+            .map(|(i, dev)| Rig::new(format!("Rack {i}"), rig_graph(), Some(dev))).collect();
+        player.send(Command::LoadRigs { rigs: racks, active: 0 });
+        player.run(512, 256, |_, _, _| {});
+        let mut song = Song::new("Live", vec![
+            Part::new("First", vec![PartRig { transpose: 12, ..PartRig::new(0) }, PartRig::new(1)]),
+            Part::new("Second", vec![PartRig { key_lo: 65, transpose: 12, ..PartRig::new(0) }, PartRig::new(1)]),
+        ]);
+        song.sound_variants = vec![
+            SoundGroup { instrument: "Upper".into(), rigs: vec![0, 2], selected: 0 },
+            SoundGroup { instrument: "Lower".into(), rigs: vec![1, 3, 4], selected: 1 },
+        ];
+        let mut list = Setlist { songs: vec![song], ..Default::default() };
+        list.select(0, 0);
+        list.learn(ShowAction::NextPart, Some(7), ShowMsg::Cc(87));
+        let mut sent = ShowSent::default();
+        let (e, bus) = (&mut player.engine, &mut player.bus);
+        let [lead, piano, other, _, brass] = [0, 1, 2, 3, 4].map(|r| synth_of(e, r));
+        let down = |d, note| Command::NoteOn { source: SourceId::Hardware(d), channel: 0, note, velocity: 0.9 };
+        let up = |d, note| Command::NoteOff { source: SourceId::Hardware(d), channel: 0, note };
+        let pedal = |value| Command::Cc { source: SourceId::Hardware(2), channel: 0, cc: 64, value };
+        sent.publish(&list, |c| bus.send(c));
+        play(e, bus, Command::SetRigZones { zones: list.active_zones() });
+        assert_eq!(play(e, bus, down(2, 60)), [(lead, 72, true)]);
+        assert_eq!(play(e, bus, down(7, 60)), [(piano, 60, true)]);
+        assert_eq!(passed(e, bus, pedal(127)), [(lead, 64, 127)]);
+        let before = e.player_pub();
+        let mix = e.rig_mix;
+        list.songs[0].sound_variants = list.sound_choice(0, "Upper", 2).unwrap();
+        assert!(sent.change_sounds(&list, |cmd| bus.send(cmd)));
+        // Only the incoming sound needs the usual transpose reset. The
+        // held note on the original rack and the second keyboard survive.
+        assert_eq!(play(e, bus, down(2, 62)), [(other, 74, true), (other, 255, false)]);
+        assert_eq!(play(e, bus, down(7, 62)), [(piano, 62, true)]);
+        assert!(play(e, bus, up(2, 60)).contains(&(lead, 72, false)));
+        assert!(passed(e, bus, pedal(0)).contains(&(lead, 64, 0)));
+        let after = e.player_pub();
+        assert_eq!((after.file, after.playing, after.gain), (42, true, before.gain));
+        assert!((after.pos - before.pos - 4.0 * 64.0 / OUT_SR).abs() < 1e-8);
+        // The pedal steps *before* the UI hears about it. A sound change
+        // issued against the previous screen must preserve the new split.
+        assert!(bus.send(Command::Cc { source: SourceId::Hardware(7), channel: 0, cc: 87, value: 127 }));
+        list.songs[0].sound_variants = list.sound_choice(0, "Lower", 4).unwrap();
+        assert!(sent.change_sounds(&list, |cmd| bus.send(cmd)));
+        assert!(play(e, bus, down(2, 63)).is_empty());
+        assert_eq!(e.show.part(), Some(1));
+        assert_eq!(e.show.steps(), 1);
+        assert_eq!(play(e, bus, down(2, 67)), [(other, 79, true)]);
+        assert_eq!(play(e, bus, down(7, 64)), [(brass, 64, true)]);
+        assert!(play(e, bus, up(7, 60)).contains(&(piano, 60, false)));
+        assert!(play(e, bus, up(7, 62)).contains(&(piano, 62, false)));
+        assert!(play(e, bus, up(2, 62)).contains(&(other, 74, false)));
+        assert!(play(e, bus, up(2, 67)).contains(&(other, 79, false)));
+        assert!(play(e, bus, up(7, 64)).contains(&(brass, 64, false)));
+        assert_eq!(e.rig_mix, mix);
     }
 
     #[test]

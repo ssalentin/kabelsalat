@@ -180,15 +180,19 @@ use crate::theme::{alpha, mix};
 mod show_controls;
 mod macros_ui;
 mod show_mode;
+mod song_sounds;
+mod song_timing;
 mod instruments;
 mod stage_outputs;
 mod audio_doctor;
 mod plugin_folders;
+mod libraries;
 mod shared;
 mod hotplug;
 pub(crate) use hotplug::midi_selftest as hotplug_midi_selftest;
 mod quick_add;
 mod fx_chain;
+pub(crate) use fx_chain::list_chain_units;
 mod midi_inputs;
 
 fn dist_sq_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -3323,7 +3327,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
         "manage_session" => matches!(act, "save" | "set_rack_locked"),
         "route_midi" => matches!(act, "set_device_instrument" | "set_input_name"),
         "manage_setlist" => match act {
-            "set_show_mode" => true,
+            "set_show_mode" | "seek_chord" | "set_jumps" => true,
             "set_show_control" => {
                 args.get("scope")
                     .and_then(|v| v.as_str())
@@ -3347,6 +3351,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
                 | "set_count_in"
                 | "play_file"
                 | "stop_file"
+                | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop"
                 | "set_player"
                 | "tap_tempo"
         ),
@@ -3377,6 +3382,8 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "select_rig"
             | "set_octave"
             | "set_show_mode"
+            | "seek_chord"
+            | "set_jumps"
             | "set_rack_locked"
             | "set_plugin_favorite"
             | "panic"
@@ -3390,6 +3397,7 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_count_in"
             | "play_file"
             | "stop_file"
+            | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop"
             | "set_player"
             | "tap_tempo"
     )
@@ -3401,7 +3409,7 @@ fn tool_action_allowed_when_locked(name: &str, args: &serde_json::Value) -> bool
         "patch" => act == "flip_rack",
         "manage_racks" => act == "select",
         "manage_session" => act == "set_rack_locked",
-        "manage_setlist" => act == "select_part",
+        "manage_setlist" => matches!(act, "select_part" | "select_sound"),
         "transport" => matches!(act, "play" | "stop" | "tap_tempo"),
         "play_notes" => matches!(
             act,
@@ -3414,6 +3422,7 @@ fn tool_action_allowed_when_locked(name: &str, args: &serde_json::Value) -> bool
                 | "set_octave"
                 | "set_keyboard_mode"
                 | "select_setlist_part"
+                | "select_sound"
                 | "play_note"
                 | "play"
                 | "stop"
@@ -3672,6 +3681,8 @@ struct DemoApp {
     /// The saved session the rack came from or was last saved as; autosave
     /// writes there (`AUTOSAVE_NAME` while None).
     open_session: Option<String>,
+    open_session_dir: Option<std::path::PathBuf>,
+    library_edit: Option<(crate::config::libraries::Library, String)>,
     autosave: Autosave,
     /// Device loss and return (#402): notices, Show-mode flags, input retries.
     hotplug: hotplug::Hotplug,
@@ -4006,6 +4017,8 @@ struct DemoApp {
     setlist_backing_input: String,
     /// Song index whose Notes / Chords editor is expanded in Setlist.
     setlist_notes_open: Option<usize>,
+    /// TSV import for the song being edited.
+    setlist_timing: song_timing::TimingEditor,
     /// Pending two-step delete confirmations.
     confirm_remove_song: Option<usize>,
     confirm_remove_part: Option<(usize, usize)>,
@@ -4053,6 +4066,9 @@ struct DemoApp {
     midi_through_pref: bool,
     /// The song and backing track the player was started with last (#278).
     setlist_backing_song: Option<(usize, String)>,
+    /// Latest decode request, including manual play_file. A matching path
+    /// alone is unsafe while the old buffer is still reaching the speakers.
+    player_request: Option<(u64, String)>,
     /// Per-node strip mirror (#72–77): a source's pan/mute/solo, an FX node's
     /// bypass, plus the UI-local strip colour and collapse flag. Keyed by
     /// node id like the session's strips (`remap_session` carries them).
@@ -4138,7 +4154,7 @@ struct DemoApp {
     session_popover_rect: Rect,
     rail_toggle_rect: Rect,
     settings_btn_rect: Rect,
-    /// Optional sessions directory override for deterministic UI tests.
+    /// Current root for browsing sessions. The open document remembers its own root.
     sessions_dir_override: Option<std::path::PathBuf>,
     /// Last adopted `GraphPub::mix_rev` (engine mixer publication).
     last_mix_rev: u64,
@@ -4453,6 +4469,8 @@ impl DemoApp {
             show_stats: false,
             session_name: String::new(),
             open_session: None,
+            open_session_dir: None,
+            library_edit: None,
             autosave: Autosave {
                 enabled: crate::config::load_session_autosave(),
                 due: AUTOSAVE_SETTLE,
@@ -4642,6 +4660,7 @@ impl DemoApp {
             setlist_backing_open: None,
             setlist_backing_input: String::new(),
             setlist_notes_open: None,
+            setlist_timing: Default::default(),
             confirm_remove_song: None,
             confirm_remove_part: None,
             confirm_remove_bus: None,
@@ -4666,6 +4685,7 @@ impl DemoApp {
             plugin_sandbox_pref: crate::config::plugin_sandbox(),
             midi_through_pref: crate::config::midi_through(),
             setlist_backing_song: None,
+            player_request: None,
             strips: Vec::new(),
             sends: Vec::new(),
             stage_out: Default::default(),
@@ -4712,7 +4732,7 @@ impl DemoApp {
             session_popover_rect: Rect::NOTHING,
             rail_toggle_rect: Rect::NOTHING,
             settings_btn_rect: Rect::NOTHING,
-            sessions_dir_override: None,
+            sessions_dir_override: Some(Self::sessions_dir()),
             last_mix_rev: 0,
             strip_latency: Vec::new(),
             last_latency_rev: 0,
@@ -7122,13 +7142,7 @@ impl DemoApp {
     }
 
     fn sessions_dir() -> std::path::PathBuf {
-        // Tests never read or write the user's sessions (rule 37, 169).
-        #[cfg(test)]
-        let dir = std::env::temp_dir().join(format!("kabelsalat-test-sessions-{}", std::process::id()));
-        #[cfg(not(test))]
-        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("kabelsalat-sessions");
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        crate::config::libraries::Library::Sessions.load()
     }
 
     fn list_saved_sessions(dir: &std::path::Path) -> Vec<String> {
@@ -7152,10 +7166,7 @@ impl DemoApp {
 
     fn delete_saved_session(dir: &std::path::Path, name: &str) -> Result<(), String> {
         let path = crate::session::Session::package_path(dir, name).map_err(|e| e.to_string())?;
-        if !path.exists() {
-            return Err(format!("session '{name}' does not exist"));
-        }
-        std::fs::remove_dir_all(&path).map_err(|e| e.to_string())
+        crate::session::remove_package(&path, crate::session::SESSION_FILE).map_err(|e| e.to_string())
     }
 
     fn toggle_stage(&mut self, view: StageView) {
@@ -8190,6 +8201,11 @@ impl DemoApp {
         let active = snap.active.min(list.len().saturating_sub(1));
         self.load_as_rigs = Some((list.clone(), active));
         self.apply_session(&snap.session)?;
+        // A restored track may have been cleared or replaced since the
+        // snapshot. Leave a matching live backing completely untouched.
+        if self.setlist_backing_song != self.active_backing() {
+            self.load_song_backing(false);
+        }
         if let Ok(mut s) = self.rig_snapshot.lock() {
             s.rigs = list.iter().map(|r| crate::control::RigMeta { name: r.name.clone(), midi_device: r.midi_device }).collect();
             s.active = active;
@@ -8672,17 +8688,11 @@ impl DemoApp {
         self.recall_setlist_part();
     }
 
-    /// Update tempo/time signature if specified on the song, recall the
-    /// song-level rigs' levels and stored knobs, and switch the rack view to
-    /// the first live rig if needed.
-    fn recall_setlist_part(&mut self) {
-        self.follow_song_backing();
-        // Only song-level rigs are recalled: show- and set-level rigs keep
-        // their fader and knobs through every switch (#273).
-        let graph = self.mirror_graph();
-        let (part_rigs, part_params) = (self.setlist.recalled_rigs(), self.setlist.recalled_params(&graph));
-        let Some((song_bpm, song_sig, song_name, part_name)) =
-            self.setlist.current().map(|(s, p, _)| (s.bpm, s.time_sig, s.name.clone(), p.name.clone()))
+    /// Opening a saved song should use the same clock as selecting its part,
+    /// without switching on playback or overwriting saved mixer settings.
+    fn recall_song_clock(&mut self) {
+        let Some((song_bpm, song_sig)) =
+            self.setlist.current().map(|(s, _, _)| (s.bpm, s.time_sig))
         else {
             return;
         };
@@ -8697,6 +8707,22 @@ impl DemoApp {
         if let Some(sig) = song_sig {
             self.set_time_sig(sig);
         }
+    }
+
+    /// Update the song clock, recall the song-level rigs' levels and stored
+    /// knobs, and switch the rack view to the first live rig if needed.
+    fn recall_setlist_part(&mut self) {
+        self.follow_song_backing();
+        self.recall_song_clock();
+        let Some((song_name, part_name)) =
+            self.setlist.current().map(|(s, p, _)| (s.name.clone(), p.name.clone()))
+        else {
+            return;
+        };
+        // Only song-level rigs are recalled: show- and set-level rigs keep
+        // their fader and knobs through every switch (#273).
+        let graph = self.mirror_graph();
+        let (part_rigs, part_params) = (self.setlist.recalled_rigs(), self.setlist.recalled_params(&graph));
         let n_rigs = self.rig_count();
         for pr in &part_rigs {
             let r = pr.rig as usize;
@@ -8710,9 +8736,13 @@ impl DemoApp {
         }
         self.recall_part_fx_and_plugin_params(&graph);
         self.recall_knob_params(&part_params);
-        if !part_rigs.is_empty() && !part_rigs.iter().any(|r| r.rig as usize == self.active_rig) {
-            let target = part_rigs[0].rig as usize;
-            if target < n_rigs {
+        // A part may supply the split for a different, selected sound.
+        // Only a real recall moves the editor to a participating rack.
+        if !self.rig_zones.get(self.active_rig).is_some_and(|zone| zone.live) {
+            let target = part_rigs.iter().map(|r| r.rig as usize)
+                .find(|&r| self.rig_zones.get(r).is_some_and(|zone| zone.live))
+                .or_else(|| self.rig_zones.iter().position(|zone| zone.live));
+            if let Some(target) = target.filter(|&r| r < n_rigs) {
                 self.set_active_rig(target);
             }
         }
@@ -8725,11 +8755,22 @@ impl DemoApp {
     /// one stops the track a song started (#278). Parts of the same song leave
     /// it playing.
     fn follow_song_backing(&mut self) {
-        let track = self.setlist.active.and_then(|p| Some((p.song, self.setlist.songs.get(p.song)?.backing.clone()?)));
-        let cmds: Vec<Command> = match track {
-            Some(t) if self.setlist_backing_song.as_ref() != Some(&t) => {
+        self.load_song_backing(true);
+    }
+
+    fn active_backing(&self) -> Option<(usize, String)> {
+        self.setlist.active.and_then(|p| {
+            let path = self.setlist.songs.get(p.song)?.backing_file().ok()??;
+            Some((p.song, path.to_string_lossy().into_owned()))
+        })
+    }
+
+    fn load_song_backing(&mut self, autoplay: bool) {
+        let cmds: Vec<Command> = match self.active_backing() {
+            Some(t) if !autoplay || self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
-                let _ = pc.play(&t.1);
+                let id = if autoplay { pc.play(&t.1) } else { pc.prepare(&t.1) };
+                self.player_request = Some((id, t.1.clone()));
                 self.setlist_backing_song = Some(t);
                 self.player.loop_on = false;
                 vec![
@@ -8738,6 +8779,8 @@ impl DemoApp {
                 ]
             }
             None if self.setlist_backing_song.is_some() => {
+                if let Some(ctrl) = &self.player_ctrl { ctrl.cancel(); }
+                self.player_request = None;
                 self.setlist_backing_song = None;
                 vec![Command::SetPlayerEnable { on: false }]
             }
@@ -8894,6 +8937,8 @@ impl DemoApp {
                 "time_signature": s.time_sig.map(|t| t.to_json()),
                 "backing": s.backing,
                 "notes": s.notes,
+                "chart_timing": s.chart_timing,
+                "sound_variants": s.sound_variants,
                 "stage_layout": s.stage_layout,
                 "parts": parts,
             })
@@ -8921,6 +8966,23 @@ impl DemoApp {
     fn exec_setlist_song_edit(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
         let layout = args.get("stage_layout").map(|v| serde_json::from_value::<crate::setlist::StageLayout>(v.clone()))
             .transpose().map_err(|e| format!("stage_layout: {e}"))?;
+        let index = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize);
+        let sounds = args.get("sound_variants").map(|v| {
+            let groups: Vec<crate::setlist::SoundGroup> = serde_json::from_value(v.clone())
+                .map_err(|e| format!("sound_variants: {e}"))?;
+            self.check_song_sounds(&groups, &[])?;
+            Ok::<_, String>(groups)
+        }).transpose()?;
+        let notes = args.get("notes").map(|v| {
+            if v.is_null() { Ok("") } else { v.as_str().ok_or("notes must be a string or null") }
+        }).transpose()?;
+        let timing = args.get("chart_timing").map(|v| {
+            if v.is_null() { return Ok(Vec::new()); }
+            let input: crate::setlist::ChartTimingInput = serde_json::from_value(v.clone())
+                .map_err(|e| format!("chart_timing: {e}"))?;
+            let current = index.and_then(|i| self.setlist.songs.get(i));
+            input.resolve(notes.unwrap_or_else(|| current.map_or("", |s| s.notes.as_str())))
+        }).transpose()?;
         use crate::setlist::{Part, PartRig, Song};
         let n_rigs = self.rig_count();
         let graph = self.mirror_graph();
@@ -8937,7 +8999,7 @@ impl DemoApp {
         };
         let parse_backing = |v: &serde_json::Value| -> Result<Option<String>, String> {
             if !v.is_null() && !v.is_string() {
-                return Err("backing must be the path of a WAV file, or null".into());
+                return Err("backing must be the path of an audio file, or null".into());
             }
             crate::setlist::backing_path(v.as_str())
         };
@@ -9007,13 +9069,19 @@ impl DemoApp {
             }
             _ => None,
         };
-        if let Some(idx) = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize) {
+        if let Some(idx) = index {
             if idx >= self.setlist.songs.len() {
                 return Err(format!("no song at index {idx} (setlist has {})", self.setlist.songs.len()));
             }
             if args.get("remove").and_then(|v| v.as_bool()) == Some(true) {
                 self.setlist.remove_song(idx);
                 self.apply_setlist_part();
+                return Ok(self.setlist_json());
+            }
+            if let Some(groups) = sounds.as_ref().filter(|_| args.as_object().is_some_and(|o|
+                o.keys().all(|k| matches!(k.as_str(), "song" | "action" | "sound_variants"))))
+            {
+                self.apply_song_sounds(idx, groups.clone())?;
                 return Ok(self.setlist_json());
             }
             if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
@@ -9035,16 +9103,11 @@ impl DemoApp {
             }
             if let Some(v) = args.get("backing") {
                 self.setlist.songs[idx].backing = parse_backing(v)?;
+                self.setlist.songs[idx].backing_package = None;
             }
-            if let Some(v) = args.get("notes") {
-                if v.is_null() {
-                    self.setlist.songs[idx].notes.clear();
-                } else if let Some(s) = v.as_str() {
-                    self.setlist.songs[idx].notes = s.to_string();
-                } else {
-                    return Err("notes must be a string or null".into());
-                }
-            }
+            if let Some(notes) = notes { self.setlist.songs[idx].notes = notes.to_owned(); }
+            if let Some(timing) = timing { self.setlist.songs[idx].chart_timing = timing; }
+            if let Some(groups) = sounds { self.setlist.songs[idx].sound_variants = groups; }
             if let Some(layout) = layout { self.setlist.songs[idx].stage_layout = layout; }
             if let Some(parts) = parsed_parts {
                 self.setlist.replace_parts(idx, parts);
@@ -9087,13 +9150,9 @@ impl DemoApp {
             if let Some(v) = args.get("backing") {
                 song.backing = parse_backing(v)?;
             }
-            if let Some(v) = args.get("notes") {
-                if let Some(s) = v.as_str() {
-                    song.notes = s.to_string();
-                } else if !v.is_null() {
-                    return Err("notes must be a string or null".into());
-                }
-            }
+            if let Some(notes) = notes { song.notes = notes.to_owned(); }
+            if let Some(timing) = timing { song.chart_timing = timing; }
+            if let Some(groups) = sounds { song.sound_variants = groups; }
             self.setlist.songs.push(song);
             let idx = self.setlist.songs.len() - 1;
             self.setlist_edit_song = Some(idx);
@@ -9258,6 +9317,7 @@ impl DemoApp {
             Ok(_) => format!("Loaded template '{}'", t.title()),
             Err(e) => format!("Template failed: {e}"),
         };
+        self.follow_song_backing();
         self.session_msg = msg.clone();
         self.notify_patch(&msg);
     }
@@ -9273,6 +9333,7 @@ impl DemoApp {
             Ok(_) => "Loaded demo patch".to_string(),
             Err(e) => format!("Demo failed: {e}"),
         };
+        self.follow_song_backing();
         self.session_msg = msg.clone();
         self.notify_patch(&msg);
     }
@@ -9317,6 +9378,7 @@ impl DemoApp {
         self.set_rack_locked(false);
         self.mixer_knob_drag = None;
         self.setlist = crate::setlist::Setlist::default();
+        self.follow_song_backing();
         self.rig_zones = [crate::control::RigZone::OPEN; crate::control::MAX_RIGS];
         self.show_learn = None;
         self.setlist_edit_song = None;
@@ -9537,6 +9599,9 @@ impl DemoApp {
                 let act = action_of()?;
                 match act {
                     "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
+                    "select_sound" => Ok(("select_sound", Cow::Borrowed(args))),
+                    "seek_chord" => Ok(("seek_chord", Cow::Borrowed(args))),
+                    "set_jumps" => Ok(("set_jumps", Cow::Borrowed(args))),
                     "select_part" => {
                         let mut fwd = args.clone();
                         if let Some(obj) = fwd.as_object_mut() {
@@ -9567,6 +9632,11 @@ impl DemoApp {
                 let legacy = match act {
                     "play_file" => "play_file",
                     "stop_file" => "stop_file",
+                    "pause_file" => "pause_file",
+                    "resume_file" => "resume_file",
+                    "restart_file" => "restart_file",
+                    "set_ab_loop" => "set_ab_loop",
+                    "clear_ab_loop" => "clear_ab_loop",
                     "play" => "transport_play",
                     "stop" => "transport_stop",
                     "set_node_playing" => "set_node_playing",
@@ -9643,19 +9713,8 @@ impl DemoApp {
                 "count_in_bars": self.count_in_bars,
                 "time_signature": self.time_sig.to_json(),
                 "bpm": self.bpm,
-                "player": serde_json::json!({
-                    "loaded": self.player.loaded,
-                    "enabled": self.player.enabled,
-                    "pending": self.player.pending,
-                    "playing": self.player.playing,
-                    "loop": self.player.loop_on,
-                    "sync": self.player.sync,
-                    "beats": self.player.beats,
-                    "offset": self.player.offset,
-                    "bpm": self.player.bpm,
-                    "eff_bpm": self.player.eff_bpm,
-                    "duration": self.player.duration,
-                    "gain": self.player.gain,
+                "player": (crate::engine::PlayerPub {
+                    jumps_enabled: self.show_mode.as_ref().is_some_and(|s| s.jumps_enabled), ..self.player
                 }),
                 "cables": self.cables.len(),
                 "fps": self.fps,
@@ -9744,6 +9803,37 @@ impl DemoApp {
                     format!("played note {} for {ms} ms", notes[0])
                 } else {
                     format!("played notes {:?} for {ms} ms", notes)
+                }
+            }
+            "select_sound" => {
+                let song = args.get("song").and_then(|v| v.as_u64());
+                let instrument = args.get("instrument").and_then(|v| v.as_str());
+                let rig = args.get("rig").and_then(|v| v.as_u64()).and_then(|r| u8::try_from(r).ok());
+                let (Some(song), Some(instrument), Some(rig)) = (song, instrument, rig) else {
+                    return "error: select_sound needs song, instrument and rig".into();
+                };
+                match self.select_song_sound(song as usize, instrument, rig) {
+                    Ok(()) => self.setlist_json().to_string(),
+                    Err(e) => format!("error: {e}"),
+                }
+            }
+            "set_jumps" => {
+                let (Some(song), Some(file), Some(on)) = (args["song"].as_u64(), args["file_id"].as_u64(), args["on"].as_bool()) else {
+                    return "error: set_jumps needs song, file_id and on".into();
+                };
+                match self.set_show_jumps(song as usize, file, on) {
+                    Ok(()) => serde_json::json!({"song":song, "file_id":file, "jumps_enabled":on}).to_string(),
+                    Err(e) => format!("error: {e}"),
+                }
+            }
+            "seek_chord" => {
+                let number = |name| args.get(name).and_then(|v| v.as_u64());
+                let (Some(song), Some(file), Some(index)) = (number("song"), number("file_id"), number("chord_index")) else {
+                    return "error: seek_chord needs song, file_id and chord_index".into();
+                };
+                match self.seek_chord(song as usize, file, index as usize) {
+                    Ok(seconds) => serde_json::json!({"file_id": file, "chord_index": index, "position_seconds": seconds}).to_string(),
+                    Err(e) => format!("error: {e}"),
                 }
             }
             "set_show_mode" => match args.get("on").and_then(|v| v.as_bool()) {
@@ -9907,20 +9997,26 @@ impl DemoApp {
             }
             "save_session" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled");
-                match self.save_session_as(&Self::sessions_dir(), name) {
+                let collect = match args.get("collect_backings") {
+                    None => false,
+                    Some(serde_json::Value::Bool(on)) => *on,
+                    _ => return "error: collect_backings expects a boolean".into(),
+                };
+                let root = self.save_root(&self.effective_sessions_dir(), name).to_path_buf();
+                match self.save_session_backings(&root, name, collect) {
                     Ok(p) => format!("saved session '{}' to {}", name, p.display()),
-                    Err(e) => e.to_lowercase(),
+                    Err(e) => format!("error: {e}"),
                 }
             }
             "load_session" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled");
-                match self.open_saved_session(&Self::sessions_dir(), name) {
+                match self.open_saved_session(&self.effective_sessions_dir(), name) {
                     Ok(()) => format!("loaded session '{}' — knobs + plugin state restored", name),
                     Err(e) => e.to_lowercase(),
                 }
             }
             "list_sessions" => {
-                let names = Self::list_saved_sessions(&Self::sessions_dir());
+                let names = Self::list_saved_sessions(&self.effective_sessions_dir());
                 if names.is_empty() {
                     "no saved sessions yet".into()
                 } else {
@@ -10025,7 +10121,7 @@ impl DemoApp {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let gain = args.get("gain").and_then(|v| v.as_f64()).unwrap_or(0.8).clamp(0.0, 1.0) as f32;
                 if path.is_empty() {
-                    return "play_file needs a path to a WAV file (16/24-bit PCM or 32-bit float)".into();
+                    return "play_file needs a path to an audio file (WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF)".into();
                 }
                 if !std::path::Path::new(path).is_file() {
                     return format!("play_file: no file at '{path}'");
@@ -10039,7 +10135,7 @@ impl DemoApp {
                             let _ = bus.lock().unwrap().send(cfg);
                         }
                     }
-                    pc.play(path);
+                    self.player_request = Some((pc.play(path), path.to_string()));
                     if let Some(bus) = &self.bus {
                         let _ = bus.lock().unwrap().send(Command::SetPlayer { gain });
                     }
@@ -10049,13 +10145,41 @@ impl DemoApp {
                     "file player unavailable (no audio)".into()
                 }
             }
-            "stop_file" => {
-                if let Some(bus) = &self.bus {
-                    // Disable the play-enable; the file and its settings stay
-                    // (play_file or the take button restart at the start).
-                    let _ = bus.lock().unwrap().send(Command::SetPlayerEnable { on: false });
+            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "stop_file" => {
+                use crate::control::PlayerAction;
+                let file = match (name, args.get("file_id")) {
+                    ("stop_file", None) => self.player.file,
+                    (_, Some(id)) if id.as_u64().is_some_and(|id| id > 0) => id.as_u64().unwrap(),
+                    _ => return format!("error: {name} needs the current file_id from inspect status"),
+                };
+                let action = match name {
+                    "pause_file" => PlayerAction::Pause,
+                    "resume_file" => PlayerAction::Play,
+                    "restart_file" => PlayerAction::Restart,
+                    "set_ab_loop" => {
+                        let (Some(start), Some(end)) = (args["start_seconds"].as_f64(), args["end_seconds"].as_f64()) else {
+                            return "error: set_ab_loop needs start_seconds and end_seconds".into();
+                        };
+                        PlayerAction::SetLoop { start, end }
+                    }
+                    "clear_ab_loop" => PlayerAction::ClearLoop,
+                    _ => PlayerAction::Stop,
+                };
+                // Legacy stop_file can also cancel a load still in flight.
+                if name == "stop_file" && args.get("file_id").is_none()
+                    && (!self.player.loaded || self.player_request.as_ref().is_some_and(|(id, _)| *id != file))
+                {
+                    if let Some(ctrl) = &self.player_ctrl { ctrl.cancel(); }
+                    self.player_request = None;
+                    self.setlist_backing_song = None;
+                    let _ = self.send_player(Command::SetPlayerEnable { on: false });
+                    return "file player stopped".into();
                 }
-                "file player stopped".into()
+                match self.player_action(file, action) {
+                    Ok(()) if name == "stop_file" => "file player stopped".into(),
+                    Ok(()) => serde_json::json!({"file_id":file,"action":name}).to_string(),
+                    Err(e) => format!("error: {e}"),
+                }
             }
             "set_player" => {
                 let gain = args.get("gain").and_then(|v| v.as_f64()).map(|g| g.clamp(0.0, 1.0) as f32);
@@ -15548,6 +15672,7 @@ impl DemoApp {
         let mut rename_rig: Option<(usize, String)> = None;
         let mut open_rig_menu: Option<(usize, Pos2)> = None;
         let mut do_save_session = false;
+        let mut collect_audio = false;
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
@@ -15563,7 +15688,7 @@ impl DemoApp {
         let active_rig_name = self.rig_name(active_rig);
         let sessions_dir = self.effective_sessions_dir();
         let presets_dir = self.rig_presets_dir.clone();
-        let open_session = self.open_session.clone();
+        let open_session = self.open_session.clone().filter(|_| self.open_session_dir.as_deref() == Some(&sessions_dir));
         let autosave_enabled = self.autosave.enabled;
         let autosave_target = self.autosave_target();
         let session_msg = self.session_msg.clone();
@@ -16020,6 +16145,9 @@ impl DemoApp {
                                                         do_save_session = true;
                                                     }
                                                 });
+                                                if self.setlist.songs.iter().any(|song| song.backing.is_some()) {
+                                                    collect_audio = Self::collect_audio_button(ui);
+                                                }
                                                 let status = if !session_msg.is_empty() {
                                                     session_msg.clone()
                                                 } else if autosave_enabled {
@@ -16259,7 +16387,8 @@ impl DemoApp {
         }
         if let Some((r, n)) = rename_rig { self.rename_rig_dialog = Some((r, n)); }
         if let Some(m) = open_rig_menu { self.nav_rig_menu = Some(m); }
-        if do_save_session { self.save_current_session(&sessions_dir); }
+        if collect_audio { self.save_portable_session(&sessions_dir); }
+        else if do_save_session { self.save_current_session(&sessions_dir); }
         if let Some(name) = load_session {
             self.confirm_session = None;
             match self.open_saved_session(&sessions_dir, &name) {
@@ -16278,7 +16407,7 @@ impl DemoApp {
             self.confirm_session = None;
             self.session_msg = match Self::delete_saved_session(&sessions_dir, &name) {
                 Ok(()) => {
-                    if self.open_session.as_deref() == Some(name.as_str()) {
+                    if self.open_session.as_deref() == Some(name.as_str()) && self.open_session_dir.as_deref() == Some(&sessions_dir) {
                         self.open_session = None;
                     }
                     format!("Deleted '{name}'")
@@ -16423,7 +16552,7 @@ impl DemoApp {
         let width = WIDTH.min(screen.width() - 16.0 - MARGIN * 2.0).max(220.0);
         let dir = self.effective_sessions_dir();
         let names = Self::list_saved_sessions(&dir);
-        let open_session = self.open_session.clone();
+        let open_session = self.open_session.clone().filter(|_| self.open_session_dir.as_deref() == Some(&dir));
         let rig_count = self.rig_count();
         let autosave_note = if !self.session_msg.is_empty() {
             self.session_msg.clone()
@@ -16434,6 +16563,8 @@ impl DemoApp {
         };
 
         let mut do_save = false;
+        let mut collect = false;
+        let has_audio = self.setlist.songs.iter().any(|song| song.backing.is_some());
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
@@ -16464,6 +16595,7 @@ impl DemoApp {
                             do_save = true;
                         }
                     });
+                    if has_audio { collect = Self::collect_audio_button(ui); }
                     let note_col = if autosave_note.contains("failed") { theme::CLIP_BRIGHT } else { theme::AGENT_TEXT };
                     ui.add(egui::Label::new(egui::RichText::new(&autosave_note).size(11.0).color(note_col)).truncate());
 
@@ -16498,7 +16630,7 @@ impl DemoApp {
                         }
                     });
 
-                    let max_list_h = (screen.bottom() - anchor.y - 160.0).clamp(110.0, 220.0);
+                    let max_list_h = (screen.bottom() - anchor.y - if has_audio { 196.0 } else { 160.0 }).clamp(80.0, 220.0);
                     egui::ScrollArea::vertical()
                         .id_salt("session_popover_scroll")
                         .min_scrolled_height(max_list_h.min(140.0))
@@ -16613,7 +16745,9 @@ impl DemoApp {
             });
         self.session_popover_rect = area.response.rect;
 
-        if do_save { self.save_current_session(&dir); }
+        if collect {
+            self.save_portable_session(&dir);
+        } else if do_save { self.save_current_session(&dir); }
         if let Some(name) = load_session {
             self.confirm_session = None;
             match self.open_saved_session(&dir, &name) {
@@ -16635,7 +16769,7 @@ impl DemoApp {
             self.confirm_session = None;
             self.session_msg = match Self::delete_saved_session(&dir, &name) {
                 Ok(()) => {
-                    if self.open_session.as_deref() == Some(name.as_str()) {
+                    if self.open_session.as_deref() == Some(name.as_str()) && self.open_session_dir.as_deref() == Some(&dir) {
                         self.open_session = None;
                     }
                     format!("Deleted '{name}'")
@@ -16734,19 +16868,24 @@ impl DemoApp {
     }
 
 
-    /// Dropped `.wav` files in the Setlist view attach as the edited song's backing track.
+    /// Attach audio or import timed chords for the edited song in Setlist.
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
+            if (name.ends_with(".tsv") || name.ends_with(".json")) && self.stage_view == StageView::Setlist {
+                if let Some(si) = self.setlist_edit_song {
+                    self.set_chart_timing(si, Some(path));
+                }
+            } else if crate::player::is_backing_file(path) && self.stage_view == StageView::Setlist {
                 if let Some(si) = self.setlist_edit_song {
                     let abs = path.to_string_lossy().into_owned();
                     if let Ok(Some(checked)) = crate::setlist::backing_path(Some(&abs)) {
                         self.push_user_undo();
                         if let Some(song) = self.setlist.songs.get_mut(si) {
                             song.backing = Some(checked);
+                            song.backing_package = None;
                             let sname = song.name.clone();
                             self.follow_song_backing();
                             self.notify_patch(&format!("Attached backing track to '{sname}'"));
@@ -17152,11 +17291,13 @@ impl DemoApp {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        base.join("test-rig-presets").join(format!(
+        let dir = base.join("test-rig-presets").join(format!(
             "{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ))
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[cfg(not(test))]
@@ -17383,6 +17524,7 @@ impl DemoApp {
     }
 
     fn save_rig_preset_to_dir(&mut self, dir: &std::path::Path, rig: usize, name: &str) -> anyhow::Result<std::path::PathBuf> {
+        crate::config::libraries::check_folder(dir).map_err(anyhow::Error::msg)?;
         let preset = self.capture_rig_preset(rig, name)?;
         let path = crate::session::RigPreset::package_path(dir, name)?;
         preset.save(&path)?;
@@ -18178,6 +18320,30 @@ impl DemoApp {
         ui.add_space(12.0);
     }
 
+    fn collect_audio_button(ui: &mut egui::Ui) -> bool {
+        theme::chip_button(ui, "Save with audio", false)
+            .on_hover_text("Copy all backing tracks into this session. Originals stay where they are.")
+            .clicked()
+    }
+
+    fn save_portable_session(&mut self, dir: &std::path::Path) {
+        let name = self.session_name.trim().to_owned();
+        let root = self.save_root(dir, &name).to_path_buf();
+        self.session_msg = if name.is_empty() {
+            "Give the session a name first".into()
+        } else if self.open_session.as_deref() != Some(&name)
+            && crate::session::Session::package_path(&root, &name).is_ok_and(|p| p.exists())
+        {
+            "Name already used. Choose a new name or open the session first.".into()
+        } else {
+            match self.save_session_backings(&root, &name, true) {
+                Ok(_) => format!("Saved '{name}' with backing audio"),
+                Err(e) => e,
+            }
+        };
+        self.notify_patch(&self.session_msg.clone());
+    }
+
     fn save_current_session(&mut self, dir: &std::path::Path) {
         let name = if self.session_name.trim().is_empty() {
             "Untitled".to_string()
@@ -18185,7 +18351,8 @@ impl DemoApp {
             self.session_name.trim().to_string()
         };
         self.confirm_session = None;
-        self.session_msg = match self.save_session_as(dir, &name) {
+        let root = self.save_root(dir, &name).to_path_buf();
+        self.session_msg = match self.save_session_as(&root, &name) {
             Ok(_) => format!("Saved '{name}'"),
             Err(e) => e,
         };
@@ -18194,15 +18361,35 @@ impl DemoApp {
     /// Save the rack as `name`, replacing a saved session of that name; it
     /// becomes the open session, which autosave keeps writing.
     fn save_session_as(&mut self, dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
-        let s = self.capture_session(name).map_err(|e| format!("Capture failed: {e}"))?;
-        let path = crate::session::Session::package_path(dir, name)
-            .and_then(|p| s.save(&p).map(|_| p))
-            .map_err(|e| format!("Save failed: {e}"))?;
-        self.session_name = name.to_string();
-        self.open_session = Some(name.to_string());
-        if name != AUTOSAVE_NAME {
-            let _ = crate::config::save_last_session(Some(name));
+        self.save_session_backings(dir, name, false)
+    }
+
+    fn save_session_backings(&mut self, dir: &std::path::Path, name: &str, collect: bool) -> Result<std::path::PathBuf, String> {
+        crate::config::libraries::check_folder(dir).map_err(|e| format!("Save failed: {e}"))?;
+        let mut s = self.capture_session(name).map_err(|e| format!("Capture failed: {e}"))?;
+        let path = crate::session::Session::package_path(dir, name).map_err(|e| format!("Save failed: {e}"))?;
+        let updated = s.save_with_history(&path, collect, self.undo_songs()).map_err(|e| format!("Save failed: {e:#}"))?;
+        // A relocation of the same bytes must not restart a live backing.
+        for (index, (song, saved)) in self.setlist.songs.iter_mut().zip(&updated.songs).enumerate() {
+            if saved.is_embedded() {
+                if let Some((si, playing)) = &mut self.setlist_backing_song {
+                    if *si == index && song.backing_file().ok().flatten().is_some_and(|p| p == std::path::Path::new(playing)) {
+                        if let Ok(Some(file)) = saved.backing_file() {
+                            let new_path = file.to_string_lossy().into_owned();
+                            if let Some((_, requested)) = self.player_request.as_mut().filter(|(_, file)| file == playing) {
+                                requested.clone_from(&new_path);
+                            }
+                            *playing = new_path;
+                        }
+                    }
+                }
+            }
+            song.backing.clone_from(&saved.backing);
+            song.backing_package.clone_from(&saved.backing_package);
         }
+        s.setlist = updated;
+        self.session_name = name.to_string();
+        self.remember_session(dir, name);
         self.autosave.saved = Some(s);
         Ok(path)
     }
@@ -18213,11 +18400,10 @@ impl DemoApp {
             .and_then(|p| crate::session::Session::load(&p))
             .map_err(|e| format!("Load failed: {e}"))?;
         self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
+        self.recall_song_clock();
+        self.load_song_backing(false);
         self.session_name = name.to_string();
-        self.open_session = Some(name.to_string());
-        if name != AUTOSAVE_NAME {
-            let _ = crate::config::save_last_session(Some(name));
-        }
+        self.remember_session(dir, name);
         self.autosave_rebase();
         Ok(())
     }
@@ -18255,8 +18441,15 @@ impl DemoApp {
             None => self.autosave.saved = Some(s),
             Some(prev) if prev.same_content(&s) => {}
             Some(_) => {
-                match crate::session::Session::package_path(dir, &name).and_then(|p| s.save(&p)) {
-                    Ok(()) => {
+                let root = self.save_root(dir, &name);
+                if let Err(e) = crate::config::libraries::check_folder(root) {
+                    self.session_msg = format!("Autosave failed: {e}");
+                    return;
+                }
+                let saved = crate::session::Session::package_path(root, &name)
+                    .and_then(|p| s.save_with_history(&p, false, self.undo_songs()));
+                match saved {
+                    Ok(_) => {
                         self.session_msg = format!("Autosaved '{name}'");
                         self.autosave.saved = Some(s);
                     }
@@ -18288,6 +18481,7 @@ impl DemoApp {
         let help = self.show_help;
         let n_rigs = self.rig_count();
         let rig_names: Vec<String> = (0..n_rigs).map(|r| self.rig_name(r)).collect();
+        let mut sounds = self.sound_editor();
         // Permanent/effective show controls and program-change devices (#208, #437).
         let show_rows = self.show_control_rows_data();
         let program_rows = self.show_program_rows_data();
@@ -18379,7 +18573,10 @@ impl DemoApp {
                                 step_action = Some("prev_part");
                             }
                         }
-                        if let Some((s, p, pos)) = self.setlist.current() {
+                        if let Some(message) = &patch_notice {
+                            ui.add(egui::Label::new(egui::RichText::new(message).size(12.5)
+                                .color(theme::CABLE_AMBER)).truncate()).on_hover_text(message);
+                        } else if let Some((s, p, pos)) = self.setlist.current() {
                             let (live_txt, live_col) = (format!("LIVE  {}. {} · {}", pos.song + 1, s.name, p.name), theme::LIVE_TEAL);
                             let max_live_w = (ui.available_width() - 24.0).max(60.0);
                             ui.add_sized(
@@ -18392,11 +18589,9 @@ impl DemoApp {
                                 ).truncate(),
                             );
                         }
-                        if ui.available_width() >= 48.0 {
+                        if patch_notice.is_none() && ui.available_width() >= 48.0 {
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let (subtitle, sub_col) = if let Some(notice) = &patch_notice {
-                                    (notice.clone(), theme::ACCENT_BRIGHT)
-                                } else if show_instances.hosted > 0 {
+                                let (subtitle, sub_col) = if show_instances.hosted > 0 {
                                     (format!("{instances_badge} · PageUp/Dn step · F12: rack"), theme::INK_2)
                                 } else {
                                     ("songs & parts over loaded racks · PageUp/Dn step · F12: rack".to_string(), theme::INK_2)
@@ -18620,13 +18815,14 @@ impl DemoApp {
                         });
                 };
 
-                let draw_right = |ui: &mut egui::Ui,
+                let mut draw_right = |ui: &mut egui::Ui,
                                   setlist: &mut crate::setlist::Setlist,
                                   edit_song: Option<usize>,
                                   new_part_name: &mut String,
                                   backing_open: &mut Option<usize>,
                                   backing_input: &mut String,
                                   notes_open: &mut Option<usize>,
+                                  timing: &mut song_timing::TimingEditor,
                                   confirm_remove_part: &mut Option<(usize, usize)>,
                                   add_part_for: &mut Option<usize>,
                                   move_part: &mut Option<(usize, usize, usize)>,
@@ -18709,14 +18905,22 @@ impl DemoApp {
                             .unwrap_or_else(|| "None".into());
                         let has_track = song.backing.is_some();
                         ui.label(egui::RichText::new(&track_lbl).size(12.0).color(if has_track { theme::LIVE_TEAL } else { theme::INK_2 }))
-                            .on_hover_text(song.backing.as_deref().unwrap_or("No backing track — drop a WAV file onto Setlist or pick one"));
+                            .on_hover_text(song.backing.as_deref().unwrap_or("No backing track — drop a WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF file here"));
+                        if has_track {
+                            let (source, hint) = if song.is_embedded() {
+                                ("In session", "This track travels with the .ksalat folder.")
+                            } else {
+                                ("External", "Choose Save with audio in the session menu to include this track.")
+                            };
+                            ui.label(egui::RichText::new(source).size(11.5).color(theme::INK_2)).on_hover_text(hint);
+                        }
                         let picking = *backing_open == Some(si);
-                        if theme::wrapped_chip_button(ui, if picking { "Pick WAV ▴" } else { "Pick WAV…" }, picking).clicked() {
+                        if theme::wrapped_chip_button(ui, if picking { "Pick audio ▴" } else { "Pick audio…" }, picking).clicked() {
                             if picking {
                                 *backing_open = None;
                             } else {
                                 *backing_open = Some(si);
-                                *backing_input = song.backing.clone().unwrap_or_default();
+                                *backing_input = song.backing.clone().filter(|_| !song.is_embedded()).unwrap_or_default();
                             }
                         }
                         if has_track && theme::wrapped_chip_button(ui, "Clear", false).clicked() {
@@ -18734,7 +18938,7 @@ impl DemoApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let fw = (ui.available_width() - 72.0).clamp(100.0, 320.0);
-                                    let ed = Self::recessed_input(ui, backing_input, fw, "/abs/path/to/track.wav");
+                                    let ed = Self::recessed_input(ui, backing_input, fw, "/path/to/track.mp3 or .wav");
                                     let enter = ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                     if (theme::chip_button(ui, "Apply", false).clicked() || enter) && !backing_input.trim().is_empty() {
                                         *set_backing = Some((si, Some(backing_input.trim().to_string())));
@@ -18785,7 +18989,9 @@ impl DemoApp {
                             song.notes.clear();
                             *notes_open = None;
                         }
+                        timing.buttons(ui, si, song);
                     });
+                    timing.input(ui, si);
                     if *notes_open == Some(si) {
                         ui.add_space(4.0);
                         egui::Frame::new()
@@ -18811,6 +19017,8 @@ impl DemoApp {
                             });
                     }
                     ui.add_space(8.0);
+
+                    sounds.draw(ui, si, song, &rig_names, active_pos.filter(|p| p.song == si).map(|p| p.part));
 
                     // Add part row
                     ui.horizontal(|ui| {
@@ -18897,6 +19105,7 @@ impl DemoApp {
                                             {
                                                 *clear_knobs_for = Some((si, pi));
                                             }
+                                            song_sounds::part_sounds(ui, part, &song.sound_variants, &rig_names);
                                         });
                                         ui.add_space(6.0);
                                         Self::stage_hairline(ui);
@@ -19064,6 +19273,7 @@ impl DemoApp {
                                 &mut self.setlist_backing_open,
                                 &mut self.setlist_backing_input,
                                 &mut self.setlist_notes_open,
+                                &mut self.setlist_timing,
                                 &mut self.confirm_remove_part,
                                 &mut add_part_for,
                                 &mut move_part,
@@ -19107,6 +19317,7 @@ impl DemoApp {
                         &mut self.setlist_backing_open,
                         &mut self.setlist_backing_input,
                         &mut self.setlist_notes_open,
+                        &mut self.setlist_timing,
                         &mut self.confirm_remove_part,
                         &mut add_part_for,
                         &mut move_part,
@@ -19134,7 +19345,14 @@ impl DemoApp {
         if close_subpanels {
             self.setlist_backing_open = None;
             self.setlist_notes_open = None;
+            self.setlist_timing = Default::default();
             self.confirm_remove_part = None;
+        }
+        if let Some((si, task)) = self.setlist_timing.pending.take() {
+            self.apply_timing_action(si, task);
+        }
+        if let Some((si, groups)) = sounds.pending {
+            self.edit_song_sounds(si, groups);
         }
         if add_song {
             self.push_user_undo();
@@ -19238,6 +19456,7 @@ impl DemoApp {
                     self.push_user_undo();
                     if let Some(song) = self.setlist.songs.get_mut(si) {
                         song.backing = checked.clone();
+                        song.backing_package = None;
                     }
                     self.follow_song_backing();
                     let msg = match &checked {
@@ -19272,7 +19491,7 @@ impl DemoApp {
     }
 
     fn sessions_stage(&mut self, ui: &mut egui::Ui) {
-        let dir = Self::sessions_dir();
+        let dir = self.effective_sessions_dir();
         self.sessions_stage_in(ui, &dir);
     }
 
@@ -19316,7 +19535,7 @@ impl DemoApp {
                 let mut load_session: Option<String> = None;
                 let mut delete_session: Option<String> = None;
                 let mut overwrite_session: Option<String> = None;
-                let open_session = self.open_session.clone();
+                let open_session = self.open_session.clone().filter(|_| self.open_session_dir.as_deref() == Some(dir));
                 let autosave_line = if self.autosave.enabled {
                     format!("Autosave on: changes go to '{}' every {} s.", self.autosave_target(), AUTOSAVE_INTERVAL as u32)
                 } else {
@@ -19327,7 +19546,9 @@ impl DemoApp {
                 let mut load_demo = false;
                 let mut load_multi = false;
 
-                let draw_left = |ui: &mut egui::Ui,
+                let mut collect_audio = false;
+                let has_audio = self.setlist.songs.iter().any(|song| song.backing.is_some());
+                let mut draw_left = |ui: &mut egui::Ui,
                                  session_name: &mut String,
                                  do_save: &mut bool,
                                  load_tpl: &mut Option<Template>,
@@ -19345,6 +19566,10 @@ impl DemoApp {
                         *do_save = true;
                     }
                     ui.add_space(8.0);
+                    if has_audio {
+                        collect_audio = Self::collect_audio_button(ui);
+                        ui.add_space(8.0);
+                    }
                     ui.label(egui::RichText::new(&autosave_line).size(11.5).color(theme::INK_2));
                     ui.add_space(16.0);
                     Self::stage_hairline(ui);
@@ -19594,7 +19819,9 @@ impl DemoApp {
                         });
                 }
 
-                if do_save {
+                if collect_audio {
+                    self.save_portable_session(dir);
+                } else if do_save {
                     self.save_current_session(dir);
                 }
                 if let Some(t) = load_tpl {
@@ -19622,7 +19849,7 @@ impl DemoApp {
                 }
                 if let Some(name) = delete_session {
                     self.confirm_session = None;
-                    if self.open_session.as_deref() == Some(name.as_str()) {
+                    if self.open_session.as_deref() == Some(name.as_str()) && self.open_session_dir.as_deref() == Some(dir) {
                         self.open_session = None;
                         self.autosave_rebase();
                     }
@@ -21108,6 +21335,7 @@ impl DemoApp {
         });
         Self::settings_gap(ui);
         self.settings_time_sig_row(ui, actions);
+        self.settings_libraries(ui);
     }
 
     /// Time signature (#87): beats per bar over the note value of a beat.
@@ -24204,7 +24432,7 @@ impl DemoApp {
             }
         }
         if self.autosave_due(dt) {
-            self.autosave_now(&Self::sessions_dir());
+            self.autosave_now(&self.effective_sessions_dir());
         }
         // Audio In tuner: drain each open capture's tuner ring and run YIN.
         if !self.audio_in_tuners.is_empty() {
@@ -24916,6 +25144,9 @@ impl DemoApp {
                 else if self.confirm_remove_part.is_some() { self.confirm_remove_part = None; }
                 else if self.stage_view == StageView::Matrix && self.rule_editor.is_some() { self.rule_editor = None; }
                 else if self.stage_view == StageView::Settings && self.settings_page == SettingsPage::Midi && self.midi_input_edit.is_some() { self.midi_input_edit = None; }
+                else if self.stage_view == StageView::Setlist && self.setlist_timing.path.is_some() {
+                    self.setlist_timing.path = None;
+                }
                 else if self.stage_view == StageView::Setlist && self.setlist_backing_open.is_some() { self.setlist_backing_open = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_import_open { self.setlist_import_open = false; }
                 else if self.confirm_session.is_some() { self.confirm_session = None; }
@@ -28499,7 +28730,7 @@ impl DemoApp {
         let last_rig = crate::config::load_last_rig();
         let rig_dir = self.rig_presets_dir.clone();
         self.apply_startup_preferences_with(
-            &Self::sessions_dir(),
+            &self.startup_session_dir(),
             last.as_deref(),
             &rig_dir,
             last_rig.as_deref(),
@@ -28543,6 +28774,9 @@ impl DemoApp {
             "show_controls": self.show_controls_json(),
             "session": {
                 "autosave": self.autosave.enabled,
+                "sessions_dir": self.effective_sessions_dir(),
+                "rig_presets_dir": self.rig_presets_dir,
+                "fx_chains_dir": self.fx_chains_dir,
                 "reopen_last_session": self.reopen_last_session,
                 "last_session": self.open_session.clone().or_else(crate::config::load_last_session),
                 "reopen_last_rig": self.reopen_last_rig,
@@ -28683,6 +28917,7 @@ impl DemoApp {
             ),
         };
 
+        self.apply_library_folders(obj, &mut changed)?;
         let mut show_mode_dirty = false;
         if let Some(secs) = leave_hold {
             self.show_mode_cfg.leave_hold_secs = secs;
@@ -33066,7 +33301,7 @@ impl eframe::App for DemoApp {
         crate::bridge::clear_ui_waker();
         crate::bridge::UI_ATTACHED.store(false, Ordering::Relaxed);
         if self.autosave.enabled {
-            self.autosave_now(&Self::sessions_dir());
+            self.autosave_now(&self.effective_sessions_dir());
         }
         // Close any open native plugin GUI windows before teardown.
         for (_, mut handle) in self.lv2_guis.drain(..) {
@@ -33614,6 +33849,7 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let (player_back_tx, player_retire_rx) = rtrb::RingBuffer::<Arc<[f32]>>::new(4);
     engine.set_player_channels(player_rx, player_back_tx);
     let player_ctrl = crate::player::start(player_tx);
+    engine.set_player_requests(player_ctrl.requests());
     let (voice_tx, voice_rx) = rtrb::RingBuffer::<VoiceMsg>::new(VOICE_RING);
     let (voice_retire_tx, voice_retire_rx) = rtrb::RingBuffer::<VoiceBack>::new(VOICE_RING);
     engine.set_voice_channels(voice_rx, voice_retire_tx);
@@ -35779,6 +36015,8 @@ mod rig_switch_tests {
         assert!(tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "global"})));
         assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "session"})));
         assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "select_part"})));
+        assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "select_sound"})));
+        assert!(!tool_action_is_read_only("manage_setlist", &json!({"action": "select_sound"})));
         assert!(tool_action_changes_only_system("transport", &json!({"action": "play_file"})));
         assert!(!tool_action_changes_only_system("transport", &json!({"action": "set_time_signature"})));
         assert!(tool_action_changes_only_system("play_notes", &json!({"action": "play_note"})));
@@ -47057,7 +47295,7 @@ mod navigator_tests {
         };
 
         send_raw(2, &[0xC4, 1]);
-        let ballad = app.setlist.zones_of(&app.setlist.songs[1].parts[0]);
+        let ballad = app.setlist.songs[1].zones_for(&app.setlist.songs[1].parts[0]);
         assert_eq!(pub_.lock().unwrap().zones, ballad, "the engine plays song 2 before any frame ran");
         app.sync_from_engine();
         app.follow_show();
@@ -47197,7 +47435,7 @@ mod navigator_tests {
         app.publish_show();
         let mut buf = vec![0.0f32; 64 * 2];
         engine.render(&mut buf, 2);
-        let zones_of = |app: &DemoApp, part: usize| app.setlist.zones_of(&app.setlist.songs[0].parts[part]);
+        let zones_of = |app: &DemoApp, part: usize| app.setlist.songs[0].zones_for(&app.setlist.songs[0].parts[part]);
 
         let pedal = |value: u8| Command::Cc { source: SourceId::Hardware(0), channel: 0, cc: 80, value };
         assert!(bus.lock().unwrap().send(pedal(127)));

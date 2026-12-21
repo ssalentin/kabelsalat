@@ -1190,6 +1190,20 @@ fn de_rig_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(NodeId, bool
     Ok((w.node, keyboard, w.hardware.unwrap_or(true)))
 }
 
+/// Transport for one decoded backing track. A/B bounds are source seconds,
+/// independent of tempo synchronization, and never move the master clock.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PlayerAction {
+    Play,
+    Pause,
+    Stop,
+    Restart,
+    SetLoop { start: f64, end: f64 },
+    ClearLoop,
+    /// Mirror the temporary Show-mode permission for attached controllers.
+    SetJumps { enabled: bool },
+}
+
 /// Everything a frontend can ask the engine to do. Fixed-size: no heap.
 /// Serde is for off-thread frontends only (bridge socket, sessions); the RT
 /// bus still moves plain fixed-size values — no allocation on the audio path.
@@ -1255,6 +1269,9 @@ pub enum Command {
     /// `ShowAction::NextPart`/`PrevPart` steps through. Kept across graph
     /// loads. Sent as JSON, it is a list of `MAX_RIGS`-zone lists.
     SetShowParts { parts: crate::show::ShowParts },
+    /// Replace the gate table and apply the entry under the engine's own
+    /// cursor. A foot switch can move it while a sound choice is in flight.
+    SetShowSounds { parts: crate::show::ShowParts },
     /// The active part as an index into `SetShowParts` (`None`: no part).
     SetShowPart { part: Option<usize> },
     /// Per-SOURCE strip mix (#73): pan and mute/solo on one instrument /
@@ -1421,6 +1438,10 @@ pub enum Command {
     /// master transport rolling (or counting in), sounding starts at the
     /// next bar boundary; otherwise it starts now. `on: false` stops.
     SetPlayerEnable { on: bool },
+    PlayerTransport { file: u64, action: PlayerAction },
+    /// Reposition this particular decoded track, in file seconds. A late
+    /// click must never seek its replacement. Does not enable a stopped file.
+    SeekPlayer { file: u64, seconds: f64 },
     /// Master transport: start EVERY transport-capable node (sets
     /// `Node::playing` on all of them) and run the song clock hosted CLAP
     /// plugins follow, from beat 0. Per-node SetNodePlaying overrides
@@ -1667,6 +1688,10 @@ mod tests {
                 crate::show::ShowPart { song: 2, zones: [RigZone { live: false, key_hi: 59, transpose: 12, ..RigZone::OPEN }; MAX_RIGS] },
             ]) },
             Command::SetShowPart { part: Some(1) },
+            Command::SetShowSounds { parts: crate::show::ShowParts::new(vec![
+                crate::show::ShowPart { song: 0, zones: [RigZone::OPEN; MAX_RIGS] },
+            ]) },
+            Command::SeekPlayer { file: 2, seconds: 1.125 },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 7, param: Some(0), target: crate::matrix::CcTarget::Knob, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: None, target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },

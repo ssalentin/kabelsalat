@@ -9,6 +9,8 @@
 //!   session.json        # format version, name, graph, params, matrix, state refs
 //!   state/
 //!     node-1.bin        # opaque plugin blobs, one file per Clap node
+//!   audio/
+//!     backing.mp3       # optional, original bytes for portable songs
 //! ```
 //!
 //! Blobs are captured by the caller on the main thread via
@@ -39,6 +41,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod backings;
+
 use crate::control::{
     name_bytes, AudioInChannel, DspKind, EdgeId, Graph, NodeId, NodeKind,
     ParamId, PortKind, PortRef, Rig,
@@ -50,7 +54,7 @@ use crate::engine::{RigMix, P_LEVEL, P_MIX, P_TIME, P_VOL, P_WARM};
 
 /// On-disk format version. Bump on breaking layout changes; `load` rejects
 /// versions it does not understand with a plain-language error.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// The manifest inside a package.
 pub const SESSION_FILE: &str = "session.json";
 /// Subdirectory holding opaque plugin state blobs.
@@ -738,16 +742,37 @@ impl Session {
     /// `~/sessions/My Song.ksalat`). The previous package, if any, is replaced
     /// wholesale and is never modified in place; on any error it stays intact.
     pub fn save(&self, package: &Path) -> Result<()> {
+        self.save_with_backings(package, false).map(|_| ())
+    }
+
+    /// Return the relocated references only after the swap succeeds. This
+    /// also makes Save As independent of subsequent edits to the source.
+    pub fn save_with_backings(&self, package: &Path, collect: bool) -> Result<crate::setlist::Setlist> {
+        self.save_with_history(package, collect, std::iter::empty())
+    }
+
+    /// Only keep historical audio already in the destination package. A
+    /// fresh Save As includes just the songs being saved, never undo data.
+    pub(crate) fn save_with_history<'a>(
+        &self, package: &Path, collect: bool, history: impl Iterator<Item = &'a crate::setlist::Song>,
+    ) -> Result<crate::setlist::Setlist> {
         self.validate()?;
-        stage_package(package, "session", |staging| {
-            self.write_to_dir(staging, SESSION_FILE, FORMAT_VERSION)
-        })
+        let mut setlist = self.setlist.clone();
+        stage_package(package, "session", SESSION_FILE, |staging| {
+            backings::stage(&mut setlist, staging, package, collect, history)?;
+            // A v1 writer would drop the score or the sound selection. It
+            // could also delete audio during its next whole-package swap.
+            let extended = setlist.songs.iter().any(|song|
+                song.is_embedded() || !song.chart_timing.is_empty() || !song.sound_variants.is_empty());
+            self.write_to_dir(staging, &setlist, if extended { FORMAT_VERSION } else { 1 })
+        })?;
+        Ok(setlist)
     }
 
     /// Write manifest + blobs into a fresh staging directory. Files are
     /// written temp-then-renamed and fsynced; the manifest goes last so a
     /// half-written staging dir is never a valid package.
-    fn write_to_dir(&self, dir: &Path, manifest_file: &str, format: u32) -> Result<()> {
+    fn write_to_dir(&self, dir: &Path, setlist: &crate::setlist::Setlist, format: u32) -> Result<()> {
         let refs = write_state_files(dir, &self.states)?;
         let manifest = SessionFile {
             format,
@@ -769,13 +794,13 @@ impl Session {
             time_signature: self.time_sig,
             midi_sources: self.midi_sources.clone(),
             places: self.places.clone(),
-            setlist: self.setlist.clone(),
+            setlist: setlist.clone(),
             hw_ports: self.hw_ports.clone(),
             rig_devices: self.rig_devices.clone(),
             macros: self.macros.clone(),
         };
         let json = serde_json::to_vec_pretty(&manifest)?;
-        write_atomic(&dir.join(manifest_file), &json)?;
+        write_atomic(&dir.join(SESSION_FILE), &json)?;
         Ok(())
     }
 
@@ -801,7 +826,7 @@ impl Session {
         })?;
         let manifest: SessionFile = serde_json::from_str(&text)
             .with_context(|| format!("{} is not valid {kind} JSON.", manifest_path.display()))?;
-        if manifest.format != expected_format {
+        if !(1..=expected_format).contains(&manifest.format) {
             bail!(
                 "This {kind} uses format version {} but this build understands version {}. \
                  It may have been written by a newer kabelsalat.",
@@ -812,6 +837,7 @@ impl Session {
         let states = read_state_files(package, &manifest.states, kind)?;
         let rig_types = rig_types_of(&manifest);
         let mut setlist = manifest.setlist;
+        backings::bind(&mut setlist, package)?;
         setlist.normalize();
         let has_node: Vec<NodeId> = manifest.graph.nodes.iter().map(|n| n.id).collect();
         let session = Session {
@@ -859,7 +885,36 @@ fn validate_package_path(parent: &Path, name: &str, ext: &str, kind: &str) -> Re
     Ok(parent.join(format!("{trimmed}.{ext}")))
 }
 
-fn stage_package(package: &Path, kind: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+/// A custom library can also contain unrelated folders or a Git checkout.
+/// A suffix alone is insufficient authority to replace an entire directory.
+/// Follow links in the library path, but never replace a linked package.
+fn package_identity(package: &Path, manifest: &str, allow_empty: bool) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match fs::symlink_metadata(package) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_dir() || package.join(".git").try_exists()? {
+        bail!("Cannot replace {}. Choose a separate package name.", package.display());
+    }
+    if !fs::symlink_metadata(package.join(manifest)).is_ok_and(|m| m.is_file())
+        && (!allow_empty || fs::read_dir(package)?.next().transpose()?.is_some())
+    {
+        bail!("Cannot replace {} without a regular {manifest}.", package.display());
+    }
+    Ok(Some((meta.dev(), meta.ino())))
+}
+
+pub(crate) fn remove_package(package: &Path, manifest: &str) -> Result<()> {
+    if package_identity(package, manifest, false)?.is_none() {
+        bail!("{} does not exist", package.display());
+    }
+    fs::remove_dir_all(package)?;
+    Ok(())
+}
+
+fn stage_package(package: &Path, kind: &str, manifest: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let basename = package
         .file_name()
         .and_then(|s| s.to_str())
@@ -867,16 +922,18 @@ fn stage_package(package: &Path, kind: &str, write: impl FnOnce(&Path) -> Result
     let parent = package.parent().unwrap_or(Path::new(""));
     fs::create_dir_all(parent)
         .with_context(|| format!("Could not create the folder {}.", parent.display()))?;
-    if package.exists() && !package.is_dir() {
-        bail!(
-            "{} already exists and is not a {kind} package — choose another name.",
-            package.display()
-        );
-    }
+    let previous = package_identity(package, manifest, true)?;
     let staging = parent.join(format!(".{basename}.staging-{}", unique_suffix()));
     fs::create_dir(&staging)
         .with_context(|| format!("Could not stage the {kind} at {}.", staging.display()))?;
-    let result = write(&staging).and_then(|()| swap_package(package, &staging));
+    let result = write(&staging).and_then(|()| {
+        // A media copy may take a while. Another instance could have
+        // published a newer version while this one was staging its files.
+        if package_identity(package, manifest, true)? != previous {
+            bail!("{} changed during save. Reload or save under a new name.", package.display());
+        }
+        swap_package(package, &staging)
+    });
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
@@ -1196,7 +1253,7 @@ impl MultiRigSession {
     /// previous package untouched on any error.
     pub fn save(&self, package: &Path) -> Result<()> {
         self.validate()?;
-        stage_package(package, "session", |staging| {
+        stage_package(package, "session", MULTI_RIG_FILE, |staging| {
             let manifest = MultiRigFile {
                 format: MULTI_RIG_FORMAT_VERSION,
                 session: self.clone(),
@@ -1353,7 +1410,7 @@ impl RigPreset {
 
     pub fn save(&self, package: &Path) -> Result<()> {
         self.validate()?;
-        stage_package(package, "saved rack", |staging| {
+        stage_package(package, "saved rack", RIG_PRESET_FILE, |staging| {
             let refs = write_state_files(staging, self.session.plugin_states())?;
             let manifest = RigPresetFile {
                 format: RIG_PRESET_FORMAT_VERSION,
@@ -1463,18 +1520,12 @@ struct RigPresetFile {
 
 /// Default directory for saved rig presets (sibling to `~/kabelsalat-sessions`).
 pub fn rig_presets_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(home).join("kabelsalat-rig-presets");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    crate::config::libraries::Library::Racks.load()
 }
 
 /// Default directory for saved FX chains (#429), beside the rig presets.
 pub fn fx_chains_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(home).join("kabelsalat-fx-chains");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    crate::config::libraries::Library::Fx.load()
 }
 
 /// The package path of the saved FX chain `name` in `dir`.
@@ -1490,11 +1541,7 @@ pub fn list_fx_chains(dir: &Path) -> Vec<String> {
 /// Delete a saved FX chain by name.
 pub fn delete_fx_chain(dir: &Path, name: &str) -> Result<()> {
     let path = fx_chain_path(dir, name)?;
-    if !path.exists() {
-        bail!("FX chain '{name}' does not exist");
-    }
-    fs::remove_dir_all(&path)?;
-    Ok(())
+    remove_package(&path, RIG_PRESET_FILE)
 }
 
 /// Sorted list of saved rig preset names in `dir`.
@@ -1569,11 +1616,7 @@ pub fn rig_preset_summaries(dir: &Path) -> Vec<RigPresetSummary> {
 /// Delete a saved rig preset package by name from `dir`.
 pub fn delete_rig_preset(dir: &Path, name: &str) -> Result<()> {
     let path = RigPreset::package_path(dir, name)?;
-    if !path.exists() {
-        bail!("saved rack '{name}' does not exist");
-    }
-    fs::remove_dir_all(&path)?;
-    Ok(())
+    remove_package(&path, RIG_PRESET_FILE)
 }
 
 // ---------------------------------------------------------------------------
@@ -1958,6 +2001,185 @@ mod tests {
         // Opaque, non-UTF8 bytes — the session must not interpret them.
         s.set_plugin_state(1, SURGE_ID, vec![0x00, 0xff, 0x80, 0x43, 0x4c, 0x41, 0x50, 0x01]);
         s
+    }
+
+    fn backing_session(paths: &[&Path]) -> Session {
+        use crate::setlist::{Part, Song};
+        let mut s = sample_session();
+        for path in paths {
+            let mut song = Song::new("Track", vec![Part::new("Main", vec![])]);
+            song.backing = Some(path.to_str().unwrap().into());
+            s.setlist.songs.push(song);
+        }
+        s
+    }
+
+    fn test_recording(value: f32) -> Vec<u8> {
+        crate::analysis::Clip { sample_rate: 48000, channels: 1, samples: vec![value; 480] }.wav()
+    }
+
+    #[test]
+    fn portable_backings_move_with_session_survive_autosave_and_save_as() {
+        let dir = test_dir("audio");
+        let pkg = dir.join("Gig.ksalat");
+        let track = dir.join("138 BPM.wav");
+        fs::write(&track, test_recording(0.5)).unwrap();
+        let original = backing_session(&[&track]);
+        original.save(&pkg).unwrap();
+        let manifest = |pkg: &Path| serde_json::from_slice::<Value>(&fs::read(pkg.join(SESSION_FILE)).unwrap()).unwrap();
+        assert_eq!(manifest(&pkg)["format"], 1); // old external sessions remain unchanged
+        assert_eq!(Session::load(&pkg).unwrap().setlist, original.setlist);
+        let packed = original.save_with_backings(&pkg, true).unwrap();
+        let json = manifest(&pkg);
+        assert_eq!(json["format"], 2);
+        assert!(!json.to_string().contains(dir.to_str().unwrap()));
+        assert_eq!(json["setlist"]["songs"][0]["backing"], "audio/138 BPM.wav");
+        assert_eq!(packed, Session::load(&pkg).unwrap().setlist);
+        assert_eq!(fs::read(&track).unwrap(), test_recording(0.5));
+        fs::remove_file(track).unwrap();
+        let moved = dir.join("Moved.ksalat");
+        fs::rename(&pkg, &moved).unwrap();
+        let mut s = Session::load(&moved).unwrap();
+        let media = s.setlist.songs[0].backing_file().unwrap().unwrap();
+        assert_eq!(media, moved.join("audio/138 BPM.wav"));
+        for i in 0..3 {
+            s.master_mute = i % 2 == 0;
+            s.save(&moved).unwrap();
+            assert_eq!(fs::read(&media).unwrap(), test_recording(0.5));
+        }
+        assert_eq!(crate::player::load_file(&media).unwrap().duration(), 0.01);
+        let copy = dir.join("Copy.ksalat");
+        let saved = s.save_with_backings(&copy, false).unwrap();
+        fs::write(media, test_recording(-0.2)).unwrap();
+        assert_eq!(fs::read(saved.songs[0].backing_file().unwrap().unwrap()).unwrap(), test_recording(0.5));
+        assert_eq!(saved, Session::load(&copy).unwrap().setlist);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_backings_deduplicate_bytes_without_clobbering_equal_names() {
+        let dir = test_dir("audio-names");
+        let pkg = dir.join("Gig.ksalat");
+        fs::create_dir(dir.join("more")).unwrap();
+        let a = dir.join("track.wav");
+        let b = dir.join("more/track.wav");
+        let c = dir.join("copy.wav");
+        fs::write(&a, test_recording(0.5)).unwrap();
+        fs::write(&b, test_recording(-0.5)).unwrap();
+        fs::copy(&a, &c).unwrap();
+        let saved = backing_session(&[&a, &b, &a, &c]).save_with_backings(&pkg, true).unwrap();
+        let refs: Vec<_> = saved.songs.iter().map(|s| s.backing.as_deref().unwrap()).collect();
+        assert_eq!(refs, ["audio/track.wav", "audio/track-2.wav", "audio/track.wav", "audio/track.wav"]);
+        assert_eq!(fs::read_dir(pkg.join("audio")).unwrap().count(), 2);
+        assert_eq!(fs::read(pkg.join(refs[1])).unwrap(), test_recording(-0.5));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_backings_fail_atomically_and_allow_missing_media_to_be_relinked() {
+        let dir = test_dir("audio-error");
+        let pkg = dir.join("Gig.ksalat");
+        let track = dir.join("track.wav");
+        fs::write(&track, test_recording(0.3)).unwrap();
+        backing_session(&[&track]).save_with_backings(&pkg, true).unwrap();
+        let old = fs::read(pkg.join(SESSION_FILE)).unwrap();
+        let broken = backing_session(&[&track, &dir.join("missing.mp3")]);
+        assert!(broken.save_with_backings(&pkg, true).is_err());
+        assert_eq!(fs::read(pkg.join(SESSION_FILE)).unwrap(), old);
+        assert_eq!(fs::read(pkg.join("audio/track.wav")).unwrap(), test_recording(0.3));
+        assert!(!broken.setlist.songs[0].is_embedded());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_file(pkg.join("audio/track.wav")).unwrap();
+        let mut s = Session::load(&pkg).unwrap();
+        assert!(s.save(&pkg).is_err());
+        assert_eq!(fs::read(pkg.join(SESSION_FILE)).unwrap(), old);
+        s.setlist.songs[0].backing = Some(track.to_str().unwrap().into());
+        s.save_with_backings(&pkg, true).unwrap();
+        assert_eq!(fs::read(pkg.join("audio/track.wav")).unwrap(), test_recording(0.3));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_backings_reject_traversal_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = test_dir("audio-escape");
+        let pkg = dir.join("Gig.ksalat");
+        let original = dir.join("track.wav");
+        fs::write(&original, test_recording(0.5)).unwrap();
+        backing_session(&[&original]).save_with_backings(&pkg, true).unwrap();
+        let path = pkg.join(SESSION_FILE);
+        let json = fs::read_to_string(&path).unwrap();
+        for reference in ["../track.wav", "audio/../track.wav", "audio/", "audio//track.wav", "audio/sub/track.wav", "audio/.", "audio/..", r"audio/..\\track.wav"] {
+            fs::write(&path, json.replace("audio/track.wav", reference)).unwrap();
+            assert!(Session::load(&pkg).is_err(), "{reference}");
+        }
+        fs::write(&path, &json).unwrap();
+        let media = pkg.join("audio/track.wav");
+        assert!(backing_session(&[&media]).save(&pkg).is_err());
+        let loaded = Session::load(&pkg).unwrap();
+        fs::remove_file(&media).unwrap();
+        symlink(&original, &media).unwrap();
+        assert!(loaded.save(&pkg).is_err());
+        assert!(Session::load(&pkg).is_err());
+        fs::remove_dir_all(pkg.join("audio")).unwrap();
+        symlink(&dir, pkg.join("audio")).unwrap();
+        assert!(Session::load(&pkg).is_err());
+        assert_eq!(fs::read(original).unwrap(), test_recording(0.5));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_writes_preserve_unrelated_folders_linked_packages_and_repositories() {
+        use std::os::unix::fs::symlink;
+        let dir = test_dir("library-collisions");
+        let linked = dir.join("linked-root");
+        let root = dir.join("Band");
+        fs::create_dir(&root).unwrap();
+        symlink(&root, &linked).unwrap();
+        let s = sample_session();
+        let pkg = linked.join("Live.ksalat");
+        s.save(&pkg).unwrap();
+        s.save(&pkg).unwrap();
+        let original = fs::read(pkg.join(SESSION_FILE)).unwrap();
+        let alias = linked.join("Shortcut.ksalat");
+        symlink(&pkg, &alias).unwrap();
+        let unrelated = linked.join("Photos.ksalat");
+        fs::create_dir(&unrelated).unwrap();
+        assert!(remove_package(&unrelated, SESSION_FILE).is_err());
+        fs::write(unrelated.join("keep"), b"unrelated").unwrap();
+        fs::create_dir(pkg.join(".git")).unwrap();
+        for path in [&alias, &unrelated, &pkg] {
+            assert!(s.save_with_backings(path, true).is_err());
+            assert!(remove_package(path, SESSION_FILE).is_err());
+        }
+        assert!(alias.is_symlink() && pkg.join(".git").is_dir());
+        assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"unrelated");
+        assert_eq!(fs::read(pkg.join(SESSION_FILE)).unwrap(), original);
+        for ext in [RIG_PRESET_EXT, FX_CHAIN_EXT] {
+            let package = linked.join(format!("Photo.{ext}"));
+            fs::create_dir(&package).unwrap();
+            fs::write(package.join("keep"), b"private").unwrap();
+            assert!(remove_package(&package, RIG_PRESET_FILE).is_err());
+            assert_eq!(fs::read(package.join("keep")).unwrap(), b"private");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_write_does_not_replace_a_concurrent_save_during_collection() {
+        let dir = test_dir("library-interleaved");
+        let pkg = dir.join("Live.ksalat");
+        let mut s = sample_session();
+        s.save(&pkg).unwrap();
+        let result = stage_package(&pkg, "session", SESSION_FILE, |staging| {
+            fs::write(staging.join(SESSION_FILE), b"stale")?;
+            s.name = "Concurrent".to_owned();
+            s.save(&pkg)
+        });
+        assert!(result.unwrap_err().to_string().contains("changed during save"));
+        assert_eq!(Session::load(&pkg).unwrap().name, "Concurrent");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2784,6 +3006,29 @@ mod tests {
         orphaned.validate().unwrap();
         assert!(orphaned.strip_knobs().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chart_timing_is_embedded_optional_and_survives_reload_without_the_wav() {
+        use crate::setlist::{ChartTimingInput, Part, Song};
+        let dir = test_dir("chart-timing");
+        let mut s = sample_session();
+        let mut song = Song::new("One", vec![Part::new("Main", vec![])]);
+        song.notes = "[A] [A] [Pause]".into();
+        song.backing = Some("/synthetic/missing.wav".into());
+        s.setlist.songs.push(song.clone());
+        song.chart_timing = ChartTimingInput::Tsv(
+            "seconds\tchord\tbar\tbeat\tsection\n0\tA\t0\t4\tPickup\n0.46\tA\t1\t1\tA\n1.334\tPause\t1\t3\tA".into()
+        ).resolve(&song.notes).unwrap();
+        s.setlist.songs.push(song);
+        let pkg = Session::package_path(&dir, "Timed").unwrap();
+        s.save(&pkg).unwrap();
+        let manifest: Value = serde_json::from_slice(&fs::read(pkg.join(SESSION_FILE)).unwrap()).unwrap();
+        let songs = &manifest["setlist"]["songs"];
+        assert!(songs[0].get("chart_timing").is_none());
+        assert_eq!(songs[1]["chart_timing"][1], json!({"seconds":0.46,"chord":"A","bar":1,"beat":1,"section":"A"}));
+        assert!(Session::load(&pkg).unwrap().same_content(&s));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

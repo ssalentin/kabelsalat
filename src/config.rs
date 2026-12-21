@@ -18,6 +18,8 @@
 
 use std::path::Path;
 
+pub mod libraries;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 

@@ -100,10 +100,16 @@ struct State {
     instrument_bound: Vec<crate::instruments::Bound>,
     /// Persistent per-port custom names for hardware MIDI inputs (`midi_input_names`).
     midi_input_names: std::collections::BTreeMap<String, String>,
+    /// Preserve the session's port keys when switching a sound and saving
+    /// headlessly. Numeric device ids alone would lose the keyboard on replug.
+    hw_ports: std::collections::BTreeMap<u32, String>,
     /// Single-rig preset directory (isolated in unit tests).
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
     sessions_dir: std::path::PathBuf,
+    /// Reconfiguring the browser must not redirect a same-name save.
+    open_session: Option<(String, std::path::PathBuf)>,
+    fx_chains_dir: std::path::PathBuf,
     /// Each rig's instrument-type mark by rig index (#198, headless
     /// mirror of the app's); `None` = the rig follows its instrument.
     rig_types: Vec<Option<crate::keyboard::KeyboardType>>,
@@ -136,8 +142,7 @@ struct McpServer {
 
 /// Default folder for saved session packages (`~/kabelsalat-sessions`).
 fn default_sessions_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-        .join("kabelsalat-sessions")
+    crate::config::libraries::Library::Sessions.load()
 }
 
 /// List saved `.ksalat` session names inside `dir` (sorted alphabetically).
@@ -415,6 +420,9 @@ struct ManageRacksArgs {
 /// Arguments for `manage_session`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ManageSessionArgs {
+    /// Save a portable session by copying the original backing audio into its package.
+    #[serde(default)]
+    collect_backings: bool,
     /// Session action: `save` | `load` | `load_template` | `undo` | `redo` | `set_rack_locked`.
     action: String,
     /// Session package name (`save`/`load`) or template name (`load_template`: `factory_piano` | `factory_epiano` | `ambient_pad` | `synth_lead` | `audio_input` | `demo` | `multi_rig`).
@@ -598,9 +606,9 @@ impl RouteMidiArgs {
 /// Arguments for `manage_setlist`.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ManageSetlistArgs {
-    /// Setlist action: `set_song` | `select_part` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
+    /// Setlist action: `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
     action: String,
-    /// 0-based song index (`set_song`, `select_part`).
+    /// 0-based song index (`set_song`, `select_part`, `select_sound`, `seek_chord`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     song: Option<usize>,
     /// 0-based part index (`select_part`).
@@ -624,12 +632,32 @@ struct ManageSetlistArgs {
     /// `set_song`: optional `{numerator, denominator}` (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     time_signature: Option<Option<Value>>,
-    /// `set_song`: WAV backing track path (null clears).
+    /// `set_song`: Backing track path (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     backing: Option<Option<String>>,
     /// `set_song`: song notes / ChordPro chart (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     notes: Option<Option<String>>,
+    /// `set_song`: one {seconds, chord, bar?, beat?, section?} per ChordPro tag
+    /// in order, TSV text, or {version:1, events:[{ms, chord?, rest?, bar?, beat?, section?}]}.
+    /// JSON chord numbers start at 1. Null or [] clears.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    chart_timing: Option<Option<crate::setlist::ChartTimingInput>>,
+    /// `set_song`: mutually exclusive preloaded sounds per hardware input. [] clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sound_variants: Option<Vec<crate::setlist::SoundGroup>>,
+    /// `select_sound`: instrument name from this song's sound_variants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instrument: Option<String>,
+    /// `select_sound`: absolute 0-based rack index in that instrument's group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rig: Option<u8>,
+    /// `seek_chord`: 0-based index into the active song's chart_timing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chord_index: Option<usize>,
+    /// `seek_chord` / `set_jumps`: player.file_id from inspect(what="status").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<u64>,
     /// Initial Show mode layout for this song (split, performance, musician or controls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_layout: Option<crate::setlist::StageLayout>,
@@ -642,7 +670,7 @@ struct ManageSetlistArgs {
     /// `add_song_from_session`: share matching instrument instances (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     share: Option<bool>,
-    /// `set_show_mode`: true opens Show mode; `set_show_control(show_action="song_of_program")`: enable/disable.
+    /// `set_show_mode` opens Show. `set_jumps` arms chart jumps for this song and file. `set_show_control(show_action="song_of_program")`: enable/disable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on: Option<bool>,
     /// `set_show_control`: `next_song` | `prev_song` | `next_part` | `prev_part` | `panic` |
@@ -679,8 +707,18 @@ struct ManageSetlistArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct TransportArgs {
     /// Transport action: `play` | `stop` | `set_node_playing` | `set_bpm` |
-    /// `set_time_signature` | `set_count_in` | `play_file` | `stop_file` | `set_player`.
+    /// `set_time_signature` | `set_count_in` | `play_file` | `pause_file` | `resume_file` | `stop_file` | `restart_file` | `set_ab_loop` | `clear_ab_loop` | `set_player`.
     action: String,
+    /// Current player.file_id from inspect status. Required for pause_file,
+    /// resume_file, restart_file, set_ab_loop and clear_ab_loop.
+    #[serde(default)]
+    file_id: Option<u64>,
+    /// set_ab_loop: first included position in the original file.
+    #[serde(default)]
+    start_seconds: Option<f64>,
+    /// set_ab_loop: first excluded position in the original file.
+    #[serde(default)]
+    end_seconds: Option<f64>,
     /// `set_node_playing`: metronome node id.
     #[serde(default)]
     node: Option<NodeId>,
@@ -702,7 +740,7 @@ struct TransportArgs {
     /// `set_count_in`: bars (1..=4, 0 disables).
     #[serde(default)]
     bars: Option<u8>,
-    /// `play_file`: absolute path to WAV file.
+    /// `play_file`: absolute path to a WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF file.
     #[serde(default)]
     path: Option<String>,
     /// `play_file`/`set_player`: mix level 0..1.
@@ -932,7 +970,16 @@ struct AudioSettingsArgs {
     /// `set_config`: autosave open session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     autosave: Option<bool>,
-    /// `set_config`: reopen last session on startup.
+    /// Existing absolute sessions folder. Null restores the default.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    sessions_dir: Option<Option<String>>,
+    /// Existing absolute rack preset folder. Null restores the default.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    rig_presets_dir: Option<Option<String>>,
+    /// Existing absolute FX chain folder. Null restores the default.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    fx_chains_dir: Option<Option<String>>,
+    /// Reopen last session on startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reopen_last_session: Option<bool>,
     /// `set_config`: reopen last rack on startup.
@@ -1019,6 +1066,9 @@ fn send_setlist_zones(st: &mut State) -> Result<(), String> {
 fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Session, String> {
     let mut s = crate::session::Session::new(name, st.graph.clone());
     let meta = rig_meta(st)?;
+    s.rig_devices = meta.iter().map(|m| m.midi_device).collect();
+    while s.rig_devices.last() == Some(&None) { s.rig_devices.pop(); }
+    s.set_hw_ports(st.hw_ports.clone());
     if meta.len() > 1 || meta.first().is_some_and(|m| !m.name.is_empty()) {
         s.rig_names = meta.into_iter().map(|m| m.name).collect();
     }
@@ -1055,14 +1105,24 @@ fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Se
     Ok(s)
 }
 
+fn recall_song_clock(st: &mut State) {
+    let Some((tempo, meter)) = st.setlist.current().map(|(song, _, _)| (song.bpm, song.time_sig)) else { return };
+    if let Some(bpm) = tempo {
+        let _ = send_cmd(st, Command::SetBpm { bpm: bpm.clamp(20.0, 300.0) });
+    }
+    if let Some(sig) = meter {
+        let _ = send_cmd(st, Command::SetTimeSignature { num: sig.num, den: sig.den });
+    }
+}
+
 fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Result<usize, String> {
     let (graphs, _) = control::split_rigs(&s.graph);
     let rig_count = graphs.len().max(1);
-    if (graphs.len() > 1 || !s.rig_names.is_empty()) && !graphs.is_empty() {
+    if (graphs.len() > 1 || !s.rig_names.is_empty() || !s.rig_devices.is_empty()) && !graphs.is_empty() {
         let rigs: Vec<Rig> = graphs.iter().enumerate().map(|(i, g)| {
             let name = s.rig_names.get(i).filter(|n| !n.trim().is_empty()).cloned()
                 .unwrap_or_else(|| format!("Rig {}", control::rig_letter(i)));
-            Rig::new(name, g.clone(), None)
+            Rig::new(name, g.clone(), s.rig_devices.get(i).copied().flatten())
         }).collect();
         send_cmd(st, Command::LoadRigs { rigs: rigs.clone(), active: 0 })?;
         st.graph = merge_rigs(&rigs);
@@ -1101,11 +1161,13 @@ fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Res
     for r in s.out_routes() {
         let _ = send_cmd(st, Command::SetOutRoute { source: r.source, to: Some(r.to) });
     }
+    st.hw_ports = s.hw_ports().clone();
     st.rig_types = s.rig_types;
     s.setlist.prune_to_graph(&st.graph);
     st.setlist = s.setlist;
     if st.setlist.active.is_some() {
         let _ = send_setlist_zones(st);
+        recall_song_clock(st);
     }
     Ok(rig_count)
 }
@@ -1138,6 +1200,8 @@ fn setlist_json(st: &State) -> Value {
             "backing": s.backing,
             "stage_layout": s.stage_layout,
             "notes": s.notes,
+            "chart_timing": s.chart_timing,
+            "sound_variants": s.sound_variants,
             "parts": parts,
         })
     }).collect();
@@ -1264,6 +1328,9 @@ fn headless_config_json(st: &State) -> Value {
         "show_controls": headless_show_controls(st),
         "session": {
             "autosave": st.autosave,
+            "sessions_dir": st.sessions_dir,
+            "rig_presets_dir": st.rig_presets_dir,
+            "fx_chains_dir": st.fx_chains_dir,
             "reopen_last_session": st.reopen_last_session,
             "last_session": crate::config::load_last_session(),
             "reopen_last_rig": st.reopen_last_rig,
@@ -1428,6 +1495,15 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     };
 
     let mut changed: Vec<&'static str> = Vec::new();
+    for (lib, path) in crate::config::libraries::apply(obj)? {
+        use crate::config::libraries::Library;
+        match lib {
+            Library::Sessions => st.sessions_dir = path,
+            Library::Racks => st.rig_presets_dir = path,
+            Library::Fx => st.fx_chains_dir = path,
+        }
+        changed.push(lib.field());
+    }
     let mut show_mode_dirty = false;
     if let Some(secs) = leave_hold {
         st.show_mode_cfg.leave_hold_secs = secs;
@@ -1526,8 +1602,25 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+fn check_headless_sounds(st: &State, groups: &[crate::setlist::SoundGroup], previous: &[crate::setlist::SoundGroup]) -> Result<(), String> {
+    let rigs = rig_meta(st)?;
+    crate::setlist::check_sound_groups(groups, previous, headless_rig_count(st), |r| {
+        rigs.get(r as usize).and_then(|r| r.midi_device)
+    })
+}
+
 fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Result<(), String> {
     use crate::setlist::{Part, PartRig, Song};
+    if let Some(groups) = &args.sound_variants { check_headless_sounds(st, groups, &[])?; }
+    // Validate against the proposed chart before mutating any fields.
+    let timing = args.chart_timing.as_ref().map(|input| {
+        let current = args.song.and_then(|i| st.setlist.songs.get(i));
+        let notes = match &args.notes {
+            Some(notes) => notes.as_deref().unwrap_or_default(),
+            None => current.map_or("", |s| s.notes.as_str()),
+        };
+        input.clone().map_or_else(|| Ok(Vec::new()), |input| input.resolve(notes))
+    }).transpose()?;
     let parse_sig = |v: &Value| -> Result<crate::transport::TimeSig, String> {
         let num = v.get("numerator").and_then(Value::as_u64).ok_or("time_signature.numerator required")?;
         let den = v.get("denominator").and_then(Value::as_u64).ok_or("time_signature.denominator required")?;
@@ -1596,9 +1689,12 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         }
         if let Some(b) = &args.backing {
             st.setlist.songs[idx].backing = crate::setlist::backing_path(b.as_deref())?;
+            st.setlist.songs[idx].backing_package = None;
         }
         if let Some(layout) = args.stage_layout { st.setlist.songs[idx].stage_layout = layout; }
         if let Some(notes) = &args.notes { st.setlist.songs[idx].notes = notes.clone().unwrap_or_default(); }
+        if let Some(timing) = timing { st.setlist.songs[idx].chart_timing = timing; }
+        if let Some(groups) = &args.sound_variants { st.setlist.songs[idx].sound_variants.clone_from(groups); }
         if let Some(to) = args.move_to {
             if to >= st.setlist.songs.len() {
                 return Err(format!("move_to {to} is out of range"));
@@ -1630,6 +1726,8 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         }
         if let Some(layout) = args.stage_layout { song.stage_layout = layout; }
         if let Some(notes) = &args.notes { song.notes = notes.clone().unwrap_or_default(); }
+        if let Some(timing) = timing { song.chart_timing = timing; }
+        if let Some(groups) = &args.sound_variants { song.sound_variants.clone_from(groups); }
         st.setlist.songs.push(song);
         Ok(())
     }
@@ -2189,22 +2287,17 @@ impl McpServer {
             Ok(s) => (s.rigs.len(), s.active),
             Err(_) => (0, 0),
         };
-        let tp = st
+        let (tp, player, master_mute) = st
             .graph_pub
             .as_ref()
             .and_then(|p| p.lock().ok())
-            .map(|g| g.transport);
+            .map(|g| (Some(g.transport), g.player, g.master_mute))
+            .unwrap_or_default();
         let (playing, counting_in, count_in_beat, count_in_enabled, count_in_bars, bpm) = match tp {
             Some(t) => (t.playing, t.counting_in, t.count_in_beat, t.count_in_enabled, t.count_in_bars, t.bpm),
             None => (st.playing, false, 0, st.count_in_enabled, st.count_in_bars, 96.0),
         };
         let time_sig = tp.map_or(crate::transport::TimeSig::FOUR_FOUR, |t| t.time_sig);
-        let master_mute = st
-            .graph_pub
-            .as_ref()
-            .and_then(|p| p.lock().ok())
-            .map(|g| g.master_mute)
-            .unwrap_or(false);
         let counters = crate::engine_info::EngineCounters::load();
         ok_json(json!({
             "nodes": st.graph.nodes.len(),
@@ -2213,6 +2306,7 @@ impl McpServer {
             "audio_live": st.audio_live,
             "output_level": level,
             "transport_playing": playing,
+            "player": player,
             "counting_in": counting_in,
             "count_in_beat": count_in_beat,
             "count_in_enabled": count_in_enabled,
@@ -3970,6 +4064,7 @@ impl McpServer {
         });
         st.graph = merged;
         if matches!(st.backend, Backend::Local(_)) {
+            st.hw_ports.clear();
             // Immediate consistency; the engine re-publishes the same state
             // when it drains the command at the next block boundary.
             if let Ok(mut s) = st.rigs.lock() {
@@ -4604,6 +4699,9 @@ impl McpServer {
                 preset.mix = g.mix[rig.min(control::MAX_RIGS - 1)];
             }
         }
+        if let Err(e) = crate::config::libraries::check_folder(&st.rig_presets_dir) {
+            return tool_err(format!("save_preset failed: {e}"));
+        }
         let path = match crate::session::RigPreset::package_path(&st.rig_presets_dir, &name) {
             Ok(p) => p,
             Err(e) => return tool_err(format!("{e:#}")),
@@ -4701,6 +4799,7 @@ impl McpServer {
         for x in s.sends() {
             let _ = send_cmd(&mut st, Command::SetSend { from: x.from, bus: x.bus, level: Some(x.level), pre: Some(x.pre) });
         }
+        st.open_session = None;
         st.setlist = s.setlist.clone();
         if st.setlist.active.is_some() {
             let _ = send_setlist_zones(&mut st);
@@ -4719,9 +4818,15 @@ impl McpServer {
 
     /// List saved FX chains (#429).
     fn list_fx_chains(&self) -> Result<CallToolResult, McpError> {
-        if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
-            return tool_err("inspect(what='fx_chains') needs the running app (kabelsalat mcp --attach)");
+        let st = self.state.lock().unwrap();
+        if !matches!(st.backend, Backend::Remote) {
+            let dir = st.fx_chains_dir.clone();
+            drop(st);
+            let chains: Vec<_> = crate::ui::list_chain_units(&dir).into_iter()
+                .map(|(name, units)| json!({"name": name, "units": units})).collect();
+            return ok_json(json!({"chains": chains}));
         }
+        drop(st);
         Self::ui_bridge_tool("inspect", json!({"what": "fx_chains"}))
     }
 
@@ -5085,13 +5190,8 @@ impl McpServer {
         if let Err(e) = send_setlist_zones(&mut st) {
             return tool_err(e);
         }
-        if let Some(song) = st.setlist.current().map(|(s, _, _)| s.clone()) {
-            if let Some(bpm) = song.bpm {
-                let _ = send_cmd(&mut st, Command::SetBpm { bpm });
-            }
-            if let Some(sig) = song.time_sig {
-                let _ = send_cmd(&mut st, Command::SetTimeSignature { num: sig.num, den: sig.den });
-            }
+        if st.setlist.current().is_some() {
+            recall_song_clock(&mut st);
             for pr in st.setlist.recalled_rigs() {
                 let _ = send_cmd(&mut st, Command::SetRigMix { rig: pr.rig, vol: Some(pr.level), pan: pr.pan, mute: None, solo: None });
             }
@@ -5451,11 +5551,11 @@ impl McpServer {
     }
 
     /// Save the current patch, knobs, rigs, mix, and setlist as a named session package (.ksalat).
-    fn save_session(&self, name: String) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
+    fn save_session(&self, name: String, collect_backings: bool) -> Result<CallToolResult, McpError> {
+        let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
             drop(st);
-            return Self::ui_bridge_tool("manage_session", json!({"action": "save", "name": name}));
+            return Self::ui_bridge_tool("manage_session", json!({"action": "save", "name": name, "collect_backings": collect_backings}));
         }
         let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
@@ -5465,12 +5565,21 @@ impl McpServer {
             Ok(s) => s,
             Err(e) => return tool_err(e),
         };
-        let path = match crate::session::Session::package_path(&st.sessions_dir, &trimmed) {
+        let root = st.open_session.as_ref().filter(|(n, _)| n == &trimmed)
+            .map_or_else(|| st.sessions_dir.clone(), |(_, dir)| dir.clone());
+        if let Err(e) = crate::config::libraries::check_folder(&root) {
+            return tool_err(format!("save_session failed: {e}"));
+        }
+        let path = match crate::session::Session::package_path(&root, &trimmed) {
             Ok(p) => p,
             Err(e) => return tool_err(format!("{e:#}")),
         };
-        if let Err(e) = sess.save(&path) {
-            return tool_err(format!("save_session failed: {e:#}"));
+        match sess.save_with_backings(&path, collect_backings) {
+            Ok(updated) => {
+                st.setlist = updated;
+                st.open_session = Some((trimmed.clone(), root));
+            }
+            Err(e) => return tool_err(format!("save_session failed: {e:#}")),
         }
         ok_json(json!({
             "saved": trimmed,
@@ -5498,6 +5607,7 @@ impl McpServer {
             Ok(n) => n,
             Err(e) => return tool_err(e),
         };
+        st.open_session = Some((name.trim().to_owned(), st.sessions_dir.clone()));
         ok_json(json!({
             "loaded": loaded_name,
             "rigs": rigs,
@@ -6036,7 +6146,7 @@ impl McpServer {
                 let Some(name) = args.name else {
                     return tool_err("manage_session(action='save') needs 'name'");
                 };
-                self.save_session(name)
+                self.save_session(name, args.collect_backings)
             }
             "load" => {
                 let Some(name) = args.name else {
@@ -6227,6 +6337,35 @@ impl McpServer {
     fn handle_manage_setlist(&self, args: ManageSetlistArgs) -> Result<CallToolResult, McpError> {
         match args.action.trim() {
             "set_song" => self.set_setlist_song(args),
+            "select_sound" => {
+                let mut st = self.state.lock().unwrap();
+                if matches!(st.backend, Backend::Remote) {
+                    drop(st);
+                    return Self::ui_bridge_tool("manage_setlist", json!(args));
+                }
+                let (Some(song), Some(instrument), Some(rig)) = (args.song, args.instrument, args.rig) else {
+                    return tool_err("select_sound needs song, instrument and rig");
+                };
+                let groups = match st.setlist.sound_choice(song, &instrument, rig) {
+                    Ok(groups) => groups,
+                    Err(e) => return tool_err(e),
+                };
+                if let Err(e) = check_headless_sounds(&st, &groups, &st.setlist.songs[song].sound_variants) {
+                    return tool_err(e);
+                }
+                let old = std::mem::replace(&mut st.setlist.songs[song].sound_variants, groups);
+                if let Err(e) = send_setlist_zones(&mut st) {
+                    st.setlist.songs[song].sound_variants = old;
+                    return tool_err(e);
+                }
+                ok_json(setlist_json(&st))
+            }
+            "seek_chord" | "set_jumps" => {
+                if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                    return tool_err(format!("{} needs the running app (kabelsalat mcp --attach)", args.action));
+                }
+                Self::ui_bridge_tool("manage_setlist", json!(args))
+            }
             "select_part" => self.select_setlist_part(args.step, args.song, args.part),
             "add_song_from_session" => {
                 let Some(session) = args.session else {
@@ -6242,7 +6381,7 @@ impl McpServer {
             }
             "set_show_control" => self.set_show_control(&args),
             other => tool_err(format!(
-                "unknown manage_setlist action '{other}' (use set_song|select_part|add_song_from_session|set_show_mode|set_show_control)"
+                "unknown manage_setlist action '{other}' (use set_song|select_part|select_sound|seek_chord|set_jumps|add_song_from_session|set_show_mode|set_show_control)"
             )),
         }
     }
@@ -6276,10 +6415,22 @@ impl McpServer {
                 };
                 self.play_file(path, args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm)
             }
-            "stop_file" => self.stop_file(),
+            "stop_file" if args.file_id.is_none() => self.stop_file(),
+            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "stop_file" => {
+                if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                    return tool_err(format!("{} needs the running app (kabelsalat mcp --attach)", args.action));
+                }
+                let Some(file) = args.file_id.filter(|id| *id != 0) else {
+                    return tool_err("Use the current player.file_id from inspect status");
+                };
+                Self::ui_bridge_tool("transport", json!({
+                    "action":args.action.trim(), "file_id":file,
+                    "start_seconds":args.start_seconds, "end_seconds":args.end_seconds
+                }))
+            }
             "set_player" => self.set_player(args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm),
             other => tool_err(format!(
-                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|stop_file|set_player)"
+                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|pause_file|resume_file|stop_file|restart_file|set_ab_loop|clear_ab_loop|set_player)"
             )),
         }
     }
@@ -6452,13 +6603,13 @@ impl McpServer {
     }
 
     /// Manage live setlist songs/parts, Show mode, and pedal/MIDI show controls.
-    #[tool(name = "manage_setlist", description = "Create or edit setlist songs/parts (splits, transpose, rig mix, backing track, notes, captured knobs), switch parts/songs seamlessly, import sessions as shared-instance songs, toggle Show mode, or bind hardware show controls (`show_action`). `action`: set_song | select_part | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_setlist", description = "Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_setlist(&self, Parameters(args): Parameters<ManageSetlistArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_setlist(args)
     }
 
     /// Control master transport, tempo, time signature, count-in, and backing-track player.
-    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track WAV file player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | stop_file | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | pause_file | resume_file | stop_file | restart_file | set_ab_loop | clear_ab_loop | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn transport(&self, Parameters(args): Parameters<TransportArgs>) -> Result<CallToolResult, McpError> {
         self.handle_transport(args)
     }
@@ -6535,10 +6686,10 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `collapse_strip`, `set_strip_knob`.
 - **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, \
 `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name`.
-- **`manage_setlist`**: `set_song`, `select_part`, `add_song_from_session`, `set_show_mode`, \
+- **`manage_setlist`**: `set_song`, `select_part`, `select_sound`, `seek_chord`, `set_jumps`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
-`set_count_in`, `play_file`, `stop_file`, `set_player`.
+`set_count_in`, `play_file`, `pause_file`, `resume_file`, `stop_file`, `restart_file`, `set_ab_loop`, `clear_ab_loop`, `set_player`.
 - **`play_notes`**: `play_note`, `note_on`, `note_off`, `panic`, `set_octave`, \
 `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`.
 - **`macros`**: `set`, `delete`, `set_morph` (`--attach` only).
@@ -7175,8 +7326,11 @@ pub fn run() -> anyhow::Result<()> {
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
         midi_input_names: crate::config::load_midi_input_names(),
+        hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
+        open_session: None,
+        fx_chains_dir: crate::session::fx_chains_dir(),
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
         show_mode_cfg: crate::config::load_show_mode(),
@@ -7224,8 +7378,11 @@ pub fn run_attach() -> anyhow::Result<()> {
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
         midi_input_names: crate::config::load_midi_input_names(),
+        hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
+        open_session: None,
+        fx_chains_dir: crate::session::fx_chains_dir(),
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
         show_mode_cfg: crate::config::load_show_mode(),
@@ -7342,11 +7499,18 @@ mod tests {
             cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
-        midi_input_names: crate::config::load_midi_input_names(),
-            rig_presets_dir: std::env::var_os("CARGO_TARGET_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join(format!("test-mcp-rig-presets-{}", std::process::id())),
+            midi_input_names: crate::config::load_midi_input_names(),
+            hw_ports: Default::default(),
+            rig_presets_dir: {
+                let dir = std::env::var_os("CARGO_TARGET_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(format!("test-mcp-rig-presets-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            },
+            fx_chains_dir: crate::config::libraries::Library::Fx.default_dir(),
+            open_session: None,
             sessions_dir: {
                 static SESS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let dir = std::env::var_os("CARGO_TARGET_DIR")
@@ -7355,6 +7519,7 @@ mod tests {
                     .join("test-mcp-sessions")
                     .join(format!("{}-{}", std::process::id(), SESS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
                 let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
                 dir
             },
             rig_types: Vec::new(),
@@ -8060,6 +8225,101 @@ mod tests {
     }
 
     #[test]
+    fn chart_timing_mcp_accepts_tsv_json_and_arrays_and_rejects_partial_updates() {
+        let (server, _engine) = local_server();
+        let edit = |v| server.manage_setlist(Parameters(serde_json::from_value(v).unwrap()));
+        let added = tool_json(&edit(json!({
+            "action":"set_song","name":"First","notes":"[G] [G]",
+            "chart_timing":"seconds\tchord\n0\tG\n2.123\tG"
+        })));
+        assert_eq!(added["songs"][0]["chart_timing"][1]["seconds"], 2.123);
+        let bad = edit(json!({
+            "action":"set_song","song":0,"name":"Bad","notes":"[A]",
+            "chart_timing":[{"seconds":1.3,"chord":"D"}]
+        })).unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        let saved = tool_json(&server.get_setlist());
+        assert_eq!(saved["songs"], added["songs"]);
+        let versioned = tool_json(&edit(json!({
+            "action":"set_song","song":0,
+            "chart_timing":{"version":1,"events":[
+                {"ms":100,"chord":1},{"ms":250,"rest":true},{"ms":435,"chord":2}
+            ]}
+        })));
+        let track = &versioned["songs"][0]["chart_timing"];
+        assert_eq!(track[1]["chord"], "");
+        assert_eq!(track[2]["seconds"], 0.435);
+        let invalid = edit(json!({
+            "action":"set_song","song":0,"notes":"[B]",
+            "chart_timing":{"version":1,"events":[{"ms":0,"chord":2}]}
+        })).unwrap();
+        assert_eq!(invalid.is_error, Some(true));
+        assert_eq!(tool_json(&server.get_setlist())["songs"], versioned["songs"]);
+        let updated = tool_json(&edit(json!({
+            "action":"set_song","song":0,"notes":"[Bm]",
+            "chart_timing":[{"seconds":0.4,"chord":"Bm"}]
+        })));
+        assert_eq!(updated["songs"][0]["chart_timing"][0]["chord"], "Bm");
+        let cleared = tool_json(&edit(json!({"action":"set_song","song":0,"chart_timing":null})));
+        assert_eq!(cleared["songs"][0]["chart_timing"], json!([]));
+        assert_eq!(cleared["songs"][0]["notes"], "[Bm]");
+        assert_eq!(edit(json!({"action":"seek_chord","song":0,"file_id":1,"chord_index":0})).unwrap().is_error, Some(true));
+        let status = tool_json(&server.get_status());
+        assert_eq!(status["player"]["loaded"], false);
+        assert_eq!(status["player"]["position_seconds"], 0.0);
+    }
+
+    #[test]
+    fn sound_choices_mcp_are_saved_with_their_input_and_apply_to_the_active_song() {
+        let (server, mut engine) = local_server();
+        let load = ManageRacksArgs {
+            action: "load_rigs".into(),
+            rigs: Some([2, 7, 2, 7].into_iter().enumerate().map(|(i, d)| RigArg {
+                name: format!("Sound {i}"), graph: rig_graph_json("Strings"), midi_device: Some(d),
+            }).collect()),
+            ..Default::default()
+        };
+        tool_json(&server.manage_racks(Parameters(load)));
+        engine.render(&mut [0.0; 128], 2);
+        let edit = |args| server.manage_setlist(Parameters(serde_json::from_value(args).unwrap()));
+        let added = tool_json(&edit(json!({
+            "action":"set_song","name":"Duo",
+            "parts":[{"name":"Main","rigs":[{"rig":0},{"rig":1}]}],
+            "sound_variants":[{"instrument":"Organ","rigs":[0,2],"selected":0},{"instrument":"Piano","rigs":[1,3],"selected":1}]
+        })));
+        let bad = edit(json!({
+            "action":"set_song","song":0,"name":"Bad",
+            "sound_variants":[{"instrument":"Organ","rigs":[0,1],"selected":1}]
+        })).unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert_eq!(tool_json(&server.get_setlist())["songs"], added["songs"]);
+        let choose = |rig| edit(json!({"action":"select_sound","song":0,"instrument":"Organ","rig":rig}));
+        assert_eq!(choose(2).unwrap().is_error, Some(true), "inactive song");
+        tool_json(&edit(json!({"action":"select_part","song":0,"part":0})));
+        assert_eq!(choose(3).unwrap().is_error, Some(true), "different input");
+        let selected = tool_json(&choose(2));
+        assert_eq!(selected["songs"][0]["sound_variants"][0]["selected"], 2);
+        engine.render(&mut [0.0; 128], 2);
+        {
+            let mut st = server.state.lock().unwrap();
+            let mut session = capture_headless_session(&st, "Duo").unwrap();
+            session.set_hw_ports([(2, "Stage Organ".into()), (7, "Stage Piano".into())].into());
+            assert_eq!(session.rig_devices, [Some(2), Some(7), Some(2), Some(7)]);
+            assert_eq!(session.setlist.songs[0].sound_variants[0].selected, 2);
+            assert!(!session.setlist.active_zones()[0].live);
+            assert!(session.setlist.active_zones()[1].live && session.setlist.active_zones()[2].live);
+            apply_headless_session(&mut st, session).unwrap();
+        }
+        engine.render(&mut [0.0; 128], 2);
+        assert_eq!(tool_json(&choose(0))["songs"][0]["sound_variants"][0]["selected"], 0);
+        let saved = capture_headless_session(&server.state.lock().unwrap(), "Duo").unwrap();
+        assert_eq!(saved.hw_ports()[&2], "Stage Organ");
+        assert_eq!(saved.hw_ports()[&7], "Stage Piano");
+        let cleared = tool_json(&edit(json!({"action":"set_song","song":0,"sound_variants":[]})));
+        assert_eq!(cleared["songs"][0]["sound_variants"], json!([]));
+    }
+
+    #[test]
     fn setlist_tools_drive_engine_headless() {
         let (server, mut engine) = local_server();
         let mut buf = vec![0.0f32; 480 * 2];
@@ -8369,6 +8629,62 @@ mod tests {
         })));
         assert!(listed.get("vst3").is_some(), "{listed}");
         assert!(listed.get("vst3_count").is_some(), "{listed}");
+    }
+
+    #[test]
+    fn headless_portable_backings_follow_the_open_session_across_library_changes() {
+        let (server, mut engine) = local_server();
+        let base = server.state.lock().unwrap().sessions_dir.clone();
+        let track = base.join("jam.wav");
+        std::fs::write(&track, crate::analysis::Clip {
+            channels: 1, sample_rate: 48000, samples: vec![0.1; 480],
+        }.wav()).unwrap();
+        let mut song = crate::setlist::Song::new("Jam", vec![crate::setlist::Part::new("Main", vec![])]);
+        song.backing = Some(track.display().to_string());
+        song.bpm = Some(138.0);
+        song.time_sig = Some(crate::transport::TimeSig { num: 6, den: 8 });
+        server.state.lock().unwrap().setlist.songs.push(song);
+        server.state.lock().unwrap().setlist.select(0, 0).unwrap();
+        let manage = |args| tool_json(&server.manage_session(Parameters(serde_json::from_value(args).unwrap())));
+        manage(json!({"action":"save", "name":"Show", "collect_backings":true}));
+        std::fs::remove_file(track).unwrap();
+        manage(json!({"action":"load", "name":"Show"}));
+        engine.render(&mut [0.0; 512], 2);
+        let t = engine.transport();
+        assert_eq!((t.bpm, t.sig.num, t.sig.den), (138.0, 6, 8));
+        assert!(!t.playing);
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let args = serde_json::from_value(json!({"action":"set_config", "sessions_dir":other})).unwrap();
+        tool_json(&server.audio_settings(Parameters(args)));
+        assert_eq!(manage(json!({"action":"save", "name":"Show"}))["path"], json!(base.join("Show.ksalat")));
+        assert!(!other.join("Show.ksalat").exists());
+        manage(json!({"action":"save", "name":"Second"}));
+        let copied = crate::session::Session::load(&other.join("Second.ksalat")).unwrap();
+        assert_eq!(copied.setlist.songs[0].backing.as_deref(), Some("audio/jam.wav"));
+        crate::player::load_file(&copied.setlist.songs[0].backing_file().unwrap().unwrap()).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn library_folders_govern_headless_saves_and_listings() {
+        let (server, _engine) = local_server();
+        let base = server.state.lock().unwrap().sessions_dir.clone();
+        let [sessions, racks, fx] = ["sessions", "racks", "fx"].map(|s| base.join(s));
+        for dir in [&sessions, &racks, &fx] { std::fs::create_dir_all(dir).unwrap(); }
+        let args: AudioSettingsArgs = serde_json::from_value(json!({
+            "action":"set_config", "sessions_dir": sessions, "rig_presets_dir": racks, "fx_chains_dir": fx
+        })).unwrap();
+        tool_json(&server.audio_settings(Parameters(args)));
+        let config = tool_json(&server.inspect(Parameters(InspectArgs::what("config"))));
+        assert_eq!(config["session"]["rig_presets_dir"], json!(racks));
+        assert_eq!(config["session"]["fx_chains_dir"], json!(fx));
+        let result = tool_json(&server.manage_session(Parameters(ManageSessionArgs {
+            action: "save".into(), name: Some("Session".into()), ..Default::default()
+        })));
+        assert_eq!(result["path"], json!(sessions.join("Session.ksalat")));
+        assert_eq!(tool_json(&server.inspect(Parameters(InspectArgs::what("fx_chains"))))["chains"], json!([]));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

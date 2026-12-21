@@ -9,6 +9,10 @@
 
 mod controls;
 mod instances;
+mod sounds;
+mod timing;
+pub(crate) use sounds::{check_sound_groups, SoundGroup};
+pub(crate) use timing::{validate_chart_timing, ChartCue, ChartTimingInput};
 pub use controls::msg_label;
 pub(crate) use controls::{control_json, parse_show_control_args, ParsedShowControl};
 #[allow(unused_imports)]
@@ -83,8 +87,8 @@ impl PartRig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     pub name: String,
-    /// Rigs that take new notes in this part. Rigs absent from this list are
-    /// gated (`live: false`) while their held notes and effect tails ring out.
+    /// Default rigs for this part. A song's sound choice can take a listed
+    /// rig's place. Closed gates still pass releases and let tails ring out.
     #[serde(default)]
     pub rigs: Vec<PartRig>,
     /// Stored knob values for the rigs in this part, recalled on switch.
@@ -112,7 +116,7 @@ impl Part {
         }
     }
 
-    /// Build the 8-slot zone table for `Command::SetRigZones`.
+    /// Build the base zone table before applying the song's sound choices.
     pub fn zones(&self) -> [RigZone; MAX_RIGS] {
         let mut zones = [RigZone { live: false, ..RigZone::OPEN }; MAX_RIGS];
         for pr in &self.rigs {
@@ -206,13 +210,23 @@ pub struct Song {
     /// Ordered sections of the song (at least one).
     #[serde(default)]
     pub parts: Vec<Part>,
-    /// The backing-track file (absolute path to a WAV) the file player
-    /// starts when the song is selected (#278).
+    /// External absolute path or a package-relative audio/<file> reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<String>,
+    /// Origin of an embedded file. Never serialize machine-specific roots.
+    #[serde(skip)]
+    pub(crate) backing_package: Option<std::path::PathBuf>,
     /// Optional lyrics or ChordPro chart shown in Show mode.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// One source timestamp per ChordPro tag plus optional silent intervals.
+    /// Independent of the live parts, which may change the rack mix and routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chart_timing: Vec<ChartCue>,
+    /// Mutually exclusive sounds per hardware instrument. Each part still
+    /// lists its ordinary default rack so earlier sessions work unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sound_variants: Vec<SoundGroup>,
 }
 
 impl Song {
@@ -224,7 +238,10 @@ impl Song {
             time_sig: None,
             parts,
             backing: None,
+            backing_package: None,
             notes: String::new(),
+            chart_timing: Vec::new(),
+            sound_variants: Vec::new(),
         }
     }
 }
@@ -413,14 +430,9 @@ impl Setlist {
     /// active part).
     pub fn active_zones(&self) -> [RigZone; MAX_RIGS] {
         match self.current() {
-            Some((_, part, _)) => part.zones(),
+            Some((song, part, _)) => song.zones_for(part),
             None => [RigZone::OPEN; MAX_RIGS],
         }
-    }
-
-    /// The zone table of `part`.
-    pub fn zones_of(&self, part: &Part) -> [RigZone; MAX_RIGS] {
-        part.zones()
     }
 
     /// The active part's rig entries (fader level, pan, key range).
@@ -486,7 +498,7 @@ impl Setlist {
             .iter()
             .enumerate()
             .flat_map(|(i, song)| {
-                song.parts.iter().map(move |part| ShowPart { song: i, zones: part.zones() })
+                song.parts.iter().map(move |part| ShowPart { song: i, zones: song.zones_for(part) })
             })
     }
 
@@ -793,6 +805,7 @@ impl Setlist {
     ) -> Self {
         let mut out = self.clone();
         for song in &mut out.songs {
+            song.remap_sounds(&rig_map);
             for part in &mut song.parts {
                 let mut rigs = Vec::with_capacity(part.rigs.len());
                 for pr in &part.rigs {
@@ -844,6 +857,7 @@ impl Setlist {
     pub fn prune_to_graph(&mut self, graph: &Graph) {
         let has_rig = |r: u8| graph.nodes.iter().any(|n| n.rig == r);
         for song in &mut self.songs {
+            song.remap_sounds(|r| has_rig(r).then_some(r));
             for part in &mut song.parts {
                 part.rigs.retain(|pr| has_rig(pr.rig));
                 part.params.retain(|p| graph.node(p.node).is_some());
@@ -935,6 +949,9 @@ impl Setlist {
             }
             if song.parts.is_empty() {
                 bail!("Setlist song '{}' needs at least one part.", song.name);
+            }
+            if let Err(message) = sounds::check_layout(&song.sound_variants, |rig| graph.nodes.iter().any(|n| n.rig == rig)) {
+                bail!("Setlist song '{}'. {message}", song.name);
             }
             if let Some(bpm) = song.bpm {
                 if !bpm.is_finite() || !(20.0..=300.0).contains(&bpm) {
@@ -1034,7 +1051,7 @@ pub fn backing_path(path: Option<&str>) -> Result<Option<String>, String> {
     match path.map(str::trim).filter(|p| !p.is_empty()) {
         None => Ok(None),
         Some(p) if std::path::Path::new(p).is_absolute() => Ok(Some(p.to_string())),
-        Some(p) => Err(format!("backing must be the absolute path of a WAV file, not '{p}'")),
+        Some(p) => Err(format!("backing must be the absolute path of an audio file, not '{p}'")),
     }
 }
 

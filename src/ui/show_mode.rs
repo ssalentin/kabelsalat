@@ -15,8 +15,12 @@ use super::*;
 use crate::setlist::StageLayout;
 mod controls;
 
+mod backing;
+use backing::Pick;
 mod chart;
 mod jump;
+mod sounds;
+mod timeline;
 
 /// How long Esc is held before letting go of it leaves.
 #[cfg(test)]
@@ -37,13 +41,21 @@ pub(super) struct ShowMode {
     esc_since: Option<f32>,
     /// `ui_time` of the last Panic.
     panic_at: Option<f32>,
+    /// A rejected on-stage command replaces the shortcut hint briefly.
+    error: Option<(f32, String)>,
     /// Where Panic was drawn last.
     pub(super) panic_rect: Option<Rect>,
     /// Vertical scroll offset (points) for the active song's notes/chart.
     notes_scroll_y: f32,
     /// Song index that `notes_scroll_y` belongs to (resets on song switch).
     notes_song: Option<usize>,
+    /// Never persisted. Permission is valid only for this song and decode.
+    pub(super) jumps_enabled: bool,
+    file_song: Option<(usize, u64)>,
+    pick: Pick,
+    pick_was_following: bool,
     chart: chart::Chart,
+    timeline: timeline::Timeline,
     layout_override: Option<StageLayout>,
     jump: Option<jump::Jump>,
 }
@@ -89,9 +101,12 @@ struct Regions {
 
 fn regions(screen: Rect, meter_rows: usize) -> Regions {
     let margin = if screen.width() < 900.0 { 16.0 } else { 24.0 };
-    let gap = 16.0;
-    let r = screen.shrink(margin);
-    let (top_h, next_h, bottom_h) = (48.0, 64.0, 80.0);
+    // At practice-window heights, reclaim spacing before shrinking the
+    // playing chord. The full transport and two sound groups can coexist.
+    let short = screen.height() < 650.0;
+    let gap = if short { 8.0 } else { 16.0 };
+    let r = screen.shrink2(Vec2::new(margin, if short { 10.0 } else { margin }));
+    let (top_h, next_h, bottom_h) = if short { (40.0, 46.0, 80.0) } else { (48.0, 64.0, 80.0) };
     let meters_h = meter_rows as f32 * (METER_ROW_H + METER_GAP) - METER_GAP;
     let top = Rect::from_min_size(r.min, Vec2::new(r.width(), top_h));
     let bottom = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - bottom_h), r.max);
@@ -306,7 +321,11 @@ impl DemoApp {
             self.cc_learn = None;
             self.show_learn = None;
             self.show_mode = Some(ShowMode::default());
+            self.sync_show_backing();
         } else {
+            if let Some((_, file)) = self.show_mode.as_ref().filter(|s| s.jumps_enabled).and_then(|s| s.file_song) {
+                let _ = self.player_action(file, crate::control::PlayerAction::SetJumps { enabled: false });
+            }
             self.show_mode = None;
         }
     }
@@ -398,6 +417,7 @@ impl DemoApp {
         if scroll_delta != 0.0 {
             if let Some(show) = &mut self.show_mode {
                 show.notes_scroll_y = (show.notes_scroll_y + scroll_delta).max(0.0);
+                show.chart.manual_scroll();
             }
         }
         self.update(dt);
@@ -417,8 +437,9 @@ impl DemoApp {
             let was_down = show.esc_since.is_some();
             let held_out = show.esc_since.is_some_and(|t| now - t >= hold_secs);
             show.esc_since = if esc { Some(show.esc_since.unwrap_or(now)) } else { None };
-            if !esc && (was_down || esc_released) && !held_out && self.tuner_on {
-                close_tuner = true;
+            if !esc && (was_down || esc_released) && !held_out {
+                if self.tuner_on { close_tuner = true; }
+                else { show.cancel_pick(); }
             }
             !esc && held_out
         });
@@ -437,6 +458,46 @@ impl DemoApp {
         let idx = song.map(|(_, _, pos)| pos.song);
         self.show_mode.as_ref().filter(|s| s.notes_song == idx).and_then(|s| s.layout_override)
             .unwrap_or_else(|| song.map(|(s, _, _)| s.stage_layout).unwrap_or_default())
+    }
+
+    /// The decode request and the engine snapshot must agree. In particular,
+    /// a failed or still loading replacement cannot seek the old buffer.
+    fn song_player(&self) -> Option<crate::engine::PlayerPub> {
+        let (song, _, _) = self.setlist.current()?;
+        let (id, path) = self.player_request.as_ref()?;
+        let p = self.player;
+        // An embedded file is relative on disk, while the decoder receives
+        // its absolute path. Compare lexically without filesystem I/O here.
+        let reference = song.backing.as_deref()?;
+        let same = match song.backing_package.as_deref() {
+            Some(root) => std::path::Path::new(path).strip_prefix(root).is_ok_and(|p| p == std::path::Path::new(reference)),
+            None => path == reference,
+        };
+        (p.loaded && p.file != 0 && p.file == *id && same
+            && p.duration.is_finite() && p.duration > 0.0 && p.pos.is_finite() && p.pos >= 0.0)
+            .then_some(p)
+    }
+
+    /// Only the backing clock changes. The engine checks the load id again when
+    /// the request reaches the render block, even if a new file just arrived.
+    pub(super) fn seek_chord(&mut self, song_index: usize, file: u64, index: usize) -> Result<f64, String> {
+        self.sync_show_backing();
+        if self.show_mode.as_ref().is_some_and(|s| !s.jumps_enabled || s.file_song != Some((song_index, file))) {
+            return Err("Turn on Jumps for this song first.".into());
+        }
+        let (song, _, pos) = self.setlist.current().ok_or("Select a song first.")?;
+        let player = self.song_player().filter(|p| p.file == file && pos.song == song_index)
+            .ok_or("The song's backing track is not loaded.")?;
+        crate::setlist::validate_chart_timing(&song.chart_timing, &crate::setlist::parse_chart(&song.notes))?;
+        if song.chart_timing.last().is_some_and(|c| c.seconds >= player.duration) {
+            return Err("Timing exceeds track duration.".into());
+        }
+        let seconds = song.chart_timing.get(index).ok_or("No such timed chord.")?.seconds;
+        self.send_player(Command::SeekPlayer { file, seconds })?;
+        if let Some(show) = &mut self.show_mode {
+            show.chart.resume_follow();
+        }
+        Ok(seconds)
     }
 
     fn board(&self) -> Board {
@@ -510,6 +571,12 @@ impl DemoApp {
         Some(self.time_sig.beat_in_bar(beats).0 + 1)
     }
 
+    fn show_error(&mut self, message: String) {
+        if let Some(show) = &mut self.show_mode {
+            show.error = Some((self.ui_time, message));
+        }
+    }
+
     fn show_paint(&mut self, ui: &mut egui::Ui) {
         let screen = ui.ctx().content_rect();
         let p = ui.painter().clone();
@@ -524,7 +591,9 @@ impl DemoApp {
         let meters = std::iter::once(("Master", board.master, Some(board.master_peak)))
             .chain(board.rigs.iter().map(|(n, l)| (n.as_str(), *l, None)))
             .take(cols * fit_rows);
-        let reg = regions(screen, (board.rigs.len() + 1).div_ceil(cols).min(fit_rows));
+        let mut reg = regions(screen, (board.rigs.len() + 1).div_ceil(cols).min(fit_rows));
+        let sounds = self.setlist.current().filter(|(song, _, _)| !song.sound_variants.is_empty())
+            .map(|_| reg.sound_strip());
 
         // Top: what this screen is, live status indicators, and the clock.
         let lock = if reg.top.width() < 900.0 { "Show · locked" } else { "Show mode · editing locked" };
@@ -569,6 +638,32 @@ impl DemoApp {
         let jumping = self.show_mode.as_ref().is_some_and(|s| s.jump.is_some());
         let controls = !jumping && layout == StageLayout::Controls;
         let large = controls || (!jumping && board.has_notes && layout == StageLayout::Musician);
+        self.sync_show_backing();
+        let player = self.song_player();
+        let mut position = None;
+        let mut timing_warning = None;
+        if let Some(show) = &mut self.show_mode {
+            if show.notes_song != board.song_idx {
+                show.layout_override = None;
+                show.notes_song = board.song_idx;
+                show.notes_scroll_y = 0.0;
+                show.chart = chart::Chart::default();
+                show.timeline = timeline::Timeline::default();
+            }
+            if board.has_notes && !jumping && !controls {
+                if let Some((song, _, _)) = self.setlist.current().filter(|(s, _, _)| !s.chart_timing.is_empty()) {
+                    show.timeline.update(song);
+                    match show.timeline.position(player, song, self.bpm) {
+                        Ok(p) => position = Some(p),
+                        Err(warning) => timing_warning = Some(warning),
+                    }
+                }
+            }
+        }
+        if position.is_none() {
+            if let Some(show) = &mut self.show_mode { show.cancel_pick(); }
+        }
+        self.backing_bar(ui, &mut reg.hero, position.is_some());
         let (mut hero, notes_rect) = if large || ((jumping || board.has_notes) && reg.hero.width() < 760.0 && reg.hero.height() < 280.0) {
             let header = Rect::from_min_size(reg.hero.min, Vec2::new(reg.hero.width(), (reg.hero.height() * 0.32).min(118.0)));
             (header, Some(Rect::from_min_max(Pos2::new(reg.hero.left(), header.bottom() + 10.0), reg.hero.max)))
@@ -591,27 +686,33 @@ impl DemoApp {
         };
         let hero_radius = if notes_rect.is_some() { 24.0 } else { 36.0 };
         p.rect_filled(hero, hero_radius, theme::DARK_PANEL);
-        if !large && hero.height() >= 264.0 {
+        if position.is_none() && !large && hero.height() >= 264.0 {
             if let Some((song, _, pos)) = self.setlist.current().filter(|(s, _, _)| s.parts.len() > 1) {
                 paint_parts(&p, hero, song, pos.part);
                 hero.max.y -= 76.0;
             }
         }
-        paint_title(&p, &board, hero);
+        if let Some(at) = &position {
+            at.paint(&p, hero);
+        } else {
+            paint_title(&p, &board, hero);
+        }
 
+        let mut seek = None;
         if let Some(show) = &mut self.show_mode {
-            if show.notes_song != board.song_idx {
-                show.layout_override = None;
-                show.notes_song = board.song_idx;
-                show.notes_scroll_y = 0.0;
-                show.chart = chart::Chart::default();
-            }
             if let Some(rect) = notes_rect.filter(|_| !controls) {
                 if let Some(jump) = &mut show.jump {
                     jump.paint(&p, rect, &self.setlist);
                 } else if let Some((song, _, pos)) = self.setlist.current() {
-                    show.draw_chart(ui, rect, song, pos.part, large);
+                    if let Some(i) = show.draw_chart(ui, rect, song, pos.part, large, position.as_ref(), timing_warning) {
+                        seek = Some((pos.song, i));
+                    }
                 }
+            }
+        }
+        if let (Some((song, index)), Some(at)) = (seek, &position) {
+            if let Err(message) = self.chart_gesture(song, at.file, index) {
+                self.show_error(message);
             }
         }
 
@@ -621,8 +722,9 @@ impl DemoApp {
 
         // Next part / next song.
         let next = reg.next;
-        match (&board.next_part, &board.next) {
-            (Some(np), Some(ns)) => {
+        match (&position, &board.next_part, &board.next) {
+            (Some(at), _, _) => at.paint_next(&p, next, &board),
+            (_, Some(np), Some(ns)) => {
                 let split_x = next.left() + (next.width() * 0.44).round();
                 let l_cap = caption(&p, Pos2::new(next.left(), next.center().y - 9.0), "Next part", 16.0, theme::INK_2);
                 let np_x = next.left() + l_cap.x + 12.0;
@@ -637,13 +739,13 @@ impl DemoApp {
                 let ns_g = fitted(&p, ns, 38.0, 20.0, ns_w, theme::INK);
                 p.galley(Pos2::new(ns_x, next.center().y - ns_g.size().y / 2.0), ns_g, theme::INK);
             }
-            (Some(np), None) => {
+            (_, Some(np), None) => {
                 let label = caption(&p, Pos2::new(next.left(), next.center().y - 11.0), "Next part", 20.0, theme::INK_2);
                 let name_x = next.left() + label.x + 20.0;
                 let name = fitted(&p, np, 44.0, 24.0, (next.right() - name_x).max(40.0), theme::LIVE_TEAL);
                 p.galley(Pos2::new(name_x, next.center().y - name.size().y / 2.0), name, theme::LIVE_TEAL);
             }
-            (None, _) => {
+            (_, None, _) => {
                 let label = caption(&p, Pos2::new(next.left(), next.center().y - 11.0), "Next", 20.0, theme::INK_2);
                 let name_x = next.left() + label.x + 20.0;
                 let (text, color) = match &board.next {
@@ -663,12 +765,22 @@ impl DemoApp {
                 Pos2::new(reg.meters.left() + col as f32 * (col_w + 24.0), reg.meters.top() + row as f32 * (METER_ROW_H + METER_GAP)),
                 Vec2::new(col_w, METER_ROW_H),
             );
-            let label_w = (cell.width() * 0.4).min(200.0);
+            // The buttons can omit the keyboard prefix. Give the complete
+            // rack names a little more room on their own meters.
+            let label_w = if sounds.is_some() && i > 0 {
+                (cell.width() * 0.54).min(275.0)
+            } else {
+                (cell.width() * 0.4).min(200.0)
+            };
             let g = fitted(&p, name, 28.0, 18.0, label_w - 12.0, theme::INK);
             p.galley(Pos2::new(cell.left(), cell.center().y - g.size().y / 2.0), g, theme::INK);
             let bar = Rect::from_min_max(Pos2::new(cell.left() + label_w, cell.center().y - 10.0), Pos2::new(cell.right(), cell.center().y + 10.0));
             let floor = if peak.is_some() { MASTER_FLOOR_DB } else { RIG_FLOOR_DB };
             paint_bar(&p, bar, pos, peak, floor);
+        }
+
+        if let Some(strip) = sounds {
+            self.show_song_sounds(ui, strip);
         }
 
         // Panic (destructive, rule 85) and the way out.
@@ -705,7 +817,10 @@ impl DemoApp {
                 p.galley(Pos2::new(panic_rect.right() + 16.0, panic_rect.center().y - note.size().y / 2.0), note, theme::INK_2);
             }
         } else {
-            let text = if jumping {
+            let error = show.error.as_ref().filter(|(at, _)| now - at < 3.0);
+            let text = if let Some((_, message)) = error {
+                message.as_str()
+            } else if jumping {
                 "↑ ↓ or number    Enter to play    Esc to cancel"
             } else if self.setlist.songs.is_empty() {
                 if controls { "C   Performance" } else { "C   Live controls" }
@@ -721,9 +836,12 @@ impl DemoApp {
             };
             let space = hint_pos.x - panic_rect.right() - 32.0;
             if space > 110.0 {
-                let g = fitted(&p, text, 21.0, 11.0, space, theme::CREAM_META);
+                let ink = if error.is_some() { theme::CABLE_AMBER } else { theme::CREAM_META };
+                let compact = (space < 380.0).then(|| text.replace("       ", "   "));
+                let text = compact.as_deref().unwrap_or(text);
+                let g = fitted(&p, text, 21.0, 11.0, space, ink);
                 let center = Pos2::new((panic_rect.right() + hint_pos.x) / 2.0, bottom.center().y);
-                p.galley(center - g.size() * 0.5, g, theme::CREAM_META);
+                p.galley(center - g.size() * 0.5, g, ink);
             }
         }
         let track = Rect::from_min_size(Pos2::new(hint_pos.x, hint_pos.y + hint.size().y + 6.0), Vec2::new(hint_w, 4.0));
@@ -740,6 +858,7 @@ impl DemoApp {
         let b = self.board();
         serde_json::json!({
             "show_mode": self.show_mode.is_some(),
+            "jumps_enabled": self.show_mode.as_ref().is_some_and(|s| s.jumps_enabled),
             "stage_layout": self.stage_layout(),
             "song": b.song,
             "part": b.part,
@@ -750,12 +869,15 @@ impl DemoApp {
             "master_mute": self.master_mute,
             "beat_in_bar": self.stage_beat(),
             "live_rigs": b.rigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            "sound_variants": self.setlist.current().map(|(s, _, _)| s.sound_variants.as_slice()).unwrap_or_default(),
         })
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod timed;
+    mod sounds;
     use super::*;
     use crate::control::{name_bytes, Graph, NodeKind, PortRef};
 

@@ -7,8 +7,8 @@
 //! starts at the next bar boundary while the transport rolls.
 //!
 //! Split of work:
-//! - This module's thread owns every file I/O: parse the WAV (16/24-bit PCM
-//!   or 32-bit float — the recorder's own format), upmix to stereo, and hand
+//! - This module's thread owns every file I/O: decode the file (native WAV
+//!   reader or Symphonia), upmix to stereo, and hand
 //!   the decoded buffer to the engine through a lock-free ring. It parks on
 //!   its channel between loads (rule 47).
 //! - The engine owns the clock: it reads the decoded buffer at a fractional
@@ -18,12 +18,14 @@
 //!   — a BPM change is followed within the same block, with no phase jump.
 //!   No decoding, allocation, or file I/O on the audio thread; big buffers
 //!   leave it through a retirement ring (rule 107 discipline).
-//!
-//! Compressed formats (mp3/flac/ogg via symphonia) are a follow-up.
+
+mod formats;
+pub use formats::is_backing_file;
 
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtrb::{Producer, PushError};
 
@@ -31,7 +33,7 @@ use rtrb::{Producer, PushError};
 pub const DEFAULT_BPM: f32 = 120.0;
 
 enum PlayerMsg {
-    Play(std::path::PathBuf, u64),
+    Load { path: std::path::PathBuf, id: u64, autoplay: bool },
 }
 
 /// What the decode thread found in the file it loaded last, beside the audio.
@@ -47,7 +49,8 @@ pub struct FileInfo {
 #[derive(Clone)]
 pub struct PlayerControl {
     tx: Sender<PlayerMsg>,
-    next_id: Arc<std::sync::atomic::AtomicU64>,
+    requested: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
     info: Arc<std::sync::Mutex<Option<Arc<FileInfo>>>>,
 }
 
@@ -56,14 +59,37 @@ impl PlayerControl {
     /// bar line when sync is on and the transport rolls; see `load_player`).
     /// Answers the load's id.
     pub fn play(&self, path: impl Into<std::path::PathBuf>) -> u64 {
-        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let _ = self.tx.send(PlayerMsg::Play(path.into(), id));
+        self.load(path.into(), true)
+    }
+
+    /// Opening a session restores its active song but must never start sound.
+    pub fn prepare(&self, path: impl Into<std::path::PathBuf>) -> u64 {
+        self.load(path.into(), false)
+    }
+
+    fn load(&self, path: std::path::PathBuf, autoplay: bool) -> u64 {
+        let id = self.requested.fetch_add(1, Ordering::Release) + 1;
+        let _ = self.tx.send(PlayerMsg::Load { path, id, autoplay });
         id
+    }
+
+    /// Invalidate a song even when its decode is still in flight. The
+    /// callback sees the same sequence number at the next block boundary.
+    pub fn cancel(&self) {
+        self.requested.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn requests(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.requested)
+    }
+
+    pub fn failed(&self, id: u64) -> bool {
+        id != 0 && self.failed.load(Ordering::Acquire) == id
     }
 
     /// The file loaded last, once the decode thread has read it.
     pub fn info(&self) -> Option<Arc<FileInfo>> {
-        self.info.lock().ok()?.clone()
+        self.info.try_lock().ok()?.clone()
     }
 }
 
@@ -80,6 +106,7 @@ pub struct PlayerData {
     /// Which load this is (`PlayerControl::play`); 0 for a buffer made in
     /// place. The engine follows only the markers sent for this id.
     pub id: u64,
+    pub autoplay: bool,
 }
 
 impl PlayerData {
@@ -100,12 +127,12 @@ impl PlayerData {
             samples.push(sample_at(&w.data, f, 0, file_ch));
             samples.push(sample_at(&w.data, f, file_ch - 1, file_ch));
         }
-        Self { samples: samples.into(), sample_rate: w.sample_rate, bpm: None, id: 0 }
+        Self { samples: samples.into(), sample_rate: w.sample_rate, bpm: None, id: 0, autoplay: true }
     }
 
     /// Interleaved stereo at `sample_rate`, for tests and self-tests.
     pub fn from_samples(samples: Vec<f32>, sample_rate: u32) -> Self {
-        Self { samples: samples.into(), sample_rate, bpm: None, id: 0 }
+        Self { samples: samples.into(), sample_rate, bpm: None, id: 0, autoplay: true }
     }
 }
 
@@ -217,39 +244,65 @@ pub fn read_frame(data: &[f32], frames: usize, pos: f64, wrap: bool) -> [f32; 2]
     out
 }
 
+/// Reject requests shorter than one source frame before acknowledging them
+/// to the chart or an attached controller. Recheck on the render thread.
+pub(crate) fn loop_fits(start: f64, end: f64, duration: f64, rate: f64) -> bool {
+    0.0 <= start && start < end && end <= duration && (end - start) * rate >= 1.0 - 1e-7
+}
+
 /// Spawn the decode thread; return the UI-side control. The thread parses
-/// WAVs off both the audio and UI threads and pushes each decoded buffer
+/// audio files off both the audio and UI threads and pushes each decoded buffer
 /// into `loader` (the engine pops it at block boundaries). It parks on its
 /// channel between loads and exits when the app drops the engine's ring.
 pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
     let (tx, rx) = mpsc::channel();
     let info: Arc<std::sync::Mutex<Option<Arc<FileInfo>>>> = Default::default();
     let found = info.clone();
+    let requested = Arc::new(AtomicU64::new(0));
+    let latest = Arc::clone(&requested);
+    let failed = Arc::new(AtomicU64::new(0));
+    let error = Arc::clone(&failed);
     std::thread::Builder::new()
         .name("file-player".into())
         .spawn(move || {
-            while let Ok(PlayerMsg::Play(path, id)) = rx.recv() {
-                match load_file(&path) {
+            while let Ok(PlayerMsg::Load { path, id, autoplay }) = rx.recv() {
+                let current = || latest.load(Ordering::Acquire) == id;
+                if !current() { continue; }
+                match decode_if_current(&path, current) {
+                    _ if !current() => continue,
                     Ok(mut data) => {
                         data.id = id;
+                        data.autoplay = autoplay;
                         let file = FileInfo { id, path, duration: data.duration() };
                         if let Ok(mut slot) = found.lock() {
                             *slot = Some(Arc::new(file));
                         }
                         push_loaded(&mut loader, data);
                     }
-                    Err(e) => eprintln!("file-player: cannot open {}: {e:#}", path.display()),
+                    Err(e) => {
+                        error.store(id, Ordering::Release);
+                        eprintln!("file-player: cannot open {}: {e:#}", path.display());
+                    }
                 }
             }
         })
         .expect("spawn file-player thread");
-    PlayerControl { tx, next_id: Default::default(), info }
+    PlayerControl { tx, requested, failed, info }
 }
 
-/// Decode a WAV file into a `PlayerData` (parse, upmix, filename BPM).
+/// Decode in source time. All formats use the same sample-addressed transport.
 pub fn load_file(path: &Path) -> anyhow::Result<PlayerData> {
-    let bytes = std::fs::read(path)?;
-    let mut data = PlayerData::from_wav(parse_wav_bytes(&bytes)?);
+    decode_if_current(path, || true)
+}
+
+fn decode_if_current(path: &Path, current: impl Fn() -> bool) -> anyhow::Result<PlayerData> {
+    anyhow::ensure!(path.is_file(), "choose a regular audio file");
+    let mut data = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+        PlayerData::from_wav(parse_wav_bytes(&std::fs::read(path)?)?)
+    } else {
+        formats::decode(path, current)?
+    };
+    anyhow::ensure!(data.frames() > 0, "backing track contains no audio");
     data.bpm = filename_bpm(path);
     Ok(data)
 }
@@ -326,6 +379,7 @@ fn parse_wav_bytes(bytes: &[u8]) -> anyhow::Result<Wav> {
     if sample_rate == 0 || channels == 0 || data.is_empty() {
         anyhow::bail!("WAV missing fmt/data chunks");
     }
+    anyhow::ensure!(format != 3 || data.iter().all(|v| v.is_finite()), "invalid float samples in WAV");
     Ok(Wav { sample_rate, channels, data })
 }
 
@@ -624,6 +678,30 @@ pub mod selftest {
         }
     }
 
+    /// Rehearsal loop with an off-grid pickup and a non-integer number of
+    /// source frames per pass. Compare against the exact time track period.
+    pub fn section_drift(sync: bool, passes: u32) -> f64 {
+        let mut r = Rig::new();
+        let mut file = burst_file(3 * FILE_SR as usize, 6, 1);
+        file.id = 7;
+        r.load(file);
+        r.send(Command::SetPlayerCfg {
+            loop_on: Some(false), sync: Some(sync), beats: None, offset: None, bpm: Some(120.0),
+        });
+        r.send(Command::SetBpm { bpm: 120.0 });
+        r.run(512, 127, |_, _, _| {});
+        r.send(Command::TransportPlay);
+        r.run(512, 127, |_, _, _| {});
+        let (start, end) = (0.435, 2.25);
+        let sr = f64::from(FILE_SR);
+        let period = end - start;
+        let n = (period * f64::from(passes) * OUT_SR).ceil() as usize + 1234;
+        r.send(Command::PlayerTransport { file: 7, action: crate::control::PlayerAction::SetLoop { start, end } });
+        r.run(n, 251, |_, _, _| {});
+        let expected = (start + (n as f64 / OUT_SR).rem_euclid(period)) * sr;
+        (r.engine.player_pub().pos * sr - expected).abs()
+    }
+
     /// A file of `frames` frames at `FILE_SR` with an instant-attack burst at
     /// every `every`-th of `beats` equal slices (a pass is `beats` beats long).
     pub fn burst_file(frames: usize, beats: usize, every: usize) -> PlayerData {
@@ -736,6 +814,7 @@ pub fn run_test() -> anyhow::Result<()> {
     let mut r = Rig::new();
     let (dummy, _unused) = rtrb::RingBuffer::new(1);
     let ctrl = start(std::mem::replace(&mut r.load, dummy));
+    r.engine.set_player_requests(ctrl.requests());
     ctrl.play(path);
     let (mut peak, mut loaded) = (0.0f32, false);
     for _ in 0..200 {
@@ -777,14 +856,119 @@ pub fn run_test() -> anyhow::Result<()> {
     println!(
         "player-test: (c) tempo change 120→90 BPM mid-beat followed — worst off-grid {before:.5} before / {after:.5} after, beat gap {gap_b:.4} s → {gap_a:.4} s"
     );
+    for sync in [false, true] {
+        let error = section_drift(sync, 100);
+        anyhow::ensure!(error < 0.01, "A/B loop drift: {error} source frames");
+        println!("player-test: A/B × 100, sync {sync}, drift {error:.6} source frames");
+    }
     println!("player-test: OK");
     Ok(())
 }
 
 #[cfg(test)]
+mod transport_tests;
+
+#[cfg(test)]
 mod engine_tests {
     use super::selftest::*;
     use crate::control::Command;
+
+    fn seek_rig(sync: bool) -> Rig {
+        let mut r = Rig::new();
+        let mut data = sine_loop();
+        data.id = 42;
+        r.send(Command::SetBpm { bpm: 90.0 });
+        r.send(Command::SetPlayerCfg {
+            loop_on: Some(false), sync: Some(sync), beats: None, offset: Some(0.125), bpm: Some(120.0),
+        });
+        r.load(data);
+        r.run(1024, 256, |_, _, _| {});
+        r
+    }
+
+    #[test]
+    fn chart_seek_uses_file_seconds_at_both_rates_and_reanchors_varispeed() {
+        for sync in [false, true] {
+            let mut r = seek_rig(sync);
+            r.send(Command::TransportPlay);
+            r.run(4800, 256, |_, _, _| {});
+            let before = r.engine.transport().beats;
+            r.send(Command::SeekPlayer { file: 42, seconds: 0.531 });
+            let mut index = 0;
+            let rate = if sync { 0.75 } else { 1.0 };
+            r.run(4800, 127, |p, _, _| {
+                for f in p.chunks_exact(2) {
+                    if index > 256 {
+                        let time = 0.531 + rate * index as f64 / OUT_SR;
+                        let ideal = (441.0 * time * std::f64::consts::TAU).sin() as f32;
+                        assert!((f[0] - ideal).abs() < 5e-4, "{sync} {index}: {f:?} vs {ideal}");
+                    }
+                    index += 1;
+                }
+            });
+            assert!((r.engine.transport().beats - before - 0.15).abs() < 1e-8);
+            assert_eq!(r.state().offset, 0.125);
+            assert!((r.engine.player_pub().pos - (0.531 + 0.1 * rate)).abs() < 2.0 / OUT_SR);
+            r.send(Command::SetBpm { bpm: 180.0 });
+            r.run(4800, 127, |_, _, _| {});
+            let end = if sync { 0.756 } else { 0.731 };
+            assert!((r.engine.player_pub().pos - end).abs() < 2.0 / OUT_SR);
+            r.send(Command::SeekPlayer { file: 42, seconds: 0.0 });
+            r.run(64, 64, |_, _, _| {});
+            assert!(r.state().pos < 0.001);
+        }
+    }
+
+    #[test]
+    fn chart_seek_ignores_stale_ids_and_invalid_times_and_crossfades() {
+        let mut r = Rig::new();
+        r.send(Command::SeekPlayer { file: 1, seconds: 0.5 });
+        r.run(32, 32, |_, _, _| {});
+        assert!(!r.state().loaded);
+        let mut samples = vec![-0.8; 96_000];
+        samples[48_000..].fill(0.8);
+        let mut file = super::PlayerData::from_samples(samples, 48_000);
+        file.id = 11;
+        r.load(file);
+        r.run(512, 128, |_, _, _| {});
+        for (file, seconds) in [(0, 0.6), (10, 0.6), (11, -1.0), (11, f64::NAN), (11, f64::INFINITY), (11, 1.0)] {
+            r.send(Command::SeekPlayer { file, seconds });
+            r.run(64, 64, |p, _, _| assert!(p.iter().all(|&s| s == -0.8)));
+        }
+        assert!(r.engine.player_pub().pos < 0.02);
+        r.send(Command::SeekPlayer { file: 11, seconds: 0.6 });
+        let mut last = -0.8;
+        r.run(512, 51, |p, _, _| {
+            for &sample in p {
+                assert!((sample - last).abs() < 0.01);
+                last = sample;
+            }
+        });
+        assert_eq!(last, 0.8);
+    }
+
+    #[test]
+    fn chart_seek_cues_without_enabling_or_bypassing_the_bar_and_can_replay_the_end() {
+        let mut r = seek_rig(true);
+        r.send(Command::SetPlayerEnable { on: false });
+        r.send(Command::SeekPlayer { file: 42, seconds: 0.66 });
+        let silent = |p: &[f32], _: f64, _: f64| assert!(p.iter().all(|&s| s == 0.0));
+        r.run(9600, 128, silent);
+        assert!(!r.state().enabled && (r.state().pos - 0.66).abs() < 1e-8);
+        r.send(Command::TransportPlay);
+        r.run(4800, 128, silent);
+        r.send(Command::SetPlayerEnable { on: true });
+        r.send(Command::SeekPlayer { file: 42, seconds: 0.42 });
+        r.run(122_000, 128, silent);
+        assert!(r.state().pending && !r.state().playing);
+        r.run(2400, 128, |_, _, _| {});
+        assert!((r.engine.player_pub().pos - 0.43875).abs() < 0.001);
+        r.run(48_000, 256, |_, _, _| {});
+        assert!(!r.state().playing && r.state().pos == 1.0);
+        r.send(Command::SeekPlayer { file: 42, seconds: 0.25 });
+        r.run(128, 128, |_, _, _| {});
+        assert!(r.state().playing && (r.state().pos - 0.25).abs() < 1e-8);
+    }
 
     /// (a) The loop seam is the file's own end→start transition: no click.
     #[test]
@@ -947,6 +1131,50 @@ mod engine_tests {
         let mut peak = 0.0f32;
         r.run(4800, 512, |p, _, _| peak = p.iter().fold(peak, |m, s| m.max(s.abs())));
         assert!(peak > 0.5 && r.state().playing, "loop on restarts it ({peak})");
+    }
+
+    #[test]
+    fn obsolete_loads_are_retired_before_they_can_sound() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut r = Rig::new();
+        let latest = std::sync::Arc::new(AtomicU64::new(1));
+        r.engine.set_player_requests(latest.clone());
+        let mut first = sine_loop();
+        first.id = 1;
+        r.load(first);
+        r.run(512, 256, |_, _, _| {});
+        assert!(r.state().playing);
+        // Song 2 is decoding, then the musician immediately selects a song
+        // without audio. Neither the old song nor the late answer may play.
+        latest.store(2, Ordering::Release);
+        r.run(512, 256, |p, _, _| assert!(p.iter().all(|x| *x == 0.0)));
+        let mut late = sine_loop();
+        late.id = 2;
+        r.load(late);
+        latest.store(3, Ordering::Release);
+        r.run(512, 256, |p, _, _| assert!(p.iter().all(|x| *x == 0.0)));
+        assert!(!r.state().loaded);
+        assert!(r.back.pop().is_ok());
+        assert!(r.back.pop().is_ok());
+        let mut current = sine_loop();
+        current.id = 3;
+        r.load(current);
+        r.run(512, 256, |_, _, _| {});
+        assert!(r.state().playing);
+    }
+
+    #[test]
+    fn missing_audio_reports_failure_for_only_the_requested_file() {
+        let (ready, _read) = rtrb::RingBuffer::new(1);
+        let ctrl = super::start(ready);
+        let id = ctrl.play(std::env::temp_dir().join(format!("missing-{}.mp3", std::process::id())));
+        let start = std::time::Instant::now();
+        while !ctrl.failed(id) && start.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(ctrl.failed(id));
+        assert!(!ctrl.failed(id + 1));
+        ctrl.cancel();
     }
 
     /// The replaced file goes back through the retire ring, never dropped on

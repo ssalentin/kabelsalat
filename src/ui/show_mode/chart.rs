@@ -395,7 +395,7 @@ impl Chart {
                     let cue = &song.chart_timing[event];
                     let rect = area.translate(pos.to_vec2()).intersect(ui.clip_rect());
                     if !rect.is_positive() { continue; }
-                    let id = ui.id().with(("measure", at.file, index, cue.seconds.to_bits()));
+                    let id = ui.scope_id().with(("measure", at.file, index, cue.seconds.to_bits()));
                     let label = cue.bar.map_or_else(|| cue.chord.clone(), |n| format!("bar {n}"));
                     if ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(format!("{action} {label} · {:.3} s", cue.seconds)).clicked()
@@ -411,7 +411,7 @@ impl Chart {
                     if !target.is_positive() { continue; }
                     let mut hovered = false;
                     if unlocked {
-                        let id = ui.id().with(("chord", at.file, hit.cue, cue.seconds.to_bits(), fragment));
+                        let id = ui.scope_id().with(("chord", at.file, hit.cue, cue.seconds.to_bits(), fragment));
                         let response = ui.interact(target, id, egui::Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(format!("{action} {} · {:.3} s", cue.chord, cue.seconds));

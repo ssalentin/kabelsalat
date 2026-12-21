@@ -107,7 +107,8 @@ pub(super) fn timed(layout: StageLayout) -> DemoApp {
     song.backing = Some("/synthetic/stage.wav".into());
     app.player_request = Some((19, "/synthetic/stage.wav".into()));
     app.player = PlayerPub {
-        loaded: true, file: 19, playing: true, enabled: true, duration: 232.0, pos: 1.5, ..Default::default()
+        loaded: true, file: 19, playing: true, enabled: true, duration: 232.0, source_sample_rate: 44100,
+        pos: 1.5, ..Default::default()
     };
     app.set_show_mode(true);
     app
@@ -297,6 +298,9 @@ fn attached_controls_require_current_identity_and_honor_the_show_lock() {
     }
     let bad = json!({"action":"set_ab_loop","file_id":19,"start_seconds":3.125,"end_seconds":1.125});
     assert!(app.exec_tool("transport",&bad).starts_with("error"));
+    let tiny = json!({"action":"set_ab_loop","file_id":19,"start_seconds":1.125,"end_seconds":1.125001});
+    assert!(app.exec_tool("transport",&tiny).starts_with("error"));
+    assert_eq!(status["player"]["source_sample_rate"], 44100);
     let mut actions = vec![];
     drain.drain(|c| if let Command::PlayerTransport { file, action } = c {
         assert_eq!(file,19);

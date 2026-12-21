@@ -19,7 +19,7 @@ pub(super) struct Section {
 
 impl Section {
     pub(super) fn new(file: &PlayerFile, start: f64, end: f64) -> Option<Self> {
-        if !(0.0 <= start && start < end && end <= file.duration) {
+        if !crate::player::loop_fits(start, end, file.duration, file.file_sr) {
             return None;
         }
         // The first sample at or after a cue belongs to the new chord.
@@ -28,7 +28,7 @@ impl Section {
         let first = frame(start);
         let after = frame(end).min(file.frames);
         let length = (end - start) * file.file_sr;
-        if after <= first || length < 1.0 - 1e-7 {
+        if after <= first {
             return None;
         }
         Some(Self {

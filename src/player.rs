@@ -244,6 +244,12 @@ pub fn read_frame(data: &[f32], frames: usize, pos: f64, wrap: bool) -> [f32; 2]
     out
 }
 
+/// Reject requests shorter than one source frame before acknowledging them
+/// to the chart or an attached controller. Recheck on the render thread.
+pub(crate) fn loop_fits(start: f64, end: f64, duration: f64, rate: f64) -> bool {
+    0.0 <= start && start < end && end <= duration && (end - start) * rate >= 1.0 - 1e-7
+}
+
 /// Spawn the decode thread; return the UI-side control. The thread parses
 /// audio files off both the audio and UI threads and pushes each decoded buffer
 /// into `loader` (the engine pops it at block boundaries). It parks on its

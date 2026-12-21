@@ -47,7 +47,12 @@ impl DemoApp {
             return Err("The backing track changed or is still loading.".into());
         }
         if let PlayerAction::SetLoop { start, end } = action {
-            if !(0.0 <= start && start < end && end <= self.player.duration) {
+            if !crate::player::loop_fits(
+                start,
+                end,
+                self.player.duration,
+                f64::from(self.player.source_sample_rate),
+            ) {
                 return Err("Choose A before B inside the track.".into());
             }
         }
@@ -441,7 +446,7 @@ fn button(ui: &mut egui::Ui, rect: Rect, key: &str, text: &str, state: State, he
     let response = ui
         .interact(
             rect,
-            ui.id().with(("show_player", key)),
+            ui.scope_id().with(("show_player", key)),
             egui::Sense::click(),
         )
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -495,7 +500,7 @@ fn volume(ui: &mut egui::Ui, rect: Rect, value: f32) -> Option<f32> {
     let response = ui
         .interact(
             rect,
-            ui.id().with("show_backing_volume"),
+            ui.scope_id().with("show_backing_volume"),
             egui::Sense::click_and_drag(),
         )
         .on_hover_cursor(CursorIcon::ResizeHorizontal)
@@ -544,8 +549,10 @@ fn paint_position(p: &egui::Painter, rect: Rect, name: &str, player: PlayerPub, 
             };
             if end - rect.left() > 162.0 {
                 format!("A/B    {} – {}", cue(a), cue(b))
-            } else {
+            } else if end - rect.left() > 90.0 {
                 format!("A/B  {:.3} s", b - a)
+            } else {
+                format!("{:.2} s", b - a)
             }
         } else if end - rect.left() > 150.0 {
             format!("Backing    ·    {name}")
@@ -560,7 +567,13 @@ fn paint_position(p: &egui::Painter, rect: Rect, name: &str, player: PlayerPub, 
             end - rect.left() - 12.0,
             theme::INK_2,
         );
-        p.galley(rect.left_top(), g, theme::INK_2);
+        if g.elided && player.ab.is_some() {
+            // A partial time like “1:2…” is ambiguous at a glance.
+            let g = fitted(p, "A/B", 15.0, 12.0, end - rect.left() - 12.0, theme::INK_2);
+            p.galley(rect.left_top(), g, theme::INK_2);
+        } else {
+            p.galley(rect.left_top(), g, theme::INK_2);
+        }
     }
     let track = rect
         .with_min_y(rect.bottom() - 11.0)

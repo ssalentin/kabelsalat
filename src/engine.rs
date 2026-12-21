@@ -1844,6 +1844,8 @@ pub struct PlayerPub {
     pub eff_bpm: f32,
     /// File length in seconds.
     pub duration: f64,
+    /// Rate of the decoded recording, independent of the output device.
+    pub source_sample_rate: u32,
     /// Mix gain (0..1).
     pub gain: f32,
     /// Which load plays (`PlayerControl::play`'s id).
@@ -1872,6 +1874,7 @@ impl Default for PlayerPub {
             bpm: crate::player::DEFAULT_BPM,
             eff_bpm: 0.0,
             duration: 0.0,
+            source_sample_rate: 0,
             gain: 0.0,
             file: 0,
             pos: 0.0,
@@ -3250,6 +3253,7 @@ impl GraphEngine {
             bpm: cfg.bpm,
             eff_bpm: p.map_or(0.0, |p| cfg.ref_bpm(p.duration) as f32),
             duration: p.map_or(0.0, |p| p.duration),
+            source_sample_rate: p.map_or(0, |p| p.file_sr as u32),
             gain: self.player_gain,
             file: p.map_or(0, |p| p.id),
             pos: p.map_or(0.0, |p| (p.pos / p.file_sr).clamp(0.0, p.duration)),

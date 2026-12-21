@@ -1105,6 +1105,16 @@ fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Se
     Ok(s)
 }
 
+fn recall_song_clock(st: &mut State) {
+    let Some((tempo, meter)) = st.setlist.current().map(|(song, _, _)| (song.bpm, song.time_sig)) else { return };
+    if let Some(bpm) = tempo {
+        let _ = send_cmd(st, Command::SetBpm { bpm: bpm.clamp(20.0, 300.0) });
+    }
+    if let Some(sig) = meter {
+        let _ = send_cmd(st, Command::SetTimeSignature { num: sig.num, den: sig.den });
+    }
+}
+
 fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Result<usize, String> {
     let (graphs, _) = control::split_rigs(&s.graph);
     let rig_count = graphs.len().max(1);
@@ -1157,6 +1167,7 @@ fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Res
     st.setlist = s.setlist;
     if st.setlist.active.is_some() {
         let _ = send_setlist_zones(st);
+        recall_song_clock(st);
     }
     Ok(rig_count)
 }
@@ -5179,13 +5190,8 @@ impl McpServer {
         if let Err(e) = send_setlist_zones(&mut st) {
             return tool_err(e);
         }
-        if let Some(song) = st.setlist.current().map(|(s, _, _)| s.clone()) {
-            if let Some(bpm) = song.bpm {
-                let _ = send_cmd(&mut st, Command::SetBpm { bpm });
-            }
-            if let Some(sig) = song.time_sig {
-                let _ = send_cmd(&mut st, Command::SetTimeSignature { num: sig.num, den: sig.den });
-            }
+        if st.setlist.current().is_some() {
+            recall_song_clock(&mut st);
             for pr in st.setlist.recalled_rigs() {
                 let _ = send_cmd(&mut st, Command::SetRigMix { rig: pr.rig, vol: Some(pr.level), pan: pr.pan, mute: None, solo: None });
             }
@@ -8627,7 +8633,7 @@ mod tests {
 
     #[test]
     fn headless_portable_backings_follow_the_open_session_across_library_changes() {
-        let (server, _engine) = local_server();
+        let (server, mut engine) = local_server();
         let base = server.state.lock().unwrap().sessions_dir.clone();
         let track = base.join("jam.wav");
         std::fs::write(&track, crate::analysis::Clip {
@@ -8635,11 +8641,18 @@ mod tests {
         }.wav()).unwrap();
         let mut song = crate::setlist::Song::new("Jam", vec![crate::setlist::Part::new("Main", vec![])]);
         song.backing = Some(track.display().to_string());
+        song.bpm = Some(138.0);
+        song.time_sig = Some(crate::transport::TimeSig { num: 6, den: 8 });
         server.state.lock().unwrap().setlist.songs.push(song);
+        server.state.lock().unwrap().setlist.select(0, 0).unwrap();
         let manage = |args| tool_json(&server.manage_session(Parameters(serde_json::from_value(args).unwrap())));
         manage(json!({"action":"save", "name":"Show", "collect_backings":true}));
         std::fs::remove_file(track).unwrap();
         manage(json!({"action":"load", "name":"Show"}));
+        engine.render(&mut [0.0; 512], 2);
+        let t = engine.transport();
+        assert_eq!((t.bpm, t.sig.num, t.sig.den), (138.0, 6, 8));
+        assert!(!t.playing);
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
         let args = serde_json::from_value(json!({"action":"set_config", "sessions_dir":other})).unwrap();

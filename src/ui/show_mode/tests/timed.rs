@@ -7,6 +7,40 @@ use crate::player::selftest::{sine_loop, Rig};
 use crate::setlist::{ChartCue, ChartTimingInput};
 
 #[test]
+fn session_load_recalls_song_clock_over_session_defaults_without_starting_playback() {
+    use crate::transport::TimeSig;
+    let dir = std::env::temp_dir().join(format!("ksalat-song-clock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = DemoApp::new_with_sink(None);
+    app.sessions_dir_override = Some(dir.clone());
+    let mut song = crate::setlist::Song::new("Live", vec![crate::setlist::Part::new("Intro", vec![])]);
+    song.bpm = Some(138.0);
+    let meter = TimeSig { num: 6, den: 8 };
+    song.time_sig = Some(meter);
+    app.setlist.songs.push(song);
+    app.setlist.select(0, 0).unwrap();
+    app.time_sig = TimeSig::FOUR_FOUR;
+    app.save_session_as(&dir, "Live").unwrap();
+    app.setlist.songs[0].bpm = None;
+    app.setlist.songs[0].time_sig = None;
+    app.save_session_as(&dir, "Free").unwrap();
+    let mut r = Rig::new();
+    let bus = std::mem::replace(&mut r.bus, crate::control::command_bus().0);
+    app.bus = Some(Arc::new(Mutex::new(bus)));
+    for (name, bpm, sig) in [("Live", 138.0, meter), ("Free", 96.0, TimeSig::FOUR_FOUR)] {
+        app.set_bpm(96.0);
+        let result = app.exec_tool("manage_session", &serde_json::json!({"action":"load","name":name}));
+        assert!(result.starts_with("loaded"), "{result}");
+        assert_eq!((app.bpm, app.time_sig), (bpm, sig));
+        r.run(512, 127, |p, _, _| assert!(p.iter().all(|&x| x == 0.0)));
+        let t = r.engine.transport();
+        assert_eq!((t.bpm, t.sig), (f64::from(bpm), sig));
+        assert!(!t.playing && !r.state().playing);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn session_load_prepares_portable_audio_silently_until_play_and_save_as_keeps_the_clock() {
     let dir = std::env::temp_dir().join(format!("ksalat-preload-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

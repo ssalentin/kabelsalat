@@ -8686,17 +8686,11 @@ impl DemoApp {
         self.recall_setlist_part();
     }
 
-    /// Update tempo/time signature if specified on the song, recall the
-    /// song-level rigs' levels and stored knobs, and switch the rack view to
-    /// the first live rig if needed.
-    fn recall_setlist_part(&mut self) {
-        self.follow_song_backing();
-        // Only song-level rigs are recalled: show- and set-level rigs keep
-        // their fader and knobs through every switch (#273).
-        let graph = self.mirror_graph();
-        let (part_rigs, part_params) = (self.setlist.recalled_rigs(), self.setlist.recalled_params(&graph));
-        let Some((song_bpm, song_sig, song_name, part_name)) =
-            self.setlist.current().map(|(s, p, _)| (s.bpm, s.time_sig, s.name.clone(), p.name.clone()))
+    /// Opening a saved song should use the same clock as selecting its part,
+    /// without switching on playback or overwriting saved mixer settings.
+    fn recall_song_clock(&mut self) {
+        let Some((song_bpm, song_sig)) =
+            self.setlist.current().map(|(s, _, _)| (s.bpm, s.time_sig))
         else {
             return;
         };
@@ -8711,6 +8705,22 @@ impl DemoApp {
         if let Some(sig) = song_sig {
             self.set_time_sig(sig);
         }
+    }
+
+    /// Update the song clock, recall the song-level rigs' levels and stored
+    /// knobs, and switch the rack view to the first live rig if needed.
+    fn recall_setlist_part(&mut self) {
+        self.follow_song_backing();
+        self.recall_song_clock();
+        let Some((song_name, part_name)) =
+            self.setlist.current().map(|(s, p, _)| (s.name.clone(), p.name.clone()))
+        else {
+            return;
+        };
+        // Only song-level rigs are recalled: show- and set-level rigs keep
+        // their fader and knobs through every switch (#273).
+        let graph = self.mirror_graph();
+        let (part_rigs, part_params) = (self.setlist.recalled_rigs(), self.setlist.recalled_params(&graph));
         let n_rigs = self.rig_count();
         for pr in &part_rigs {
             let r = pr.rig as usize;
@@ -18385,6 +18395,7 @@ impl DemoApp {
             .and_then(|p| crate::session::Session::load(&p))
             .map_err(|e| format!("Load failed: {e}"))?;
         self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
+        self.recall_song_clock();
         self.load_song_backing(false);
         self.session_name = name.to_string();
         self.remember_session(dir, name);

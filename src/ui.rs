@@ -8740,7 +8740,10 @@ impl DemoApp {
     /// one stops the track a song started (#278). Parts of the same song leave
     /// it playing.
     fn follow_song_backing(&mut self) {
-        let track = self.setlist.active.and_then(|p| Some((p.song, self.setlist.songs.get(p.song)?.backing.clone()?)));
+        let track = self.setlist.active.and_then(|p| {
+            let path = self.setlist.songs.get(p.song)?.backing_file().ok()??;
+            Some((p.song, path.to_string_lossy().into_owned()))
+        });
         let cmds: Vec<Command> = match track {
             Some(t) if self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
@@ -9948,9 +9951,15 @@ impl DemoApp {
             }
             "save_session" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled");
-                match self.save_session_as(&self.effective_sessions_dir(), name) {
+                let collect = match args.get("collect_backings") {
+                    None => false,
+                    Some(serde_json::Value::Bool(on)) => *on,
+                    _ => return "error: collect_backings expects a boolean".into(),
+                };
+                let root = self.save_root(&self.effective_sessions_dir(), name).to_path_buf();
+                match self.save_session_backings(&root, name, collect) {
                     Ok(p) => format!("saved session '{}' to {}", name, p.display()),
-                    Err(e) => e.to_lowercase(),
+                    Err(e) => format!("error: {e}"),
                 }
             }
             "load_session" => {
@@ -15589,6 +15598,7 @@ impl DemoApp {
         let mut rename_rig: Option<(usize, String)> = None;
         let mut open_rig_menu: Option<(usize, Pos2)> = None;
         let mut do_save_session = false;
+        let mut collect_audio = false;
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
@@ -16061,6 +16071,9 @@ impl DemoApp {
                                                         do_save_session = true;
                                                     }
                                                 });
+                                                if self.setlist.songs.iter().any(|song| song.backing.is_some()) {
+                                                    collect_audio = Self::collect_audio_button(ui);
+                                                }
                                                 let status = if !session_msg.is_empty() {
                                                     session_msg.clone()
                                                 } else if autosave_enabled {
@@ -16300,7 +16313,8 @@ impl DemoApp {
         }
         if let Some((r, n)) = rename_rig { self.rename_rig_dialog = Some((r, n)); }
         if let Some(m) = open_rig_menu { self.nav_rig_menu = Some(m); }
-        if do_save_session { self.save_current_session(&sessions_dir); }
+        if collect_audio { self.save_portable_session(&sessions_dir); }
+        else if do_save_session { self.save_current_session(&sessions_dir); }
         if let Some(name) = load_session {
             self.confirm_session = None;
             match self.open_saved_session(&sessions_dir, &name) {
@@ -16475,6 +16489,8 @@ impl DemoApp {
         };
 
         let mut do_save = false;
+        let mut collect = false;
+        let has_audio = self.setlist.songs.iter().any(|song| song.backing.is_some());
         let mut load_session: Option<String> = None;
         let mut overwrite_session: Option<String> = None;
         let mut delete_session: Option<String> = None;
@@ -16505,6 +16521,7 @@ impl DemoApp {
                             do_save = true;
                         }
                     });
+                    if has_audio { collect = Self::collect_audio_button(ui); }
                     let note_col = if autosave_note.contains("failed") { theme::CLIP_BRIGHT } else { theme::AGENT_TEXT };
                     ui.add(egui::Label::new(egui::RichText::new(&autosave_note).size(11.0).color(note_col)).truncate());
 
@@ -16539,7 +16556,7 @@ impl DemoApp {
                         }
                     });
 
-                    let max_list_h = (screen.bottom() - anchor.y - 160.0).clamp(110.0, 220.0);
+                    let max_list_h = (screen.bottom() - anchor.y - if has_audio { 196.0 } else { 160.0 }).clamp(80.0, 220.0);
                     egui::ScrollArea::vertical()
                         .id_salt("session_popover_scroll")
                         .min_scrolled_height(max_list_h.min(140.0))
@@ -16654,7 +16671,9 @@ impl DemoApp {
             });
         self.session_popover_rect = area.response.rect;
 
-        if do_save { self.save_current_session(&dir); }
+        if collect {
+            self.save_portable_session(&dir);
+        } else if do_save { self.save_current_session(&dir); }
         if let Some(name) = load_session {
             self.confirm_session = None;
             match self.open_saved_session(&dir, &name) {
@@ -17428,6 +17447,7 @@ impl DemoApp {
     }
 
     fn save_rig_preset_to_dir(&mut self, dir: &std::path::Path, rig: usize, name: &str) -> anyhow::Result<std::path::PathBuf> {
+        crate::config::libraries::check_folder(dir).map_err(anyhow::Error::msg)?;
         let preset = self.capture_rig_preset(rig, name)?;
         let path = crate::session::RigPreset::package_path(dir, name)?;
         preset.save(&path)?;
@@ -18223,6 +18243,30 @@ impl DemoApp {
         ui.add_space(12.0);
     }
 
+    fn collect_audio_button(ui: &mut egui::Ui) -> bool {
+        theme::chip_button(ui, "Save with audio", false)
+            .on_hover_text("Copy all backing tracks into this session. Originals stay where they are.")
+            .clicked()
+    }
+
+    fn save_portable_session(&mut self, dir: &std::path::Path) {
+        let name = self.session_name.trim().to_owned();
+        let root = self.save_root(dir, &name).to_path_buf();
+        self.session_msg = if name.is_empty() {
+            "Give the session a name first".into()
+        } else if self.open_session.as_deref() != Some(&name)
+            && crate::session::Session::package_path(&root, &name).is_ok_and(|p| p.exists())
+        {
+            "Name already used. Choose a new name or open the session first.".into()
+        } else {
+            match self.save_session_backings(&root, &name, true) {
+                Ok(_) => format!("Saved '{name}' with backing audio"),
+                Err(e) => e,
+            }
+        };
+        self.notify_patch(&self.session_msg.clone());
+    }
+
     fn save_current_session(&mut self, dir: &std::path::Path) {
         let name = if self.session_name.trim().is_empty() {
             "Untitled".to_string()
@@ -18240,10 +18284,29 @@ impl DemoApp {
     /// Save the rack as `name`, replacing a saved session of that name; it
     /// becomes the open session, which autosave keeps writing.
     fn save_session_as(&mut self, dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
-        let s = self.capture_session(name).map_err(|e| format!("Capture failed: {e}"))?;
-        let path = crate::session::Session::package_path(dir, name)
-            .and_then(|p| s.save(&p).map(|_| p))
-            .map_err(|e| format!("Save failed: {e}"))?;
+        self.save_session_backings(dir, name, false)
+    }
+
+    fn save_session_backings(&mut self, dir: &std::path::Path, name: &str, collect: bool) -> Result<std::path::PathBuf, String> {
+        crate::config::libraries::check_folder(dir).map_err(|e| format!("Save failed: {e}"))?;
+        let mut s = self.capture_session(name).map_err(|e| format!("Capture failed: {e}"))?;
+        let path = crate::session::Session::package_path(dir, name).map_err(|e| format!("Save failed: {e}"))?;
+        let updated = s.save_with_backings(&path, collect).map_err(|e| format!("Save failed: {e:#}"))?;
+        // A relocation of the same bytes must not restart a live backing.
+        for (index, (song, saved)) in self.setlist.songs.iter_mut().zip(&updated.songs).enumerate() {
+            if saved.is_embedded() {
+                if let Some((si, playing)) = &mut self.setlist_backing_song {
+                    if *si == index {
+                        if let Ok(Some(file)) = saved.backing_file() {
+                            *playing = file.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
+            song.backing.clone_from(&saved.backing);
+            song.backing_package.clone_from(&saved.backing_package);
+        }
+        s.setlist = updated;
         self.session_name = name.to_string();
         self.remember_session(dir, name);
         self.autosave.saved = Some(s);
@@ -18296,6 +18359,10 @@ impl DemoApp {
             Some(prev) if prev.same_content(&s) => {}
             Some(_) => {
                 let root = self.save_root(dir, &name);
+                if let Err(e) = crate::config::libraries::check_folder(root) {
+                    self.session_msg = format!("Autosave failed: {e}");
+                    return;
+                }
                 match crate::session::Session::package_path(root, &name).and_then(|p| s.save(&p)) {
                     Ok(()) => {
                         self.session_msg = format!("Autosaved '{name}'");
@@ -19384,7 +19451,9 @@ impl DemoApp {
                 let mut load_demo = false;
                 let mut load_multi = false;
 
-                let draw_left = |ui: &mut egui::Ui,
+                let mut collect_audio = false;
+                let has_audio = self.setlist.songs.iter().any(|song| song.backing.is_some());
+                let mut draw_left = |ui: &mut egui::Ui,
                                  session_name: &mut String,
                                  do_save: &mut bool,
                                  load_tpl: &mut Option<Template>,
@@ -19402,6 +19471,10 @@ impl DemoApp {
                         *do_save = true;
                     }
                     ui.add_space(8.0);
+                    if has_audio {
+                        collect_audio = Self::collect_audio_button(ui);
+                        ui.add_space(8.0);
+                    }
                     ui.label(egui::RichText::new(&autosave_line).size(11.5).color(theme::INK_2));
                     ui.add_space(16.0);
                     Self::stage_hairline(ui);
@@ -19651,7 +19724,9 @@ impl DemoApp {
                         });
                 }
 
-                if do_save {
+                if collect_audio {
+                    self.save_portable_session(dir);
+                } else if do_save {
                     self.save_current_session(dir);
                 }
                 if let Some(t) = load_tpl {

@@ -210,10 +210,12 @@ pub struct Song {
     /// Ordered sections of the song (at least one).
     #[serde(default)]
     pub parts: Vec<Part>,
-    /// The backing-track file (absolute path to audio) the file player
-    /// starts when the song is selected (#278).
+    /// External absolute path or a package-relative audio/<file> reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<String>,
+    /// Origin of an embedded file. Never serialize machine-specific roots.
+    #[serde(skip)]
+    pub(crate) backing_package: Option<std::path::PathBuf>,
     /// Optional lyrics or ChordPro chart shown in Show mode.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -236,6 +238,7 @@ impl Song {
             time_sig: None,
             parts,
             backing: None,
+            backing_package: None,
             notes: String::new(),
             chart_timing: Vec::new(),
             sound_variants: Vec::new(),

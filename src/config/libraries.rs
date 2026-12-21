@@ -71,26 +71,40 @@ pub fn apply(obj: &Map<String, Value>) -> Result<Vec<(Library, PathBuf)>, String
     let mut changes = Vec::new();
     let mut fields = Vec::new();
     for lib in Library::ALL {
-        let Some(value) = obj.get(lib.field()) else { continue };
+        let Some(value) = obj.get(lib.field()) else {
+            continue;
+        };
         let dir = match value {
             Value::Null => lib.default_dir(),
             Value::String(s) => normalize(s)?,
             _ => return Err(format!("{} expects a folder path or null", lib.field())),
         };
-        if !value.is_null() {
-            check_folder(&dir)?;
+        if value.is_null() {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Cannot restore {}: {e}", dir.display()))?;
         }
-        fields.push((lib.field(), if value.is_null() { Value::Null } else { json!(&dir) }));
+        check_folder(&dir)?;
+        fields.push((
+            lib.field(),
+            if value.is_null() {
+                Value::Null
+            } else {
+                json!(&dir)
+            },
+        ));
         changes.push((lib, dir));
     }
     if !changes.is_empty() && !cfg!(test) {
-        save_config_values_to(&config_path(), &fields).map_err(|e| format!("Saving library folders failed: {e}"))?;
+        save_config_values_to(&config_path(), &fields)
+            .map_err(|e| format!("Saving library folders failed: {e}"))?;
     }
     Ok(changes)
 }
 
 pub fn check_folder(dir: &Path) -> Result<(), String> {
-    std::fs::read_dir(dir).map(|_| ()).map_err(|e| format!("Cannot open {}: {e}", dir.display()))
+    std::fs::read_dir(dir)
+        .map(|_| ())
+        .map_err(|e| format!("Cannot open {}: {e}", dir.display()))
 }
 
 #[cfg(test)]
@@ -103,8 +117,13 @@ mod tests {
         let change = |v: Value| apply(v.as_object().unwrap());
         assert!(change(json!({"sessions_dir": root, "fx_chains_dir": "relative"})).is_err());
         assert!(change(json!({"rig_presets_dir": root.join("ksalat-does-not-exist")})).is_err());
-        assert_eq!(change(json!({"sessions_dir": root, "rig_presets_dir": null})).unwrap(),
-                   vec![(Library::Sessions, root.clone()), (Library::Racks, Library::Racks.default_dir())]);
+        assert_eq!(
+            change(json!({"sessions_dir": root, "rig_presets_dir": null})).unwrap(),
+            vec![
+                (Library::Sessions, root.clone()),
+                (Library::Racks, Library::Racks.default_dir())
+            ]
+        );
         assert!(Library::Fx.default_dir().starts_with(root));
     }
 }

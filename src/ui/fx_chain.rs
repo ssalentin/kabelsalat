@@ -96,6 +96,7 @@ impl DemoApp {
     }
 
     pub(super) fn save_fx_chain_to_dir(&mut self, dir: &std::path::Path, source: u32, name: &str) -> anyhow::Result<std::path::PathBuf> {
+        crate::config::libraries::check_folder(dir).map_err(anyhow::Error::msg)?;
         let preset = self.capture_fx_chain(source, name)?;
         let path = crate::session::fx_chain_path(dir, name)?;
         preset.save(&path)?;

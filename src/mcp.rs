@@ -107,6 +107,8 @@ struct State {
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
     sessions_dir: std::path::PathBuf,
+    /// Reconfiguring the browser must not redirect a same-name save.
+    open_session: Option<(String, std::path::PathBuf)>,
     fx_chains_dir: std::path::PathBuf,
     /// Each rig's instrument-type mark by rig index (#198, headless
     /// mirror of the app's); `None` = the rig follows its instrument.
@@ -418,6 +420,9 @@ struct ManageRacksArgs {
 /// Arguments for `manage_session`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ManageSessionArgs {
+    /// Save a portable session by copying the original backing audio into its package.
+    #[serde(default)]
+    collect_backings: bool,
     /// Session action: `save` | `load` | `load_template` | `undo` | `redo` | `set_rack_locked`.
     action: String,
     /// Session package name (`save`/`load`) or template name (`load_template`: `factory_piano` | `factory_epiano` | `ambient_pad` | `synth_lead` | `audio_input` | `demo` | `multi_rig`).
@@ -4671,6 +4676,9 @@ impl McpServer {
                 preset.mix = g.mix[rig.min(control::MAX_RIGS - 1)];
             }
         }
+        if let Err(e) = crate::config::libraries::check_folder(&st.rig_presets_dir) {
+            return tool_err(format!("save_preset failed: {e}"));
+        }
         let path = match crate::session::RigPreset::package_path(&st.rig_presets_dir, &name) {
             Ok(p) => p,
             Err(e) => return tool_err(format!("{e:#}")),
@@ -4768,6 +4776,7 @@ impl McpServer {
         for x in s.sends() {
             let _ = send_cmd(&mut st, Command::SetSend { from: x.from, bus: x.bus, level: Some(x.level), pre: Some(x.pre) });
         }
+        st.open_session = None;
         st.setlist = s.setlist.clone();
         if st.setlist.active.is_some() {
             let _ = send_setlist_zones(&mut st);
@@ -5524,11 +5533,11 @@ impl McpServer {
     }
 
     /// Save the current patch, knobs, rigs, mix, and setlist as a named session package (.ksalat).
-    fn save_session(&self, name: String) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().unwrap();
+    fn save_session(&self, name: String, collect_backings: bool) -> Result<CallToolResult, McpError> {
+        let mut st = self.state.lock().unwrap();
         if matches!(st.backend, Backend::Remote) {
             drop(st);
-            return Self::ui_bridge_tool("manage_session", json!({"action": "save", "name": name}));
+            return Self::ui_bridge_tool("manage_session", json!({"action": "save", "name": name, "collect_backings": collect_backings}));
         }
         let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
@@ -5538,12 +5547,21 @@ impl McpServer {
             Ok(s) => s,
             Err(e) => return tool_err(e),
         };
-        let path = match crate::session::Session::package_path(&st.sessions_dir, &trimmed) {
+        let root = st.open_session.as_ref().filter(|(n, _)| n == &trimmed)
+            .map_or_else(|| st.sessions_dir.clone(), |(_, dir)| dir.clone());
+        if let Err(e) = crate::config::libraries::check_folder(&root) {
+            return tool_err(format!("save_session failed: {e}"));
+        }
+        let path = match crate::session::Session::package_path(&root, &trimmed) {
             Ok(p) => p,
             Err(e) => return tool_err(format!("{e:#}")),
         };
-        if let Err(e) = sess.save(&path) {
-            return tool_err(format!("save_session failed: {e:#}"));
+        match sess.save_with_backings(&path, collect_backings) {
+            Ok(updated) => {
+                st.setlist = updated;
+                st.open_session = Some((trimmed.clone(), root));
+            }
+            Err(e) => return tool_err(format!("save_session failed: {e:#}")),
         }
         ok_json(json!({
             "saved": trimmed,
@@ -5571,6 +5589,7 @@ impl McpServer {
             Ok(n) => n,
             Err(e) => return tool_err(e),
         };
+        st.open_session = Some((name.trim().to_owned(), st.sessions_dir.clone()));
         ok_json(json!({
             "loaded": loaded_name,
             "rigs": rigs,
@@ -6109,7 +6128,7 @@ impl McpServer {
                 let Some(name) = args.name else {
                     return tool_err("manage_session(action='save') needs 'name'");
                 };
-                self.save_session(name)
+                self.save_session(name, args.collect_backings)
             }
             "load" => {
                 let Some(name) = args.name else {
@@ -7280,6 +7299,7 @@ pub fn run() -> anyhow::Result<()> {
         hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
+        open_session: None,
         fx_chains_dir: crate::session::fx_chains_dir(),
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
@@ -7331,6 +7351,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
+        open_session: None,
         fx_chains_dir: crate::session::fx_chains_dir(),
         rig_types: Vec::new(),
         setlist: crate::setlist::Setlist::default(),
@@ -7450,11 +7471,16 @@ mod tests {
         instrument_bound: Vec::new(),
             midi_input_names: crate::config::load_midi_input_names(),
             hw_ports: Default::default(),
-            rig_presets_dir: std::env::var_os("CARGO_TARGET_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join(format!("test-mcp-rig-presets-{}", std::process::id())),
+            rig_presets_dir: {
+                let dir = std::env::var_os("CARGO_TARGET_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(format!("test-mcp-rig-presets-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            },
             fx_chains_dir: crate::config::libraries::Library::Fx.default_dir(),
+            open_session: None,
             sessions_dir: {
                 static SESS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let dir = std::env::var_os("CARGO_TARGET_DIR")
@@ -7463,6 +7489,7 @@ mod tests {
                     .join("test-mcp-sessions")
                     .join(format!("{}-{}", std::process::id(), SESS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
                 let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
                 dir
             },
             rig_types: Vec::new(),
@@ -8557,6 +8584,34 @@ mod tests {
         })));
         assert!(listed.get("vst3").is_some(), "{listed}");
         assert!(listed.get("vst3_count").is_some(), "{listed}");
+    }
+
+    #[test]
+    fn headless_portable_backings_follow_the_open_session_across_library_changes() {
+        let (server, _engine) = local_server();
+        let base = server.state.lock().unwrap().sessions_dir.clone();
+        let track = base.join("jam.wav");
+        std::fs::write(&track, crate::analysis::Clip {
+            channels: 1, sample_rate: 48000, samples: vec![0.1; 480],
+        }.wav()).unwrap();
+        let mut song = crate::setlist::Song::new("Jam", vec![crate::setlist::Part::new("Main", vec![])]);
+        song.backing = Some(track.display().to_string());
+        server.state.lock().unwrap().setlist.songs.push(song);
+        let manage = |args| tool_json(&server.manage_session(Parameters(serde_json::from_value(args).unwrap())));
+        manage(json!({"action":"save", "name":"Show", "collect_backings":true}));
+        std::fs::remove_file(track).unwrap();
+        manage(json!({"action":"load", "name":"Show"}));
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let args = serde_json::from_value(json!({"action":"set_config", "sessions_dir":other})).unwrap();
+        tool_json(&server.audio_settings(Parameters(args)));
+        assert_eq!(manage(json!({"action":"save", "name":"Show"}))["path"], json!(base.join("Show.ksalat")));
+        assert!(!other.join("Show.ksalat").exists());
+        manage(json!({"action":"save", "name":"Second"}));
+        let copied = crate::session::Session::load(&other.join("Second.ksalat")).unwrap();
+        assert_eq!(copied.setlist.songs[0].backing.as_deref(), Some("audio/jam.wav"));
+        crate::player::load_file(&copied.setlist.songs[0].backing_file().unwrap().unwrap()).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

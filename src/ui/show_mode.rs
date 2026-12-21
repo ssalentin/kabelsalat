@@ -451,7 +451,14 @@ impl DemoApp {
         let (song, _, _) = self.setlist.current()?;
         let (id, path) = self.player_request.as_ref()?;
         let p = self.player;
-        (p.loaded && p.file != 0 && p.file == *id && song.backing.as_ref() == Some(path)
+        // An embedded file is relative on disk, while the decoder receives
+        // its absolute path. Compare lexically without filesystem I/O here.
+        let reference = song.backing.as_deref()?;
+        let same = match song.backing_package.as_deref() {
+            Some(root) => std::path::Path::new(path).strip_prefix(root).is_ok_and(|p| p == std::path::Path::new(reference)),
+            None => path == reference,
+        };
+        (p.loaded && p.file != 0 && p.file == *id && same
             && p.duration.is_finite() && p.duration > 0.0 && p.pos.is_finite() && p.pos >= 0.0)
             .then_some(p)
     }

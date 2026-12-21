@@ -33,7 +33,7 @@ use rtrb::{Producer, PushError};
 pub const DEFAULT_BPM: f32 = 120.0;
 
 enum PlayerMsg {
-    Play(std::path::PathBuf, u64),
+    Load { path: std::path::PathBuf, id: u64, autoplay: bool },
 }
 
 /// What the decode thread found in the file it loaded last, beside the audio.
@@ -59,8 +59,17 @@ impl PlayerControl {
     /// bar line when sync is on and the transport rolls; see `load_player`).
     /// Answers the load's id.
     pub fn play(&self, path: impl Into<std::path::PathBuf>) -> u64 {
+        self.load(path.into(), true)
+    }
+
+    /// Opening a session restores its active song but must never start sound.
+    pub fn prepare(&self, path: impl Into<std::path::PathBuf>) -> u64 {
+        self.load(path.into(), false)
+    }
+
+    fn load(&self, path: std::path::PathBuf, autoplay: bool) -> u64 {
         let id = self.requested.fetch_add(1, Ordering::Release) + 1;
-        let _ = self.tx.send(PlayerMsg::Play(path.into(), id));
+        let _ = self.tx.send(PlayerMsg::Load { path, id, autoplay });
         id
     }
 
@@ -97,6 +106,7 @@ pub struct PlayerData {
     /// Which load this is (`PlayerControl::play`); 0 for a buffer made in
     /// place. The engine follows only the markers sent for this id.
     pub id: u64,
+    pub autoplay: bool,
 }
 
 impl PlayerData {
@@ -117,12 +127,12 @@ impl PlayerData {
             samples.push(sample_at(&w.data, f, 0, file_ch));
             samples.push(sample_at(&w.data, f, file_ch - 1, file_ch));
         }
-        Self { samples: samples.into(), sample_rate: w.sample_rate, bpm: None, id: 0 }
+        Self { samples: samples.into(), sample_rate: w.sample_rate, bpm: None, id: 0, autoplay: true }
     }
 
     /// Interleaved stereo at `sample_rate`, for tests and self-tests.
     pub fn from_samples(samples: Vec<f32>, sample_rate: u32) -> Self {
-        Self { samples: samples.into(), sample_rate, bpm: None, id: 0 }
+        Self { samples: samples.into(), sample_rate, bpm: None, id: 0, autoplay: true }
     }
 }
 
@@ -249,13 +259,14 @@ pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
     std::thread::Builder::new()
         .name("file-player".into())
         .spawn(move || {
-            while let Ok(PlayerMsg::Play(path, id)) = rx.recv() {
+            while let Ok(PlayerMsg::Load { path, id, autoplay }) = rx.recv() {
                 let current = || latest.load(Ordering::Acquire) == id;
                 if !current() { continue; }
                 match decode_if_current(&path, current) {
                     _ if !current() => continue,
                     Ok(mut data) => {
                         data.id = id;
+                        data.autoplay = autoplay;
                         let file = FileInfo { id, path, duration: data.duration() };
                         if let Ok(mut slot) = found.lock() {
                             *slot = Some(Arc::new(file));
@@ -661,6 +672,31 @@ pub mod selftest {
         }
     }
 
+    /// Rehearsal loop with an off-grid pickup and a non-integer number of
+    /// output frames per pass. Compare against source frames, not wall time.
+    pub fn section_drift(sync: bool, passes: u32) -> f64 {
+        let mut r = Rig::new();
+        let mut file = burst_file(3 * FILE_SR as usize, 6, 1);
+        file.id = 7;
+        r.load(file);
+        r.send(Command::SetPlayerCfg {
+            loop_on: Some(false), sync: Some(sync), beats: None, offset: None, bpm: Some(120.0),
+        });
+        r.send(Command::SetBpm { bpm: 120.0 });
+        r.run(512, 127, |_, _, _| {});
+        r.send(Command::TransportPlay);
+        r.run(512, 127, |_, _, _| {});
+        let (start, end) = (0.435, 2.25);
+        let sr = f64::from(FILE_SR);
+        let first = (start * sr).ceil();
+        let len = (end * sr).ceil() - first;
+        let n = (len * f64::from(passes) * OUT_SR / sr).ceil() as usize + 1234;
+        r.send(Command::PlayerTransport { file: 7, action: crate::control::PlayerAction::SetLoop { start, end } });
+        r.run(n, 251, |_, _, _| {});
+        let expected = first + (n as f64 * sr / OUT_SR).rem_euclid(len);
+        (r.engine.player_pub().pos * sr - expected).abs()
+    }
+
     /// A file of `frames` frames at `FILE_SR` with an instant-attack burst at
     /// every `every`-th of `beats` equal slices (a pass is `beats` beats long).
     pub fn burst_file(frames: usize, beats: usize, every: usize) -> PlayerData {
@@ -815,9 +851,17 @@ pub fn run_test() -> anyhow::Result<()> {
     println!(
         "player-test: (c) tempo change 120→90 BPM mid-beat followed — worst off-grid {before:.5} before / {after:.5} after, beat gap {gap_b:.4} s → {gap_a:.4} s"
     );
+    for sync in [false, true] {
+        let error = section_drift(sync, 100);
+        anyhow::ensure!(error < 0.01, "A/B loop drift: {error} source frames");
+        println!("player-test: A/B × 100, sync {sync}, drift {error:.6} source frames");
+    }
     println!("player-test: OK");
     Ok(())
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod engine_tests {

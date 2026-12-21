@@ -6,6 +6,50 @@ use crate::engine::PlayerPub;
 use crate::player::selftest::{sine_loop, Rig};
 use crate::setlist::{ChartCue, ChartTimingInput};
 
+#[test]
+fn session_load_prepares_portable_audio_silently_until_play_and_save_as_keeps_the_clock() {
+    let dir = std::env::temp_dir().join(format!("ksalat-preload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("backing.wav");
+    let clip = crate::analysis::Clip { sample_rate: 48000, channels: 1, samples: vec![0.4; 48_000] };
+    std::fs::write(&wav, clip.wav()).unwrap();
+    let mut app = DemoApp::new_with_sink(None);
+    app.sessions_dir_override = Some(dir.clone());
+    let mut song = crate::setlist::Song::new("Live", vec![crate::setlist::Part::new("Intro", vec![])]);
+    song.backing = Some(wav.display().to_string());
+    song.notes = "[D][G]".into();
+    song.chart_timing = ChartTimingInput::Tsv("seconds\tchord\n0\tD\n0.5\tG".into()).resolve(&song.notes).unwrap();
+    app.setlist.songs.push(song);
+    app.select_setlist(0, 0).unwrap();
+    app.save_session_backings(&dir, "Live", true).unwrap();
+    std::fs::remove_file(wav).unwrap();
+    let mut r = Rig::new();
+    let ctrl = crate::player::start(std::mem::replace(&mut r.load, rtrb::RingBuffer::new(1).0));
+    r.engine.set_player_requests(ctrl.requests());
+    app.player_ctrl = Some(ctrl);
+    let loaded = app.exec_tool("manage_session", &serde_json::json!({"action":"load","name":"Live"}));
+    assert!(loaded.starts_with("loaded"), "{loaded}");
+    for _ in 0..500 {
+        r.run(512, 127, |p, _, _| assert!(p.iter().all(|&x| x == 0.0)));
+        app.player = r.state();
+        if app.song_player().is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let prepared = app.song_player().expect("prepared backing");
+    assert!(!prepared.playing && !prepared.pending);
+    assert_eq!(prepared.pos, 0.0);
+    r.send(Command::PlayerTransport { file: prepared.file, action: crate::control::PlayerAction::Play });
+    r.run(4800, 113, |p, _, _| assert!(p[0] > 0.3));
+    app.player = r.state();
+    app.save_session_as(&dir, "Tour").unwrap();
+    assert_eq!(app.song_player().unwrap().file, prepared.file);
+    assert!(app.player_request.as_ref().unwrap().1.ends_with("Tour.ksalat/audio/backing.wav"));
+    app.follow_song_backing();
+    r.run(4800, 113, |p, _, _| assert!(p[0] > 0.3));
+    assert!((r.engine.player_pub().pos - 0.2).abs() < 0.0001);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 pub(super) fn timed(layout: StageLayout) -> DemoApp {
     let mut app = gig();
     let song = &mut app.setlist.songs[0];

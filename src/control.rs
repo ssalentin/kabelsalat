@@ -1190,6 +1190,20 @@ fn de_rig_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(NodeId, bool
     Ok((w.node, keyboard, w.hardware.unwrap_or(true)))
 }
 
+/// Transport for one decoded backing track. A/B bounds are source seconds,
+/// independent of tempo synchronization, and never move the master clock.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PlayerAction {
+    Play,
+    Pause,
+    Stop,
+    Restart,
+    SetLoop { start: f64, end: f64 },
+    ClearLoop,
+    /// Mirror the temporary Show-mode permission for attached controllers.
+    SetJumps { enabled: bool },
+}
+
 /// Everything a frontend can ask the engine to do. Fixed-size: no heap.
 /// Serde is for off-thread frontends only (bridge socket, sessions); the RT
 /// bus still moves plain fixed-size values — no allocation on the audio path.
@@ -1424,7 +1438,8 @@ pub enum Command {
     /// master transport rolling (or counting in), sounding starts at the
     /// next bar boundary; otherwise it starts now. `on: false` stops.
     SetPlayerEnable { on: bool },
-    /// Reposition this particular decoded WAV, in file seconds. A late
+    PlayerTransport { file: u64, action: PlayerAction },
+    /// Reposition this particular decoded track, in file seconds. A late
     /// click must never seek its replacement. Does not enable a stopped file.
     SeekPlayer { file: u64, seconds: f64 },
     /// Master transport: start EVERY transport-capable node (sets

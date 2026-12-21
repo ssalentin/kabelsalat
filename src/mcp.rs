@@ -1667,6 +1667,7 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         }
         if let Some(b) = &args.backing {
             st.setlist.songs[idx].backing = crate::setlist::backing_path(b.as_deref())?;
+            st.setlist.songs[idx].backing_package = None;
         }
         if let Some(layout) = args.stage_layout { st.setlist.songs[idx].stage_layout = layout; }
         if let Some(notes) = &args.notes { st.setlist.songs[idx].notes = notes.clone().unwrap_or_default(); }

@@ -8740,14 +8740,19 @@ impl DemoApp {
     /// one stops the track a song started (#278). Parts of the same song leave
     /// it playing.
     fn follow_song_backing(&mut self) {
+        self.load_song_backing(true);
+    }
+
+    fn load_song_backing(&mut self, autoplay: bool) {
         let track = self.setlist.active.and_then(|p| {
             let path = self.setlist.songs.get(p.song)?.backing_file().ok()??;
             Some((p.song, path.to_string_lossy().into_owned()))
         });
         let cmds: Vec<Command> = match track {
-            Some(t) if self.setlist_backing_song.as_ref() != Some(&t) => {
+            Some(t) if !autoplay || self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
-                self.player_request = Some((pc.play(&t.1), t.1.clone()));
+                let id = if autoplay { pc.play(&t.1) } else { pc.prepare(&t.1) };
+                self.player_request = Some((id, t.1.clone()));
                 self.setlist_backing_song = Some(t);
                 self.player.loop_on = false;
                 vec![
@@ -8757,6 +8762,7 @@ impl DemoApp {
             }
             None if self.setlist_backing_song.is_some() => {
                 if let Some(ctrl) = &self.player_ctrl { ctrl.cancel(); }
+                self.player_request = None;
                 self.setlist_backing_song = None;
                 vec![Command::SetPlayerEnable { on: false }]
             }
@@ -9079,6 +9085,7 @@ impl DemoApp {
             }
             if let Some(v) = args.get("backing") {
                 self.setlist.songs[idx].backing = parse_backing(v)?;
+                self.setlist.songs[idx].backing_package = None;
             }
             if let Some(notes) = notes { self.setlist.songs[idx].notes = notes.to_owned(); }
             if let Some(timing) = timing { self.setlist.songs[idx].chart_timing = timing; }
@@ -9292,6 +9299,7 @@ impl DemoApp {
             Ok(_) => format!("Loaded template '{}'", t.title()),
             Err(e) => format!("Template failed: {e}"),
         };
+        self.follow_song_backing();
         self.session_msg = msg.clone();
         self.notify_patch(&msg);
     }
@@ -9307,6 +9315,7 @@ impl DemoApp {
             Ok(_) => "Loaded demo patch".to_string(),
             Err(e) => format!("Demo failed: {e}"),
         };
+        self.follow_song_backing();
         self.session_msg = msg.clone();
         self.notify_patch(&msg);
     }
@@ -9351,6 +9360,7 @@ impl DemoApp {
         self.set_rack_locked(false);
         self.mixer_knob_drag = None;
         self.setlist = crate::setlist::Setlist::default();
+        self.follow_song_backing();
         self.rig_zones = [crate::control::RigZone::OPEN; crate::control::MAX_RIGS];
         self.show_learn = None;
         self.setlist_edit_song = None;
@@ -16812,6 +16822,7 @@ impl DemoApp {
                         self.push_user_undo();
                         if let Some(song) = self.setlist.songs.get_mut(si) {
                             song.backing = Some(checked);
+                            song.backing_package = None;
                             let sname = song.name.clone();
                             self.follow_song_backing();
                             self.notify_patch(&format!("Attached backing track to '{sname}'"));
@@ -18301,7 +18312,11 @@ impl DemoApp {
                 if let Some((si, playing)) = &mut self.setlist_backing_song {
                     if *si == index {
                         if let Ok(Some(file)) = saved.backing_file() {
-                            *playing = file.to_string_lossy().into_owned();
+                            let new_path = file.to_string_lossy().into_owned();
+                            if let Some((_, requested)) = self.player_request.as_mut().filter(|(_, file)| file == playing) {
+                                requested.clone_from(&new_path);
+                            }
+                            *playing = new_path;
                         }
                     }
                 }
@@ -18322,6 +18337,7 @@ impl DemoApp {
             .and_then(|p| crate::session::Session::load(&p))
             .map_err(|e| format!("Load failed: {e}"))?;
         self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
+        self.load_song_backing(false);
         self.session_name = name.to_string();
         self.remember_session(dir, name);
         self.autosave_rebase();
@@ -19365,6 +19381,7 @@ impl DemoApp {
                     self.push_user_undo();
                     if let Some(song) = self.setlist.songs.get_mut(si) {
                         song.backing = checked.clone();
+                        song.backing_package = None;
                     }
                     self.follow_song_backing();
                     let msg = match &checked {

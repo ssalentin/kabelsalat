@@ -9,6 +9,8 @@
 
 mod controls;
 mod instances;
+mod timing;
+pub(crate) use timing::{validate_chart_timing, ChartCue, ChartTimingInput};
 pub use controls::msg_label;
 pub(crate) use controls::{control_json, parse_show_control_args, ParsedShowControl};
 #[allow(unused_imports)]
@@ -213,6 +215,10 @@ pub struct Song {
     /// Optional lyrics or ChordPro chart shown in Show mode.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// One absolute WAV timestamp per ChordPro tag, including repeats and rests.
+    /// Independent of the live parts, which may change the rack mix and routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chart_timing: Vec<ChartCue>,
 }
 
 impl Song {
@@ -225,6 +231,7 @@ impl Song {
             parts,
             backing: None,
             notes: String::new(),
+            chart_timing: Vec::new(),
         }
     }
 }

@@ -598,9 +598,9 @@ impl RouteMidiArgs {
 /// Arguments for `manage_setlist`.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ManageSetlistArgs {
-    /// Setlist action: `set_song` | `select_part` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
+    /// Setlist action: `set_song` | `select_part` | `seek_chord` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
     action: String,
-    /// 0-based song index (`set_song`, `select_part`).
+    /// 0-based song index (`set_song`, `select_part`, `seek_chord`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     song: Option<usize>,
     /// 0-based part index (`select_part`).
@@ -630,6 +630,16 @@ struct ManageSetlistArgs {
     /// `set_song`: song notes / ChordPro chart (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     notes: Option<Option<String>>,
+    /// `set_song`: one {seconds, chord, bar?, beat?, section?} per ChordPro tag
+    /// in order, or TSV text with seconds/chord columns. Null or [] clears.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    chart_timing: Option<Option<crate::setlist::ChartTimingInput>>,
+    /// `seek_chord`: 0-based index into the active song's chart_timing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chord_index: Option<usize>,
+    /// `seek_chord`: player.file_id from inspect(what="status").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<u64>,
     /// Initial Show mode layout for this song (split, performance, musician or controls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_layout: Option<crate::setlist::StageLayout>,
@@ -1138,6 +1148,7 @@ fn setlist_json(st: &State) -> Value {
             "backing": s.backing,
             "stage_layout": s.stage_layout,
             "notes": s.notes,
+            "chart_timing": s.chart_timing,
             "parts": parts,
         })
     }).collect();
@@ -1528,6 +1539,15 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
 
 fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Result<(), String> {
     use crate::setlist::{Part, PartRig, Song};
+    // Validate against the proposed chart before mutating any fields.
+    let timing = args.chart_timing.as_ref().map(|input| {
+        let current = args.song.and_then(|i| st.setlist.songs.get(i));
+        let notes = match &args.notes {
+            Some(notes) => notes.as_deref().unwrap_or_default(),
+            None => current.map_or("", |s| s.notes.as_str()),
+        };
+        input.clone().map_or_else(|| Ok(Vec::new()), |input| input.resolve(notes))
+    }).transpose()?;
     let parse_sig = |v: &Value| -> Result<crate::transport::TimeSig, String> {
         let num = v.get("numerator").and_then(Value::as_u64).ok_or("time_signature.numerator required")?;
         let den = v.get("denominator").and_then(Value::as_u64).ok_or("time_signature.denominator required")?;
@@ -1599,6 +1619,7 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         }
         if let Some(layout) = args.stage_layout { st.setlist.songs[idx].stage_layout = layout; }
         if let Some(notes) = &args.notes { st.setlist.songs[idx].notes = notes.clone().unwrap_or_default(); }
+        if let Some(timing) = timing { st.setlist.songs[idx].chart_timing = timing; }
         if let Some(to) = args.move_to {
             if to >= st.setlist.songs.len() {
                 return Err(format!("move_to {to} is out of range"));
@@ -1630,6 +1651,7 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         }
         if let Some(layout) = args.stage_layout { song.stage_layout = layout; }
         if let Some(notes) = &args.notes { song.notes = notes.clone().unwrap_or_default(); }
+        if let Some(timing) = timing { song.chart_timing = timing; }
         st.setlist.songs.push(song);
         Ok(())
     }
@@ -2189,22 +2211,17 @@ impl McpServer {
             Ok(s) => (s.rigs.len(), s.active),
             Err(_) => (0, 0),
         };
-        let tp = st
+        let (tp, player, master_mute) = st
             .graph_pub
             .as_ref()
             .and_then(|p| p.lock().ok())
-            .map(|g| g.transport);
+            .map(|g| (Some(g.transport), g.player, g.master_mute))
+            .unwrap_or_default();
         let (playing, counting_in, count_in_beat, count_in_enabled, count_in_bars, bpm) = match tp {
             Some(t) => (t.playing, t.counting_in, t.count_in_beat, t.count_in_enabled, t.count_in_bars, t.bpm),
             None => (st.playing, false, 0, st.count_in_enabled, st.count_in_bars, 96.0),
         };
         let time_sig = tp.map_or(crate::transport::TimeSig::FOUR_FOUR, |t| t.time_sig);
-        let master_mute = st
-            .graph_pub
-            .as_ref()
-            .and_then(|p| p.lock().ok())
-            .map(|g| g.master_mute)
-            .unwrap_or(false);
         let counters = crate::engine_info::EngineCounters::load();
         ok_json(json!({
             "nodes": st.graph.nodes.len(),
@@ -2213,6 +2230,7 @@ impl McpServer {
             "audio_live": st.audio_live,
             "output_level": level,
             "transport_playing": playing,
+            "player": player,
             "counting_in": counting_in,
             "count_in_beat": count_in_beat,
             "count_in_enabled": count_in_enabled,
@@ -6227,6 +6245,12 @@ impl McpServer {
     fn handle_manage_setlist(&self, args: ManageSetlistArgs) -> Result<CallToolResult, McpError> {
         match args.action.trim() {
             "set_song" => self.set_setlist_song(args),
+            "seek_chord" => {
+                if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                    return tool_err("seek_chord needs the running app (kabelsalat mcp --attach)");
+                }
+                Self::ui_bridge_tool("manage_setlist", json!(args))
+            }
             "select_part" => self.select_setlist_part(args.step, args.song, args.part),
             "add_song_from_session" => {
                 let Some(session) = args.session else {
@@ -6242,7 +6266,7 @@ impl McpServer {
             }
             "set_show_control" => self.set_show_control(&args),
             other => tool_err(format!(
-                "unknown manage_setlist action '{other}' (use set_song|select_part|add_song_from_session|set_show_mode|set_show_control)"
+                "unknown manage_setlist action '{other}' (use set_song|select_part|seek_chord|add_song_from_session|set_show_mode|set_show_control)"
             )),
         }
     }
@@ -6452,7 +6476,7 @@ impl McpServer {
     }
 
     /// Manage live setlist songs/parts, Show mode, and pedal/MIDI show controls.
-    #[tool(name = "manage_setlist", description = "Create or edit setlist songs/parts (splits, transpose, rig mix, backing track, notes, captured knobs), switch parts/songs seamlessly, import sessions as shared-instance songs, toggle Show mode, or bind hardware show controls (`show_action`). `action`: set_song | select_part | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_setlist", description = "Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: set_song | select_part | seek_chord | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_setlist(&self, Parameters(args): Parameters<ManageSetlistArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_setlist(args)
     }
@@ -6535,7 +6559,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `collapse_strip`, `set_strip_knob`.
 - **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, \
 `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name`.
-- **`manage_setlist`**: `set_song`, `select_part`, `add_song_from_session`, `set_show_mode`, \
+- **`manage_setlist`**: `set_song`, `select_part`, `seek_chord`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
 `set_count_in`, `play_file`, `stop_file`, `set_player`.
@@ -8057,6 +8081,36 @@ mod tests {
         }
         engine.render(&mut buf, 2);
         assert_eq!(engine.transport().sig, crate::transport::TimeSig { num: 6, den: 8 });
+    }
+
+    #[test]
+    fn chart_timing_mcp_accepts_tsv_and_arrays_and_rejects_partial_updates() {
+        let (server, _engine) = local_server();
+        let edit = |v| server.manage_setlist(Parameters(serde_json::from_value(v).unwrap()));
+        let added = tool_json(&edit(json!({
+            "action":"set_song","name":"First","notes":"[G] [G]",
+            "chart_timing":"seconds\tchord\n0\tG\n2.123\tG"
+        })));
+        assert_eq!(added["songs"][0]["chart_timing"][1]["seconds"], 2.123);
+        let bad = edit(json!({
+            "action":"set_song","song":0,"name":"Bad","notes":"[A]",
+            "chart_timing":[{"seconds":1.3,"chord":"D"}]
+        })).unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        let saved = tool_json(&server.get_setlist());
+        assert_eq!(saved["songs"], added["songs"]);
+        let updated = tool_json(&edit(json!({
+            "action":"set_song","song":0,"notes":"[Bm]",
+            "chart_timing":[{"seconds":0.4,"chord":"Bm"}]
+        })));
+        assert_eq!(updated["songs"][0]["chart_timing"][0]["chord"], "Bm");
+        let cleared = tool_json(&edit(json!({"action":"set_song","song":0,"chart_timing":null})));
+        assert_eq!(cleared["songs"][0]["chart_timing"], json!([]));
+        assert_eq!(cleared["songs"][0]["notes"], "[Bm]");
+        assert_eq!(edit(json!({"action":"seek_chord","song":0,"file_id":1,"chord_index":0})).unwrap().is_error, Some(true));
+        let status = tool_json(&server.get_status());
+        assert_eq!(status["player"]["loaded"], false);
+        assert_eq!(status["player"]["position_seconds"], 0.0);
     }
 
     #[test]

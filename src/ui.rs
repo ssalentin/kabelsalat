@@ -180,6 +180,7 @@ use crate::theme::{alpha, mix};
 mod show_controls;
 mod macros_ui;
 mod show_mode;
+mod song_timing;
 mod instruments;
 mod stage_outputs;
 mod audio_doctor;
@@ -3323,7 +3324,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
         "manage_session" => matches!(act, "save" | "set_rack_locked"),
         "route_midi" => matches!(act, "set_device_instrument" | "set_input_name"),
         "manage_setlist" => match act {
-            "set_show_mode" => true,
+            "set_show_mode" | "seek_chord" => true,
             "set_show_control" => {
                 args.get("scope")
                     .and_then(|v| v.as_str())
@@ -3377,6 +3378,7 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "select_rig"
             | "set_octave"
             | "set_show_mode"
+            | "seek_chord"
             | "set_rack_locked"
             | "set_plugin_favorite"
             | "panic"
@@ -4006,6 +4008,8 @@ struct DemoApp {
     setlist_backing_input: String,
     /// Song index whose Notes / Chords editor is expanded in Setlist.
     setlist_notes_open: Option<usize>,
+    /// TSV import for the song being edited.
+    setlist_timing: song_timing::TimingEditor,
     /// Pending two-step delete confirmations.
     confirm_remove_song: Option<usize>,
     confirm_remove_part: Option<(usize, usize)>,
@@ -4053,6 +4057,9 @@ struct DemoApp {
     midi_through_pref: bool,
     /// The song and backing track the player was started with last (#278).
     setlist_backing_song: Option<(usize, String)>,
+    /// Latest decode request, including manual play_file. A matching path
+    /// alone is unsafe while the old buffer is still reaching the speakers.
+    player_request: Option<(u64, String)>,
     /// Per-node strip mirror (#72–77): a source's pan/mute/solo, an FX node's
     /// bypass, plus the UI-local strip colour and collapse flag. Keyed by
     /// node id like the session's strips (`remap_session` carries them).
@@ -4642,6 +4649,7 @@ impl DemoApp {
             setlist_backing_open: None,
             setlist_backing_input: String::new(),
             setlist_notes_open: None,
+            setlist_timing: Default::default(),
             confirm_remove_song: None,
             confirm_remove_part: None,
             confirm_remove_bus: None,
@@ -4666,6 +4674,7 @@ impl DemoApp {
             plugin_sandbox_pref: crate::config::plugin_sandbox(),
             midi_through_pref: crate::config::midi_through(),
             setlist_backing_song: None,
+            player_request: None,
             strips: Vec::new(),
             sends: Vec::new(),
             stage_out: Default::default(),
@@ -8729,7 +8738,7 @@ impl DemoApp {
         let cmds: Vec<Command> = match track {
             Some(t) if self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
-                let _ = pc.play(&t.1);
+                self.player_request = Some((pc.play(&t.1), t.1.clone()));
                 self.setlist_backing_song = Some(t);
                 self.player.loop_on = false;
                 vec![
@@ -8894,6 +8903,7 @@ impl DemoApp {
                 "time_signature": s.time_sig.map(|t| t.to_json()),
                 "backing": s.backing,
                 "notes": s.notes,
+                "chart_timing": s.chart_timing,
                 "stage_layout": s.stage_layout,
                 "parts": parts,
             })
@@ -8921,6 +8931,17 @@ impl DemoApp {
     fn exec_setlist_song_edit(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
         let layout = args.get("stage_layout").map(|v| serde_json::from_value::<crate::setlist::StageLayout>(v.clone()))
             .transpose().map_err(|e| format!("stage_layout: {e}"))?;
+        let index = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize);
+        let notes = args.get("notes").map(|v| {
+            if v.is_null() { Ok("") } else { v.as_str().ok_or("notes must be a string or null") }
+        }).transpose()?;
+        let timing = args.get("chart_timing").map(|v| {
+            if v.is_null() { return Ok(Vec::new()); }
+            let input: crate::setlist::ChartTimingInput = serde_json::from_value(v.clone())
+                .map_err(|e| format!("chart_timing: {e}"))?;
+            let current = index.and_then(|i| self.setlist.songs.get(i));
+            input.resolve(notes.unwrap_or_else(|| current.map_or("", |s| s.notes.as_str())))
+        }).transpose()?;
         use crate::setlist::{Part, PartRig, Song};
         let n_rigs = self.rig_count();
         let graph = self.mirror_graph();
@@ -9007,7 +9028,7 @@ impl DemoApp {
             }
             _ => None,
         };
-        if let Some(idx) = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize) {
+        if let Some(idx) = index {
             if idx >= self.setlist.songs.len() {
                 return Err(format!("no song at index {idx} (setlist has {})", self.setlist.songs.len()));
             }
@@ -9036,15 +9057,8 @@ impl DemoApp {
             if let Some(v) = args.get("backing") {
                 self.setlist.songs[idx].backing = parse_backing(v)?;
             }
-            if let Some(v) = args.get("notes") {
-                if v.is_null() {
-                    self.setlist.songs[idx].notes.clear();
-                } else if let Some(s) = v.as_str() {
-                    self.setlist.songs[idx].notes = s.to_string();
-                } else {
-                    return Err("notes must be a string or null".into());
-                }
-            }
+            if let Some(notes) = notes { self.setlist.songs[idx].notes = notes.to_owned(); }
+            if let Some(timing) = timing { self.setlist.songs[idx].chart_timing = timing; }
             if let Some(layout) = layout { self.setlist.songs[idx].stage_layout = layout; }
             if let Some(parts) = parsed_parts {
                 self.setlist.replace_parts(idx, parts);
@@ -9087,13 +9101,8 @@ impl DemoApp {
             if let Some(v) = args.get("backing") {
                 song.backing = parse_backing(v)?;
             }
-            if let Some(v) = args.get("notes") {
-                if let Some(s) = v.as_str() {
-                    song.notes = s.to_string();
-                } else if !v.is_null() {
-                    return Err("notes must be a string or null".into());
-                }
-            }
+            if let Some(notes) = notes { song.notes = notes.to_owned(); }
+            if let Some(timing) = timing { song.chart_timing = timing; }
             self.setlist.songs.push(song);
             let idx = self.setlist.songs.len() - 1;
             self.setlist_edit_song = Some(idx);
@@ -9537,6 +9546,7 @@ impl DemoApp {
                 let act = action_of()?;
                 match act {
                     "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
+                    "seek_chord" => Ok(("seek_chord", Cow::Borrowed(args))),
                     "select_part" => {
                         let mut fwd = args.clone();
                         if let Some(obj) = fwd.as_object_mut() {
@@ -9643,20 +9653,7 @@ impl DemoApp {
                 "count_in_bars": self.count_in_bars,
                 "time_signature": self.time_sig.to_json(),
                 "bpm": self.bpm,
-                "player": serde_json::json!({
-                    "loaded": self.player.loaded,
-                    "enabled": self.player.enabled,
-                    "pending": self.player.pending,
-                    "playing": self.player.playing,
-                    "loop": self.player.loop_on,
-                    "sync": self.player.sync,
-                    "beats": self.player.beats,
-                    "offset": self.player.offset,
-                    "bpm": self.player.bpm,
-                    "eff_bpm": self.player.eff_bpm,
-                    "duration": self.player.duration,
-                    "gain": self.player.gain,
-                }),
+                "player": self.player,
                 "cables": self.cables.len(),
                 "fps": self.fps,
                 "buffer_frames": self.engine_counters().buffer_frames(),
@@ -9744,6 +9741,16 @@ impl DemoApp {
                     format!("played note {} for {ms} ms", notes[0])
                 } else {
                     format!("played notes {:?} for {ms} ms", notes)
+                }
+            }
+            "seek_chord" => {
+                let number = |name| args.get(name).and_then(|v| v.as_u64());
+                let (Some(song), Some(file), Some(index)) = (number("song"), number("file_id"), number("chord_index")) else {
+                    return "error: seek_chord needs song, file_id and chord_index".into();
+                };
+                match self.seek_chord(song as usize, file, index as usize) {
+                    Ok(seconds) => serde_json::json!({"file_id": file, "chord_index": index, "position_seconds": seconds}).to_string(),
+                    Err(e) => format!("error: {e}"),
                 }
             }
             "set_show_mode" => match args.get("on").and_then(|v| v.as_bool()) {
@@ -10039,7 +10046,7 @@ impl DemoApp {
                             let _ = bus.lock().unwrap().send(cfg);
                         }
                     }
-                    pc.play(path);
+                    self.player_request = Some((pc.play(path), path.to_string()));
                     if let Some(bus) = &self.bus {
                         let _ = bus.lock().unwrap().send(Command::SetPlayer { gain });
                     }
@@ -16734,13 +16741,17 @@ impl DemoApp {
     }
 
 
-    /// Dropped `.wav` files in the Setlist view attach as the edited song's backing track.
+    /// Attach WAVs or import timed chords for the edited song in Setlist.
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
+            if name.ends_with(".tsv") && self.stage_view == StageView::Setlist {
+                if let Some(si) = self.setlist_edit_song {
+                    self.set_chart_timing(si, Some(path));
+                }
+            } else if name.ends_with(".wav") && self.stage_view == StageView::Setlist {
                 if let Some(si) = self.setlist_edit_song {
                     let abs = path.to_string_lossy().into_owned();
                     if let Ok(Some(checked)) = crate::setlist::backing_path(Some(&abs)) {
@@ -18627,6 +18638,7 @@ impl DemoApp {
                                   backing_open: &mut Option<usize>,
                                   backing_input: &mut String,
                                   notes_open: &mut Option<usize>,
+                                  timing: &mut song_timing::TimingEditor,
                                   confirm_remove_part: &mut Option<(usize, usize)>,
                                   add_part_for: &mut Option<usize>,
                                   move_part: &mut Option<(usize, usize, usize)>,
@@ -18785,7 +18797,9 @@ impl DemoApp {
                             song.notes.clear();
                             *notes_open = None;
                         }
+                        timing.buttons(ui, si, song);
                     });
+                    timing.input(ui, si);
                     if *notes_open == Some(si) {
                         ui.add_space(4.0);
                         egui::Frame::new()
@@ -19064,6 +19078,7 @@ impl DemoApp {
                                 &mut self.setlist_backing_open,
                                 &mut self.setlist_backing_input,
                                 &mut self.setlist_notes_open,
+                                &mut self.setlist_timing,
                                 &mut self.confirm_remove_part,
                                 &mut add_part_for,
                                 &mut move_part,
@@ -19107,6 +19122,7 @@ impl DemoApp {
                         &mut self.setlist_backing_open,
                         &mut self.setlist_backing_input,
                         &mut self.setlist_notes_open,
+                        &mut self.setlist_timing,
                         &mut self.confirm_remove_part,
                         &mut add_part_for,
                         &mut move_part,
@@ -19134,7 +19150,11 @@ impl DemoApp {
         if close_subpanels {
             self.setlist_backing_open = None;
             self.setlist_notes_open = None;
+            self.setlist_timing = Default::default();
             self.confirm_remove_part = None;
+        }
+        if let Some((si, path)) = self.setlist_timing.pending.take() {
+            self.set_chart_timing(si, path.as_deref());
         }
         if add_song {
             self.push_user_undo();
@@ -24916,6 +24936,9 @@ impl DemoApp {
                 else if self.confirm_remove_part.is_some() { self.confirm_remove_part = None; }
                 else if self.stage_view == StageView::Matrix && self.rule_editor.is_some() { self.rule_editor = None; }
                 else if self.stage_view == StageView::Settings && self.settings_page == SettingsPage::Midi && self.midi_input_edit.is_some() { self.midi_input_edit = None; }
+                else if self.stage_view == StageView::Setlist && self.setlist_timing.path.is_some() {
+                    self.setlist_timing.path = None;
+                }
                 else if self.stage_view == StageView::Setlist && self.setlist_backing_open.is_some() { self.setlist_backing_open = None; }
                 else if self.stage_view == StageView::Setlist && self.setlist_import_open { self.setlist_import_open = false; }
                 else if self.confirm_session.is_some() { self.confirm_session = None; }

@@ -786,6 +786,103 @@ mod engine_tests {
     use super::selftest::*;
     use crate::control::Command;
 
+    fn seek_rig(sync: bool) -> Rig {
+        let mut r = Rig::new();
+        let mut data = sine_loop();
+        data.id = 42;
+        r.send(Command::SetBpm { bpm: 90.0 });
+        r.send(Command::SetPlayerCfg {
+            loop_on: Some(false), sync: Some(sync), beats: None, offset: Some(0.125), bpm: Some(120.0),
+        });
+        r.load(data);
+        r.run(1024, 256, |_, _, _| {});
+        r
+    }
+
+    #[test]
+    fn chart_seek_uses_file_seconds_at_both_rates_and_reanchors_varispeed() {
+        for sync in [false, true] {
+            let mut r = seek_rig(sync);
+            r.send(Command::TransportPlay);
+            r.run(4800, 256, |_, _, _| {});
+            let before = r.engine.transport().beats;
+            r.send(Command::SeekPlayer { file: 42, seconds: 0.531 });
+            let mut index = 0;
+            let rate = if sync { 0.75 } else { 1.0 };
+            r.run(4800, 127, |p, _, _| {
+                for f in p.chunks_exact(2) {
+                    if index > 256 {
+                        let time = 0.531 + rate * index as f64 / OUT_SR;
+                        let ideal = (441.0 * time * std::f64::consts::TAU).sin() as f32;
+                        assert!((f[0] - ideal).abs() < 5e-4, "{sync} {index}: {f:?} vs {ideal}");
+                    }
+                    index += 1;
+                }
+            });
+            assert!((r.engine.transport().beats - before - 0.15).abs() < 1e-8);
+            assert_eq!(r.state().offset, 0.125);
+            assert!((r.engine.player_pub().pos - (0.531 + 0.1 * rate)).abs() < 2.0 / OUT_SR);
+            r.send(Command::SetBpm { bpm: 180.0 });
+            r.run(4800, 127, |_, _, _| {});
+            let end = if sync { 0.756 } else { 0.731 };
+            assert!((r.engine.player_pub().pos - end).abs() < 2.0 / OUT_SR);
+            r.send(Command::SeekPlayer { file: 42, seconds: 0.0 });
+            r.run(64, 64, |_, _, _| {});
+            assert!(r.state().pos < 0.001);
+        }
+    }
+
+    #[test]
+    fn chart_seek_ignores_stale_ids_and_invalid_times_and_crossfades() {
+        let mut r = Rig::new();
+        r.send(Command::SeekPlayer { file: 1, seconds: 0.5 });
+        r.run(32, 32, |_, _, _| {});
+        assert!(!r.state().loaded);
+        let mut samples = vec![-0.8; 96_000];
+        samples[48_000..].fill(0.8);
+        let mut file = super::PlayerData::from_samples(samples, 48_000);
+        file.id = 11;
+        r.load(file);
+        r.run(512, 128, |_, _, _| {});
+        for (file, seconds) in [(0, 0.6), (10, 0.6), (11, -1.0), (11, f64::NAN), (11, f64::INFINITY), (11, 1.0)] {
+            r.send(Command::SeekPlayer { file, seconds });
+            r.run(64, 64, |p, _, _| assert!(p.iter().all(|&s| s == -0.8)));
+        }
+        assert!(r.engine.player_pub().pos < 0.02);
+        r.send(Command::SeekPlayer { file: 11, seconds: 0.6 });
+        let mut last = -0.8;
+        r.run(512, 51, |p, _, _| {
+            for &sample in p {
+                assert!((sample - last).abs() < 0.01);
+                last = sample;
+            }
+        });
+        assert_eq!(last, 0.8);
+    }
+
+    #[test]
+    fn chart_seek_cues_without_enabling_or_bypassing_the_bar_and_can_replay_the_end() {
+        let mut r = seek_rig(true);
+        r.send(Command::SetPlayerEnable { on: false });
+        r.send(Command::SeekPlayer { file: 42, seconds: 0.66 });
+        let silent = |p: &[f32], _: f64, _: f64| assert!(p.iter().all(|&s| s == 0.0));
+        r.run(9600, 128, silent);
+        assert!(!r.state().enabled && (r.state().pos - 0.66).abs() < 1e-8);
+        r.send(Command::TransportPlay);
+        r.run(4800, 128, silent);
+        r.send(Command::SetPlayerEnable { on: true });
+        r.send(Command::SeekPlayer { file: 42, seconds: 0.42 });
+        r.run(122_000, 128, silent);
+        assert!(r.state().pending && !r.state().playing);
+        r.run(2400, 128, |_, _, _| {});
+        assert!((r.engine.player_pub().pos - 0.43875).abs() < 0.001);
+        r.run(48_000, 256, |_, _, _| {});
+        assert!(!r.state().playing && r.state().pos == 1.0);
+        r.send(Command::SeekPlayer { file: 42, seconds: 0.25 });
+        r.run(128, 128, |_, _, _| {});
+        assert!(r.state().playing && (r.state().pos - 0.25).abs() < 1e-8);
+    }
+
     /// (a) The loop seam is the file's own end→start transition: no click.
     #[test]
     fn loop_seam_is_clean() {

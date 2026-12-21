@@ -1421,6 +1421,9 @@ pub enum Command {
     /// master transport rolling (or counting in), sounding starts at the
     /// next bar boundary; otherwise it starts now. `on: false` stops.
     SetPlayerEnable { on: bool },
+    /// Reposition this particular decoded WAV, in file seconds. A late
+    /// click must never seek its replacement. Does not enable a stopped file.
+    SeekPlayer { file: u64, seconds: f64 },
     /// Master transport: start EVERY transport-capable node (sets
     /// `Node::playing` on all of them) and run the song clock hosted CLAP
     /// plugins follow, from beat 0. Per-node SetNodePlaying overrides

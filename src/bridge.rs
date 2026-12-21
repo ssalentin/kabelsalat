@@ -715,9 +715,9 @@ fn handle_line_full(
                     Ok(s) => (s.rigs.len(), s.active),
                     Err(_) => (0, 0),
                 };
-                let tp = graph_pub
+                let (tp, player) = graph_pub
                     .and_then(|p| p.lock().ok())
-                    .map(|g| g.transport)
+                    .map(|g| (g.transport, g.player))
                     .unwrap_or_default();
                 let c = crate::engine_info::EngineCounters::load();
                 json!({"ok": true, "data": {
@@ -727,6 +727,7 @@ fn handle_line_full(
                     "output_level": f32::from_bits(level.load(Ordering::Relaxed)),
                     "audio_live": true,
                     "transport_playing": tp.playing,
+                    "player": player,
                     "counting_in": tp.counting_in,
                     "count_in_beat": tp.count_in_beat,
                     "count_in_enabled": tp.count_in_enabled,
@@ -1012,6 +1013,10 @@ mod tests {
     fn get_status_includes_transport_pub_state() {
         let (bus, _drain, graph, level, rigs) = fixtures();
         let pub_ = Arc::new(Mutex::new(GraphPub {
+            player: crate::engine::PlayerPub {
+                file: 7, loaded: true, playing: true, pos: 13.125, duration: 96.0,
+                ..Default::default()
+            },
             transport: crate::engine::TransportPub {
                 playing: false,
                 counting_in: true,
@@ -1039,6 +1044,9 @@ mod tests {
         assert_eq!(reply["data"]["bpm"], json!(124.0));
         assert_eq!(reply["data"]["time_signature"], json!({"numerator": 6, "denominator": 8}));
         assert_eq!(reply["data"]["transport_playing"], json!(false));
+        assert_eq!(reply["data"]["player"]["file_id"], 7);
+        assert_eq!(reply["data"]["player"]["position_seconds"], 13.125);
+        assert_eq!(reply["data"]["player"]["playing"], true);
     }
 
     #[test]

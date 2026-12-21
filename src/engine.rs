@@ -1812,7 +1812,7 @@ impl Default for TransportPub {
 /// Published file-player state (issue #84): what the engine is playing and
 /// how — frontends (UI mirror, bridge get_status, MCP) read it under
 /// `player_rev`. Copied under `try_lock`, zero allocation.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct PlayerPub {
     /// A file is loaded.
     pub loaded: bool,
@@ -1822,6 +1822,7 @@ pub struct PlayerPub {
     pub pending: bool,
     /// Sounding right now (enabled, started, not finished).
     pub playing: bool,
+    #[serde(rename = "loop")]
     pub loop_on: bool,
     pub sync: bool,
     /// Number of Beats setting (0 = unset).
@@ -1834,14 +1835,16 @@ pub struct PlayerPub {
     /// are on, otherwise the original BPM.
     pub eff_bpm: f32,
     /// File length in seconds.
-    pub duration: f32,
+    pub duration: f64,
     /// Mix gain (0..1).
     pub gain: f32,
     /// Which load plays (`PlayerControl::play`'s id).
+    #[serde(rename = "file_id")]
     pub file: u64,
     /// Play position in seconds, as of the last publication (about twenty
     /// a second while the file plays).
-    pub pos: f32,
+    #[serde(rename = "position_seconds")]
+    pub pos: f64,
 }
 
 impl Default for PlayerPub {
@@ -2032,6 +2035,11 @@ struct PlayerFile {
     /// Play position in file frames. Authoritative in free-run; the sync
     /// path re-derives it from the anchors every frame and mirrors it here.
     pos: f64,
+    /// A seek while stopped or waiting for the bar is a one-shot cue.
+    cue_seconds: Option<f64>,
+    /// Crossfade a live jump over the same short ramp as mixer changes.
+    seek_from: f64,
+    seek_fade: gain_ramp::GainRamp,
     /// The song-clock mapping: file beats ↔ song beats while synced.
     anchor_song_beats: f64,
     anchor_file_beats: f64,
@@ -2045,8 +2053,12 @@ struct PlayerFile {
 /// song clock at `song_beats`. Returns the start position in file frames.
 fn player_start_now(p: &mut PlayerFile, cfg: PlayerCfg, song_beats: f64) -> f64 {
     let ref_bpm = cfg.ref_bpm(p.duration);
-    let start_beats = cfg.start_beats(ref_bpm, p.duration);
-    let pos = start_beats * 60.0 / ref_bpm * p.file_sr;
+    let (start_beats, pos) = if let Some(seconds) = p.cue_seconds.take() {
+        (seconds * ref_bpm / 60.0, seconds * p.file_sr)
+    } else {
+        let beats = cfg.start_beats(ref_bpm, p.duration);
+        (beats, beats * 60.0 / ref_bpm * p.file_sr)
+    };
     p.pending = false;
     p.finished = false;
     p.pos = pos;
@@ -3203,10 +3215,10 @@ impl GraphEngine {
             offset: cfg.offset,
             bpm: cfg.bpm,
             eff_bpm: p.map_or(0.0, |p| cfg.ref_bpm(p.duration) as f32),
-            duration: p.map_or(0.0, |p| p.duration as f32),
+            duration: p.map_or(0.0, |p| p.duration),
             gain: self.player_gain,
             file: p.map_or(0, |p| p.id),
-            pos: p.map_or(0.0, |p| (p.pos / p.file_sr).clamp(0.0, p.duration) as f32),
+            pos: p.map_or(0.0, |p| (p.pos / p.file_sr).clamp(0.0, p.duration)),
         }
     }
 
@@ -3229,6 +3241,9 @@ impl GraphEngine {
             pending: false,
             target_beats: 0.0,
             pos: 0.0,
+            cue_seconds: None,
+            seek_from: 0.0,
+            seek_fade: gain_ramp::GainRamp::UNITY,
             anchor_song_beats: 0.0,
             anchor_file_beats: 0.0,
             finished: false,
@@ -3265,6 +3280,28 @@ impl GraphEngine {
         } else {
             p.enabled = false;
             p.pending = false;
+            p.seek_fade.settle();
+        }
+        self.player_dirty = true;
+    }
+
+    /// A chart jump only moves the file clock. Re-anchor varispeed at the
+    /// next output frame without touching transport, loop, offset or zones.
+    fn seek_player(&mut self, file: u64, seconds: f64) {
+        let Some(p) = self.player.as_mut() else { return };
+        if file == 0 || p.id != file || !(0.0..p.duration).contains(&seconds) {
+            return;
+        }
+        p.cue_seconds = Some(seconds);
+        if p.pending || !p.enabled {
+            p.pos = seconds * p.file_sr;
+        } else {
+            if !p.finished {
+                p.seek_from = p.pos;
+                p.seek_fade = gain_ramp::GainRamp::at(0.0);
+                p.seek_fade.set((1.0, 1.0), (gain_ramp::RAMP_S * self.sample_rate) as u32);
+            }
+            player_start_now(p, self.player_cfg, self.transport.beats);
         }
         self.player_dirty = true;
     }
@@ -3400,6 +3437,7 @@ impl GraphEngine {
                 // A one-shot played past its end.
                 p.pos = x;
                 p.finished = true;
+                p.seek_fade.settle();
                 pos = None;
                 dirty = true;
             }
@@ -3410,6 +3448,14 @@ impl GraphEngine {
                 let x = if cfg.loop_on && x >= frames_f { x.rem_euclid(frames_f) } else { x };
                 if (0.0..frames_f).contains(&x) {
                     out = read_frame(&p.samples, p.frames, x, cfg.loop_on);
+                }
+            }
+            if p.seek_fade.is_ramping() && p.enabled && !p.pending {
+                let old = read_frame(&p.samples, p.frames, p.seek_from, cfg.loop_on);
+                p.seek_from += step;
+                let wet = p.seek_fade.tick().0;
+                for ch in 0..2 {
+                    out[ch] = old[ch] + wet * (out[ch] - old[ch]);
                 }
             }
             self.player_buf[i * 2] = out[0];
@@ -7328,6 +7374,7 @@ impl GraphEngine {
                 self.player_dirty = true;
             }
             Command::SetPlayerEnable { on } => self.set_player_enable(on),
+            Command::SeekPlayer { file, seconds } => self.seek_player(file, seconds),
             // Global transport = MASTER: fan out to every transport-capable
             // node (all start together on the downbeat). Per-node
             // SetNodePlaying overrides individually afterwards and never

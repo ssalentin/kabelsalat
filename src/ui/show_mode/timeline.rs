@@ -1,0 +1,285 @@
+//! A read-only view of the score at the player's published file position.
+//! Score sections are deliberately independent of the live setlist parts.
+use super::*;
+use crate::engine::PlayerPub;
+use crate::setlist::{parse_chart, validate_chart_timing, ChartCue, ChartDirective, ChartLine, ChartSegment, Song};
+
+#[derive(Default)]
+pub(super) struct Timeline {
+    notes: String,
+    cues: Vec<ChartCue>,
+    sections: Vec<Section>,
+    invalid: bool,
+}
+
+struct Section {
+    first: usize,
+    heading: Option<usize>,
+    name: String,
+    bars: Option<(u32, u32)>,
+}
+
+/// One frame. The pinned readout and the scrollable chart use the same cue.
+pub(super) struct Position {
+    pub file: u64,
+    pub index: Option<usize>,
+    pub heading: Option<usize>,
+    pub first: Option<usize>,
+    pub clock: String,
+    section: String,
+    location: String,
+    chord: String,
+    state: &'static str,
+    progress: f32,
+    next_chord: String,
+    chord_wait: String,
+    next_section: String,
+    section_wait: String,
+    show_setup: bool,
+}
+
+pub(super) fn clock(seconds: f64) -> String {
+    let n = seconds as u64;
+    format!("{}:{:02}", n / 60, n % 60)
+}
+
+impl Timeline {
+    /// Build the section index only when the score changes. Prefer the
+    /// optional TSV labels, falling back to ChordPro section headings.
+    pub fn update(&mut self, song: &Song) {
+        if self.notes == song.notes && self.cues == song.chart_timing {
+            return;
+        }
+        self.notes.clone_from(&song.notes);
+        self.cues.clone_from(&song.chart_timing);
+        self.sections.clear();
+        let lines = parse_chart(&song.notes);
+        self.invalid = validate_chart_timing(&self.cues, &lines).is_err();
+        if self.invalid || self.cues.is_empty() {
+            return;
+        }
+        let mut heading = None;
+        let mut i = 0;
+        // Row numbers match Chart::layout, which skips blank lines.
+        for (row, line) in lines.into_iter().filter(|l| *l != ChartLine::Blank).enumerate() {
+            match line {
+                ChartLine::Directive { kind: ChartDirective::Section, text } => heading = Some((row, text)),
+                ChartLine::Line(segments) => {
+                    for segment in segments {
+                        if !matches!(segment, ChartSegment::Chord(_)) { continue; }
+                        let cue = &self.cues[i];
+                        let label = cue.section.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        let changed = self.sections.last().is_none_or(|s| label.is_some_and(|l| l != s.name));
+                        if heading.is_some() || changed {
+                            let name = label.or_else(|| heading.as_ref().map(|(_, t)| t.as_str())).unwrap_or("");
+                            self.sections.push(Section {
+                                first: i,
+                                name: name.to_owned(),
+                                heading: heading.take().map(|(r, _)| r),
+                                bars: cue.bar.map(|bar| (bar, bar)),
+                            });
+                        } else if let Some(section) = self.sections.last_mut() {
+                            section.bars = match (section.bars, cue.bar) {
+                                (Some((first, last)), Some(bar)) if bar >= last => Some((first, bar)),
+                                _ => None,
+                            };
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn position(&self, player: Option<PlayerPub>, song: &Song, bpm: f32) -> Result<Position, &'static str> {
+        if self.invalid { return Err("Check chord timing"); }
+        let p = player.ok_or("Song WAV not loaded")?;
+        if self.cues.last().is_none_or(|cue| cue.seconds >= p.duration) {
+            return Err("Timing exceeds WAV");
+        }
+        let ended = p.pos >= p.duration && !p.loop_on;
+        let pos = if p.loop_on { p.pos.rem_euclid(p.duration) } else { p.pos };
+        // Conversion to and from fractional file frames can put a freshly
+        // cued position one floating point step below the exact timestamp.
+        let after = if p.pending { 0 } else { self.cues.partition_point(|c| c.seconds <= pos.next_up()) };
+        let index = after.checked_sub(1).filter(|_| !ended);
+        let cue = index.map(|i| &self.cues[i]);
+        let section_end = self.sections.partition_point(|s| s.first < after);
+        let section = section_end.checked_sub(1).map(|i| &self.sections[i]).filter(|_| !ended);
+        let next_section = self.sections.get(section_end);
+        let next = self.cues.get(after);
+        let location = match (section, cue, index) {
+            (Some(s), Some(c), Some(i)) => {
+                let mut text = match (s.bars, c.bar) {
+                    (_, Some(0)) => "Pickup".to_owned(),
+                    (Some((first, last)), Some(bar)) => {
+                        let start = first.max(1);
+                        format!("Bar {} / {}", bar - start + 1, last - start + 1)
+                    }
+                    _ => format!("Chord {} / {}", i + 1 - s.first, next_section.map_or(self.cues.len(), |n| n.first) - s.first),
+                };
+                if self.sections.len() > 1 {
+                    text.push_str(&format!("    ·    Section {} / {}", section_end, self.sections.len()));
+                }
+                text
+            }
+            _ if ended => "End of track".into(),
+            _ if p.pending => "Waiting for downbeat".into(),
+            _ => "Before first chord".into(),
+        };
+        let until = |t: f64| {
+            if ended || p.pending { return String::new(); }
+            // Only countdowns depend on the playback rate. Cue choice always
+            // uses the actual file clock, including after a jump or loop.
+            let rate = if p.sync && p.eff_bpm > 0.0 && bpm > 0.0 { f64::from(bpm) / f64::from(p.eff_bpm) } else { 1.0 };
+            let left = (t - pos).max(0.0) / rate;
+            if left < 10.0 { format!("in {:.1} s", (left * 10.0).ceil() / 10.0) }
+            else { format!("in {}", clock(left.ceil())) }
+        };
+        // A loop may start with silence before the first tag. Count that
+        // gap too, without extending the last chord's highlight past EOF.
+        let end = next.map_or(p.duration, |c| c.seconds);
+        let progress = cue.map_or(0.0, |c| ((pos - c.seconds) / (end - c.seconds)).clamp(0.0, 1.0) as f32);
+        let next_chord = next.or_else(|| p.loop_on.then(|| &self.cues[0]));
+        let upcoming = next_section.or_else(|| p.loop_on.then(|| &self.sections[0]));
+        let change = upcoming.map_or(p.duration, |s| self.cues[s.first].seconds
+            + if next_section.is_none() { p.duration } else { 0.0 });
+        Ok(Position {
+            file: p.file,
+            index,
+            heading: section.and_then(|s| s.heading),
+            first: section.map(|s| s.first),
+            clock: format!("{} / {}", clock(pos), clock(p.duration)),
+            section: section.map(|s| s.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(&song.name).to_owned(),
+            location,
+            chord: cue.map_or("—", |c| &c.chord).to_owned(),
+            state: if ended { "End" } else if p.pending { "Waiting" } else if !p.playing { "Stopped" } else { "Now" },
+            progress,
+            next_chord: next_chord.map_or("—", |c| &c.chord).to_owned(),
+            chord_wait: next_chord.map_or_else(String::new, |c| until(c.seconds + if next.is_none() { p.duration } else { 0.0 })),
+            next_section: upcoming.map(|s| if s.name.is_empty() { &song.name } else { &s.name }).cloned()
+                .unwrap_or_else(|| if ended { "—" } else { "End of track" }.into()),
+            section_wait: until(change),
+            // Part labels can describe an entirely different section. Only
+            // show one when it identifies a real difference in sound.
+            show_setup: song.parts.windows(2).any(|pair| {
+                let (a, b) = (&pair[0], &pair[1]);
+                a.rigs.len() != b.rigs.len() || a.rigs.iter().any(|r| !b.rigs.contains(r))
+                    || a.params != b.params || a.plugin_params != b.plugin_params || a.fx != b.fx
+            }),
+        })
+    }
+}
+
+/// Fit one line inside its own band. Keep a fixed width for the next chord
+/// so a ticking countdown never shifts the chord names.
+fn line(p: &egui::Painter, rect: Rect, text: &str, max: f32, ink: Color32) {
+    if rect.width() < 4.0 || rect.height() < 4.0 { return; }
+    let size = (rect.height() * 0.82).min(max);
+    let g = fitted(p, text, size, size.min(13.0), rect.width(), ink);
+    p.galley(rect.left_center() - Vec2::new(0.0, g.size().y * 0.5), g, ink);
+}
+
+fn band(rect: Rect, from: f32, to: f32) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + rect.height() * from),
+        Pos2::new(rect.right(), rect.top() + rect.height() * to),
+    )
+}
+
+impl Position {
+    pub fn paint(&self, p: &egui::Painter, hero: Rect) {
+        if hero.height() < 24.0 || hero.width() < 120.0 { return; }
+        let p = &p.with_clip_rect(p.clip_rect().intersect(hero));
+        let pad = (hero.height() * 0.09).clamp(5.0, 28.0);
+        let inner = hero.shrink2(Vec2::new(pad.max(14.0), pad));
+        let stacked = hero.height() >= 195.0 && hero.width() < 900.0;
+        let (section, changes) = if stacked {
+            (band(inner, 0.0, 0.41), band(inner, 0.49, 1.0))
+        } else {
+            let x = inner.left() + inner.width() * 0.44;
+            (inner.with_max_x(x - 10.0), inner.with_min_x(x + 10.0))
+        };
+        line(p, band(section, 0.0, 0.63), &self.section, 64.0, theme::CREAM);
+        line(p, band(section, 0.66, 1.0), &self.location, 28.0, theme::CABLE_CYAN);
+
+        let split = changes.left() + changes.width() * 0.48;
+        let current = changes.with_max_x(split - 10.0);
+        let next = changes.with_min_x(split + 10.0);
+        let compact = changes.height() < 64.0;
+        let track = current.with_min_y(current.bottom() - (current.height() * 0.06).min(7.0));
+        p.rect_filled(track, 2.0, theme::METER_TRACK);
+        p.rect_filled(track.with_max_x(track.left() + track.width() * self.progress), 2.0, theme::ACCENT);
+        let caption = if compact { 0.34 } else { 0.26 };
+        line(p, band(current, 0.0, caption), self.state, 21.0, theme::CREAM_META);
+        line(p, band(current, caption, 0.93), &self.chord, 88.0, theme::CABLE_AMBER);
+        let hint = format!("Next chord   {}", self.chord_wait);
+        line(p, band(next, 0.0, caption), hint.trim_end(), 21.0, theme::CREAM_META);
+        line(p, band(next, caption, 0.93), &self.next_chord, 68.0, theme::CREAM);
+    }
+
+    pub fn paint_next(&self, p: &egui::Painter, rect: Rect, board: &Board) {
+        let left = rect.with_max_x(rect.left() + rect.width() * 0.65);
+        let label = format!("Next section   {}", self.section_wait);
+        line(p, band(left, 0.0, 0.37), label.trim_end(), 18.0, theme::CREAM_MID);
+        line(p, band(left, 0.37, 1.0), &self.next_section, 36.0, theme::CREAM);
+        let right = rect.with_min_x(left.right() + 16.0);
+        if let Some(name) = board.part.as_deref().filter(|_| self.show_setup) {
+            let summary = format!("{}    ·    {}", board.song, board.tempo);
+            line(p, band(right, 0.0, 0.4), &summary, 18.0, theme::CREAM_MID);
+            line(p, band(right, 0.4, 1.0), &format!("Sound setup   {name}"), 24.0, theme::CREAM_META);
+        } else {
+            line(p, band(right, 0.0, 0.4), &board.song, 18.0, theme::CREAM_MID);
+            line(p, band(right, 0.4, 1.0), &board.tempo, 24.0, theme::CREAM_META);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setlist::ChartTimingInput;
+
+    #[test]
+    fn file_seconds_locate_pickup_rests_repeated_sections_and_tempo_changes() {
+        let mut song = Song::new("Clock", vec![]);
+        song.notes = "[D]\n{c: A}\n[Em] [Em] @4 [Pause]\n{c: A}\n[Em]\n[G]".into();
+        song.chart_timing = ChartTimingInput::Tsv(
+            "seconds\tchord\tbar\tsection\n0.25\tD\t0\tStart\n1\tEm\t1\t\n3.5\tEm\t2\t\n4.75\tPause\t2\t\n6\tEm\t3\t\n8.24\tG\t4\tEnd".into()
+        ).resolve(&song.notes).unwrap();
+        let mut t = Timeline::default();
+        t.update(&song);
+        let at = |pos, bpm, pending: bool, loop_on| {
+            t.position(Some(PlayerPub { pos, duration: 10.0, sync: true, eff_bpm: 120.0, playing: !pending, pending, loop_on, ..Default::default() }), &song, bpm).unwrap()
+        };
+        let playing = |pos| at(pos, 120.0, false, false);
+        assert!(playing(0.0).index.is_none());
+        assert_eq!(playing(0.0).next_section, "Start");
+        assert!(playing(0.25).location.starts_with("Pickup"));
+        let second = playing(3.5);
+        assert_eq!(second.index, Some(2));
+        assert_eq!(second.section, "A");
+        assert_eq!(second.location, "Bar 2 / 2    ·    Section 2 / 4");
+        assert_eq!(second.next_chord, "Pause");
+        assert_eq!(second.chord_wait, "in 1.3 s");
+        assert_eq!(second.section_wait, "in 2.5 s");
+        let faster = at(3.5, 240.0, false, false);
+        assert_eq!(faster.index, second.index);
+        assert_eq!(faster.chord_wait, "in 0.7 s");
+        assert_eq!(playing(4.75).chord, "Pause");
+        let reprise = playing(6.0);
+        assert_eq!(reprise.section, "A");
+        assert_eq!(reprise.next_section, "End");
+        assert_ne!(second.heading, reprise.heading);
+        assert!(reprise.location.ends_with("Section 3 / 4"));
+        assert!(playing(10.0).index.is_none());
+        assert!(at(3.5, 120.0, true, false).index.is_none());
+        let looping = at(9.25, 120.0, false, true);
+        assert_eq!(looping.next_chord, "D");
+        assert_eq!(looping.chord_wait, "in 1.0 s");
+        assert_eq!(looping.section_wait, "in 1.0 s");
+        assert_eq!(at(10.0, 120.0, false, true).index, None);
+        assert_eq!(playing(0.25).index, Some(0), "backwards seek");
+    }
+}

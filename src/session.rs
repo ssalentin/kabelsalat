@@ -2787,6 +2787,29 @@ mod tests {
     }
 
     #[test]
+    fn chart_timing_is_embedded_optional_and_survives_reload_without_the_wav() {
+        use crate::setlist::{ChartTimingInput, Part, Song};
+        let dir = test_dir("chart-timing");
+        let mut s = sample_session();
+        let mut song = Song::new("One", vec![Part::new("Main", vec![])]);
+        song.notes = "[A] [A] [Pause]".into();
+        song.backing = Some("/synthetic/missing.wav".into());
+        s.setlist.songs.push(song.clone());
+        song.chart_timing = ChartTimingInput::Tsv(
+            "seconds\tchord\tbar\tbeat\tsection\n0\tA\t0\t4\tPickup\n0.46\tA\t1\t1\tA\n1.334\tPause\t1\t3\tA".into()
+        ).resolve(&song.notes).unwrap();
+        s.setlist.songs.push(song);
+        let pkg = Session::package_path(&dir, "Timed").unwrap();
+        s.save(&pkg).unwrap();
+        let manifest: Value = serde_json::from_slice(&fs::read(pkg.join(SESSION_FILE)).unwrap()).unwrap();
+        let songs = &manifest["setlist"]["songs"];
+        assert!(songs[0].get("chart_timing").is_none());
+        assert_eq!(songs[1]["chart_timing"][1], json!({"seconds":0.46,"chord":"A","bar":1,"beat":1,"section":"A"}));
+        assert!(Session::load(&pkg).unwrap().same_content(&s));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn setlist_round_trip_and_prune() {
         use crate::setlist::{Part, PartRig, SetlistPos, Song};
         use crate::show::{ShowAction, ShowMsg};

@@ -42,6 +42,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Play a setlist without a gap](#play-a-setlist-without-a-gap)
   - [Go on stage with Show mode](#go-on-stage-with-show-mode)
   - [Song notes and chord charts](#song-notes-and-chord-charts)
+  - [Follow the backing track on a chord chart](#follow-the-backing-track-on-a-chord-chart)
   - [Run the show from a pedal](#run-the-show-from-a-pedal)
   - [Permanent settings and Show controls](#permanent-settings-and-show-controls)
   - [Play along with a backing track](#play-along-with-a-backing-track)
@@ -597,6 +598,62 @@ chords to keep each change next to its lyric. On wide displays the chart
 continues down the right column when it fills the left.
 
 <p align="center"><img src="shots/show-notes.png" width="85%" alt="Two-column chart with amber chords aligned over lyrics, the current section and the next song"/></p>
+
+### Follow the backing track on a chord chart
+
+In **Setlist** (**F12**), attach the song’s WAV and put the ChordPro chart
+in **Notes / Chords**. Choose [**Import TSV…**](shots/setlist-timing.png) and enter a file path, or drop
+a tab-separated UTF-8 file onto the Setlist while editing that song. Save
+the session to keep the timing. You can move or delete the TSV afterwards.
+
+For a chart containing `[G7]`, then `{c: A}` on its own line, then
+`| [Am] | [Am] @4 [Pause] |`, a matching file would be
+
+```tsv
+seconds	bar	beat	chord	section
+0.250	0	4	G7	Pickup
+0.880	1	1	Am	A
+2.914	2	1	Am	A
+4.382	2	4	Pause	A
+```
+
+- **seconds** and **chord** are required. Use one row per bracketed tag,
+  in order, including repeated chords and rests. Copy the text inside the
+  brackets. Use finite, strictly increasing file times from zero or later,
+  with a decimal point. The first change may follow a count-in.
+- **bar**, **beat** and **section** are optional. Use whole bar numbers
+  (zero for a pickup) and beats starting at one. Use section names or
+  ChordPro headings to mark changes. A fresh heading starts a section even
+  if its name repeats. The chart counts bars within each section, or chord
+  occurrences when bars are missing. German column names `sekunden`,
+  `takt`, `schlag`, `akkord` and `abschnitt` work in any column order.
+
+Open **Show mode** (**F2**) in Split or Musician (**N**). The top panel
+keeps the current section, location and chord in view. The next chord
+and next section each have a countdown. Highlighting follows the WAV
+position through tempo changes, stops and jumps. The score turns pages
+and follows section changes without switching racks or recalling a part.
+If parts use different sounds, **Sound setup** names the one you selected.
+
+<p align="center"><img src="shots/show-timed-chart.png" width="95%" alt="Musician view at bar 11 of the response, Dm7 highlighted, G7 coming up and the next section shown below"/></p>
+
+Scroll or press **↑ / ↓** to read ahead. **Follow** brings the current
+chord back into view. Click a chord to jump to that exact occurrence and
+resume following. A disabled player stays silent until enabled. A pending
+synced start still waits for the bar. A failed import keeps the previous
+timing. If the matching WAV is unavailable, the notes no longer match, or
+a timestamp reaches or exceeds the file length, the plain chart stays
+available and seeking is disabled. **Clear timing** restores ordinary
+part-based following.
+
+The optional song field `chart_timing` in `session.json` holds an array,
+for example `[{"seconds":0.25,"chord":"G7","bar":0,"beat":4,"section":"Pickup"}]`
+for a one-tag chart. MCP `manage_setlist` with `action="set_song"` accepts the
+array or TSV text in `chart_timing`. Pass `null` or `[]` to clear it.
+`inspect(what="status")` reports `player.position_seconds`, `player.duration`
+and `player.file_id`. With an attached app, use `manage_setlist` with
+`action="seek_chord"`, the current zero-based `song` and `chord_index`, and
+that `file_id`. Stale requests for a previous load are rejected.
 
 ### Run the show from a pedal
 

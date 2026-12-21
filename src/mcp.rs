@@ -100,6 +100,9 @@ struct State {
     instrument_bound: Vec<crate::instruments::Bound>,
     /// Persistent per-port custom names for hardware MIDI inputs (`midi_input_names`).
     midi_input_names: std::collections::BTreeMap<String, String>,
+    /// Preserve the session's port keys when switching a sound and saving
+    /// headlessly. Numeric device ids alone would lose the keyboard on replug.
+    hw_ports: std::collections::BTreeMap<u32, String>,
     /// Single-rig preset directory (isolated in unit tests).
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
@@ -598,9 +601,9 @@ impl RouteMidiArgs {
 /// Arguments for `manage_setlist`.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ManageSetlistArgs {
-    /// Setlist action: `set_song` | `select_part` | `seek_chord` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
+    /// Setlist action: `set_song` | `select_part` | `select_sound` | `seek_chord` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
     action: String,
-    /// 0-based song index (`set_song`, `select_part`, `seek_chord`).
+    /// 0-based song index (`set_song`, `select_part`, `select_sound`, `seek_chord`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     song: Option<usize>,
     /// 0-based part index (`select_part`).
@@ -634,6 +637,15 @@ struct ManageSetlistArgs {
     /// in order, or TSV text with seconds/chord columns. Null or [] clears.
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     chart_timing: Option<Option<crate::setlist::ChartTimingInput>>,
+    /// `set_song`: mutually exclusive preloaded sounds per hardware input. [] clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sound_variants: Option<Vec<crate::setlist::SoundGroup>>,
+    /// `select_sound`: instrument name from this song's sound_variants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instrument: Option<String>,
+    /// `select_sound`: absolute 0-based rack index in that instrument's group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rig: Option<u8>,
     /// `seek_chord`: 0-based index into the active song's chart_timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chord_index: Option<usize>,
@@ -1029,6 +1041,9 @@ fn send_setlist_zones(st: &mut State) -> Result<(), String> {
 fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Session, String> {
     let mut s = crate::session::Session::new(name, st.graph.clone());
     let meta = rig_meta(st)?;
+    s.rig_devices = meta.iter().map(|m| m.midi_device).collect();
+    while s.rig_devices.last() == Some(&None) { s.rig_devices.pop(); }
+    s.set_hw_ports(st.hw_ports.clone());
     if meta.len() > 1 || meta.first().is_some_and(|m| !m.name.is_empty()) {
         s.rig_names = meta.into_iter().map(|m| m.name).collect();
     }
@@ -1068,11 +1083,11 @@ fn capture_headless_session(st: &State, name: &str) -> Result<crate::session::Se
 fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Result<usize, String> {
     let (graphs, _) = control::split_rigs(&s.graph);
     let rig_count = graphs.len().max(1);
-    if (graphs.len() > 1 || !s.rig_names.is_empty()) && !graphs.is_empty() {
+    if (graphs.len() > 1 || !s.rig_names.is_empty() || !s.rig_devices.is_empty()) && !graphs.is_empty() {
         let rigs: Vec<Rig> = graphs.iter().enumerate().map(|(i, g)| {
             let name = s.rig_names.get(i).filter(|n| !n.trim().is_empty()).cloned()
                 .unwrap_or_else(|| format!("Rig {}", control::rig_letter(i)));
-            Rig::new(name, g.clone(), None)
+            Rig::new(name, g.clone(), s.rig_devices.get(i).copied().flatten())
         }).collect();
         send_cmd(st, Command::LoadRigs { rigs: rigs.clone(), active: 0 })?;
         st.graph = merge_rigs(&rigs);
@@ -1111,6 +1126,7 @@ fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Res
     for r in s.out_routes() {
         let _ = send_cmd(st, Command::SetOutRoute { source: r.source, to: Some(r.to) });
     }
+    st.hw_ports = s.hw_ports().clone();
     st.rig_types = s.rig_types;
     s.setlist.prune_to_graph(&st.graph);
     st.setlist = s.setlist;
@@ -1149,6 +1165,7 @@ fn setlist_json(st: &State) -> Value {
             "stage_layout": s.stage_layout,
             "notes": s.notes,
             "chart_timing": s.chart_timing,
+            "sound_variants": s.sound_variants,
             "parts": parts,
         })
     }).collect();
@@ -1537,8 +1554,16 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+fn check_headless_sounds(st: &State, groups: &[crate::setlist::SoundGroup], previous: &[crate::setlist::SoundGroup]) -> Result<(), String> {
+    let rigs = rig_meta(st)?;
+    crate::setlist::check_sound_groups(groups, previous, headless_rig_count(st), |r| {
+        rigs.get(r as usize).and_then(|r| r.midi_device)
+    })
+}
+
 fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Result<(), String> {
     use crate::setlist::{Part, PartRig, Song};
+    if let Some(groups) = &args.sound_variants { check_headless_sounds(st, groups, &[])?; }
     // Validate against the proposed chart before mutating any fields.
     let timing = args.chart_timing.as_ref().map(|input| {
         let current = args.song.and_then(|i| st.setlist.songs.get(i));
@@ -1620,6 +1645,7 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         if let Some(layout) = args.stage_layout { st.setlist.songs[idx].stage_layout = layout; }
         if let Some(notes) = &args.notes { st.setlist.songs[idx].notes = notes.clone().unwrap_or_default(); }
         if let Some(timing) = timing { st.setlist.songs[idx].chart_timing = timing; }
+        if let Some(groups) = &args.sound_variants { st.setlist.songs[idx].sound_variants.clone_from(groups); }
         if let Some(to) = args.move_to {
             if to >= st.setlist.songs.len() {
                 return Err(format!("move_to {to} is out of range"));
@@ -1652,6 +1678,7 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         if let Some(layout) = args.stage_layout { song.stage_layout = layout; }
         if let Some(notes) = &args.notes { song.notes = notes.clone().unwrap_or_default(); }
         if let Some(timing) = timing { song.chart_timing = timing; }
+        if let Some(groups) = &args.sound_variants { song.sound_variants.clone_from(groups); }
         st.setlist.songs.push(song);
         Ok(())
     }
@@ -3988,6 +4015,7 @@ impl McpServer {
         });
         st.graph = merged;
         if matches!(st.backend, Backend::Local(_)) {
+            st.hw_ports.clear();
             // Immediate consistency; the engine re-publishes the same state
             // when it drains the command at the next block boundary.
             if let Ok(mut s) = st.rigs.lock() {
@@ -6245,6 +6273,29 @@ impl McpServer {
     fn handle_manage_setlist(&self, args: ManageSetlistArgs) -> Result<CallToolResult, McpError> {
         match args.action.trim() {
             "set_song" => self.set_setlist_song(args),
+            "select_sound" => {
+                let mut st = self.state.lock().unwrap();
+                if matches!(st.backend, Backend::Remote) {
+                    drop(st);
+                    return Self::ui_bridge_tool("manage_setlist", json!(args));
+                }
+                let (Some(song), Some(instrument), Some(rig)) = (args.song, args.instrument, args.rig) else {
+                    return tool_err("select_sound needs song, instrument and rig");
+                };
+                let groups = match st.setlist.sound_choice(song, &instrument, rig) {
+                    Ok(groups) => groups,
+                    Err(e) => return tool_err(e),
+                };
+                if let Err(e) = check_headless_sounds(&st, &groups, &st.setlist.songs[song].sound_variants) {
+                    return tool_err(e);
+                }
+                let old = std::mem::replace(&mut st.setlist.songs[song].sound_variants, groups);
+                if let Err(e) = send_setlist_zones(&mut st) {
+                    st.setlist.songs[song].sound_variants = old;
+                    return tool_err(e);
+                }
+                ok_json(setlist_json(&st))
+            }
             "seek_chord" => {
                 if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
                     return tool_err("seek_chord needs the running app (kabelsalat mcp --attach)");
@@ -6266,7 +6317,7 @@ impl McpServer {
             }
             "set_show_control" => self.set_show_control(&args),
             other => tool_err(format!(
-                "unknown manage_setlist action '{other}' (use set_song|select_part|seek_chord|add_song_from_session|set_show_mode|set_show_control)"
+                "unknown manage_setlist action '{other}' (use set_song|select_part|select_sound|seek_chord|add_song_from_session|set_show_mode|set_show_control)"
             )),
         }
     }
@@ -6476,7 +6527,7 @@ impl McpServer {
     }
 
     /// Manage live setlist songs/parts, Show mode, and pedal/MIDI show controls.
-    #[tool(name = "manage_setlist", description = "Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: set_song | select_part | seek_chord | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_setlist", description = "Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: set_song | select_part | select_sound | seek_chord | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_setlist(&self, Parameters(args): Parameters<ManageSetlistArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_setlist(args)
     }
@@ -6559,7 +6610,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `collapse_strip`, `set_strip_knob`.
 - **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, \
 `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name`.
-- **`manage_setlist`**: `set_song`, `select_part`, `seek_chord`, `add_song_from_session`, `set_show_mode`, \
+- **`manage_setlist`**: `set_song`, `select_part`, `select_sound`, `seek_chord`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
 `set_count_in`, `play_file`, `stop_file`, `set_player`.
@@ -7199,6 +7250,7 @@ pub fn run() -> anyhow::Result<()> {
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
         midi_input_names: crate::config::load_midi_input_names(),
+        hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         rig_types: Vec::new(),
@@ -7248,6 +7300,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
         midi_input_names: crate::config::load_midi_input_names(),
+        hw_ports: Default::default(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         rig_types: Vec::new(),
@@ -7366,7 +7419,8 @@ mod tests {
             cc_maps: std::collections::HashMap::new(),
         device_instruments: Default::default(),
         instrument_bound: Vec::new(),
-        midi_input_names: crate::config::load_midi_input_names(),
+            midi_input_names: crate::config::load_midi_input_names(),
+            hw_ports: Default::default(),
             rig_presets_dir: std::env::var_os("CARGO_TARGET_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
@@ -8111,6 +8165,56 @@ mod tests {
         let status = tool_json(&server.get_status());
         assert_eq!(status["player"]["loaded"], false);
         assert_eq!(status["player"]["position_seconds"], 0.0);
+    }
+
+    #[test]
+    fn sound_choices_mcp_are_saved_with_their_input_and_apply_to_the_active_song() {
+        let (server, mut engine) = local_server();
+        let load = ManageRacksArgs {
+            action: "load_rigs".into(),
+            rigs: Some([2, 7, 2, 7].into_iter().enumerate().map(|(i, d)| RigArg {
+                name: format!("Sound {i}"), graph: rig_graph_json("Strings"), midi_device: Some(d),
+            }).collect()),
+            ..Default::default()
+        };
+        tool_json(&server.manage_racks(Parameters(load)));
+        engine.render(&mut [0.0; 128], 2);
+        let edit = |args| server.manage_setlist(Parameters(serde_json::from_value(args).unwrap()));
+        let added = tool_json(&edit(json!({
+            "action":"set_song","name":"Duo",
+            "parts":[{"name":"Main","rigs":[{"rig":0},{"rig":1}]}],
+            "sound_variants":[{"instrument":"Organ","rigs":[0,2],"selected":0},{"instrument":"Piano","rigs":[1,3],"selected":1}]
+        })));
+        let bad = edit(json!({
+            "action":"set_song","song":0,"name":"Bad",
+            "sound_variants":[{"instrument":"Organ","rigs":[0,1],"selected":1}]
+        })).unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert_eq!(tool_json(&server.get_setlist())["songs"], added["songs"]);
+        let choose = |rig| edit(json!({"action":"select_sound","song":0,"instrument":"Organ","rig":rig}));
+        assert_eq!(choose(2).unwrap().is_error, Some(true), "inactive song");
+        tool_json(&edit(json!({"action":"select_part","song":0,"part":0})));
+        assert_eq!(choose(3).unwrap().is_error, Some(true), "different input");
+        let selected = tool_json(&choose(2));
+        assert_eq!(selected["songs"][0]["sound_variants"][0]["selected"], 2);
+        engine.render(&mut [0.0; 128], 2);
+        {
+            let mut st = server.state.lock().unwrap();
+            let mut session = capture_headless_session(&st, "Duo").unwrap();
+            session.set_hw_ports([(2, "Stage Organ".into()), (7, "Stage Piano".into())].into());
+            assert_eq!(session.rig_devices, [Some(2), Some(7), Some(2), Some(7)]);
+            assert_eq!(session.setlist.songs[0].sound_variants[0].selected, 2);
+            assert!(!session.setlist.active_zones()[0].live);
+            assert!(session.setlist.active_zones()[1].live && session.setlist.active_zones()[2].live);
+            apply_headless_session(&mut st, session).unwrap();
+        }
+        engine.render(&mut [0.0; 128], 2);
+        assert_eq!(tool_json(&choose(0))["songs"][0]["sound_variants"][0]["selected"], 0);
+        let saved = capture_headless_session(&server.state.lock().unwrap(), "Duo").unwrap();
+        assert_eq!(saved.hw_ports()[&2], "Stage Organ");
+        assert_eq!(saved.hw_ports()[&7], "Stage Piano");
+        let cleared = tool_json(&edit(json!({"action":"set_song","song":0,"sound_variants":[]})));
+        assert_eq!(cleared["songs"][0]["sound_variants"], json!([]));
     }
 
     #[test]

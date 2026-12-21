@@ -338,11 +338,15 @@ struct Held {
 
 impl Held {
     fn across(t: &Take, (s0, recalled): (usize, usize)) -> Self {
-        let l = |a, b| channel(&t.out, 0, a, b);
+        Self::measure(&t.out, t.block, s0, recalled)
+    }
+
+    fn measure(out: &[f32], block: usize, s0: usize, recalled: usize) -> Self {
+        let l = |a, b| channel(out, 0, a, b);
         let before = l(s0 - ms(300.0), s0);
         let after = l(s0, s0 + ms(300.0));
         let level = |x: &[f32]| median(window_rms(x, ms(10.0)));
-        let landed = recalled + t.block.max(ms(super::gain_ramp::RAMP_S * 1000.0) + 1);
+        let landed = recalled + block.max(ms(super::gain_ramp::RAMP_S * 1000.0) + 1);
         Held {
             still_before: longest_still_run(&before),
             still_after: longest_still_run(&after),
@@ -402,6 +406,38 @@ fn onset(t: &Take, s0: usize) -> (Option<usize>, f32) {
 }
 
 type Check<'a> = dyn FnMut(bool, String) + 'a;
+
+/// Same keyboard and part throughout. Hold the left-panned sound, select
+/// the right-panned one, and start its first note in the very same block.
+fn check_sound_choice(block: usize, sine: &[u8], check: &mut Check) -> anyhow::Result<()> {
+    let mut r = Rack::new(block, sine)?;
+    r.sl.songs[0].sound_variants.push(crate::setlist::SoundGroup {
+        instrument: "Keys".into(), rigs: vec![0, 1], selected: 0,
+    });
+    r.sl.select(0, 0);
+    r.switch(Via::App, &[]);
+    r.send(CHORD.map(on));
+    r.render(1.5);
+    let at = r.now();
+    let mut sent = crate::show::ShowSent::default();
+    r.sl.songs[0].sound_variants = r.sl.sound_choice(0, "Keys", 1).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(sent.change_sounds(&r.sl, |c| r.bus.send(c)), "could not queue sound choice");
+    r.send([on(FIRST_NOTE)]);
+    r.render(1.1);
+    check(r.engine.show.part() == Some(0), "the choice left the part in place".into());
+    for (ok, what) in Held::measure(&r.out, block, at, at).checks(0.0) {
+        check(ok, what);
+    }
+    let before = peak(&channel(&r.out, 1, at - ms(500.0), at));
+    let after = peak(&channel(&r.out, 1, at, at + ms(ONSET_MAX_MS)));
+    check(before < 1e-6 && after > 1e-3, format!("new sound starts within {ONSET_MAX_MS} ms ({before:.2e} → {after:.2e})"));
+    r.send(CHORD.map(off));
+    r.send([off(FIRST_NOTE)]);
+    r.render(3.0);
+    let released = peak(&r.out[2 * (r.now() - ms(200.0))..]);
+    check(released < 1e-3, format!("both sounds fall silent on release (peak {released:.6})"));
+    Ok(())
+}
 
 /// The held-note, tail and render-time checks of one take.
 fn check_take(t: &Take, check: &mut Check) {
@@ -507,6 +543,9 @@ pub fn run() -> anyhow::Result<()> {
     let shared_ctrl = dropped_out_shared(&shared_take(block, Via::App, &sine)?);
     let shared_caught = caught(&shared_held_checks(&shared_ctrl));
     check(shared_caught >= 2, format!("shared-instrument control sees the drop-out: {shared_caught} of 3 fail"));
+
+    println!("sound choice on one keyboard, same song and part, chord held:");
+    check_sound_choice(block, &sine, &mut check)?;
 
     anyhow::ensure!(failures.is_empty(), "setlist-switch-test: {} check(s) failed: {}", failures.len(), failures.join("; "));
     println!("setlist-switch-test: OK — held notes and tails ring through every switch, the first new note is within {BUDGET_MS} ms");

@@ -17,6 +17,7 @@ mod controls;
 
 mod chart;
 mod jump;
+mod sounds;
 mod timeline;
 
 /// How long Esc is held before letting go of it leaves.
@@ -38,6 +39,8 @@ pub(super) struct ShowMode {
     esc_since: Option<f32>,
     /// `ui_time` of the last Panic.
     panic_at: Option<f32>,
+    /// A rejected on-stage command replaces the shortcut hint briefly.
+    error: Option<(f32, String)>,
     /// Where Panic was drawn last.
     pub(super) panic_rect: Option<Rect>,
     /// Vertical scroll offset (points) for the active song's notes/chart.
@@ -545,6 +548,12 @@ impl DemoApp {
         Some(self.time_sig.beat_in_bar(beats).0 + 1)
     }
 
+    fn show_error(&mut self, message: String) {
+        if let Some(show) = &mut self.show_mode {
+            show.error = Some((self.ui_time, message));
+        }
+    }
+
     fn show_paint(&mut self, ui: &mut egui::Ui) {
         let screen = ui.ctx().content_rect();
         let p = ui.painter().clone();
@@ -559,7 +568,9 @@ impl DemoApp {
         let meters = std::iter::once(("Master", board.master, Some(board.master_peak)))
             .chain(board.rigs.iter().map(|(n, l)| (n.as_str(), *l, None)))
             .take(cols * fit_rows);
-        let reg = regions(screen, (board.rigs.len() + 1).div_ceil(cols).min(fit_rows));
+        let mut reg = regions(screen, (board.rigs.len() + 1).div_ceil(cols).min(fit_rows));
+        let sounds = self.setlist.current().filter(|(song, _, _)| !song.sound_variants.is_empty())
+            .map(|_| reg.sound_strip());
 
         // Top: what this screen is, live status indicators, and the clock.
         let lock = if reg.top.width() < 900.0 { "Show · locked" } else { "Show mode · editing locked" };
@@ -673,7 +684,7 @@ impl DemoApp {
         }
         if let (Some((song, index)), Some(at)) = (seek, &position) {
             if let Err(message) = self.seek_chord(song, at.file, index) {
-                self.notify_patch(&message);
+                self.show_error(message);
             }
         }
 
@@ -726,12 +737,22 @@ impl DemoApp {
                 Pos2::new(reg.meters.left() + col as f32 * (col_w + 24.0), reg.meters.top() + row as f32 * (METER_ROW_H + METER_GAP)),
                 Vec2::new(col_w, METER_ROW_H),
             );
-            let label_w = (cell.width() * 0.4).min(200.0);
+            // The buttons can omit the keyboard prefix. Give the complete
+            // rack names a little more room on their own meters.
+            let label_w = if sounds.is_some() && i > 0 {
+                (cell.width() * 0.54).min(275.0)
+            } else {
+                (cell.width() * 0.4).min(200.0)
+            };
             let g = fitted(&p, name, 28.0, 18.0, label_w - 12.0, theme::INK);
             p.galley(Pos2::new(cell.left(), cell.center().y - g.size().y / 2.0), g, theme::INK);
             let bar = Rect::from_min_max(Pos2::new(cell.left() + label_w, cell.center().y - 10.0), Pos2::new(cell.right(), cell.center().y + 10.0));
             let floor = if peak.is_some() { MASTER_FLOOR_DB } else { RIG_FLOOR_DB };
             paint_bar(&p, bar, pos, peak, floor);
+        }
+
+        if let Some(strip) = sounds {
+            self.show_song_sounds(ui, strip);
         }
 
         // Panic (destructive, rule 85) and the way out.
@@ -768,7 +789,10 @@ impl DemoApp {
                 p.galley(Pos2::new(panic_rect.right() + 16.0, panic_rect.center().y - note.size().y / 2.0), note, theme::INK_2);
             }
         } else {
-            let text = if jumping {
+            let error = show.error.as_ref().filter(|(at, _)| now - at < 3.0);
+            let text = if let Some((_, message)) = error {
+                message.as_str()
+            } else if jumping {
                 "↑ ↓ or number    Enter to play    Esc to cancel"
             } else if self.setlist.songs.is_empty() {
                 if controls { "C   Performance" } else { "C   Live controls" }
@@ -784,9 +808,12 @@ impl DemoApp {
             };
             let space = hint_pos.x - panic_rect.right() - 32.0;
             if space > 110.0 {
-                let g = fitted(&p, text, 21.0, 11.0, space, theme::CREAM_META);
+                let ink = if error.is_some() { theme::CABLE_AMBER } else { theme::CREAM_META };
+                let compact = (space < 380.0).then(|| text.replace("       ", "   "));
+                let text = compact.as_deref().unwrap_or(text);
+                let g = fitted(&p, text, 21.0, 11.0, space, ink);
                 let center = Pos2::new((panic_rect.right() + hint_pos.x) / 2.0, bottom.center().y);
-                p.galley(center - g.size() * 0.5, g, theme::CREAM_META);
+                p.galley(center - g.size() * 0.5, g, ink);
             }
         }
         let track = Rect::from_min_size(Pos2::new(hint_pos.x, hint_pos.y + hint.size().y + 6.0), Vec2::new(hint_w, 4.0));
@@ -813,6 +840,7 @@ impl DemoApp {
             "master_mute": self.master_mute,
             "beat_in_bar": self.stage_beat(),
             "live_rigs": b.rigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            "sound_variants": self.setlist.current().map(|(s, _, _)| s.sound_variants.as_slice()).unwrap_or_default(),
         })
     }
 }
@@ -820,6 +848,7 @@ impl DemoApp {
 #[cfg(test)]
 pub(super) mod tests {
     mod timed;
+    mod sounds;
     use super::*;
     use crate::control::{name_bytes, Graph, NodeKind, PortRef};
 

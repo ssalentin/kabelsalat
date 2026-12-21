@@ -6,7 +6,7 @@ use crate::engine::PlayerPub;
 use crate::player::selftest::{sine_loop, Rig};
 use crate::setlist::{ChartCue, ChartTimingInput};
 
-fn timed(layout: StageLayout) -> DemoApp {
+pub(super) fn timed(layout: StageLayout) -> DemoApp {
     let mut app = gig();
     let song = &mut app.setlist.songs[0];
     song.notes.clear();

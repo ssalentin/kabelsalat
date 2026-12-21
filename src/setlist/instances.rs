@@ -390,12 +390,12 @@ impl Setlist {
         self.songs
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.parts.iter().any(|p| p.rigs.iter().any(|r| r.rig == rig)))
+            .filter(|(_, s)| s.uses_rig(rig))
             .map(|(i, _)| i)
             .collect()
     }
 
-    /// Every rig index that `song` plays in at least one part.
+    /// Every rig the song needs on hand, including alternative sounds.
     pub fn rigs_needed_by_song(&self, song: usize, graph: &Graph) -> Vec<u8> {
         let Some(s) = self.songs.get(song) else { return Vec::new() };
         let rig_count = graph
@@ -406,7 +406,7 @@ impl Setlist {
             .unwrap_or(0)
             .min(MAX_RIGS);
         (0..rig_count as u8)
-            .filter(|&r| s.parts.iter().any(|p| p.rigs.iter().any(|pr| pr.rig == r)))
+            .filter(|&r| s.uses_rig(r))
             .collect()
     }
 

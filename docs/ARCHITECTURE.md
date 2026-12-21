@@ -129,12 +129,19 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `.ksalat-rig` presets, `.ksalat-fxchain` chains, undo/redo `History`, and
   starter templates (`FactoryPiano`, `FactoryEpiano`, `AmbientPad`,
   `SynthLead`, `AudioInput`).
-- `setlist.rs`, `setlist/{controls,instances}.rs`, `show.rs` — gapless setlists
+- `setlist.rs`, `setlist/{controls,instances,sounds,timing}.rs`, `show.rs` — gapless setlists
   with songs, parts, per-rig key ranges/transpose/levels/pan/knobs,
   `ShowInstances` matching-instrument reuse across songs, song notes / ChordPro
   charts, and engine-intercepted MIDI `ShowControl` bindings (`NextSong`,
   `PrevSong`, `NextPart`, `PrevPart`, `Panic`, `TapTempo`, `Tuner`,
   `MasterMute`, `BackingTrack`, `ShowMode`, `SongOfProgram`).
+  `Song::zones_for` applies the song's sound choices to each part's key ranges.
+  `SetShowSounds` swaps the precomputed table at a block boundary and uses the
+  engine's current part, even if a pedal moved it since the last frame.
+  `ShowSent` holds the old table until the UI can reclaim it. Sound selection
+  leaves plugin instances, MIDI filters, mix, controllers and player untouched.
+  Timed charts follow the matching player snapshot independently of the pedal
+  cursor. Seeking a chord checks the file ID again on the audio thread.
 - `config.rs` — permanent user settings in `~/.config/kabelsalat/config.json`
   (`ShowModeConfig`, port-keyed `ShowControlsConfig`, `audio_backend`,
   `plugin_sandbox`, `midi_through`, `reopen_last_session`, `reopen_last_rig`,

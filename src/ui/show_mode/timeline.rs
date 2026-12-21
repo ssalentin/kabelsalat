@@ -194,7 +194,10 @@ impl Position {
         let p = &p.with_clip_rect(p.clip_rect().intersect(hero));
         let pad = (hero.height() * 0.09).clamp(5.0, 28.0);
         let inner = hero.shrink2(Vec2::new(pad.max(14.0), pad));
-        let stacked = hero.height() >= 195.0 && hero.width() < 900.0;
+        // The sound switches can make a split view shorter. Keep the two
+        // changes below the section while its column is too narrow for a
+        // full countdown beside it.
+        let stacked = hero.width() < 900.0 && (hero.height() >= 195.0 || (hero.width() < 600.0 && hero.height() >= 124.0));
         let (section, changes) = if stacked {
             (band(inner, 0.0, 0.41), band(inner, 0.49, 1.0))
         } else {

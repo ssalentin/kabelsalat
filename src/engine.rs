@@ -6882,6 +6882,12 @@ impl GraphEngine {
             Command::SetFocusRig { rig } => self.set_focus_rig(rig),
             Command::SetShowControls { controls } => self.show.set_controls(controls),
             Command::SetShowParts { parts } => self.show.set_parts(parts),
+            Command::SetShowSounds { parts } => {
+                self.show.set_parts(parts);
+                if let Some(zones) = self.show.current_zones() {
+                    self.set_rig_zones(zones);
+                }
+            }
             Command::SetShowPart { part } => self.show.set_part(part),
             Command::SetStripMix { node, pan, mute, solo } => {
                 self.set_strip_mix(node, crate::matrix::MixEdit { vol: None, pan, mute, solo, send: None });
@@ -10714,6 +10720,72 @@ mod tests {
     /// The synth of rig `rig` in a `load_two_rigs` engine.
     fn synth_of(e: &super::GraphEngine, rig: u8) -> u32 {
         e.graph().nodes.iter().find(|n| n.rig == rig && matches!(n.kind, NodeKind::Clap { .. })).expect("each rig has a synth").id
+    }
+
+    #[test]
+    fn sound_choices_keep_the_other_keyboard_held_notes_pedal_and_player_running() {
+        use crate::player::selftest::{sine_loop, Rig as PlayerRig, OUT_SR};
+        use crate::setlist::{Part, PartRig, Setlist, Song, SoundGroup};
+        use crate::show::{ShowAction, ShowMsg, ShowSent};
+        let mut player = PlayerRig::new();
+        let mut file = sine_loop();
+        file.id = 42;
+        player.load(file);
+        let racks = [2, 7, 2, 7, 7].into_iter().enumerate()
+            .map(|(i, dev)| Rig::new(format!("Rack {i}"), rig_graph(), Some(dev))).collect();
+        player.send(Command::LoadRigs { rigs: racks, active: 0 });
+        player.run(512, 256, |_, _, _| {});
+        let mut song = Song::new("Live", vec![
+            Part::new("First", vec![PartRig { transpose: 12, ..PartRig::new(0) }, PartRig::new(1)]),
+            Part::new("Second", vec![PartRig { key_lo: 65, transpose: 12, ..PartRig::new(0) }, PartRig::new(1)]),
+        ]);
+        song.sound_variants = vec![
+            SoundGroup { instrument: "Upper".into(), rigs: vec![0, 2], selected: 0 },
+            SoundGroup { instrument: "Lower".into(), rigs: vec![1, 3, 4], selected: 1 },
+        ];
+        let mut list = Setlist { songs: vec![song], ..Default::default() };
+        list.select(0, 0);
+        list.learn(ShowAction::NextPart, Some(7), ShowMsg::Cc(87));
+        let mut sent = ShowSent::default();
+        let (e, bus) = (&mut player.engine, &mut player.bus);
+        let [lead, piano, other, _, brass] = [0, 1, 2, 3, 4].map(|r| synth_of(e, r));
+        let down = |d, note| Command::NoteOn { source: SourceId::Hardware(d), channel: 0, note, velocity: 0.9 };
+        let up = |d, note| Command::NoteOff { source: SourceId::Hardware(d), channel: 0, note };
+        let pedal = |value| Command::Cc { source: SourceId::Hardware(2), channel: 0, cc: 64, value };
+        sent.publish(&list, |c| bus.send(c));
+        play(e, bus, Command::SetRigZones { zones: list.active_zones() });
+        assert_eq!(play(e, bus, down(2, 60)), [(lead, 72, true)]);
+        assert_eq!(play(e, bus, down(7, 60)), [(piano, 60, true)]);
+        assert_eq!(passed(e, bus, pedal(127)), [(lead, 64, 127)]);
+        let before = e.player_pub();
+        let mix = e.rig_mix;
+        list.songs[0].sound_variants = list.sound_choice(0, "Upper", 2).unwrap();
+        assert!(sent.change_sounds(&list, |cmd| bus.send(cmd)));
+        // Only the incoming sound needs the usual transpose reset. The
+        // held note on the original rack and the second keyboard survive.
+        assert_eq!(play(e, bus, down(2, 62)), [(other, 74, true), (other, 255, false)]);
+        assert_eq!(play(e, bus, down(7, 62)), [(piano, 62, true)]);
+        assert!(play(e, bus, up(2, 60)).contains(&(lead, 72, false)));
+        assert!(passed(e, bus, pedal(0)).contains(&(lead, 64, 0)));
+        let after = e.player_pub();
+        assert_eq!((after.file, after.playing, after.gain), (42, true, before.gain));
+        assert!((after.pos - before.pos - 4.0 * 64.0 / OUT_SR).abs() < 1e-8);
+        // The pedal steps *before* the UI hears about it. A sound change
+        // issued against the previous screen must preserve the new split.
+        assert!(bus.send(Command::Cc { source: SourceId::Hardware(7), channel: 0, cc: 87, value: 127 }));
+        list.songs[0].sound_variants = list.sound_choice(0, "Lower", 4).unwrap();
+        assert!(sent.change_sounds(&list, |cmd| bus.send(cmd)));
+        assert!(play(e, bus, down(2, 63)).is_empty());
+        assert_eq!(e.show.part(), Some(1));
+        assert_eq!(e.show.steps(), 1);
+        assert_eq!(play(e, bus, down(2, 67)), [(other, 79, true)]);
+        assert_eq!(play(e, bus, down(7, 64)), [(brass, 64, true)]);
+        assert!(play(e, bus, up(7, 60)).contains(&(piano, 60, false)));
+        assert!(play(e, bus, up(7, 62)).contains(&(piano, 62, false)));
+        assert!(play(e, bus, up(2, 62)).contains(&(other, 74, false)));
+        assert!(play(e, bus, up(2, 67)).contains(&(other, 79, false)));
+        assert!(play(e, bus, up(7, 64)).contains(&(brass, 64, false)));
+        assert_eq!(e.rig_mix, mix);
     }
 
     #[test]

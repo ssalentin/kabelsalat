@@ -180,6 +180,7 @@ use crate::theme::{alpha, mix};
 mod show_controls;
 mod macros_ui;
 mod show_mode;
+mod song_sounds;
 mod song_timing;
 mod instruments;
 mod stage_outputs;
@@ -3403,7 +3404,7 @@ fn tool_action_allowed_when_locked(name: &str, args: &serde_json::Value) -> bool
         "patch" => act == "flip_rack",
         "manage_racks" => act == "select",
         "manage_session" => act == "set_rack_locked",
-        "manage_setlist" => act == "select_part",
+        "manage_setlist" => matches!(act, "select_part" | "select_sound"),
         "transport" => matches!(act, "play" | "stop" | "tap_tempo"),
         "play_notes" => matches!(
             act,
@@ -3416,6 +3417,7 @@ fn tool_action_allowed_when_locked(name: &str, args: &serde_json::Value) -> bool
                 | "set_octave"
                 | "set_keyboard_mode"
                 | "select_setlist_part"
+                | "select_sound"
                 | "play_note"
                 | "play"
                 | "stop"
@@ -8719,9 +8721,13 @@ impl DemoApp {
         }
         self.recall_part_fx_and_plugin_params(&graph);
         self.recall_knob_params(&part_params);
-        if !part_rigs.is_empty() && !part_rigs.iter().any(|r| r.rig as usize == self.active_rig) {
-            let target = part_rigs[0].rig as usize;
-            if target < n_rigs {
+        // A part may supply the split for a different, selected sound.
+        // Only a real recall moves the editor to a participating rack.
+        if !self.rig_zones.get(self.active_rig).is_some_and(|zone| zone.live) {
+            let target = part_rigs.iter().map(|r| r.rig as usize)
+                .find(|&r| self.rig_zones.get(r).is_some_and(|zone| zone.live))
+                .or_else(|| self.rig_zones.iter().position(|zone| zone.live));
+            if let Some(target) = target.filter(|&r| r < n_rigs) {
                 self.set_active_rig(target);
             }
         }
@@ -8904,6 +8910,7 @@ impl DemoApp {
                 "backing": s.backing,
                 "notes": s.notes,
                 "chart_timing": s.chart_timing,
+                "sound_variants": s.sound_variants,
                 "stage_layout": s.stage_layout,
                 "parts": parts,
             })
@@ -8932,6 +8939,12 @@ impl DemoApp {
         let layout = args.get("stage_layout").map(|v| serde_json::from_value::<crate::setlist::StageLayout>(v.clone()))
             .transpose().map_err(|e| format!("stage_layout: {e}"))?;
         let index = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize);
+        let sounds = args.get("sound_variants").map(|v| {
+            let groups: Vec<crate::setlist::SoundGroup> = serde_json::from_value(v.clone())
+                .map_err(|e| format!("sound_variants: {e}"))?;
+            self.check_song_sounds(&groups, &[])?;
+            Ok::<_, String>(groups)
+        }).transpose()?;
         let notes = args.get("notes").map(|v| {
             if v.is_null() { Ok("") } else { v.as_str().ok_or("notes must be a string or null") }
         }).transpose()?;
@@ -9037,6 +9050,12 @@ impl DemoApp {
                 self.apply_setlist_part();
                 return Ok(self.setlist_json());
             }
+            if let Some(groups) = sounds.as_ref().filter(|_| args.as_object().is_some_and(|o|
+                o.keys().all(|k| matches!(k.as_str(), "song" | "action" | "sound_variants"))))
+            {
+                self.apply_song_sounds(idx, groups.clone())?;
+                return Ok(self.setlist_json());
+            }
             if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
                 let t = name.trim();
                 if t.is_empty() { return Err("song name cannot be empty".into()); }
@@ -9059,6 +9078,7 @@ impl DemoApp {
             }
             if let Some(notes) = notes { self.setlist.songs[idx].notes = notes.to_owned(); }
             if let Some(timing) = timing { self.setlist.songs[idx].chart_timing = timing; }
+            if let Some(groups) = sounds { self.setlist.songs[idx].sound_variants = groups; }
             if let Some(layout) = layout { self.setlist.songs[idx].stage_layout = layout; }
             if let Some(parts) = parsed_parts {
                 self.setlist.replace_parts(idx, parts);
@@ -9103,6 +9123,7 @@ impl DemoApp {
             }
             if let Some(notes) = notes { song.notes = notes.to_owned(); }
             if let Some(timing) = timing { song.chart_timing = timing; }
+            if let Some(groups) = sounds { song.sound_variants = groups; }
             self.setlist.songs.push(song);
             let idx = self.setlist.songs.len() - 1;
             self.setlist_edit_song = Some(idx);
@@ -9546,6 +9567,7 @@ impl DemoApp {
                 let act = action_of()?;
                 match act {
                     "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
+                    "select_sound" => Ok(("select_sound", Cow::Borrowed(args))),
                     "seek_chord" => Ok(("seek_chord", Cow::Borrowed(args))),
                     "select_part" => {
                         let mut fwd = args.clone();
@@ -9741,6 +9763,18 @@ impl DemoApp {
                     format!("played note {} for {ms} ms", notes[0])
                 } else {
                     format!("played notes {:?} for {ms} ms", notes)
+                }
+            }
+            "select_sound" => {
+                let song = args.get("song").and_then(|v| v.as_u64());
+                let instrument = args.get("instrument").and_then(|v| v.as_str());
+                let rig = args.get("rig").and_then(|v| v.as_u64()).and_then(|r| u8::try_from(r).ok());
+                let (Some(song), Some(instrument), Some(rig)) = (song, instrument, rig) else {
+                    return "error: select_sound needs song, instrument and rig".into();
+                };
+                match self.select_song_sound(song as usize, instrument, rig) {
+                    Ok(()) => self.setlist_json().to_string(),
+                    Err(e) => format!("error: {e}"),
                 }
             }
             "seek_chord" => {
@@ -18299,6 +18333,7 @@ impl DemoApp {
         let help = self.show_help;
         let n_rigs = self.rig_count();
         let rig_names: Vec<String> = (0..n_rigs).map(|r| self.rig_name(r)).collect();
+        let mut sounds = self.sound_editor();
         // Permanent/effective show controls and program-change devices (#208, #437).
         let show_rows = self.show_control_rows_data();
         let program_rows = self.show_program_rows_data();
@@ -18631,7 +18666,7 @@ impl DemoApp {
                         });
                 };
 
-                let draw_right = |ui: &mut egui::Ui,
+                let mut draw_right = |ui: &mut egui::Ui,
                                   setlist: &mut crate::setlist::Setlist,
                                   edit_song: Option<usize>,
                                   new_part_name: &mut String,
@@ -18826,6 +18861,8 @@ impl DemoApp {
                     }
                     ui.add_space(8.0);
 
+                    sounds.draw(ui, si, song, &rig_names, active_pos.filter(|p| p.song == si).map(|p| p.part));
+
                     // Add part row
                     ui.horizontal(|ui| {
                         theme::section_label(ui, "Parts");
@@ -18911,6 +18948,7 @@ impl DemoApp {
                                             {
                                                 *clear_knobs_for = Some((si, pi));
                                             }
+                                            song_sounds::part_sounds(ui, part, &song.sound_variants, &rig_names);
                                         });
                                         ui.add_space(6.0);
                                         Self::stage_hairline(ui);
@@ -19155,6 +19193,9 @@ impl DemoApp {
         }
         if let Some((si, path)) = self.setlist_timing.pending.take() {
             self.set_chart_timing(si, path.as_deref());
+        }
+        if let Some((si, groups)) = sounds.pending {
+            self.edit_song_sounds(si, groups);
         }
         if add_song {
             self.push_user_undo();
@@ -35802,6 +35843,8 @@ mod rig_switch_tests {
         assert!(tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "global"})));
         assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "set_show_control", "scope": "session"})));
         assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "select_part"})));
+        assert!(!tool_action_changes_only_system("manage_setlist", &json!({"action": "select_sound"})));
+        assert!(!tool_action_is_read_only("manage_setlist", &json!({"action": "select_sound"})));
         assert!(tool_action_changes_only_system("transport", &json!({"action": "play_file"})));
         assert!(!tool_action_changes_only_system("transport", &json!({"action": "set_time_signature"})));
         assert!(tool_action_changes_only_system("play_notes", &json!({"action": "play_note"})));
@@ -47080,7 +47123,7 @@ mod navigator_tests {
         };
 
         send_raw(2, &[0xC4, 1]);
-        let ballad = app.setlist.zones_of(&app.setlist.songs[1].parts[0]);
+        let ballad = app.setlist.songs[1].zones_for(&app.setlist.songs[1].parts[0]);
         assert_eq!(pub_.lock().unwrap().zones, ballad, "the engine plays song 2 before any frame ran");
         app.sync_from_engine();
         app.follow_show();
@@ -47220,7 +47263,7 @@ mod navigator_tests {
         app.publish_show();
         let mut buf = vec![0.0f32; 64 * 2];
         engine.render(&mut buf, 2);
-        let zones_of = |app: &DemoApp, part: usize| app.setlist.zones_of(&app.setlist.songs[0].parts[part]);
+        let zones_of = |app: &DemoApp, part: usize| app.setlist.songs[0].zones_for(&app.setlist.songs[0].parts[part]);
 
         let pedal = |value: u8| Command::Cc { source: SourceId::Hardware(0), channel: 0, cc: 80, value };
         assert!(bus.lock().unwrap().send(pedal(127)));

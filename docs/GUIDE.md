@@ -40,6 +40,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Ableton Link](#ableton-link)
 - [Play live](#play-live)
   - [Play a setlist without a gap](#play-a-setlist-without-a-gap)
+  - [Choose sounds for each keyboard](#choose-sounds-for-each-keyboard)
   - [Go on stage with Show mode](#go-on-stage-with-show-mode)
   - [Song notes and chord charts](#song-notes-and-chord-charts)
   - [Follow the backing track on a chord chart](#follow-the-backing-track-on-a-chord-chart)
@@ -535,6 +536,66 @@ song**. MCP manages setlists through `manage_setlist` and `inspect` (`what:
 "setlist"`).
 
 <p align="center"><img src="shots/setlist.png" width="85%" alt="The Setlist view: songs with tempo and time signature on the left, parts with per-rig key ranges, transpose, level and knob capture on the right, and the song/part stepper in the top bar"/></p>
+
+### Choose sounds for each keyboard
+
+1. Load a separate rack for each sound before the show. Give each rack a
+   clear name. In **Matrix**, set the racks for one keyboard to the same
+   specific hardware input. Repeat for the other keyboard. Each instrument
+   in a rack must use that input. Existing MIDI controller profiles stay as
+   they are.
+2. Open **Setlist** (**F12**) and select the song. Expand **Sound choices**
+   and click **Use 2 sounds** (or the number offered) for each input. Select
+   a starting sound. **Include** lets you narrow a longer list. Remove a
+   rack from the song's parts before excluding it from a group. **Ungroup**
+   removes the choices from this song and leaves the racks loaded.
+3. In each part, enable one rack from the group wherever the keyboard
+   should play. Its key range and transpose apply to the selected sound.
+   If a part lists several members, the selected rack uses its own split
+   when available, otherwise the first listed group member in the part
+   supplies it. With no member in a part, that keyboard is off there.
+   The **Sounds** line on the part shows which of the alternatives will play.
+
+<p align="center"><img src="shots/setlist-sounds.png" width="90%" alt="Two keyboards with separate sets of preloaded rack sounds in the Setlist editor"/></p>
+
+In **Show mode** (**F2**), press a sound below the score. A bright button
+with a check mark identifies the selected rack for each keyboard. Buttons
+omit a shared prefix such as “Stage - ”. The meters keep full names. New notes
+go to the selected rack at the next audio block. Held notes, sustain releases
+and effect tails stay with the previous rack. Switching a sound leaves the
+other keyboard, part, mix, transport and backing position alone. Step through
+parts with the keyboard or a pedal and the choice follows. Save the session
+to keep the last selection per song across launches.
+
+If a group says **Check Matrix input**, check that all its racks share a
+single input and the other groups use different inputs. Turn off **Only the
+shown rack plays** to use the independent switches.
+
+<p align="center"><img src="shots/show-sounds.png" width="95%" alt="Musician view with an independent row of selectable sounds for each keyboard and the next chord in view"/></p>
+
+In [Split on a small display](shots/show-sounds-compact.png), the current
+section and the countdown stay in view when you scroll ahead. **Follow**
+returns to the playing chord and keeps both sound choices.
+
+The optional song field `sound_variants` uses absolute zero-based session rack
+indices for both `rigs` and `selected`. Each group needs a distinct instrument
+name and at least two racks. A rack can belong to one group in that song.
+The label identifies the group. The racks retain their existing MIDI routes.
+
+```json
+{
+  "sound_variants": [
+    {"instrument": "Stage Organ", "rigs": [0, 2], "selected": 0},
+    {"instrument": "Stage Piano", "rigs": [1, 3, 4], "selected": 3}
+  ]
+}
+```
+
+With MCP, pass the array to `manage_setlist` with `action="set_song"` or
+send `[]` to remove it. Use `inspect(what="setlist")` to read back the song.
+To change only the organ in the first song while it is active, send
+`{"action":"select_sound","song":0,"instrument":"Stage Organ","rig":2}`
+to `manage_setlist`.
 
 ### Go on stage with Show mode
 

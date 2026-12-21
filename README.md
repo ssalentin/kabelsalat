@@ -86,6 +86,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 
 **Controllers, tempo & live shows**
 - **MIDI learn, profiles, macros & scene morph:** learn knobs, buttons, faders, mutes, and sends; load instrument CSV profiles; map macros and A/B scene morphs; send or follow MIDI clock; count in any time signature. → [Controllers](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller), [Macros and scene morph](docs/GUIDE.md#one-control-for-several-parameters-macros-and-scene-morph)
+- **Choose a sound for each keyboard.** Switch between preloaded racks in Show mode. The backing track keeps playing and each song remembers your choices across part changes. → [Sound choices](docs/GUIDE.md#choose-sounds-for-each-keyboard)
 - **Follow a backing track on the chart.** Import chord times from TSV, see the current bar and the next change, or click any occurrence of a chord to jump there. → [Timed chord charts](docs/GUIDE.md#follow-the-backing-track-on-a-chord-chart)
 - **Gapless setlist & Show mode (`F12` / `F2`):** songs and parts switch at block boundaries without cutting held notes or tails, share matching plugin instances across songs, and carry ChordPro charts and WAV backing tracks. Use **J** to preview a song before jumping, save a preferred stage layout per song, or switch between **P**erformance, Musician (**N**) and **C**ontrols while playing. → [Play a setlist without a gap](docs/GUIDE.md#play-a-setlist-without-a-gap), [Show mode](docs/GUIDE.md#go-on-stage-with-show-mode)
 

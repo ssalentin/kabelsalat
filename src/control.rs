@@ -1255,6 +1255,9 @@ pub enum Command {
     /// `ShowAction::NextPart`/`PrevPart` steps through. Kept across graph
     /// loads. Sent as JSON, it is a list of `MAX_RIGS`-zone lists.
     SetShowParts { parts: crate::show::ShowParts },
+    /// Replace the gate table and apply the entry under the engine's own
+    /// cursor. A foot switch can move it while a sound choice is in flight.
+    SetShowSounds { parts: crate::show::ShowParts },
     /// The active part as an index into `SetShowParts` (`None`: no part).
     SetShowPart { part: Option<usize> },
     /// Per-SOURCE strip mix (#73): pan and mute/solo on one instrument /
@@ -1670,6 +1673,10 @@ mod tests {
                 crate::show::ShowPart { song: 2, zones: [RigZone { live: false, key_hi: 59, transpose: 12, ..RigZone::OPEN }; MAX_RIGS] },
             ]) },
             Command::SetShowPart { part: Some(1) },
+            Command::SetShowSounds { parts: crate::show::ShowParts::new(vec![
+                crate::show::ShowPart { song: 0, zones: [RigZone::OPEN; MAX_RIGS] },
+            ]) },
+            Command::SeekPlayer { file: 2, seconds: 1.125 },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 7, param: Some(0), target: crate::matrix::CcTarget::Knob, scale: Default::default() },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: None, target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },

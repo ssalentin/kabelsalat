@@ -134,7 +134,8 @@ fn musician_view_fits_the_whole_playing_chord_with_sounds_and_transport() {
                     Some((r.rect, s.clip_rect)),
                 _ => None,
             }).expect("active chord");
-            assert!(clip.expand(0.5).contains_rect(mark), "clipped chord {index} at {size:?}: {mark:?} / {clip:?}");
+            assert!(clip.expand(0.5).contains_rect(mark.expand(4.0)),
+                "clipped A/B outline at chord {index} at {size:?}: {mark:?} / {clip:?}");
             assert!(mark.height() > 22.0);
         }
     }

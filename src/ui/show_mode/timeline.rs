@@ -26,6 +26,9 @@ pub(super) struct Position {
     pub file: u64,
     pub ab: Option<(f64, f64)>,
     pub index: Option<usize>,
+    /// Keep a page under the player's position even during an unprinted
+    /// rest, without leaving any chord highlighted.
+    pub page_tag: usize,
     pub heading: Option<usize>,
     pub first: Option<usize>,
     pub written: String,
@@ -37,6 +40,7 @@ pub(super) struct Position {
     next_chord: String,
     chord_wait: String,
     next_section: String,
+    section_hint: &'static str,
     section_wait: String,
     show_setup: bool,
 }
@@ -163,16 +167,18 @@ impl Timeline {
         });
         let written = match cue {
             Some(c) if c.bar.is_some() => {
-                let mut bar = match c.bar { Some(0) => "Pickup".to_owned(), Some(n) => format!("Bar {n}"), None => unreachable!() };
+                let mut bar = match c.bar { Some(0) => "Pickup".to_owned(), Some(n) => format!("Chart bar {n}"), None => unreachable!() };
                 if let Some(beat) = c.beat { bar.push_str(&format!("  ·  Beat {beat}")); }
                 bar
             }
             _ => format!("{} / {}", clock(pos), clock(p.duration)),
         };
+        let page_tag = self.tag_events.partition_point(|&event| event < after).saturating_sub(1);
         Ok(Position {
             file: p.file,
             ab: p.ab,
-            index: index.and_then(|event| self.tag_events.binary_search(&event).ok()),
+            index: index.filter(|&event| self.tag_events[page_tag] == event).map(|_| page_tag),
+            page_tag,
             heading: section.and_then(|s| s.heading),
             first: section.map(|s| s.first),
             written,
@@ -186,6 +192,11 @@ impl Timeline {
                 until(if next.is_some() { c.seconds } else { b + (c.seconds - a).max(0.0) })),
             next_section: upcoming.map(|s| if s.name.is_empty() { &song.name } else { &s.name }).cloned()
                 .unwrap_or_else(|| if ended { "—" } else { "End of track" }.into()),
+            section_hint: if direct.is_none() && looping {
+                if p.ab.is_some() { "Back to A" } else { "File loop" }
+            } else {
+                "Next section"
+            },
             section_wait: until(change),
             // Part labels can describe an entirely different section. Only
             // show one when it identifies a real difference in sound.
@@ -250,7 +261,7 @@ impl Position {
 
     pub fn paint_next(&self, p: &egui::Painter, rect: Rect, board: &Board) {
         let left = rect.with_max_x(rect.left() + rect.width() * 0.65);
-        let label = format!("Next section   {}", self.section_wait);
+        let label = format!("{}   {}", self.section_hint, self.section_wait);
         line(p, band(left, 0.0, 0.37), label.trim_end(), 18.0, theme::CREAM_MID);
         line(p, band(left, 0.37, 1.0), &self.next_section, 36.0, theme::CREAM);
         let right = rect.with_min_x(left.right() + 16.0);
@@ -283,10 +294,12 @@ mod tests {
         assert_eq!(timeline.tag_events, vec![0, 2]);
         let rest = at(0.2);
         assert_eq!((rest.index, rest.chord.as_str(), rest.next_chord.as_str()), (None, "Rest", "Am"));
+        assert_eq!(rest.page_tag, 0);
         let theme = at(0.5);
         assert_eq!((theme.index, theme.section.as_str(), theme.heading), (Some(1), "Theme", Some(2)));
         let end = at(1.0);
         assert_eq!((end.index, end.chord.as_str(), end.next_chord.as_str()), (None, "Rest", "—"));
+        assert_eq!(end.page_tag, 1);
         assert_eq!(at(1.5).state, "End");
     }
 
@@ -304,7 +317,8 @@ mod tests {
             p.loop_on = file_loop;
             let at = timeline.position(Some(p), &song, 138.0).unwrap();
             assert_eq!(at.chord, "Am");
-            assert_eq!(at.written, "Bar 1  ·  Beat 3");
+            assert_eq!(at.written, "Chart bar 1  ·  Beat 3");
+            assert_eq!(at.section_hint, "Back to A");
             assert_eq!(at.next_chord, "G");
             assert_eq!(at.next_section, "Verse");
             assert_eq!(at.chord_wait, "in 0.3 s");

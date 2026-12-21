@@ -359,6 +359,29 @@ fn timed_chart_pins_the_current_and_next_section_and_follows_the_file_in_both_la
 }
 
 #[test]
+fn rest_at_the_end_keeps_the_final_page_on_resize_and_rewinds_to_the_pickup() {
+    let mut app = timed(StageLayout::Musician);
+    app.setlist.songs[0].chart_timing.push(ChartCue {
+        seconds: 225.0, chord: String::new(), bar: None, beat: None, section: None,
+    });
+    let ctx = egui::Context::default();
+    app.player.pos = 230.0;
+    for size in [WIDE, Vec2::new(812.0, 540.0)] {
+        settle(&mut app, &ctx, size);
+        let labels = frame(&mut app, &ctx, size, vec![]);
+        assert!(labels.iter().any(|(t, _)| t == "Rest"));
+        assert!(labels.iter().any(|(t, _)| t == "Following"));
+        assert!(app.show_mode.as_ref().unwrap().notes_scroll_y > 500.0);
+        assert!(highlight(&mut app, &ctx, size).is_none());
+    }
+    app.player.pos = 0.0;
+    settle(&mut app, &ctx, WIDE);
+    let offset = app.show_mode.as_ref().unwrap().notes_scroll_y;
+    assert!(offset < 1.0, "still on a later page at {offset}");
+    assert!(highlight(&mut app, &ctx, WIDE).is_none());
+}
+
+#[test]
 fn manual_scroll_keeps_the_readout_pinned_until_follow_or_seek() {
     let mut app = timed(StageLayout::Musician);
     let ctx = egui::Context::default();

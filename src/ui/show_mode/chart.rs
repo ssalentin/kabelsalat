@@ -5,6 +5,10 @@ use super::timeline::Position;
 use crate::setlist::{ChartDirective, ChartLine, ChartSegment};
 use egui::text::LayoutJob;
 
+// Make room at each page boundary for the two-point A/B outline and its
+// outside stroke, including subpixel rounding at fractional display scales.
+const EDGE: f32 = 5.0;
+
 struct Row {
     y: f32,
     bottom: f32,
@@ -196,7 +200,7 @@ impl Chart {
         self.large = large;
         self.timed = timed;
         self.rows.clear();
-        self.height = 0.0;
+        self.height = if timed { EDGE } else { 0.0 };
         self.part = None;
         self.active = None;
         self.followed_section = None;
@@ -300,7 +304,8 @@ impl Chart {
         // A wide music stand reads down the left column, then the right.
         // Keep the first column anchored to the normal scroll offset so
         // pedal changes and manual scrolling both land at the top left.
-        let mut split = self.rows.partition_point(|r| r.bottom <= viewport.bottom());
+        let edge = if self.timed { EDGE } else { 0.0 };
+        let mut split = self.rows.partition_point(|r| r.bottom + edge <= viewport.bottom());
         let two = self.large && self.width + 64.0 < viewport.width() && split > first && split < self.rows.len();
         if two && split > first + 1 && self.rows[split - 1].section {
             split -= 1;
@@ -320,23 +325,24 @@ impl Chart {
         self.part = None;
         self.active = at.heading;
         if self.detached { return; }
-        let Some(i) = at.index else { return };
+        let i = at.page_tag;
         let row_idx = self.rows.partition_point(|r| r.after <= i);
         let Some(row) = self.rows.get(row_idx) else { return };
         let Some(hit) = row.hits.iter().find(|h| h.cue == i) else { return };
-        let top = row.y + hit.rect.top();
-        let bottom = row.y + hit.rect.bottom();
+        let top = row.y + hit.rect.top() - EDGE;
+        let bottom = row.y + hit.rect.bottom() + EDGE;
         let (_, split) = self.columns(Rect::from_min_size(Pos2::new(0.0, *scroll), size));
-        let page_end = split.map_or(*scroll, |n| self.rows[n].y) + size.y;
+        let page_end = split.map_or(*scroll, |n| self.rows[n].y - EDGE) + size.y;
         let new_section = self.followed_section != at.first;
         self.followed_section = at.first;
         if new_section || top < *scroll || bottom > page_end - (size.y * 0.12).min(42.0) {
             let anchor = at.heading.filter(|_| new_section)
                 .unwrap_or_else(|| row_idx.saturating_sub(1));
-            let context = self.rows[anchor].y;
+            let context = self.rows[anchor].y - EDGE;
+            let line = row.y - EDGE;
             *scroll = if bottom - context <= size.y * 0.82 { context }
-                else if bottom - row.y <= size.y { row.y }
-                else { (top - size.y * 0.22).max(row.y) };
+                else if bottom - line <= size.y { line }
+                else { (top - size.y * 0.22).max(line) };
         }
     }
 
@@ -345,7 +351,7 @@ impl Chart {
         let origin = ui.min_rect().min;
         ui.set_min_height(self.height);
         let (first, split) = self.columns(viewport);
-        let next_y = split.map_or(0.0, |i| self.rows[i].y);
+        let next_y = split.map_or(0.0, |i| self.rows[i].y - if self.timed { EDGE } else { 0.0 });
         let pitch = self.width + 40.0;
         if split.is_some() {
             let at = origin + Vec2::new(pitch - 12.0, viewport.top());
@@ -367,8 +373,8 @@ impl Chart {
             // While following, avoid a sliver of the next row at the page
             // edge. Manual scroll still exposes partial rows as usual.
             if at.is_some() && !self.detached && y > viewport.top()
-                && y + (row.bottom - row.y) > viewport.bottom() + 0.5
-                && at.and_then(|a| a.index).is_none_or(|j| !row.hits.iter().any(|h| h.cue == j))
+                && y + (row.bottom - row.y) + EDGE > viewport.bottom() + 0.5
+                && at.is_none_or(|a| !row.hits.iter().any(|h| h.cue == a.page_tag))
             {
                 continue;
             }
@@ -524,6 +530,9 @@ impl ShowMode {
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             ui.shrink_clip_rect(body);
+            // egui also adjusts the offset when resizing the window or
+            // changing scale. Only detach for scroll or drag input.
+            let scrolling = ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.primary_down());
             let out = egui::ScrollArea::vertical()
                 .id_salt("show_mode_notes_scroll")
                 .vertical_scroll_offset(self.notes_scroll_y)
@@ -531,7 +540,7 @@ impl ShowMode {
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| chart.paint(ui, viewport, song, at, self.jumps_enabled, self.pick, &self.timeline.tag_events));
             let offset = out.state.clamped_offset().y;
-            if (self.notes_scroll_y - offset).abs() > 0.5 {
+            if scrolling && (self.notes_scroll_y - offset).abs() > 0.5 {
                 chart.manual_scroll();
             }
             self.notes_scroll_y = offset;

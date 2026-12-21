@@ -146,9 +146,15 @@ fn sound_strip_leaves_the_countdown_and_location_readable_on_short_displays() {
 #[test]
 fn all_eight_sound_pairs_work_while_reading_ahead_without_moving_the_chart() {
     let mut app = keyboards(StageLayout::Musician, &["Dream Keys", "Pocket Rhodes", "Poly Brass", "Night Bell"]);
+    let (bus, mut drain) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(bus)));
+    app.player.ab = Some((1.125, 4.125));
+    app.player.loop_on = true;
     let ctx = egui::Context::default();
     let size = Vec2::new(812.0, 540.0);
     settle(&mut app, &ctx, size);
+    press(&mut app, &ctx, size, "Jumps off");
+    drain.drain(|_| {});
     press(&mut app, &ctx, size, "Following");
     let before = app.player;
     for (organ, a) in [("Silk Pulse", 0), ("Amber Lead", 2)] {
@@ -159,6 +165,9 @@ fn all_eight_sound_pairs_work_while_reading_ahead_without_moving_the_chart() {
             expected.sort();
             assert_eq!(live(&app), expected, "{organ} + {piano}");
             assert_eq!(app.player, before);
+            assert!(app.show_mode.as_ref().unwrap().jumps_enabled);
+            drain.drain(|cmd| assert!(!matches!(cmd, Command::PlayerTransport { .. } | Command::SeekPlayer { .. }
+                | Command::SetPlayerEnable { .. } | Command::SetPlayerCfg { .. })));
             assert!(frame(&mut app, &ctx, size, vec![]).iter().any(|(t, _)| t == "Follow"));
         }
     }

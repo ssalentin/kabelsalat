@@ -104,8 +104,8 @@ pub(super) fn timed(layout: StageLayout) -> DemoApp {
         }
     }
     song.stage_layout = layout;
-    song.backing = Some("stage.wav".into());
-    app.player_request = Some((19, "stage.wav".into()));
+    song.backing = Some("/synthetic/stage.wav".into());
+    app.player_request = Some((19, "/synthetic/stage.wav".into()));
     app.player = PlayerPub {
         loaded: true, file: 19, playing: true, enabled: true, duration: 232.0, pos: 1.5, ..Default::default()
     };
@@ -454,9 +454,9 @@ fn no_mark_or_seek_for_a_wrong_pending_decode_stale_song_or_invalid_chart() {
     for state in 0..5 {
         match state {
             0 => app.player.loaded = false,
-            1 => { app.player.loaded = true; app.player_request = Some((20, "stage.wav".into())); }
+            1 => { app.player.loaded = true; app.player_request = Some((20, "/synthetic/stage.wav".into())); }
             2 => app.player_request = Some((19, "other.wav".into())),
-            3 => { app.player_request = Some((19, "stage.wav".into())); app.player.duration = 10.0; }
+            3 => { app.player_request = Some((19, "/synthetic/stage.wav".into())); app.player.duration = 10.0; }
             _ => { app.player.duration = 232.0; app.setlist.songs[0].notes.push_str("\n[F]"); }
         }
         let texts = frame(&mut app, &ctx, WIDE, vec![]);

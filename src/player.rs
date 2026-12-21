@@ -673,7 +673,7 @@ pub mod selftest {
     }
 
     /// Rehearsal loop with an off-grid pickup and a non-integer number of
-    /// output frames per pass. Compare against source frames, not wall time.
+    /// source frames per pass. Compare against the exact time track period.
     pub fn section_drift(sync: bool, passes: u32) -> f64 {
         let mut r = Rig::new();
         let mut file = burst_file(3 * FILE_SR as usize, 6, 1);
@@ -688,12 +688,11 @@ pub mod selftest {
         r.run(512, 127, |_, _, _| {});
         let (start, end) = (0.435, 2.25);
         let sr = f64::from(FILE_SR);
-        let first = (start * sr).ceil();
-        let len = (end * sr).ceil() - first;
-        let n = (len * f64::from(passes) * OUT_SR / sr).ceil() as usize + 1234;
+        let period = end - start;
+        let n = (period * f64::from(passes) * OUT_SR).ceil() as usize + 1234;
         r.send(Command::PlayerTransport { file: 7, action: crate::control::PlayerAction::SetLoop { start, end } });
         r.run(n, 251, |_, _, _| {});
-        let expected = first + (n as f64 * sr / OUT_SR).rem_euclid(len);
+        let expected = (start + (n as f64 / OUT_SR).rem_euclid(period)) * sr;
         (r.engine.player_pub().pos * sr - expected).abs()
     }
 

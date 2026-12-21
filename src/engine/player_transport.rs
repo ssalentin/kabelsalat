@@ -8,6 +8,10 @@ use crate::control::PlayerAction;
 #[derive(Clone, Copy)]
 pub(super) struct Section {
     pub(super) seconds: (f64, f64),
+    // Keep the period fractional. A millisecond at 44.1 kHz is 44.1
+    // frames. Rounding both anchors to samples would drift each pass.
+    from: f64,
+    length: f64,
     first: usize,
     after: usize,
     ramp: f64,
@@ -23,27 +27,32 @@ impl Section {
         let frame = |s: f64| (s * file.file_sr - 1e-7).ceil() as usize;
         let first = frame(start);
         let after = frame(end).min(file.frames);
-        if after <= first {
+        let length = (end - start) * file.file_sr;
+        if after <= first || length < 1.0 - 1e-7 {
             return None;
         }
         Some(Self {
             seconds: (start, end),
+            from: start * file.file_sr,
+            length,
             first,
             after,
-            ramp: (file.file_sr * 0.001).min((after - first) as f64 / 4.0),
+            ramp: (file.file_sr * 0.001).min(length / 4.0),
         })
     }
 
-    pub(super) fn start(self, sr: f64) -> f64 {
-        self.first as f64 / sr
+    pub(super) fn start(self) -> f64 {
+        self.seconds.0
     }
 
     pub(super) fn wrap(self, frame: f64) -> f64 {
-        let first = self.first as f64;
-        let length = (self.after - self.first) as f64;
-        let relative = (frame - first).rem_euclid(length);
-        first
-            + if length - relative < 1e-7 {
+        let offset = frame - self.from;
+        if (0.0..self.length - 1e-7).contains(&offset) {
+            return frame;
+        }
+        let relative = offset.rem_euclid(self.length);
+        self.from
+            + if self.length - relative <= 1e-7 {
                 0.0
             } else {
                 relative
@@ -60,7 +69,7 @@ impl Section {
         );
         // A live selection may cut through a loud note. Ease only the last
         // millisecond into A, keeping its attack and the exact loop length.
-        let remaining = self.after as f64 - frame;
+        let remaining = self.length - (frame - self.from);
         if remaining < self.ramp {
             let t = (remaining / self.ramp) as f32;
             let mix = t * t * (3.0 - 2.0 * t);
@@ -84,7 +93,7 @@ impl GraphEngine {
         let Some(p) = self.player.as_mut().filter(|p| file != 0 && p.id == file) else {
             return;
         };
-        let start = p.section.map_or(0.0, |s| s.start(p.file_sr));
+        let start = p.section.map_or(0.0, Section::start);
         match action {
             PlayerAction::SetJumps { enabled } => p.jumps_enabled = enabled,
             PlayerAction::Pause => {
@@ -135,9 +144,7 @@ impl GraphEngine {
                 let Some(section) = Section::new(p, start, end) else {
                     return;
                 };
-                p.section = Some(section);
-                let first = section.start(p.file_sr);
-                self.seek_player(file, first);
+                self.seek_player_into(file, start, Some(section));
             }
             PlayerAction::ClearLoop => {
                 if p.section.take().is_none() {

@@ -187,6 +187,49 @@ fn ab_loop_follows_varispeed_in_source_seconds_with_local_tempo_changes() {
 }
 
 #[test]
+fn fractional_cues_preserve_the_period_and_never_read_the_next_chord() {
+    // Neither anchor falls on a 44.1 kHz source sample. The 128 ms
+    // interval is exactly 6144 output frames, but 5644.8 input frames.
+    let (a, b) = (0.125_f64, 0.253_f64);
+    for sync in [false, true] {
+        let mut r = Rig::new();
+        let mut stereo = vec![0.9; 2 * 44_100];
+        stereo[2 * (a * 44_100.0).ceil() as usize..2 * (b * 44_100.0).ceil() as usize].fill(0.0);
+        let mut data = PlayerData::from_samples(stereo, 44_100);
+        data.id = 7;
+        r.send(Command::SetBpm { bpm: 120.0 });
+        r.send(Command::SetPlayerCfg {
+            loop_on: None,
+            sync: Some(sync),
+            beats: None,
+            offset: None,
+            bpm: Some(120.0),
+        });
+        r.load(data);
+        r.run(512, 127, |p, _, _| assert!(p[0] > 0.8));
+        r.send(Command::TransportPlay);
+        // The synchronized player first starts on the master downbeat.
+        r.run(512, 127, |p, _, _| assert!(p[0] > 0.8));
+        action(&mut r, SetLoop { start: a, end: b });
+        // The outgoing ramp starts with the actual prior signal.
+        r.run(1, 1, |p, _, _| assert!(p[0] > 0.8));
+        r.run(6143, 137, |_, _, _| {});
+        r.send(Command::SeekPlayer {
+            file: 7,
+            seconds: a,
+        });
+        r.run(6144 * 100 + 2400, 113, silence);
+        let at = r.engine.player_pub();
+        assert_eq!(at.ab, Some((a, b)));
+        assert!(
+            (at.pos - (a + 0.05)).abs() < 1e-7,
+            "sync {sync}: {}",
+            at.pos
+        );
+    }
+}
+
+#[test]
 fn ab_loop_does_not_drift_over_a_hundred_passes() {
     for sync in [true, false] {
         let error = section_drift(sync, 100);

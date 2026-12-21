@@ -2053,6 +2053,7 @@ struct PlayerFile {
     cue_seconds: Option<f64>,
     /// Crossfade a live jump over the same short ramp as mixer changes.
     seek_from: f64,
+    seek_section: Option<Section>,
     seek_fade: gain_ramp::GainRamp,
     /// The song-clock mapping: file beats ↔ song beats while synced.
     anchor_song_beats: f64,
@@ -2067,7 +2068,7 @@ struct PlayerFile {
 /// song clock at `song_beats`. Returns the start position in file frames.
 fn player_start_now(p: &mut PlayerFile, cfg: PlayerCfg, song_beats: f64) -> f64 {
     let ref_bpm = cfg.ref_bpm(p.duration);
-    let cue = p.cue_seconds.take().or_else(|| p.section.map(|s| s.start(p.file_sr)));
+    let cue = p.cue_seconds.take().or_else(|| p.section.map(Section::start));
     let (start_beats, pos) = if let Some(seconds) = cue {
         (seconds * ref_bpm / 60.0, seconds * p.file_sr)
     } else {
@@ -3279,6 +3280,7 @@ impl GraphEngine {
             pos: 0.0,
             cue_seconds: None,
             seek_from: 0.0,
+            seek_section: None,
             seek_fade: gain_ramp::GainRamp::UNITY,
             anchor_song_beats: 0.0,
             anchor_file_beats: 0.0,
@@ -3327,19 +3329,25 @@ impl GraphEngine {
     /// A chart jump only moves the file clock. Re-anchor varispeed at the
     /// next output frame without touching transport, loop, offset or zones.
     fn seek_player(&mut self, file: u64, seconds: f64) {
+        self.seek_player_into(file, seconds, None);
+    }
+
+    fn seek_player_into(&mut self, file: u64, seconds: f64, new_section: Option<Section>) {
         let Some(p) = self.player.as_mut() else { return };
         if file == 0 || p.id != file || !(0.0..p.duration).contains(&seconds) {
             return;
         }
-        if p.section.is_some_and(|s| !(s.seconds.0..s.seconds.1).contains(&seconds)) {
-            p.section = None;
-        }
+        let previous = p.section;
+        p.section = new_section.or_else(|| previous.filter(|s| (s.seconds.0..s.seconds.1).contains(&seconds)));
         p.cue_seconds = Some(seconds);
         if p.pending || !p.enabled {
             p.pos = seconds * p.file_sr;
         } else {
             if !p.finished {
                 p.seek_from = p.pos;
+                // Fade from what was actually sounding before this command,
+                // even if the new selection excludes the old playhead.
+                p.seek_section = previous;
                 p.seek_fade = gain_ramp::GainRamp::at(0.0);
                 p.seek_fade.set((1.0, 1.0), (gain_ramp::RAMP_S * self.sample_rate) as u32);
             }
@@ -3509,7 +3517,7 @@ impl GraphEngine {
                 }
             }
             if p.seek_fade.is_ramping() && p.enabled && !p.pending {
-                let old = if let Some(section) = p.section {
+                let old = if let Some(section) = p.seek_section {
                     section.read(&p.samples, section.wrap(p.seek_from))
                 } else {
                     read_frame(&p.samples, p.frames, p.seek_from, cfg.loop_on)

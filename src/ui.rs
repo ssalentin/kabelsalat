@@ -4356,6 +4356,7 @@ struct DemoApp {
     graph_pub: Option<Arc<Mutex<crate::engine::GraphPub>>>,
     /// Last engine graph revision the UI has seen/adopted.
     last_graph_rev: u64,
+    last_load_generation: u64,
     /// MIDI clock send (#85): settings + wiring shared with the clock
     /// thread. The real app swaps in `clocksend::global()`; tests keep
     /// their own, so none of them touches another's or the user's.
@@ -4867,6 +4868,7 @@ impl DemoApp {
             clock_in: crate::clockin::ClockInControl::new(),
             remote: Arc::default(),
             last_graph_rev: 0,
+            last_load_generation: 0,
             player_ctrl: None,
             player_retire_rx: None,
             player: crate::engine::PlayerPub::default(),
@@ -6785,6 +6787,9 @@ impl DemoApp {
             }
         }
         let graph_rev_changed = g.rev != self.last_graph_rev;
+        // A load sent by this UI already put the new session's values on
+        // screen. Its first publication may also include the next patch edit.
+        let same_load = self.last_load_generation == g.load_generation || self.voice_hold_rev.is_some();
         // The engine's voice binding. While it has not published the load
         // this app sent last, its table still describes the old graph.
         let voices = if self.voice_hold_rev == Some(g.rev) {
@@ -6832,6 +6837,7 @@ impl DemoApp {
             return;
         }
         self.last_graph_rev = g.rev;
+        self.last_load_generation = g.load_generation;
         // Mirror the engine's rules (covers remote MCP rule edits too).
         let mut edits = std::collections::HashMap::new();
         for r in &g.rules {
@@ -7078,16 +7084,20 @@ impl DemoApp {
             }
             return;
         }
-        // Preserve in-flight knob glides & cable draw-ins across the structural rebuild,
-        // and snapshot removed visible units/cables so they fade out instead of vanishing.
-        let mut knob_glides: Vec<(u32, Option<u32>, usize, f32, f32, f32)> = Vec::new();
-        for u in &self.units {
-            for (ki, k) in u.knobs.iter().enumerate() {
-                if k.glide_t < 1.0 {
-                    knob_glides.push((u.node_id, k.param, ki, k.display_value, k.glide_from, k.glide_t));
+        // A cable edit does not reload the processors. Keep the actual knob
+        // rows (including pending edits, reset defaults and sent values) and
+        // the off-face parameter mirror. Full loads may reuse the same IDs.
+        let mut controls = HashMap::new();
+        if same_load {
+            for u in &mut self.units {
+                let Some(old) = self.base_graph.node(u.node_id) else { continue };
+                if adopted.node(u.node_id).is_some_and(|n| n.kind == old.kind && n.rig == old.rig) {
+                    controls.insert(u.node_id, (std::mem::take(&mut u.knobs), u.main_from));
                 }
             }
         }
+        let mut params = std::mem::take(&mut self.node_params);
+        params.retain(|(node, _), _| controls.contains_key(node));
         let mut cable_draws: Vec<(u32, f32)> = self.cables.iter()
             .filter(|c| c.draw_in < 1.0)
             .map(|c| (c.id, c.draw_in))
@@ -7126,7 +7136,6 @@ impl DemoApp {
                 }
             }
         }
-        let carried = self.lv2_main_values();
         // build_rack starts loads with no rule edits, but this is an adoption:
         // the engine kept its matrix, and the rules mirrored above are it.
         // Dropping them stopped learned knobs from following, and the next
@@ -7136,17 +7145,21 @@ impl DemoApp {
         self.rule_edits = rules;
         self.strip_knobs.retain(|n, _| self.units.iter().any(|u| u.node_id == *n));
         self.unit_places.retain(|p| self.units.iter().any(|u| u.node_id == p.node));
-        self.lv2_main_restore = carried.into_iter().map(|p| (p, false)).collect();
-        for (nid, param, ki, disp, from, gt) in knob_glides {
-            if let Some(u) = self.units.iter_mut().find(|u| u.node_id == nid) {
-                let pos = param.and_then(|p| u.knobs.iter().position(|k| k.param == Some(p))).unwrap_or(ki);
-                if let Some(k) = u.knobs.get_mut(pos) {
-                    k.display_value = disp;
-                    k.glide_from = from;
-                    k.glide_t = gt;
-                }
+        for u in &mut self.units {
+            if let Some((knobs, main_from)) = controls.remove(&u.node_id) {
+                u.knobs = knobs;
+                u.main_from = main_from;
             }
         }
+        // The LV2 face may still be waiting for metadata. A control edited
+        // before resolution must appear at its current value when it arrives.
+        for p in self.lv2_main_values() {
+            params.insert((p.node, p.param), p.value as f32);
+        }
+        self.node_params = params;
+        self.lv2_main_restore = self.node_params.iter().map(|(&(node, param), &value)|
+            (crate::session::ParamValue { node, param, value: value as f64 }, false)
+        ).collect();
         for c in &mut self.cables {
             if let Some(&(_, d)) = cable_draws.iter().find(|&&(id, _)| id == c.id) {
                 c.draw_in = d;
@@ -39691,6 +39704,143 @@ mod ui_polish_agent_tests {
             let mut buf = vec![0.0f32; 64 * 2];
             self.engine.render(&mut buf, 2);
         }
+    }
+
+    #[test]
+    fn patch_wiring_keeps_other_racks_and_secondary_effect_controls_through_reopen() {
+        use crate::session::Session;
+        use serde_json::json;
+        const URI: &str = "urn:test:stereo-wiring";
+        let mut app = DemoApp::new_with_sink(None);
+        app.plugins_loaded = true;
+        app.plugins_lv2 = vec![crate::lv2::Lv2PluginInfo {
+            uri: URI.into(), name: "Stereo".into(), num_ports: 12, ..Default::default()
+        }];
+        crate::lv2::set_control_infos_for_test(URI, (0..8).map(|index| crate::lv2::Lv2ControlInfo {
+            index, port_index: index + 4, name: format!("Control {index}"), symbol: format!("p{index}"),
+            min: 0.0, max: 1.0, default: 0.5, unit: String::new(), toggled: false, integer: false,
+            logarithmic: false, enumeration: false, scale_points: vec![],
+        }).collect());
+        let mut racks = Vec::new();
+        for i in 0..5 {
+            let mut g = Graph::default();
+            g.add_node(NodeKind::Keys, name_bytes("KEYS"));
+            g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
+            let synth = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, name_bytes("SYNTH"));
+            g.wire_instrument(synth);
+            if i < 4 {
+                g.edges.retain(|e| e.from.node != synth);
+                let mut from = synth;
+                for kind in [DspKind::Eq3, DspKind::Delay, DspKind::Reverb, DspKind::Gain] {
+                    let node = g.add_node(NodeKind::Dsp(kind), name_bytes("DSP"));
+                    assert!(g.connect_with_id(node, PortRef { node: from, port: 0 }, PortRef { node, port: 0 }, CPortKind::Audio));
+                    from = node;
+                }
+                for port in 0..2 {
+                    assert!(g.connect_with_id(10 + port as u32, PortRef { node: from, port: 0 }, PortRef { node: 1, port }, CPortKind::Audio));
+                }
+            }
+            racks.push(crate::control::Rig::new(format!("Rack {i}"), g, None));
+        }
+        let graph = crate::control::merge_rigs(&racks);
+        let mut session = Session::new("Wiring", graph.clone());
+        for n in &graph.nodes {
+            match &n.kind {
+                NodeKind::Clap { .. } => session.set_param(n.id, P_LEVEL, 0.48),
+                NodeKind::Dsp(kind) => for spec in crate::dsp::dsp_param_specs(kind) {
+                    let v = if n.rig == 0 { 0.49 } else { 0.23 };
+                    session.set_param(n.id, spec.engine_param, v);
+                },
+                _ => {}
+            }
+        }
+        let (bus, drain) = command_bus();
+        let mut engine = GraphEngine::new(Graph::default(), drain, 48000.0, vec![]);
+        engine.defer_lv2_for_test();
+        let published = Arc::new(Mutex::new(crate::engine::GraphPub::default()));
+        engine.set_graph_pub(published.clone());
+        engine.set_rig_snapshot(app.rig_snapshot.clone());
+        app.graph_pub = Some(published);
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+        let mut step = |app: &mut DemoApp| {
+            engine.render(&mut [0.0; 128], 2);
+            app.sync_from_engine();
+            app.sync_main_knobs();
+            app.publish_patch();
+        };
+        app.apply_session(&session).unwrap();
+        step(&mut app);
+        let lead = graph.nodes.iter().find(|n| n.rig == 4 && n.kind.is_hosted_voice()).unwrap().id;
+        let old: Vec<_> = graph.edges.iter().filter(|e| e.from.node == lead).collect();
+        assert_eq!(old.len(), 2);
+        let master = old[0].to.node;
+        let mut patch = |app: &mut DemoApp, args| {
+            let out = app.exec_tool_with_origin("patch", &args, AgentOrigin::Remote);
+            assert!(!out.starts_with("error"), "{out}");
+            step(app);
+            for p in session.params() {
+                assert_eq!(app.current_node_param(p.node, p.param, -1.0), p.value as f32, "{args}: {p:?}");
+            }
+        };
+        patch(&mut app, json!({"action":"add_node", "kind":"lv2", "uri":URI, "rig":4}));
+        let fx = app.base_graph.nodes.last().unwrap().id;
+        assert!(matches!(app.base_graph.node(fx).unwrap().kind, NodeKind::Lv2 { .. }));
+        assert!(!app.base_graph.edges.iter().any(|e| e.from.node == fx || e.to.node == fx));
+        let controls = [(5, 0.17f32), (7, 0.81)];
+        for (param, value) in controls {
+            patch(&mut app, json!({"action":"set_param", "node":fx, "param":param, "normalized":value}));
+        }
+        patch(&mut app, json!({"action":"connect", "from_node":lead, "to_node":fx}));
+        for e in &old { patch(&mut app, json!({"action":"disconnect", "id":e.id})); }
+        for port in 0..2 {
+            patch(&mut app, json!({"action":"connect", "from_node":fx, "to_node":master, "to_port":port}));
+        }
+        let path = Session::package_path(&DemoApp::sessions_dir(), "Stereo wiring regression").unwrap();
+        app.capture_session("Wired").unwrap().save(&path).unwrap();
+        let saved = Session::load(&path).unwrap();
+        app.apply_session(&saved).unwrap();
+        step(&mut app);
+        let reopened = app.capture_session("Reopened").unwrap();
+        for s in [&saved, &reopened] {
+            for p in session.params() {
+                assert_eq!(s.param(p.node, p.param).map(|v| v as f32), Some(p.value as f32), "{p:?}");
+            }
+            for (p, value) in controls { assert_eq!(s.param(fx, p).map(|v| v as f32), Some(value)); }
+            let mut expected: Vec<_> = graph.edges.iter().filter(|e| e.from.node != lead)
+                .map(|e| (e.from, e.to, e.kind)).collect();
+            expected.push((PortRef { node: lead, port: 0 }, PortRef { node: fx, port: 0 }, CPortKind::Audio));
+            for port in 0..2 {
+                expected.push((PortRef { node: fx, port: 0 }, PortRef { node: master, port }, CPortKind::Audio));
+            }
+            assert_eq!(s.graph.edges.len(), expected.len());
+            assert!(s.graph.edges.iter().all(|e| expected.contains(&(e.from, e.to, e.kind))));
+        }
+    }
+
+    #[test]
+    fn graph_adoption_keeps_pending_knobs_but_drops_values_on_node_reuse() {
+        let mut app = DemoApp::new_with_sink(None);
+        let mut g = Graph::default();
+        let id = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
+        app.build_rack(&g, &[]);
+        app.units[0].knobs[0].set_immediate(0.73);
+        app.node_params.insert((id, 4), 0.21);
+        g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
+        let published = Arc::new(Mutex::new(crate::engine::GraphPub { rev: 1, graph: g, ..Default::default() }));
+        app.graph_pub = Some(published.clone());
+        app.sync_from_engine();
+        assert_eq!(app.units[0].knobs[0].value, 0.73);
+        assert_eq!(app.units[0].knobs[0].default, 0.4);
+        assert_eq!(app.node_params[&(id, 4)], 0.21);
+        {
+            let mut p = published.lock().unwrap();
+            p.rev += 1;
+            p.load_generation += 1;
+            p.graph.add_node(NodeKind::Keys, name_bytes("KEYS"));
+        }
+        app.sync_from_engine();
+        assert_eq!(app.units[0].knobs[0].value, 0.4);
+        assert!(!app.node_params.contains_key(&(id, 4)));
     }
 
     const TEST_ORGAN: &str = "urn:test:organ";

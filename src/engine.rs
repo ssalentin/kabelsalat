@@ -1750,6 +1750,7 @@ impl Default for GraphPub {
     fn default() -> Self {
         Self {
             rev: 0,
+            load_generation: 0,
             graph: Graph::default(),
             rules: Vec::new(),
             mix: [RigMix::DEFAULT; MAX_RIGS],
@@ -1891,6 +1892,8 @@ impl Default for PlayerPub {
 #[derive(Clone, Debug)]
 pub struct GraphPub {
     pub rev: u64,
+    /// Changes only on a full graph load, which may reuse old node IDs.
+    pub load_generation: u64,
     pub graph: Graph,
     /// Matrix rules at publication time — lets frontends mirror remote rule
     /// edits (MCP set_matrix_rule) as well as graph changes.
@@ -2787,6 +2790,12 @@ impl GraphEngine {
         self.lv2_loader_handle = Some(handle);
         self.lv2.reserve(LV2_SLOT_CAP);
         self.lv2_retire_backlog.reserve(LV2_SLOT_CAP);
+    }
+
+    /// Queue synthetic LV2 requests without starting a loader or opening plugins.
+    #[cfg(test)]
+    pub(crate) fn defer_lv2_for_test(&mut self) {
+        self.lv2_req = Some(rtrb::RingBuffer::new(LV2_RING).0);
     }
 
     pub(crate) fn lv2_loader_client(&self) -> Option<Lv2LoaderClient> {
@@ -3689,6 +3698,7 @@ impl GraphEngine {
         if let Some(p) = &self.graph_pub {
             if let Ok(mut g) = p.lock() {
                 g.rev = g.rev.wrapping_add(1);
+                g.load_generation = self.lv2_gen;
                 g.graph = self.graph.clone();
                 // Room for a strip per node, so a latency a plugin changes
                 // later is published without allocating.

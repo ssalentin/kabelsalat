@@ -509,10 +509,13 @@ struct MixArgs {
 /// Arguments for `route_midi`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct RouteMidiArgs {
-    /// MIDI routing action: `set_cell` | `set_rule` | `set_rig_source` | `set_rig_device` |
+    /// MIDI routing action: `set_cell` | `set_rule` | `set_rig_source` | `set_rack_input` | `set_rig_device` |
     /// `set_cc_map` | `clear_cc_map` | `learn_cc` | `set_device_instrument` | `set_input_name`.
     action: String,
-    /// Target node id.
+    /// Zero-based rack for set_rack_input (attached app, requires device).
+    #[serde(default)]
+    rig: Option<usize>,
+    /// Target node id. set_rig_device changes only this voice's filter.
     #[serde(default)]
     node: Option<NodeId>,
     /// Source row (`"keys"`, `"hw_all"`, `"hw:<device index>"`, or a renamed MIDI input port name like `"Nordklavier"`).
@@ -6340,6 +6343,15 @@ impl McpServer {
                 };
                 self.set_rig_source(node, args.rig_source_pair())
             }
+            "set_rack_input" => {
+                let (Some(rig), Some(device)) = (args.rig, args.device) else {
+                    return tool_err("set_rack_input needs rig and device");
+                };
+                if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                    return tool_err("set_rack_input needs the running app (kabelsalat mcp --attach)");
+                }
+                Self::ui_bridge_tool("route_midi", json!({"action":"set_rack_input", "rig":rig, "device":device}))
+            }
             "set_rig_device" => {
                 let Some(node) = args.node else {
                     return tool_err("route_midi(action='set_rig_device') needs 'node'");
@@ -6387,7 +6399,7 @@ impl McpServer {
             }
             "set_input_name" => self.set_input_name(args.device, args.port, args.name),
             other => tool_err(format!(
-                "unknown route_midi action '{other}' (use set_cell|set_rule|set_rig_source|set_rig_device|set_cc_map|clear_cc_map|learn_cc|set_device_instrument|set_input_name)"
+                "unknown route_midi action '{other}' (use set_cell|set_rule|set_rig_source|set_rack_input|set_rig_device|set_cc_map|clear_cc_map|learn_cc|set_device_instrument|set_input_name)"
             )),
         }
     }
@@ -6669,7 +6681,7 @@ impl McpServer {
     }
 
     /// Route MIDI sources, matrix rules, CC mappings, MIDI learn, hardware instrument profiles, and persistent port names.
-    #[tool(name = "route_midi", description = "Configure MIDI matrix cells and shaping rules (channel/transpose/key/velocity/mute), per-rig source/device filters, CC mappings, MIDI learn, hardware instrument profiles, and persistent per-port custom input names. `source` and `device` accept renamed port names when attached. `action`: set_cell | set_rule | set_rig_source | set_rig_device | set_cc_map | clear_cc_map | learn_cc | set_device_instrument | set_input_name.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "route_midi", description = "Configure MIDI matrix cells and shaping rules (channel/transpose/key/velocity/mute), per-rig source/device filters, CC mappings, MIDI learn, hardware instrument profiles, and persistent per-port custom input names. `source` and `device` accept renamed port names when attached. `action`: set_cell | set_rule | set_rig_source | set_rack_input (rig + device, --attach) | set_rig_device (voice filter) | set_cc_map | clear_cc_map | learn_cc | set_device_instrument | set_input_name.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     fn route_midi(&self, Parameters(args): Parameters<RouteMidiArgs>) -> Result<CallToolResult, McpError> {
         self.handle_route_midi(args)
     }
@@ -6756,7 +6768,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 - **`mix`**: `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, \
 `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, \
 `collapse_strip`, `set_strip_knob`.
-- **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, \
+- **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rack_input`, `set_rig_device`, `set_cc_map`, \
 `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name`.
 - **`manage_setlist`**: `set_song`, `select_part`, `select_sound`, `seek_chord`, `set_jumps`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
@@ -6814,6 +6826,8 @@ NEVER substitute another synth. Check `inspect(what=\"plugins\", type=\"instrume
 out of the box and also available via `manage_session(action=\"load_template\")` (`factory_piano`, `factory_epiano`).
 
 ## MIDI routing, splits, layers & arps
+- With --attach, use `route_midi(action=\"set_rack_input\", rig=1, device=\"M2\")` to move a whole rack \
+and its active routes. `set_rig_device` only selects a single voice's device.
 - Use `inspect(what=\"matrix\")` (or `kabelsalat://matrix`) to see all sources, renamed individual \
 hardware MIDI input ports (`midi_inputs`, `midi_input_names`), and per-sink routing (`hw_inputs`). \
 `route_midi(action=\"set_input_name\")` assigns persistent per-port custom names across sessions. \

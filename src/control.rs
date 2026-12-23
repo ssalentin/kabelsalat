@@ -1236,6 +1236,9 @@ pub enum Command {
     /// Per-rig hardware device selection: None = any device, Some(id) = only
     /// that device (AUM: a different keyboard per rig).
     SetRigDevice { node: NodeId, device: Option<u32> },
+    /// Structural edit prepared by the frontend. Replace external inputs
+    /// on the listed destinations together, without reloading the graph.
+    SetRackInput { rig: u8, device: u32, nodes: Vec<NodeId>, rules: Vec<crate::matrix::Rule> },
     /// Rename rig `rig` (index in the rig list). Metadata only — routing and
     /// sound are untouched; the new name is published with the rig snapshot.
     RenameRig { rig: u8, name: Name },
@@ -1511,7 +1514,7 @@ impl Command {
         matches!(self,
             Command::AddNode { .. } | Command::RemoveNode { .. } | Command::Connect { .. }
             | Command::Disconnect { .. } | Command::SetParam { .. } | Command::SetRigSource { .. }
-            | Command::SetRigDevice { .. } | Command::RenameRig { .. } | Command::SetRigMix { .. } | Command::LoadGraph { .. }
+            | Command::SetRigDevice { .. } | Command::SetRackInput { .. } | Command::RenameRig { .. } | Command::SetRigMix { .. } | Command::LoadGraph { .. }
             | Command::SetStripMix { .. } | Command::SetStripBypass { .. } | Command::SetOutRoute { .. } | Command::RenameNode { .. }
             | Command::SetAudioIn { .. } | Command::LoadRigs { .. } | Command::SetNodeSplit { .. } | Command::SetZoneOctave { .. } | Command::MatrixRule { .. }
             | Command::MatrixCcMap { .. } | Command::LoadLv2Preset { .. } | Command::LoadLv2State { .. } | Command::ProgramChange { .. }

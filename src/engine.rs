@@ -2342,7 +2342,7 @@ pub struct GraphEngine {
     #[cfg(test)]
     pub(crate) cc_log: Vec<(NodeId, ParamId, f64)>,
     #[cfg(test)]
-    cc_passthrough_log: Vec<(NodeId, u8, u8)>,
+    pub(crate) cc_passthrough_log: Vec<(NodeId, u8, u8)>,
     // Multi-rig state (LoadRigs): rig names/devices + the UI-selected rig.
     rig_meta: Vec<RigMeta>,
     active_rig: usize,
@@ -6899,6 +6899,7 @@ impl GraphEngine {
                 self.active_rig = active.min(rigs.len().saturating_sub(1));
                 self.plan_dirty = true;
                 self.publish_rig_snapshot();
+                self.publish_graph();
             }
             Command::NoteOn { note, velocity, source, channel } => {
                 let value = if velocity > 0.0 { 127 } else { 0 };
@@ -6963,11 +6964,45 @@ impl GraphEngine {
                     }
                 }
             }
+            Command::SetRackInput { rig, device, nodes, rules } => {
+                if nodes.iter().any(|&id| self.graph.node(id).is_none_or(|n| n.rig != rig))
+                    || rules.iter().any(|r| !nodes.contains(&r.dest)) { return; }
+                for &node in &nodes {
+                    self.release_all(node);
+                    self.release_upstream(node);
+                    if let Some(s) = self.voices.iter_mut().find(|s| s.node == node) {
+                        s.src_keys = false;
+                        s.src_hw = true;
+                        s.rig_device = Some(device);
+                    }
+                    self.wake_node(node);
+                }
+                self.matrix.rules.retain(|r| !nodes.contains(&r.dest)
+                    || !matches!(r.source, SourceId::Keys | SourceId::Hardware(_)));
+                for rule in rules { self.matrix.add_rule(rule); }
+                if rig == 0 && self.rig_meta.is_empty() {
+                    self.rig_meta.push(RigMeta { name: "Rack A".into(), midi_device: None });
+                }
+                if let Some(meta) = self.rig_meta.get_mut(rig as usize) {
+                    meta.midi_device = Some(device);
+                }
+                self.publish_rig_snapshot();
+                self.publish_graph();
+            }
             Command::SetRigDevice { node, device } => {
                 self.release_all(node);
                 self.release_upstream(node);
                 if let Some(s) = self.voices.iter_mut().find(|s| s.node == node) {
                     s.rig_device = device;
+                }
+                // LoadRigs only installed the rack default. A pinned layer
+                // also needs its own route, including after session restore.
+                if let Some(d) = device {
+                    let bound = self.graph.node(node).and_then(|n| self.rig_meta.get(n.rig as usize))
+                        .and_then(|m| m.midi_device);
+                    if bound.is_some_and(|b| b != d) {
+                        self.matrix.connect(SourceId::Hardware(d), node);
+                    }
                 }
                 self.wake_node(node);
             }

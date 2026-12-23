@@ -8668,6 +8668,7 @@ impl DemoApp {
                 self.session_msg = format!("plugin state of node {node} not restored: {e}");
             }
         }
+        self.publish_macros();
         self.restore_session_rules(s);
         // Mixer strips (#72–77) follow their nodes through the remap: rows
         // only the UI touches (colour, collapse) and the engine's strip
@@ -9684,6 +9685,7 @@ impl DemoApp {
                     "set_input_name" => "set_midi_input_name",
                     "set_rule" => "set_matrix_rule",
                     "set_rig_source" => "set_rig_source",
+                    "set_rack_input" => "set_rack_input",
                     "set_rig_device" => "set_rig_device",
                     other => return Err(format!("error: route_midi: unknown action '{other}'")),
                 };
@@ -10303,6 +10305,19 @@ impl DemoApp {
                 }
                 out
             }
+            "set_rack_input" => {
+                let Some(rig) = args["rig"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                    return "error: set_rack_input needs a rack index (rig)".into();
+                };
+                let device = match self.resolve_hw_device_arg(&args["device"], false) {
+                    Ok(Some(d)) => d,
+                    Ok(None) => return "error: set_rack_input needs a device".into(),
+                    Err(e) => return format!("error: {e}"),
+                };
+                if let Err(e) = self.set_rack_input(rig, device) { return format!("error: {e}"); }
+                self.agent_activity.touch_rig(rig, now);
+                self.rigs_json().to_string()
+            }
             "set_rig_device" => {
                 let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
                 let device = match args.get("device") {
@@ -10324,8 +10339,8 @@ impl DemoApp {
                 }
                 self.agent_activity.record(origin, format!("Device → {}", self.unit_display_name(node)), vec![node], now);
                 match device {
-                    Some(d) => format!("rack {node} now listens only to hardware device {d} ({})", self.hw_device_label(d)),
-                    None => format!("rack {node} listens to any hardware device"),
+                    Some(d) => format!("voice {node} now listens only to hardware device {d} ({})", self.hw_device_label(d)),
+                    None => format!("voice {node} listens to any hardware device"),
                 }
             }
             "set_midi_input_name" => self.set_midi_input_name_tool(args, origin, now),
@@ -12165,6 +12180,103 @@ impl DemoApp {
         }
     }
 
+    /// Move the rack default, including the rule that LoadRigs created.
+    /// Stage all edits before enqueueing so conflicts and a full ring leave
+    /// the snapshot, voice rows and saved rules untouched.
+    fn set_rack_input(&mut self, rig: usize, device: u32) -> Result<(), String> {
+        if rig >= self.rig_count() || device as usize >= self.hw_devices.len() {
+            return Err("unknown rack or MIDI input".into());
+        }
+        let name = self.rig_name(rig);
+        let old = self.rig_snapshot.lock().map_err(|_| "rack snapshot unavailable")?
+            .rigs.get(rig).and_then(|r| r.midi_device);
+        let source = SourceId::Hardware(device);
+        let mut edits = self.rule_edits.clone();
+        let mut nodes = Vec::new();
+        let mut rules = Vec::new();
+        let mut slots = Vec::new();
+        for u in self.units.iter().filter(|u| u.rig as usize == rig) {
+            let node = u.node_id;
+            if matches!(u.node_kind, UnitKind::Clap) && !u.clap_fx {
+                let Some(slot) = self.voice_slot_of_node(node) else { continue };
+                // A layer pinned elsewhere or explicitly switched off stays there.
+                if !self.rig_sources[slot].1 || (self.rig_device[slot] != old
+                    && self.rig_device[slot] != Some(device)) { continue; }
+                slots.push(slot);
+            }
+            let control_only = u.clap_fx || (!u.lv2_inst
+                && !matches!(u.node_kind, UnitKind::MidiFx | UnitKind::Arp | UnitKind::Clap));
+            if control_only && !old.is_some_and(|d| edits.get(&(SourceId::Hardware(d), node))
+                .is_some_and(|e| e.cc_map.iter().any(|b| b.target == crate::matrix::CcTarget::Macro))) {
+                continue;
+            }
+            nodes.push(node);
+            let mut selected = edits.remove(&(source, node)).unwrap_or_default();
+            if let Some(from) = old.filter(|&d| d != device) {
+                if let Some(previous) = edits.remove(&(SourceId::Hardware(from), node)) {
+                    let shape = |e: &RuleEdit| RuleEdit {
+                        enabled: true, cc_only: false, cc_map: vec![], ..e.clone()
+                    };
+                    if !shape(&previous).is_default() {
+                        if !shape(&selected).is_default() && shape(&selected) != shape(&previous) {
+                            return Err(format!("conflicting MIDI rules on node {node}"));
+                        }
+                        selected = RuleEdit { cc_map: selected.cc_map, ..previous.clone() };
+                    }
+                    for binding in previous.cc_map {
+                        if selected.cc_map.iter().any(|b| b.cc == binding.cc && *b != binding) {
+                            return Err(format!("conflicting CC {} on node {node}", binding.cc));
+                        }
+                        selected.set_cc(binding);
+                    }
+                }
+            }
+            selected.enabled = true;
+            selected.cc_only = control_only;
+            edits.insert((source, node), selected);
+            for (&(src, dest), edit) in &mut edits {
+                if dest != node || !matches!(src, SourceId::Keys | SourceId::Hardware(_)) { continue; }
+                if src != source {
+                    // Independent controllers still operate their bindings.
+                    if edit.cc_map.is_empty() { edit.enabled = false; }
+                    else { edit.cc_only = true; }
+                }
+                let mut rule = crate::matrix::Rule::new(src, dest)
+                    .key_range(edit.key_lo, edit.key_hi).vel_range(edit.vel_lo, edit.vel_hi);
+                rule.channel = edit.channel;
+                rule.transpose = edit.transpose;
+                rule.enabled = edit.enabled;
+                rule.cc_only = edit.cc_only;
+                rule.cc_map = edit.cc_map.clone();
+                rules.push(rule);
+            }
+            if edits[&(source, node)].is_default() { edits.remove(&(source, node)); }
+        }
+        let mut snap = self.rig_snapshot.lock().map_err(|_| "rack snapshot unavailable")?;
+        if snap.rigs.get(rig).and_then(|r| r.midi_device) != old
+            || (rig >= snap.rigs.len() && !(rig == 0 && snap.rigs.is_empty())) {
+            return Err("rack changed during input assignment".into());
+        }
+        if let Some(bus) = &self.bus {
+            let cmd = Command::SetRackInput { rig: rig as u8, device, nodes, rules };
+            if !bus.lock().map_err(|_| "engine unavailable")?.send(cmd) {
+                return Err("engine command queue full".into());
+            }
+        }
+        if snap.rigs.is_empty() {
+            snap.rigs.push(crate::control::RigMeta { name, midi_device: None });
+        }
+        snap.rigs[rig].midi_device = Some(device);
+        drop(snap);
+        self.rule_edits = edits;
+        for slot in slots {
+            self.rig_sources[slot] = (false, true);
+            self.rig_device[slot] = Some(device);
+        }
+        self.sync_midi_knobs();
+        Ok(())
+    }
+
     /// Toggle one matrix cell live. Every instrument column has the same
     /// rows: the keyboard switch and a radio group of hardware (all / one
     /// device / off). CLAP columns store them as the voice's source filter
@@ -12211,7 +12323,10 @@ impl DemoApp {
     /// matrix rules (a missing rule routes): keyboard, any hardware, and
     /// the one device when not every hardware rule is on.
     fn lv2_sources(&self, node: u32) -> ((bool, bool), Option<u32>) {
-        let routes = |src: SourceId| self.rule_edits.get(&(src, node)).is_none_or(|e| e.enabled);
+        let bound = self.units.iter().find(|u| u.node_id == node).and_then(|u|
+            self.rig_snapshot.lock().ok()?.rigs.get(u.rig as usize)?.midi_device);
+        let routes = |src: SourceId| self.rule_edits.get(&(src, node))
+            .map_or_else(|| bound.is_none_or(|d| src == SourceId::Hardware(d)), |e| e.enabled && !e.cc_only);
         let hw: Vec<u32> = (0..crate::engine::MAX_HW_DEVICES).filter(|&d| routes(SourceId::Hardware(d))).collect();
         let dev = (hw.len() < crate::engine::MAX_HW_DEVICES as usize).then(|| hw.first().copied()).flatten();
         ((routes(SourceId::Keys), !hw.is_empty()), dev)
@@ -17434,6 +17549,31 @@ impl DemoApp {
         crate::session::rig_presets_dir()
     }
 
+    /// A binding belongs to a macro only at its home. In particular older
+    /// presets can contain bindings without any definitions. Never resolve
+    /// those against a coincidentally matching id in the destination.
+    fn filter_rack_rules(
+        rules: &mut Vec<SavedRule>,
+        macros: &[crate::macros::Macro],
+        ids: &std::collections::HashMap<u32, u32>,
+    ) {
+        rules.retain_mut(|r| {
+            r.edit.cc_map.retain_mut(|b| {
+                if b.target != crate::matrix::CcTarget::Macro { return true; }
+                if !macros.iter().any(|m| m.home == r.dest && m.id == b.param) { return false; }
+                if let Some(&id) = ids.get(&b.param) { b.param = id; }
+                true
+            });
+            !r.edit.cc_only || !r.edit.cc_map.is_empty()
+        });
+    }
+
+    fn rack_rules(s: &crate::session::Session, ids: &std::collections::HashMap<u32, u32>) -> Vec<SavedRule> {
+        let mut rules: Vec<SavedRule> = s.matrix().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        Self::filter_rack_rules(&mut rules, &s.macros, ids);
+        rules
+    }
+
     /// Snapshot ONE rig (units, cables, knobs, plugin states, matrix routes,
     /// mix, name, device, sources, patch names) with rig-relative node ids.
     fn capture_rig_preset(&mut self, rig: usize, preset_name: &str) -> anyhow::Result<crate::session::RigPreset> {
@@ -17457,7 +17597,12 @@ impl DemoApp {
         rig_session.rig_types = trimmed_marks(vec![self.rig_mark(rig)]);
         let midi_device = self.rig_snapshot.lock().ok()
             .and_then(|sn| sn.rigs.get(rig).and_then(|m| m.midi_device));
-        let rules: Vec<SavedRule> = rig_session.matrix().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        // A cross-rack performance control belongs to the session. Do not
+        // export a partial definition just because its home is local.
+        rig_session.macros.retain(|m| s.macros.iter().any(|original|
+            original.id == m.id && original.targets.len() == m.targets.len()));
+        let rules = Self::rack_rules(&rig_session, &Default::default());
+        rig_session.set_matrix((!rules.is_empty()).then(|| serde_json::to_value(&rules)).transpose()?);
         rig_session.set_hw_ports(self.hw_ports_in_use(&rules, &[midi_device]));
         let mut clap_meta = Vec::new();
         for (slot, nid) in self.clap_rigs() {
@@ -17555,13 +17700,13 @@ impl DemoApp {
             }
         };
 
-        let ns_existing = remap_session(&current, merged.clone(), remap_existing);
         let mut ns_preset = remap_session(&preset.session, merged.clone(), remap_preset);
         map_session_hw(&mut ns_preset, &preset_hw);
         // A preset contributes its rack only. Keep the working songs, pedal
         // controls, sends, strips, output routes and macros of the current set.
-        let mut combined = ns_existing;
-        combined.set_hw_ports(Default::default()); // both sides already use this run's ports
+        // Both sets of rules are already in this run's port order.
+        let mut combined = remap_session(&current, merged, remap_existing);
+        combined.set_hw_ports(Default::default());
         combined.rig_names = list.iter().map(|r| r.name.clone()).collect();
         combined.rig_devices = list.iter().map(|r| r.midi_device).collect();
         combined.rig_types = trimmed_marks(slots.iter().map(|slot| match *slot {

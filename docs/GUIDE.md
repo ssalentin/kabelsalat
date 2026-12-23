@@ -252,6 +252,19 @@ and MCP publishes them in `inspect` (`what: "matrix"`) and
 `kabelsalat://matrix` so agents can route directly by custom name (e.g.
 `route_midi(action="set_cell", source="Nordklavier", ...)`).
 
+### Move a rack to another MIDI input
+
+With MCP attached, use `inspect(what="rigs")` to find the zero-based rack
+index. For example, `route_midi(action="set_rack_input", rig=1, device="M2")`
+moves the second rack to the named input. The rack's note route, split ranges
+and controller bindings move together. A conflicting mapping on the new port
+stops the change. Layers pinned to another device keep their selection.
+Use `set_rig_device` with a node ID for a single voice's filter.
+
+Sessions and saved racks remember the port by name. A saved rack also keeps
+macros whose home and targets all belong to that rack, including their CC
+bindings. Save the full session to keep macros that span racks.
+
 <p align="center"><img src="shots/matrix.png" width="85%" alt="Keyboard and hardware inputs in the MIDI Matrix with external clock settings collapsed"/></p>
 
 ### Put MIDI effects in front of an instrument
@@ -1066,7 +1079,7 @@ and **6 starter prompts**:
   - `manage_racks` — `add`, `clone`, `rename`, `delete` (`confirm: true`), `select` (`only` focus mode), `save_preset`, `load_preset`, `load_rigs`
   - `manage_session` — `save`, `load`, `load_template`, `undo`, `redo`, `set_rack_locked`
   - `mix` — `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, `collapse_strip`, `set_strip_knob`
-  - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name` (accepts renamed port names for `source` and `device` when attached)
+  - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rack_input`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name` (accepts renamed port names for `source` and `device` when attached)
   - `manage_setlist` — `save_song`, `open_song`, `add_song`, `prepare_song`, `assign_rig`, `set_song`, `select_part`, `select_sound`, `set_jumps`, `seek_chord`, `add_song_from_session`, `set_show_mode`, `set_show_control`
   - `transport` — `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, `set_count_in`, `play_file`, `stop_file`, `set_player`
   - `play_notes` — `play_note` (single `note` or `notes` chord array 1..=12, optional `listen_secs` to capture Master Out from the attack), `note_on`, `note_off`, `panic`, `set_octave`, `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`

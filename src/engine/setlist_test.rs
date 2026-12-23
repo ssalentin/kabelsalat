@@ -91,8 +91,8 @@ fn blocks_in(secs: f64) -> usize {
 }
 
 pub fn run() -> anyhow::Result<()> {
-    let (va, vb) = match (ClapVoice::new(SR), ClapVoice::new(SR)) {
-        (Ok((va, _)), Ok((vb, _))) => (va, vb),
+    let ((va, mut main_a), (vb, _main_b)) = match (ClapVoice::new(SR), ClapVoice::new(SR)) {
+        (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
             println!("setlist-test: SKIP — Surge XT is not installed ({e})");
             return Ok(());
@@ -119,6 +119,12 @@ pub fn run() -> anyhow::Result<()> {
     }
     let (bus, drain) = command_bus();
     let engine = GraphEngine::new(g, drain, SR, vec![(sa, va), (sb, vb)]);
+    // Measure switch discontinuities on a smooth waveform. With the default
+    // free-running saw, three unrelated waveform edges can coincide in the
+    // switch window and exceed the largest step in the preceding 200 ms.
+    if let Ok(sine) = super::setlist_switch_test::init_sine() {
+        main_a.load_state(&sine)?;
+    }
     let mut rack = Rack { engine, bus, buf: vec![0.0; BLOCK * 2], last: [0.0; 2] };
     let mut failures: Vec<String> = Vec::new();
     let mut check = |ok: bool, what: String| {
@@ -130,7 +136,7 @@ pub fn run() -> anyhow::Result<()> {
 
     // Song 1: only rig A plays. Hold a chord on it.
     rack.send(zones(RigZone::OPEN, OFF));
-    rack.render(4);
+    rack.render(blocks_in(0.25)); // let Surge apply the patch before the chord
     for n in CHORD {
         rack.send(on(n));
     }

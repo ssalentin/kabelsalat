@@ -493,9 +493,9 @@ pub struct ClockControl {
     armed_state: AtomicBool,
     /// The UI pressed stop during a pre-roll: cancel the armed start.
     cancel_arm: AtomicBool,
-    /// The thread's ALSA queue (-1 until it exists): the self-test stamps
-    /// its receiving port on it.
-    queue_id: AtomicI64,
+    /// The thread's own output and timestamp queue. Multiple instances
+    /// may publish identically named ALSA ports on a stage machine.
+    clock_output: std::sync::OnceLock<(Addr, Option<u8>)>,
     /// A pre-roll the UI asked for; the thread adopts it next pass.
     arm_req: Mutex<Option<Armed>>,
 }
@@ -513,7 +513,7 @@ impl ClockControl {
             net_off_ns: AtomicI64::new(0),
             armed_state: AtomicBool::new(false),
             cancel_arm: AtomicBool::new(false),
-            queue_id: AtomicI64::new(-1),
+            clock_output: std::sync::OnceLock::new(),
             arm_req: Mutex::new(None),
         })
     }
@@ -677,7 +677,9 @@ pub fn spawn_clock_thread(ctl: Arc<ClockControl>) {
             }
             None => (None, None),
         };
-        if let Some(q) = queue { ctl.queue_id.store(q as i64, Ordering::Relaxed); }
+        if let (Some(s), Some(port)) = (&seq, out_port) {
+            let _ = ctl.clock_output.set((Addr { client: s.client_id(), port }, queue));
+        }
         let mut st = SenderState::default();
         let mut subscriptions: Vec<bool> = Vec::new();
         let mut last_rescan = std::time::Instant::now() - std::time::Duration::from_secs(10);
@@ -954,23 +956,17 @@ pub fn run_clock_test() -> anyhow::Result<()> {
 
     spawn_clock_thread(ctl.clone());
     let started = Instant::now();
-    // Wait until the clock thread created its port and subscribed to the
-    // gear port, then subscribe the gear as a receiver of our port.
-    let mut probe = SeqClient::open_named("clock-probe")?;
-    let clock_client = loop {
-        let ports = probe.list_ports();
-        if let Some(p) = ports.iter().find(|p| p.client_name == "kabelsalat" && p.port_name == "MIDI Clock") {
-            gear.subscribe(
-                Addr { client: p.client, port: p.port },
-                Addr { client: gear.client_id(), port: gear_port },
-            )?;
-            break p.client;
+    // Never subscribe the probe to a musician's already running app.
+    let (source, queue) = loop {
+        if let Some(output) = ctl.clock_output.get() {
+            break *output;
         }
         anyhow::ensure!(started.elapsed() < std::time::Duration::from_secs(5),
-            "clock port never appeared ({:?}; ports: {:?})", ctl.stats_snapshot(),
-            ports.iter().map(|p| p.full_name()).collect::<Vec<_>>());
+            "clock port never appeared ({:?})", ctl.stats_snapshot());
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
+    gear.subscribe(source, Addr { client: gear.client_id(), port: gear_port })?;
+    let clock_client = source.client;
     // Let the clock thread finish a pass with the idle engine first, so the
     // start below is seen as a start (the thread adopts the marker it finds
     // on its very first pass).
@@ -978,8 +974,8 @@ pub fn run_clock_test() -> anyhow::Result<()> {
     // Let the kernel stamp what the gear port receives, on the clock's own
     // queue: the measure then holds the delivery, not this receiver's
     // scheduling latency on a loaded machine.
-    let stamped = match ctl.queue_id.load(Ordering::Relaxed) {
-        q if q >= 0 => match gear.stamp_port(gear_port, q as u8) {
+    let stamped = match queue {
+        Some(q) => match gear.stamp_port(gear_port, q) {
             Ok(()) => true,
             Err(e) => { eprintln!("clock-test: cannot stamp the gear port: {e}"); false }
         },
@@ -1021,7 +1017,7 @@ pub fn run_clock_test() -> anyhow::Result<()> {
                 let n = gear.read_events(&mut buf);
                 if let Ok(mut v) = inbox.lock() {
                     for ev in &buf[..n] {
-                        if ev.source.client == clock_client {
+                        if ev.source == source {
                             let at = if stamped { ev.time.to_ns() } else { arrived };
                             v.push((at, ev.ty, ev.songpos_value()));
                         }

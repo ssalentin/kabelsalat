@@ -9,7 +9,8 @@
 //! `DemoApp::apply_setlist_part` sends (the setlist's gates and part, the
 //! song's tempo, the recalled rig faders and knobs), or a foot switch the
 //! engine steps on at once, with the recall following one UI frame later
-//! (`follow_show`).
+//! (`follow_show`). A timed cue also switches rigs directly from the file
+//! position, with a new note queued on the first block after the marker.
 //!
 //! Measured: a chord held across a part switch that moves its rig's fader
 //! and its Surge LEVEL, and across a song switch (no run of silence, no click, the level it should
@@ -131,7 +132,7 @@ fn recall(sl: &Setlist, graph: &Graph, zones: bool) -> Vec<Command> {
 
 /// Surge's "Init Sine" template: a held sine chord shows a click as a spike
 /// of its second difference.
-fn init_sine() -> anyhow::Result<Vec<u8>> {
+pub(super) fn init_sine() -> anyhow::Result<Vec<u8>> {
     let listed = crate::host::list_surge_patches().into_iter().find(|p| p.name == "Init Sine").map(|p| p.path);
     let xdg = std::env::var_os("XDG_DATA_HOME").map(|d| std::path::PathBuf::from(d).join("surge-xt/patches_factory/Templates/Init Sine.fxp"));
     let path = listed.or(xdg.filter(|p| p.exists())).ok_or_else(|| anyhow::anyhow!("Surge XT's template 'Init Sine' is not installed"))?;
@@ -425,6 +426,41 @@ fn check_sound_choice(block: usize, sine: &[u8], check: &mut Check) -> anyhow::R
     r.send([on(FIRST_NOTE)]);
     r.render(1.1);
     check(r.engine.show.part() == Some(0), "the choice left the part in place".into());
+    check_held_change(&mut r, at, check);
+    Ok(())
+}
+
+/// Run a real player at the device rate. Its samples are silent so any
+/// discontinuity or late attack we measure belongs to the two instruments.
+fn check_playback_cue(block: usize, sine: &[u8], check: &mut Check) -> anyhow::Result<()> {
+    let mut r = Rack::new(block, sine)?;
+    let lead_in = ms(1500.0).div_ceil(block);
+    let mut piano = r.sl.songs[1].parts[0].clone();
+    piano.at_seconds = Some((lead_in * block - 1) as f64 / SR);
+    r.sl.songs[0].parts[1] = piano;
+    r.sl.songs[0].follow_parts = true;
+    r.sl.select(0, 0);
+    r.switch(Via::App, &[]);
+    let mut recording = crate::player::PlayerData::from_samples(vec![0.0; 2 * ms(6500.0)], SR as u32);
+    recording.id = 1;
+    r.engine.load_player(recording);
+    let mut sent = crate::show::ShowSent::default();
+    sent.publish(&r.sl, |c| r.bus.send(c));
+    sent.publish_track(Some((0, 1)), |c| r.bus.send(c));
+    r.send(CHORD.map(on));
+    r.render_blocks(lead_in);
+    check(r.engine.show.part() == Some(0), "the opening sound stayed live until the cue".into());
+    let at = r.now();
+    r.send([on(FIRST_NOTE)]);
+    r.render_blocks(1);
+    check(r.engine.show.part() == Some(1), "the recording recalled the next part before the note".into());
+    r.render(1.1);
+    check_held_change(&mut r, at, check);
+    Ok(())
+}
+
+fn check_held_change(r: &mut Rack, at: usize, check: &mut Check) {
+    let block = r.block;
     for (ok, what) in Held::measure(&r.out, block, at, at).checks(0.0) {
         check(ok, what);
     }
@@ -436,7 +472,6 @@ fn check_sound_choice(block: usize, sine: &[u8], check: &mut Check) -> anyhow::R
     r.render(3.0);
     let released = peak(&r.out[2 * (r.now() - ms(200.0))..]);
     check(released < 1e-3, format!("both sounds fall silent on release (peak {released:.6})"));
-    Ok(())
 }
 
 /// The held-note, tail and render-time checks of one take.
@@ -546,6 +581,8 @@ pub fn run() -> anyhow::Result<()> {
 
     println!("sound choice on one keyboard, same song and part, chord held:");
     check_sound_choice(block, &sine, &mut check)?;
+    println!("recording cues Piano while the Strings chord is held:");
+    check_playback_cue(block, &sine, &mut check)?;
 
     anyhow::ensure!(failures.is_empty(), "setlist-switch-test: {} check(s) failed: {}", failures.len(), failures.join("; "));
     println!("setlist-switch-test: OK — held notes and tails ring through every switch, the first new note is within {BUDGET_MS} ms");

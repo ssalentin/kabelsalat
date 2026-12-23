@@ -4,8 +4,8 @@
 //! [`DemoApp::show_frame`] in place of the editing frame, so no key, click or
 //! dropped file reaches the patch, the mix or the setlist. Its own keyboard
 //! controls are `←` / `→` and `PageUp` / `PageDown` for parts (`Shift` for
-//! songs), `↑` / `↓` to scroll song notes, `Space` for master transport /
-//! click, `J` to preview a song, `P` / `N` / `C` to switch layouts,
+//! songs), `↑` / `↓` to scroll song notes, `Space` for the song backing
+//! or master when unaccompanied, `J` to preview a song, `P` / `N` / `C` to switch layouts,
 //! `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
 //! it), the Panic button, and `Esc` held until its line fills and then let go
 //! to leave. Hardware MIDI, the engine and agents keep running: a foot switch
@@ -58,6 +58,19 @@ pub(super) struct ShowMode {
     timeline: timeline::Timeline,
     layout_override: Option<StageLayout>,
     jump: Option<jump::Jump>,
+}
+
+impl ShowMode {
+    /// Share the stage chart renderer with the file reader. The reader has
+    /// its own scrolling state and never arms live chart jumps.
+    pub(super) fn read_chart(&mut self, ui: &mut egui::Ui, rect: Rect, song: &crate::setlist::Song,
+        part: usize, player: Option<crate::engine::PlayerPub>, bpm: f32) {
+        let position = if player.is_some() && !song.chart_timing.is_empty() {
+            self.timeline.update(song);
+            self.timeline.position(player, song, bpm).ok()
+        } else { None };
+        self.draw_chart(ui, rect, song, part, true, position.as_ref(), None);
+    }
 }
 
 /// What the screen shows, read from the app once a frame.
@@ -386,7 +399,7 @@ impl DemoApp {
             .find(|&(m, k, _)| i.consume_key(m, k))
             .filter(|_| self.show_mode.as_ref().is_none_or(|show| show.jump.is_none()))
             .map(|(_, _, a)| a);
-            let play = !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Space);
+            let play = Self::consume_play_key(i);
             let tap = i.consume_key(Modifiers::SHIFT, Key::T);
             let tuner = !i.modifiers.shift && i.consume_key(Modifiers::COMMAND, Key::T);
             let scroll = if !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::ArrowDown) {
@@ -462,7 +475,7 @@ impl DemoApp {
 
     /// The decode request and the engine snapshot must agree. In particular,
     /// a failed or still loading replacement cannot seek the old buffer.
-    fn song_player(&self) -> Option<crate::engine::PlayerPub> {
+    pub(super) fn song_player(&self) -> Option<crate::engine::PlayerPub> {
         let (song, _, _) = self.setlist.current()?;
         let (id, path) = self.player_request.as_ref()?;
         let p = self.player;
@@ -571,7 +584,7 @@ impl DemoApp {
         Some(self.time_sig.beat_in_bar(beats).0 + 1)
     }
 
-    fn show_error(&mut self, message: String) {
+    pub(super) fn show_error(&mut self, message: String) {
         if let Some(show) = &mut self.show_mode {
             show.error = Some((self.ui_time, message));
         }
@@ -614,7 +627,7 @@ impl DemoApp {
                 p.galley(pill.center() - g.size() / 2.0, g, col);
                 ix = pill.right() + 8.0;
             }
-            if let Some(beat) = self.stage_beat() {
+            if let Some(beat) = self.stage_beat().filter(|_| self.counting_in || self.song_player().is_none()) {
                 let n = self.time_sig.num;
                 let width = (clock_x - ix - 28.0).min(300.0);
                 let pitch = (width / n as f32).min(50.0);

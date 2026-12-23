@@ -39,6 +39,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Follow another clock](#follow-another-clock)
   - [Ableton Link](#ableton-link)
 - [Play live](#play-live)
+  - [Open a prepared song](#open-a-prepared-song)
   - [Play a setlist without a gap](#play-a-setlist-without-a-gap)
   - [Choose sounds for each keyboard](#choose-sounds-for-each-keyboard)
   - [Go on stage with Show mode](#go-on-stage-with-show-mode)
@@ -251,7 +252,7 @@ and MCP publishes them in `inspect` (`what: "matrix"`) and
 `kabelsalat://matrix` so agents can route directly by custom name (e.g.
 `route_midi(action="set_cell", source="Nordklavier", ...)`).
 
-<p align="center"><img src="shots/matrix.png" width="85%" alt="The MIDI matrix: keyboard and renamed hardware MIDI input ports routed to two racks"/></p>
+<p align="center"><img src="shots/matrix.png" width="85%" alt="Keyboard and hardware inputs in the MIDI Matrix with external clock settings collapsed"/></p>
 
 ### Put MIDI effects in front of an instrument
 
@@ -493,7 +494,8 @@ MCP configures both via `macros` (`set`, `delete`, `set_morph`) and `inspect`
 
 ### Be the clock
 
-Enable **MIDI Clock Send** in the MIDI matrix to transmit 24 ppqn clock plus
+In **Matrix → MIDI clock · external sync**, enable **MIDI Clock Send**
+to transmit 24 ppqn clock plus
 Start, Continue, Song Position Pointer, and Stop via kernel-timed ALSA sequencer
 queues to chosen hardware MIDI outputs and a virtual port. Configure sync offset
 and latency mode (`none`, `output`, `input`) under the matrix clock controls or
@@ -501,7 +503,8 @@ via `audio_settings` (`action: "set_midi_clock"`).
 
 ### Follow another clock
 
-Enable **FOLLOW** in the MIDI matrix and select an input port (or connect an app
+Under **Matrix → MIDI clock · external sync**, enable **FOLLOW** and select
+an input port (or connect an app
 to `kabelsalat: Clock In`) to slave tempo, Start/Continue/Stop, and song phase
 to an external clock (`kabelsalat clock-test`). If the external clock stops
 arriving, kabelsalat holds tempo and transport safely instead of stopping mid-set.
@@ -514,10 +517,100 @@ hardware and external apps.
 
 ## Play live
 
+### Open a prepared song
+
+Open **Songs** (**Ctrl+F12**) and click a title to review the finished file.
+You can also drop a `.ksalat-song` folder or its `session.json` onto the
+app. **Parts & racks** shows which instruments play in each section. Select
+a row to read its keyboard ranges, levels and transposition without changing
+what you hear. [**Chart**](shots/songs-chart.png) shows the score. You can read ahead while the
+current song plays.
+
+<p align="center"><img src="shots/songs.png" width="95%" alt="Northern Lights ready to play with the current and next chords and a table of levels for each part and rack"/></p>
+
+- **Open** or double-click the title to load a working copy with its racks,
+  sounds, keyboard assignments, recording and chart. The first part is
+  ready and the audio waits at the start. **Ctrl+Z** restores the previous
+  set. Use **Reload** to pick up a newer version of the file.
+- **Space** starts the loaded song. Press it again to stop and rewind to
+  the start, or to A during an A/B loop. The same key works in **Show**
+  (**F2**). A [Backing track pedal](#run-the-show-from-a-pedal) can do this
+  hands-free. Use **Pause** in Show to hold your position.
+- **Recall part** changes sounds without moving playback. When the song
+  follows playback, markers also switch sounds automatically. The first
+  part covers the lead-in. Chord jumps and A/B repeats use the same markers.
+  A manual change lasts until the next marker.
+
+**Build a set from finished files.** Use **+ Setlist** to append a song.
+Matching independent racks can share an instance. Hold **Shift** while
+adding to keep separate instances. **Setlist** (**F12**) shows the running
+order for a prepared set. Select any title to read ahead, then choose
+**Prepare** to cue that song silently. **Ctrl+S** saves the whole session.
+The original song files stay independent of the set.
+
+Run **Check setlist** before the show. It checks audio paths, chart timing,
+rack assignments, MIDI connections and installed plugins. It also checks
+decoding and marker bounds for the loaded recording. New songs wait for Play
+by default. Older setlists keep their auto-start behavior.
+
+#### How the agent delivers a song
+
+The agent builds a `.ksalat-song` folder in `~/kabelsalat-songs` by default.
+It contains the recording, chart, resolved timings and snapshots of the
+required racks. Keep the whole folder together when moving it. Later preset
+changes leave these sounds intact. Plugins and external sample libraries
+must be installed on the stage machine.
+
+The agent can use the **setup-setlist** MCP prompt or the CLI. This
+example describes two parts with a shared piano and an extra layer at
+the fifth printed chord. Each preset name refers to a saved rack.
+
+```json
+{
+  "name": "Northern Lights",
+  "backing": "Northern Lights.wav",
+  "chart_file": "Northern Lights.cho",
+  "timing_file": "Northern Lights.tsv",
+  "bpm": 120,
+  "backing_gain": 0.72,
+  "parts": [
+    {"name": "Intro", "rigs": [{"preset": "Glass Keys", "key_lo": 48}]},
+    {"name": "Verse", "at_chord": 5, "rigs": [
+      {"preset": "Glass Keys", "key_lo": 48},
+      {"preset": "Warm Pad", "level": 0.45}
+    ]}
+  ]
+}
+```
+
+- `kabelsalat song-build song.json --check` resolves the preset names,
+  decodes the audio and validates the chart and cues. Paths are relative
+  to the description file. Omit `--check` to write the package. Updating
+  an existing file requires `--replace`.
+- Both headless and attached MCP accept
+  `manage_setlist(action="build_song", spec=…, check_only=true)`.
+  Use absolute input paths. Omit `check_only` to publish the file to the
+  local library. Use `replace=true` to update it. This leaves the running
+  show untouched. List files with `inspect(what="songs")` and read one
+  with `inspect(what="songs", query="Northern Lights")`.
+- The description accepts inline `notes` and `chart_timing` or the two
+  files above. Timing accepts [TSV or JSON](#follow-the-backing-track-on-a-chord-chart).
+  Each part can specify `at_seconds` or a one-based `at_chord` excluding
+  unprinted rests. Markers enable automatic changes by default.
+  `follow_parts=false` keeps them for reference. `manual_start=false`
+  starts audio on a setlist change. An empty `rigs` array is valid for a
+  playback-only part.
+- On the attached app, `open_song` and `add_song` take a library `name`.
+  `prepare_song` takes a zero-based `song`. `save_song` snapshots an
+  existing arrangement. `assign_rig` takes the preset `name`, `song`
+  and zero-based `part`. Run `inspect(what="song_checks")` to check the set.
+
 ### Play a setlist without a gap
 
-Press **F12** or click **Setlist** in the top bar to organize a gig into **songs**
-and **parts** (Intro, Verse, Chorus, Solo) over your loaded racks. Each part
+Press **F12** or click **Setlist** for the running order. **Song library**
+opens your prepared files. **Setup…** opens the setlist editor for work on
+an existing arrangement or show controls. It organizes a gig into
+**songs** and **parts** (Intro, Verse, Chorus, Solo) over your loaded racks. Each part
 specifies which racks take new notes alongside per-rack key ranges, semitone
 transpose, mixer level, pan, and stored knob values; each song can set its own
 tempo and time signature.
@@ -537,7 +630,7 @@ Shift+PageDown** for songs), hardware pedals, or **Program change picks the
 song**. MCP manages setlists through `manage_setlist` and `inspect` (`what:
 "setlist"`).
 
-<p align="center"><img src="shots/setlist.png" width="85%" alt="The Setlist view: songs with tempo and time signature on the left, parts with per-rig key ranges, transpose, level and knob capture on the right, and the song/part stepper in the top bar"/></p>
+<p align="center"><img src="shots/setlist.png" width="85%" alt="Setlist running order with a song selected for review and the current live part still indicated"/></p>
 
 ### Choose sounds for each keyboard
 
@@ -546,7 +639,8 @@ song**. MCP manages setlists through `manage_setlist` and `inspect` (`what:
    specific hardware input. Repeat for the other keyboard. Each instrument
    in a rack must use that input. Existing MIDI controller profiles stay as
    they are.
-2. Open **Setlist** (**F12**) and select the song. Expand **Sound choices**
+2. Open **Setlist** (**F12**), then **Setup…**.
+   Select the song and expand **Sound choices**
    and click **Use 2 sounds** (or the number offered) for each input. Select
    a starting sound. **Include** lets you narrow a longer list. Remove a
    rack from the song's parts before excluding it from a group. **Ungroup**
@@ -603,12 +697,14 @@ to `manage_setlist`.
 
 ### Go on stage with Show mode
 
-Press **F2** or click **Show mode** in the Setlist header (MCP:
+Press **F2** or click **Show** on the active song (MCP:
 `manage_setlist` `action: "set_show_mode"`) for a locked, two-metre-readable
 stage view. The highlighted section shows where you are in the song. The
 next part and next song stay visible alongside the meters, clock and Panic
-button. While the transport runs, the beat marks follow the engine clock
-and the song’s time signature. Amber marks indicate a count-in. Check the
+button. [With a backing track](shots/show-playback.png), the file position
+guides the performance.
+For unaccompanied playing, the beat marks follow the engine clock and the
+song’s time signature. Amber marks indicate a count-in. Check the
 top row for a muted master or a missing audio output.
 
 | Key | On stage |
@@ -620,10 +716,11 @@ top row for a muted master or a missing audio output.
 | **N** | Musician enlarges the chart when notes are available |
 | **C** | Controls shows live macro and morph positions, sources and output levels as space permits |
 | **↑ / ↓** | Scroll notes, or browse songs while the preview is open |
-| **Space** · **Shift+T** · **Ctrl+T** | Start or stop the transport, tap the tempo, or toggle the tuner |
+| **Space** | Start or stop the song. Without a backing track, start or stop the master transport |
+| **Shift+T** · **Ctrl+T** | Tap the tempo or toggle the tuner |
 | **Esc** | Cancel an A/B selection or song preview, or close the tuner. Hold for one second by default and release to leave Show mode |
 
-In **Setlist → Show layout**, choose the view that should open for each
+In **Setlist → Setup… → Show layout**, choose the view that should open for each
 song. **Split** is the default. Press a layout key again to return to Split.
 The on-stage choice lasts through part changes. Recalling a different song
 or reopening Show mode restores the saved choice. The Controls panel shows
@@ -667,17 +764,19 @@ continues down the right column when it fills the left.
 
 ### Follow the backing track on a chord chart
 
-1. Open **Setlist** (**F12**), pick the song, choose **Pick audio…** and
-   paste the ChordPro text into **Edit notes**. Keep the existing brackets,
-   lyrics and section headings.
-2. Choose [**Import timing…**](shots/setlist-timing.png) and enter a path,
-   or drop a UTF-8 `.tsv` or `.json` file onto the Setlist. Save the session.
-   It now contains the timing and can open without the original timing file.
-3. Press **F2** and use Split or Musician (**N**). Press **Play** if the
-   session opened with the track stopped. The highlighted chord follows
-   the recording through tempo changes, pauses, seeks and loops. The top
-   panel shows your place within the section. **Chart bar** and **Beat**
-   identify the change in the written score.
+Open a [prepared song](#open-a-prepared-song) and choose **Chart**.
+Press **F2** and use Split or Musician (**N**) for the stage view.
+Press **Space** to play. The highlighted chord follows the recording
+through tempo changes, pauses, seeks and loops. The top panel shows your
+place within the section. **Chart bar** and **Beat** identify the change
+in the written score.
+
+The agent supplies the recording, ChordPro text and timing together.
+To update an older session by hand, open **Setlist → Setup…**, select
+the song and use **Pick audio…**, **Edit notes** and
+[**Import timing…**](shots/setlist-timing.png). The editor also accepts
+UTF-8 `.tsv` or `.json` timing files by drag and drop. Save the session to
+keep the timing with the chart.
 
 <p align="center"><img src="shots/show-timed-chart.png" width="95%" alt="Musician view with Dm7 highlighted, G7 coming up and Jumps off while the backing plays"/></p>
 
@@ -688,7 +787,8 @@ Click a chord to go to that occurrence, or the space between bar lines to
 go to the first timed chord there. The chart resumes following. Paused and
 stopped tracks stay silent until you start them. Changing parts or layouts
 keeps the permission. Changing songs, loading another file or leaving Show
-mode resets it. Jumps leave the active part and keyboard sounds alone.
+mode resets it. When parts follow playback, jumping recalls the sounds for
+the destination. With manual part changes the current sounds stay active.
 
 #### Repeat a passage
 
@@ -767,7 +867,7 @@ The app rejects a stale file ID. `player.jumps_enabled` reports the lock.
 
 ### Run the show from a pedal
 
-Bind hardware pedals, pads, or preset switches under **Setlist → Show controls**
+Bind hardware pedals, pads, or preset switches under **Setlist → Setup… → Show controls**
 or **Settings → Show** to `next_song`, `prev_song`, `next_part`, `prev_part`,
 `panic`, `tap_tempo`, `tuner`, `master_mute`, `backing_track`, `show_mode`, or
 `song_of_program`. Controls are intercepted in the audio engine before reaching
@@ -808,23 +908,28 @@ take precedence when set. MCP reads/updates config via `inspect` (`what:
 
 ### Play along with a backing track
 
-Select a song in **Setlist** and choose **Pick audio…** or drop an audio file
-onto the editor. The player reads WAV, MP3, FLAC, Ogg Vorbis (`.ogg`, `.oga`),
+Opening a prepared song loads its recording. To attach audio to an older
+session, use **Setlist → Setup… → Pick audio…** or drop the file into that
+editor. The player reads WAV, MP3, FLAC, Ogg Vorbis (`.ogg`, `.oga`),
 M4A (AAC or ALAC), AAC and AIFF (`.aif`, `.aiff`). Decoding runs in the
 background. Use the same audio file when preparing and playing a timed
 chart. Some AAC encoders leave extra samples at the start or end.
 
 Opening a saved session prepares its active song silently and recalls its
-tempo and metre when set. Select a part first if no song is active. Switching
-to another song with a backing starts its track. Stepping through parts of
-the same song leaves it running.
+tempo and metre when set. **Prepare** cues the first part. Stepping through
+parts of the same song keeps the track running. On a song change, the new
+track waits for Play unless the agent set `manual_start` to `false` or the
+song predates this option.
 
 All Show layouts, including Musician, keep the backing controls just below
 the status line. Check position and duration, drag **Vol** to set the track
 level and use **File loop** to repeat the recording. **Pause** holds the
 position and **Resume** continues there. **Stop** returns silently to the
-start of the file or A. **Restart** plays from there. **Space** still
-controls the master transport. **Stage outputs** can route the track to a
+start of the file or A. **Restart** plays from there. **Space** starts or
+stops the song in the editor and on stage. While the assigned audio loads
+or if it fails, Space leaves the click alone. Without an assigned track,
+Space controls the master transport. To run the click independently, use
+**Settings → Session → Master transport**. **Stage outputs** can route the track to a
 dedicated output pair. See [Repeat a passage](#repeat-a-passage) for A/B.
 
 An attached MCP controller can read `player.position_seconds`, `duration`,
@@ -841,7 +946,7 @@ sync, loop length in beats, beat offset and next-bar starts.
 Ordinary saves keep external tracks at their original absolute paths.
 To make a portable copy, open the session menu, enter a fresh name and click
 [**Save with audio**](shots/session-audio.png). Use the open name to collect
-audio in place. In **Setlist**, each track now says **In session**.
+audio in place. In **Setlist → Setup…**, each track now says **In session**.
 Move or version the entire `.ksalat` folder, including `audio/`, `state/`
 and `session.json`. Plugins and their own sample libraries still need to
 be available on the destination machine.
@@ -852,17 +957,17 @@ be available on the destination machine.
 - Save, autosave and Save As preserve embedded tracks. Saving to a new name
   creates an independent copy. If collection fails, the previous package
   stays intact. Relink a missing track with **Pick audio…** and save again.
-- Existing format 1 sessions still open. Saving embedded audio, chart timing
-  or keyboard sound choices uses format 2 to protect those additions from
-  older writers. Other sessions still save as format 1.
+- Older sessions still open. Manual starts, per-song playback levels or
+  part timing use format 3. Embedded audio, chart timing or keyboard sound
+  choices alone need format 2. Simpler sessions still save as format 1.
 - MCP can collect audio with
   `manage_session(action="save", name="Tour", collect_backings=true)`.
 
 ### Choose library folders
 
 In **Settings → Session → Libraries**, choose **Change…** for **Sessions**,
-**Rack presets** or **FX chains**. Enter an existing absolute folder or a
-path starting with `~/`, then apply it. For example, point the three rows
+**Songs**, **Rack presets** or **FX chains**. Enter an existing absolute folder
+or a path starting with `~/`, then apply it. For example, point the four rows
 at separate folders in a Git checkout. **Default** restores one library.
 The paths are local to this machine. Changing them moves no files.
 Keep the Git checkout around your packages. Each save replaces the whole
@@ -873,10 +978,10 @@ The open session keeps its original location for saves, autosaves and
 reopening, even if the new folder contains a session with the same name.
 Save under a fresh name to put a copy in the new sessions folder.
 
-<p align="center"><img src="shots/settings-libraries.png" width="85%" alt="Settings showing separate Sessions, Rack presets and FX chains directories under Music/Band"/></p>
+<p align="center"><img src="shots/settings-libraries.png" width="85%" alt="Settings with separate folders for sessions, songs, rack presets and FX chains"/></p>
 
 Use MCP `audio_settings(action="set_config")` with `sessions_dir`,
-`rig_presets_dir` or `fx_chains_dir`. Omit a field to leave it alone or pass
+`songs_dir`, `rig_presets_dir` or `fx_chains_dir`. Omit a field to leave it alone or pass
 `null` to restore its default. Check the effective paths in the `session`
 section of `inspect(what="config")`.
 
@@ -956,13 +1061,13 @@ The MCP server exposes **13 focused workflow tools**, **6 live JSON resources**,
 and **6 starter prompts**:
 
 - **13 tools:**
-  - `inspect` *(read-only)* — query `graph`, `status`, `engine_info`, `rigs`, `channels`, `plugins`, `midi_fx`, `plugin_details`, `params`, `sessions`, `rig_presets`, `fx_chains`, `sends`, `output_routes`, `strip_knobs`, `matrix`, `cc_maps`, `instrument_profiles`, `setlist`, `show_controls`, `keyboard`, `macros`, `audio_outputs`, `audio_devices`, `midi_clock`, `plugin_folders`, `config`
+  - `inspect` *(read-only)* — query `graph`, `status`, `engine_info`, `rigs`, `channels`, `plugins`, `midi_fx`, `plugin_details`, `params`, `sessions`, `songs`, `song_checks`, `rig_presets`, `fx_chains`, `sends`, `output_routes`, `strip_knobs`, `matrix`, `cc_maps`, `instrument_profiles`, `setlist`, `show_controls`, `keyboard`, `macros`, `audio_outputs`, `audio_devices`, `midi_clock`, `plugin_folders`, `config`
   - `patch` — `add_node`, `remove_node`, `duplicate_node`, `rename_node`, `set_bypass`, `connect`, `disconnect`, `add_insert`, `remove_insert`, `save_fx_chain`, `insert_fx_chain`, `set_param`, `reset_params`, `randomize_params`, `set_audio_in`, `set_plugin_favorite`, `flip_rack`
   - `manage_racks` — `add`, `clone`, `rename`, `delete` (`confirm: true`), `select` (`only` focus mode), `save_preset`, `load_preset`, `load_rigs`
   - `manage_session` — `save`, `load`, `load_template`, `undo`, `redo`, `set_rack_locked`
   - `mix` — `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, `collapse_strip`, `set_strip_knob`
   - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name` (accepts renamed port names for `source` and `device` when attached)
-  - `manage_setlist` — `set_song`, `select_part`, `add_song_from_session`, `set_show_mode`, `set_show_control`
+  - `manage_setlist` — `save_song`, `open_song`, `add_song`, `prepare_song`, `assign_rig`, `set_song`, `select_part`, `select_sound`, `set_jumps`, `seek_chord`, `add_song_from_session`, `set_show_mode`, `set_show_control`
   - `transport` — `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, `set_count_in`, `play_file`, `stop_file`, `set_player`
   - `play_notes` — `play_note` (single `note` or `notes` chord array 1..=12, optional `listen_secs` to capture Master Out from the attack), `note_on`, `note_off`, `panic`, `set_octave`, `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`
   - `macros` — `set`, `delete`, `set_morph`

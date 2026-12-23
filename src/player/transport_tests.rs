@@ -236,3 +236,63 @@ fn ab_loop_does_not_drift_over_a_hundred_passes() {
         assert!(error < 0.01, "sync {sync}, {error} source frames");
     }
 }
+
+#[test]
+fn timed_parts_follow_the_file_on_the_audio_thread_across_pedal_seek_stop_and_loop() {
+    use crate::setlist::{Part, PartRig, Setlist, Song};
+    use crate::show::{ShowAction, ShowMsg, ShowSent};
+    let mut r = Rig::new();
+    let mut data = sine_loop();
+    data.id = 7;
+    data.autoplay = false;
+    r.load(data);
+    let mut main = Song::new("Live", vec![
+        Part::new("Intro", vec![PartRig::new(0)]),
+        Part::new("Solo", vec![PartRig::new(1)]),
+        Part::new("Verse", vec![PartRig::new(2)]),
+    ]);
+    main.parts[1].at_seconds = Some(0.65);
+    main.parts[2].at_seconds = Some(0.25);
+    main.follow_parts = true;
+    let mut sl = Setlist::default();
+    sl.songs.push(Song::new("First", vec![Part::new("Start", vec![])]));
+    sl.songs.push(main);
+    sl.select(1,0);
+    sl.learn(ShowAction::NextPart, None, ShowMsg::Cc(80));
+    let mut sent = ShowSent::default();
+    sent.publish(&sl, |cmd| r.bus.send(cmd));
+    sent.publish_track(Some((1,7)), |cmd| r.bus.send(cmd));
+    r.send(Command::SetRigZones { zones: sl.active_zones() });
+    r.run(512, 127, silence);
+    action(&mut r, Play);
+    let check = |r: &mut Rig, frames, part: usize| {
+        r.run(frames, 127, |_,_,_| {});
+        let state = r.published.lock().unwrap();
+        assert_eq!(state.show_part,Some(1+part), "at {}s", state.player.pos);
+        assert!(state.zones[part].live);
+        assert!(!state.transport.playing);
+    };
+    check(&mut r, 1000, 0);
+    r.send(Command::Cc { source: crate::matrix::SourceId::Hardware(0), channel: 0, cc: 80, value: 127 });
+    check(&mut r, 1200, 1); // manual override is not undone on the next block
+    check(&mut r, 10500, 2);
+    action(&mut r, Pause);
+    r.send(Command::SeekPlayer { file: 7, seconds: 0.8 });
+    check(&mut r, 256, 1);
+    assert!(r.engine.player_pub().paused);
+    action(&mut r, Stop);
+    check(&mut r, 256, 0);
+    action(&mut r, SetLoop { start: 0.20, end: 0.30 });
+    action(&mut r, Play);
+    check(&mut r, 3200, 2);
+    check(&mut r, 2000, 0);
+    // An obsolete file or a pedal jump into another song cannot move it.
+    sent.publish_track(Some((1,8)), |cmd| r.bus.send(cmd));
+    r.send(Command::SeekPlayer { file: 7, seconds: 0.8 });
+    check(&mut r, 512, 0);
+    sl.select(0,0);
+    sent.publish(&sl, |cmd| r.bus.send(cmd));
+    sent.publish_track(Some((1,7)), |cmd| r.bus.send(cmd));
+    r.run(512, 127, |_,_,_| {});
+    assert_eq!(r.published.lock().unwrap().show_part,Some(0));
+}

@@ -53,6 +53,8 @@ Your laptop keyboard works as a piano (**A S D F G H J K L** white keys, **W E T
 | **V** | Toggle the docked on-screen keyboard |
 | **M / F10** | Open the mixer |
 | **N / F11** | Open the MIDI matrix |
+| **Ctrl+F12** | Browse prepared songs, read chord charts and review racks |
+| **Space** | Start or stop song playback, or the master transport when there is no backing track |
 | **F12 / F2** | Open the setlist (`F12`) or locked stage Show mode (`F2`) |
 | **Q** | Open the left rail (racks, saved sessions, templates) |
 | **?** | Show every shortcut |
@@ -64,8 +66,11 @@ Press **Ctrl+S** to save your session. Something silent or crackling? See [Troub
 Each line links to its section in the [user guide](docs/GUIDE.md).
 
 <p align="center">
-  <img src="docs/shots/setlist.png" width="85%" alt="The Setlist view: songs with tempo and time signature on the left, parts with per-rig key ranges, transpose, level and knob capture on the right, and the song/part stepper in the top bar"/>
+  <img src="docs/shots/songs.png" width="92%" alt="Songs with a backing track, current and next chords, and the active racks and keyboard ranges for each part"/>
 </p>
+
+**Play a prepared song**
+- [Open a song with its racks](docs/GUIDE.md#open-a-prepared-song), press **Space** to start the backing and play along. An agent prepares the files with saved sounds and timed changes. Read ahead, switch by pedal or follow the recording, and add songs to a setlist.
 
 **Play & build racks**
 - **Build a chain without leaving the rack.** Open **+ Add unit**, preview the signal path, choose a strip, and press **Ctrl+Enter** to add the next effect. → [Quick-add](docs/GUIDE.md#favorites-recents-and-quick-add)
@@ -88,7 +93,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **MIDI learn, profiles, macros & scene morph:** learn knobs, buttons, faders, mutes, and sends; load instrument CSV profiles; map macros and A/B scene morphs; send or follow MIDI clock; count in any time signature. → [Controllers](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller), [Macros and scene morph](docs/GUIDE.md#one-control-for-several-parameters-macros-and-scene-morph)
 - **Choose a sound for each keyboard.** Switch between preloaded racks in Show mode. The backing track keeps playing and each song remembers your choices across part changes. → [Sound choices](docs/GUIDE.md#choose-sounds-for-each-keyboard)
 - **Practise from a ChordPro chart.** Import TSV or JSON timing to highlight each change as the backing plays. Enable **Jumps** for the current song or choose two chords or bars for an A/B loop. → [Timed chord charts](docs/GUIDE.md#follow-the-backing-track-on-a-chord-chart)
-- **Take the backing with you.** Play WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF. Save the original audio inside a session and choose separate folders for sessions, rack presets and FX chains. → [Backing tracks](docs/GUIDE.md#play-along-with-a-backing-track), [Library folders](docs/GUIDE.md#choose-library-folders)
+- **Take the backing with you.** Play WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF. Save the original audio inside a session and choose separate folders for sessions, songs, rack presets and FX chains. → [Backing tracks](docs/GUIDE.md#play-along-with-a-backing-track), [Library folders](docs/GUIDE.md#choose-library-folders)
 - **Gapless setlist & Show mode (`F12` / `F2`).** Songs and parts switch at block boundaries without cutting held notes or tails and share matching plugin instances across songs. Use **J** to preview a song before jumping, save a preferred stage layout per song, or switch between **P**erformance, Musician (**N**) and **C**ontrols while playing. → [Play a setlist without a gap](docs/GUIDE.md#play-a-setlist-without-a-gap), [Show mode](docs/GUIDE.md#go-on-stage-with-show-mode)
 
 **Engine & MCP**

@@ -3300,6 +3300,7 @@ impl GraphEngine {
             player_start_now(&mut p, self.player_cfg, self.transport.beats);
         }
         self.player = Some(p);
+        self.follow_playback(false);
         self.player_dirty = true;
         if let Some(old) = old {
             self.retire_player(old.samples);
@@ -3336,6 +3337,20 @@ impl GraphEngine {
         self.seek_player_into(file, seconds, None);
     }
 
+    /// Just like a pedal press, change the gates in the engine, then let
+    /// the app follow the new part for mix and knob recall. No file I/O,
+    /// allocation, UI frame or lock needed at a cue.
+    fn follow_playback(&mut self, seek: bool) {
+        let Some(p) = &self.player else { return };
+        if (!seek && (!p.enabled || p.pending || p.finished)) || self.obsolete_player(p.id) {
+            return;
+        }
+        if let Some(zones) = self.show.follow_track(p.id, p.pos / p.file_sr, seek) {
+            self.set_rig_zones(zones);
+            self.mix_dirty = true;
+        }
+    }
+
     fn seek_player_into(&mut self, file: u64, seconds: f64, new_section: Option<Section>) {
         let Some(p) = self.player.as_mut() else { return };
         if file == 0 || p.id != file || !(0.0..p.duration).contains(&seconds) {
@@ -3357,6 +3372,7 @@ impl GraphEngine {
             }
             player_start_now(p, self.player_cfg, self.transport.beats);
         }
+        self.follow_playback(true);
         self.player_dirty = true;
     }
 
@@ -5250,8 +5266,14 @@ impl GraphEngine {
             }
             Take::Act(ShowAction::MasterMute) => self.master_mute = !self.master_mute,
             Take::Act(ShowAction::BackingTrack) => {
-                let on = self.player.as_ref().is_some_and(|p| !p.enabled && !p.pending);
-                self.set_player_enable(on);
+                if let Some(p) = self.player.as_ref() {
+                    if p.id == 0 {
+                        // In-memory clips predate file-scoped transport commands.
+                        self.set_player_enable(!p.enabled && !p.pending);
+                    } else if !self.obsolete_player(p.id) {
+                        self.player_transport(p.id, crate::control::PlayerAction::Toggle);
+                    }
+                }
             }
             // The app's own: done from the published presses.
             Take::Act(ShowAction::Tuner | ShowAction::ShowMode) => {}
@@ -6962,7 +6984,14 @@ impl GraphEngine {
                     self.set_rig_zones(zones);
                 }
             }
-            Command::SetShowPart { part } => self.show.set_part(part),
+            Command::SetShowPart { part } => {
+                self.show.set_part(part);
+                self.mix_dirty = true;
+            }
+            Command::SetShowTrack { track } => {
+                self.show.bind_track(track);
+                self.follow_playback(false);
+            }
             Command::SetStripMix { node, pan, mute, solo } => {
                 self.set_strip_mix(node, crate::matrix::MixEdit { vol: None, pan, mute, solo, send: None });
             }
@@ -7670,6 +7699,9 @@ impl GraphEngine {
     /// Render one device block, allocation-free.
     pub fn render(&mut self, data: &mut [f32], ch: usize) {
         self.step_send_fades();
+        // The player position is the first source sample in this block.
+        // Select its part before routing any queued note-ons.
+        self.follow_playback(false);
         // Drain newly-attached voices BEFORE commands so per-node setup
         // commands (SetParam P_LEVEL, SetRigSource, SetRigDevice) pushed in
         // the same frame as VoiceMsg::AddBound find the voice already bound
@@ -11021,7 +11053,7 @@ mod tests {
         };
         bus.send(Command::SetShowControls { controls });
         let parts = [part(RigZone::OPEN, OFF), part(OFF, RigZone::OPEN)].into_iter().enumerate();
-        let parts = parts.map(|(song, zones)| crate::show::ShowPart { song, zones }).collect();
+        let parts = parts.map(|(song, zones)| crate::show::ShowPart { song, at_seconds: None, zones }).collect();
         bus.send(Command::SetShowParts { parts: crate::show::ShowParts::new(parts) });
         bus.send(Command::SetShowPart { part: Some(0) });
         play(e, bus, zones(RigZone::OPEN, OFF));

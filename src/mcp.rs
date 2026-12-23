@@ -107,6 +107,7 @@ struct State {
     rig_presets_dir: std::path::PathBuf,
     /// Saved sessions directory (`~/kabelsalat-sessions`, isolated in unit tests).
     sessions_dir: std::path::PathBuf,
+    songs_dir: std::path::PathBuf,
     /// Reconfiguring the browser must not redirect a same-name save.
     open_session: Option<(String, std::path::PathBuf)>,
     fx_chains_dir: std::path::PathBuf,
@@ -214,6 +215,9 @@ struct SetlistPartRigArg {
 struct SetlistPartArg {
     /// Part name (e.g. "Verse", "Chorus", "Solo").
     name: String,
+    /// Start in the backing file in seconds for follow_parts. Omit for a manual part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at_seconds: Option<f64>,
     /// Live rigs in this part.
     rigs: Option<Vec<SetlistPartRigArg>>,
     /// Snapshot the current knob values of those rigs into this part.
@@ -225,7 +229,7 @@ struct SetlistPartArg {
 struct InspectArgs {
     /// Target state/catalog to inspect:
     /// `graph` | `status` | `engine_info` | `rigs` | `channels` | `plugins` | `midi_fx` |
-    /// `plugin_details` | `params` | `sessions` | `rig_presets` | `fx_chains` | `sends` |
+    /// `plugin_details` | `params` | `songs` | `song_checks` | `sessions` | `rig_presets` | `fx_chains` | `sends` |
     /// `output_routes` | `strip_knobs` | `matrix` | `cc_maps` | `instrument_profiles` |
     /// `setlist` | `show_controls` | `keyboard` | `macros` | `audio_outputs` |
     /// `audio_devices` | `midi_clock` | `plugin_folders` | `config`.
@@ -236,7 +240,7 @@ struct InspectArgs {
     /// Optional source filter (`"keys"`, `"hw:<device index>"`, or a renamed MIDI input port name) for `cc_maps`.
     #[serde(default)]
     source: Option<String>,
-    /// Search/filter query (for `plugins`, `plugin_details`, `params`).
+    /// Search/filter query for plugins and params. For `songs`, supply an exact library name to read one file.
     #[serde(default)]
     query: Option<String>,
     /// Optional CLAP module filter for `params` (e.g. `"Filter"`, `"Osc"`, `"AEG"`, `"FX"`).
@@ -606,18 +610,24 @@ impl RouteMidiArgs {
 /// Arguments for `manage_setlist`.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ManageSetlistArgs {
-    /// Setlist action: `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
+    /// Setlist action: `build_song` | `save_song` | `open_song` | `add_song` | `assign_rig` | `prepare_song` | `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
     action: String,
-    /// 0-based song index (`set_song`, `select_part`, `select_sound`, `seek_chord`).
+    /// `build_song`: assemble a finished song from named saved presets and audio without changing the live set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spec: Option<crate::song_file::SongSpec>,
+    /// `build_song`: validate and report the resolved song without writing a package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_only: Option<bool>,
+    /// 0-based song index (`set_song`, `save_song`, `assign_rig`, `prepare_song`, `select_part`, `select_sound`, `seek_chord`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     song: Option<usize>,
-    /// 0-based part index (`select_part`).
+    /// 0-based part index (`select_part`, `assign_rig`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     part: Option<usize>,
     /// `select_part` step navigation: `"next_part"` | `"prev_part"` | `"next_song"` | `"prev_song"` | `"clear"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     step: Option<String>,
-    /// Song title (`set_song`, `add_song_from_session`).
+    /// Song title, library song name (save_song, open_song, add_song), or preset name (assign_rig).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     /// `set_song`: true removes `song`.
@@ -635,6 +645,18 @@ struct ManageSetlistArgs {
     /// `set_song`: Backing track path (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     backing: Option<Option<String>>,
+    /// `set_song`: wait for Play when switching to this song (default true for new songs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_start: Option<bool>,
+    /// `set_song`: playback gain in 0..=1. Null removes this override.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    backing_gain: Option<Option<f32>>,
+    /// `set_song`: switch racks at part at_seconds markers using the file position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follow_parts: Option<bool>,
+    /// `save_song`, `build_song`: explicitly replace an existing library song of the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replace: Option<bool>,
     /// `set_song`: song notes / ChordPro chart (null clears).
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     notes: Option<Option<String>>,
@@ -667,7 +689,7 @@ struct ManageSetlistArgs {
     /// `add_song_from_session`: saved session name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<String>,
-    /// `add_song_from_session`: share matching instrument instances (default true).
+    /// `add_song`, `add_song_from_session`: share matching instrument instances (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     share: Option<bool>,
     /// `set_show_mode` opens Show. `set_jumps` arms chart jumps for this song and file. `set_show_control(show_action="song_of_program")`: enable/disable.
@@ -976,6 +998,9 @@ struct AudioSettingsArgs {
     /// Existing absolute rack preset folder. Null restores the default.
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     rig_presets_dir: Option<Option<String>>,
+    /// Song library. Pass null to use the default directory.
+    #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
+    songs_dir: Option<Option<String>>,
     /// Existing absolute FX chain folder. Null restores the default.
     #[serde(default, deserialize_with = "de_present_nullable", skip_serializing_if = "Option::is_none")]
     fx_chains_dir: Option<Option<String>>,
@@ -1187,6 +1212,7 @@ fn setlist_json(st: &State) -> Value {
             json!({
                 "index": pi,
                 "name": p.name,
+                "at_seconds": p.at_seconds,
                 "rigs": rigs,
                 "params_count": p.params.len(),
                 "plugin_params_count": p.plugin_params.len(),
@@ -1198,6 +1224,9 @@ fn setlist_json(st: &State) -> Value {
             "bpm": s.bpm,
             "time_signature": s.time_sig.map(|t| t.to_json()),
             "backing": s.backing,
+            "manual_start": s.manual_start,
+            "backing_gain": s.backing_gain,
+            "follow_parts": s.follow_parts,
             "stage_layout": s.stage_layout,
             "notes": s.notes,
             "chart_timing": s.chart_timing,
@@ -1329,6 +1358,7 @@ fn headless_config_json(st: &State) -> Value {
         "session": {
             "autosave": st.autosave,
             "sessions_dir": st.sessions_dir,
+            "songs_dir": st.songs_dir,
             "rig_presets_dir": st.rig_presets_dir,
             "fx_chains_dir": st.fx_chains_dir,
             "reopen_last_session": st.reopen_last_session,
@@ -1499,6 +1529,7 @@ fn headless_set_config(st: &mut State, args: &Value) -> Result<Value, String> {
         use crate::config::libraries::Library;
         match lib {
             Library::Sessions => st.sessions_dir = path,
+            Library::Songs => st.songs_dir = path,
             Library::Racks => st.rig_presets_dir = path,
             Library::Fx => st.fx_chains_dir = path,
         }
@@ -1611,6 +1642,9 @@ fn check_headless_sounds(st: &State, groups: &[crate::setlist::SoundGroup], prev
 
 fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Result<(), String> {
     use crate::setlist::{Part, PartRig, Song};
+    if args.backing_gain.flatten().is_some_and(|gain| !(0.0..=1.0).contains(&gain)) {
+        return Err("backing_gain must be 0..1 or null".into());
+    }
     if let Some(groups) = &args.sound_variants { check_headless_sounds(st, groups, &[])?; }
     // Validate against the proposed chart before mutating any fields.
     let timing = args.chart_timing.as_ref().map(|input| {
@@ -1633,6 +1667,7 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
             let name = p.name.trim();
             if name.is_empty() { return Err("part name cannot be empty".into()); }
             let mut part = Part::new(name, Vec::new());
+            part.at_seconds = p.at_seconds;
             if let Some(rigs) = &p.rigs {
                 for r in rigs {
                     if (r.rig as usize) >= crate::control::MAX_RIGS {
@@ -1656,8 +1691,10 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
             }
             out.push(part);
         }
+        crate::setlist::check_part_times(&out)?;
         Ok(out)
     };
+    let parts = args.parts.as_deref().map(parse_parts).transpose()?;
     if let Some(idx) = args.song {
         if idx >= st.setlist.songs.len() {
             return Err(format!("no song at index {idx} (setlist has {})", st.setlist.songs.len()));
@@ -1683,14 +1720,16 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
                 None => None,
             };
         }
-        if let Some(ps) = &args.parts {
-            let parts = parse_parts(ps)?;
+        if let Some(parts) = parts {
             st.setlist.replace_parts(idx, parts);
         }
         if let Some(b) = &args.backing {
             st.setlist.songs[idx].backing = crate::setlist::backing_path(b.as_deref())?;
             st.setlist.songs[idx].backing_package = None;
         }
+        if let Some(v) = args.manual_start { st.setlist.songs[idx].manual_start = v; }
+        if let Some(v) = args.backing_gain { st.setlist.songs[idx].backing_gain = v; }
+        if let Some(v) = args.follow_parts { st.setlist.songs[idx].follow_parts = v; }
         if let Some(layout) = args.stage_layout { st.setlist.songs[idx].stage_layout = layout; }
         if let Some(notes) = &args.notes { st.setlist.songs[idx].notes = notes.clone().unwrap_or_default(); }
         if let Some(timing) = timing { st.setlist.songs[idx].chart_timing = timing; }
@@ -1706,8 +1745,8 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
     } else {
         let name = args.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
             .ok_or("name is required when creating a song")?;
-        let parts = match &args.parts {
-            Some(ps) => parse_parts(ps)?,
+        let parts = match parts {
+            Some(parts) => parts,
             None => {
                 let rigs = st.graph.nodes.iter().map(|n| n.rig as usize + 1).max().unwrap_or(1);
                 vec![Part::new("Main", st.setlist.default_part_rig(0, rigs).map(PartRig::new).into_iter().collect())]
@@ -1724,6 +1763,9 @@ fn apply_setlist_song_headless(st: &mut State, args: &ManageSetlistArgs) -> Resu
         if let Some(b) = &args.backing {
             song.backing = crate::setlist::backing_path(b.as_deref())?;
         }
+        song.manual_start = args.manual_start.unwrap_or(true);
+        song.backing_gain = args.backing_gain.flatten();
+        song.follow_parts = args.follow_parts.unwrap_or(false);
         if let Some(layout) = args.stage_layout { song.stage_layout = layout; }
         if let Some(notes) = &args.notes { song.notes = notes.clone().unwrap_or_default(); }
         if let Some(timing) = timing { song.chart_timing = timing; }
@@ -5959,6 +6001,22 @@ impl McpServer {
                 )
             }
             "sessions" => self.list_sessions(),
+            "songs" | "song_checks" => {
+                let st = self.state.lock().unwrap();
+                if matches!(st.backend, Backend::Remote) {
+                    drop(st);
+                    return Self::ui_bridge_tool("inspect", json!({"what": args.what.trim(), "query":args.query}));
+                }
+                if args.what.trim() == "song_checks" {
+                    return tool_err("song_checks needs the running app (kabelsalat mcp --attach)");
+                }
+                let dir = st.songs_dir.clone();
+                drop(st);
+                match crate::song_file::inspect(&dir, args.query.as_deref()) {
+                    Ok(value) => ok_json(value),
+                    Err(e) => tool_err(format!("{e:#}")),
+                }
+            }
             "rig_presets" => self.list_rig_presets(),
             "fx_chains" => self.list_fx_chains(),
             "sends" => self.get_sends(),
@@ -6336,6 +6394,20 @@ impl McpServer {
 
     fn handle_manage_setlist(&self, args: ManageSetlistArgs) -> Result<CallToolResult, McpError> {
         match args.action.trim() {
+            "build_song" => {
+                let st = self.state.lock().unwrap();
+                if matches!(st.backend, Backend::Remote) {
+                    drop(st);
+                    return Self::ui_bridge_tool_within("manage_setlist", json!(args), crate::bridge::SONG_BUILD_WAIT);
+                }
+                let (racks, songs) = (st.rig_presets_dir.clone(), st.songs_dir.clone());
+                drop(st);
+                let Some(spec) = args.spec else { return tool_err("build_song needs a spec"); };
+                match spec.build(None, &racks, &songs, args.replace.unwrap_or(false), args.check_only.unwrap_or(false), &[]) {
+                    Ok(value) => ok_json(value),
+                    Err(e) => tool_err(format!("{e:#}")),
+                }
+            }
             "set_song" => self.set_setlist_song(args),
             "select_sound" => {
                 let mut st = self.state.lock().unwrap();
@@ -6360,7 +6432,7 @@ impl McpServer {
                 }
                 ok_json(setlist_json(&st))
             }
-            "seek_chord" | "set_jumps" => {
+            "seek_chord" | "set_jumps" | "save_song" | "open_song" | "add_song" | "assign_rig" | "prepare_song" => {
                 if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
                     return tool_err(format!("{} needs the running app (kabelsalat mcp --attach)", args.action));
                 }
@@ -6381,7 +6453,7 @@ impl McpServer {
             }
             "set_show_control" => self.set_show_control(&args),
             other => tool_err(format!(
-                "unknown manage_setlist action '{other}' (use set_song|select_part|select_sound|seek_chord|set_jumps|add_song_from_session|set_show_mode|set_show_control)"
+                "unknown manage_setlist action '{other}' (use build_song|save_song|open_song|add_song|assign_rig|prepare_song|set_song|select_part|select_sound|seek_chord|set_jumps|add_song_from_session|set_show_mode|set_show_control)"
             )),
         }
     }
@@ -6567,7 +6639,7 @@ impl McpServer {
 #[tool_router]
 impl McpServer {
     /// Read-only state and catalog inspection across the live rack, engine, plugins, mixer, MIDI, setlist, and config.
-    #[tool(name = "inspect", description = "Inspect kabelsalat state or plugin catalogs (read-only). Set `what` to: graph | status | engine_info | rigs | channels | plugins | midi_fx | plugin_details | params | sessions | rig_presets | fx_chains | sends | output_routes | strip_knobs | matrix | cc_maps | instrument_profiles | setlist | show_controls | keyboard | macros | audio_outputs | audio_devices | midi_clock | plugin_folders | config.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "inspect", description = "Inspect kabelsalat state or plugin catalogs (read-only). Set `what` to: graph | status | engine_info | rigs | channels | plugins | midi_fx | plugin_details | params | sessions | songs | song_checks | rig_presets | fx_chains | sends | output_routes | strip_knobs | matrix | cc_maps | instrument_profiles | setlist | show_controls | keyboard | macros | audio_outputs | audio_devices | midi_clock | plugin_folders | config.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn inspect(&self, Parameters(args): Parameters<InspectArgs>) -> Result<CallToolResult, McpError> {
         self.handle_inspect(args)
     }
@@ -6603,7 +6675,7 @@ impl McpServer {
     }
 
     /// Manage live setlist songs/parts, Show mode, and pedal/MIDI show controls.
-    #[tool(name = "manage_setlist", description = "Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_setlist", description = "Build a finished song offline with build_song(spec), using named rack presets and absolute paths. Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: build_song | save_song | open_song | add_song | assign_rig | prepare_song | set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_setlist(&self, Parameters(args): Parameters<ManageSetlistArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_setlist(args)
     }
@@ -6771,6 +6843,12 @@ Never wire a cable directly into a bus node (it has no input port).
 or `bus` to numbered channels (e.g. `output=3` for 3-4, `mono=true` for 3 alone) on a multi-channel interface.
 
 ## Setlists, Show mode & live safety
+- Prepare finished songs for the musician. Look up saved presets with `inspect(what=\"rig_presets\")` and files with `inspect(what=\"songs\")`. \
+Use `manage_setlist(action=\"build_song\", spec=..., check_only=true)` with a name, absolute backing/ChordPro/timing paths and parts. \
+Each part names its rigs by saved preset and can start at at_seconds or a one-based at_chord. Reuse a preset across parts. \
+After validation, omit check_only to write the package. Verify with `inspect(what=\"songs\", query=<exact name>)`. \
+Building, reading and checking a file leave the live set untouched. Only replace an existing file when requested. \
+In the attached app, open_song replaces the working set, add_song appends, prepare_song cues silently, and inspect(what=\"song_checks\") checks the set.
 - `inspect(what=\"setlist\")`, `manage_setlist(action=\"set_song\")`, and `manage_setlist(action=\"select_part\")` \
 switch songs and parts without cutting held notes or effect tails (supporting per-part key splits, transpose, \
 and stored knob recalls). `manage_setlist(action=\"add_song_from_session\")` shares identical instrument instances across songs.
@@ -6920,9 +6998,9 @@ impl McpServer {
             .with_title("Mix & Routing Check"),
             Prompt::new(
                 "setup-setlist",
-                Some("Build a live setlist with songs, parts, key splits, and show controls"),
+                Some("Build finished song files from backing tracks, chord charts and rack presets, then prepare a live set"),
                 Some(vec![PromptArgument::new("songs")
-                    .with_description("Song list or part structure (e.g. 'Song 1: Verse/Chorus/Solo; Song 2: Intro/Main')")
+                    .with_description("Recordings, charts, timing files, sounds and parts, or names of finished library songs")
                     .with_required(false)]),
             )
             .with_title("Set Up Live Setlist"),
@@ -7012,14 +7090,15 @@ impl McpServer {
             "setup-setlist" => {
                 let songs_line = match arg("songs") {
                     Some(s) => format!("Requested structure: {s}.\n"),
-                    None => "Inspect the current racks and organize them into a clean live setlist.\n".into(),
+                    None => "Inspect saved songs and racks, then prepare the requested live set.\n".into(),
                 };
                 let text = format!(
                     "Set up a live performance setlist in kabelsalat.\n{songs_line}\n\
                      Workflow:\n\
-                     1. Read `kabelsalat://rigs`, `kabelsalat://setlist`, and `inspect(what=\"show_controls\")`.\n\
-                     2. Create or update songs and parts via `manage_setlist(action=\"set_song\")` (or import saved sessions via `manage_setlist(action=\"add_song_from_session\")` to share identical plugin instances), configuring per-part key ranges, transpose, levels, and stored knobs.\n\
-                     3. Bind any requested pedals/footswitches with `manage_setlist(action=\"set_show_control\", show_action=...)`, and verify routing via `manage_setlist(action=\"select_part\")`."
+                     1. Inspect songs, rig_presets, setlist and show_controls. Read existing songs with inspect(what=\"songs\", query=<name>).\n\
+                     2. Prepare new files using manage_setlist(action=\"build_song\", spec=..., check_only=true). Supply name, absolute backing, chart_file and timing_file paths as available, plus parts with a name and rigs. Reference each saved rack by preset. Set splits, levels and transpose per part. For recorded cues use at_seconds or at_chord (one-based printed chord). Leave manual_start on.\n\
+                     3. Resolve diagnostics, build without check_only and inspect the saved file. Use save_song for an arrangement already in the app. Preserve the running set unless asked to change it.\n\
+                     4. In the attached app, open_song starts a new set, add_song appends, and prepare_song cues silently. Bind requested pedals using set_show_control. Check inspect(what=\"song_checks\") and report any unavailable audio, inputs or plugins."
                 );
                 Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
                     .with_description("Build a live setlist with parts, splits, and show controls"))
@@ -7327,6 +7406,7 @@ pub fn run() -> anyhow::Result<()> {
         instrument_bound: Vec::new(),
         midi_input_names: crate::config::load_midi_input_names(),
         hw_ports: Default::default(),
+        songs_dir: crate::config::libraries::Library::Songs.load(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         open_session: None,
@@ -7379,6 +7459,7 @@ pub fn run_attach() -> anyhow::Result<()> {
         instrument_bound: Vec::new(),
         midi_input_names: crate::config::load_midi_input_names(),
         hw_ports: Default::default(),
+        songs_dir: crate::config::libraries::Library::Songs.load(),
         rig_presets_dir: crate::session::rig_presets_dir(),
         sessions_dir: default_sessions_dir(),
         open_session: None,
@@ -7501,6 +7582,7 @@ mod tests {
         instrument_bound: Vec::new(),
             midi_input_names: crate::config::load_midi_input_names(),
             hw_ports: Default::default(),
+            songs_dir: crate::config::libraries::Library::Songs.default_dir(),
             rig_presets_dir: {
                 let dir = std::env::var_os("CARGO_TARGET_DIR")
                     .map(std::path::PathBuf::from)
@@ -8320,6 +8402,65 @@ mod tests {
     }
 
     #[test]
+    fn headless_agent_builds_and_reads_a_song_without_replacing_the_engine_graph() {
+        let (server, _engine) = local_server();
+        let dir = std::env::temp_dir().join(format!("ksalat-agent-build-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        server.state.lock().unwrap().songs_dir = dir.clone();
+        let edit = |v| server.manage_setlist(Parameters(serde_json::from_value(v).unwrap()));
+        let path = dir.join("song.wav");
+        let clip = crate::analysis::Clip { sample_rate: 48000, channels: 1, samples: vec![0.1; 48000] };
+        std::fs::write(&path, clip.wav()).unwrap();
+        let request = json!({"action":"build_song","spec":{
+            "name":"Solo","backing":path, "notes":"[G]First", "chart_timing":"seconds\tchord\n0.1\tG",
+            "parts":[{"name":"Main","rigs":[]}]}});
+        let saved = tool_json(&edit(request.clone()));
+        assert_eq!(saved["written"], true);
+        assert_eq!(saved["duration"], 1.0);
+        assert_eq!(edit(request).unwrap().is_error,Some(true));
+        let query = serde_json::from_value(json!({"what":"songs","query":"Solo"})).unwrap();
+        let info = tool_json(&server.inspect(Parameters(query)));
+        assert_eq!(saved["song"],info["song"]);
+        assert_eq!(info["song"]["backing"], "audio/song.wav");
+        assert!(server.state.lock().unwrap().setlist.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn song_playback_options_roundtrip_and_reject_bad_markers_atomically() {
+        let (server, _engine) = local_server();
+        let edit = |v| server.manage_setlist(Parameters(serde_json::from_value(v).unwrap()));
+        let added = tool_json(&edit(json!({
+            "action":"set_song", "name":"Solo", "backing_gain":0.45, "follow_parts":true,
+            "parts":[{"name":"Intro"},{"name":"Solo","at_seconds":1.5}]
+        })));
+        let song = &added["songs"][0];
+        assert_eq!(song["manual_start"], true);
+        assert_eq!(song["follow_parts"], true);
+        assert_eq!(song["parts"][1]["at_seconds"], 1.5);
+        assert!((song["backing_gain"].as_f64().unwrap() - 0.45).abs() < 0.0001);
+        for bad in [
+            json!({"action":"set_song","name":"Bad","song":0,"backing_gain":1.1}),
+            json!({"action":"set_song","name":"Bad","song":0,"parts":[{"name":"Intro","at_seconds":-1.0}]}),
+            json!({"action":"set_song","name":"Bad","song":0,"parts":[
+                {"name":"Intro","at_seconds":0.0}, {"name":"Verse","at_seconds":0.0}]}),
+        ] {
+            assert_eq!(edit(bad).unwrap().is_error, Some(true));
+            assert_eq!(tool_json(&server.get_setlist())["songs"], added["songs"]);
+        }
+        let reset = tool_json(&edit(json!({
+            "action":"set_song","song":0,"manual_start":false,"backing_gain":null,"follow_parts":false
+        })));
+        assert!(reset["songs"][0]["backing_gain"].is_null());
+        assert_eq!(reset["songs"][0]["manual_start"], false);
+        assert_eq!(reset["songs"][0]["follow_parts"], false);
+        assert_eq!(reset["songs"][0]["parts"], song["parts"]);
+        let inspect = |v| server.inspect(Parameters(serde_json::from_value(v).unwrap()));
+        assert!(tool_json(&inspect(json!({"what":"songs"})))["songs"].is_array());
+        assert_eq!(inspect(json!({"what":" song_checks "})).unwrap().is_error, Some(true));
+    }
+
+    #[test]
     fn setlist_tools_drive_engine_headless() {
         let (server, mut engine) = local_server();
         let mut buf = vec![0.0f32; 480 * 2];
@@ -8335,6 +8476,7 @@ mod tests {
                 SetlistPartArg {
                     name: "Verse".into(),
                     rigs: Some(vec![SetlistPartRigArg { rig: 0, key_lo: Some(36), key_hi: Some(84), transpose: Some(0), level: Some(0.9), pan: Some(-0.25) }]),
+                    at_seconds: None,
                     capture_knobs: None,
                 },
                 SetlistPartArg {
@@ -8342,6 +8484,7 @@ mod tests {
                     rigs: Some(vec![SetlistPartRigArg {
                         rig: 1, key_lo: Some(48), key_hi: Some(96), transpose: Some(12), level: Some(0.8), pan: Some(0.25),
                     }]),
+                    at_seconds: None,
                     capture_knobs: None,
                 },
             ]),
@@ -8393,6 +8536,7 @@ mod tests {
             parts: Some(vec![SetlistPartArg {
                 name: "Solo".into(),
                 rigs: Some(vec![SetlistPartRigArg { rig: 99, key_lo: None, key_hi: None, transpose: None, level: None, pan: None }]),
+                at_seconds: None,
                 capture_knobs: None,
             }]),
             ..Default::default()

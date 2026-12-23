@@ -284,7 +284,7 @@ impl DemoApp {
             "play",
             play_label,
             State::Primary,
-            "Play or pause the backing only. Space controls the master.",
+            "Play or pause here. Space starts or stops the backing.",
         ) {
             command = Some(if playing {
                 PlayerAction::Pause
@@ -411,7 +411,13 @@ impl DemoApp {
                 bpm: None,
             })
         } else if let Some(gain) = gain {
-            self.send_player(Command::SetPlayer { gain })
+            let result = self.send_player(Command::SetPlayer { gain });
+            if result.is_ok() && self.song_player().is_some() {
+                if let Some(pos) = self.setlist.active {
+                    self.setlist.songs[pos.song].backing_gain = Some(gain);
+                }
+            }
+            result
         } else {
             Ok(())
         };

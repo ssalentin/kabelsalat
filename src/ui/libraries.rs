@@ -23,6 +23,10 @@ impl DemoApp {
                     self.sessions_dir_override = Some(path);
                     self.confirm_session = None;
                 }
+                Library::Songs => {
+                    self.songs.dir = path;
+                    self.songs.refresh();
+                }
                 Library::Racks => {
                     self.rig_presets_dir = path;
                     self.confirm_delete_rig_preset = None;
@@ -51,6 +55,7 @@ impl DemoApp {
         for lib in Library::ALL {
             let dir = match lib {
                 Library::Sessions => self.effective_sessions_dir(),
+                Library::Songs => self.songs.dir.clone(),
                 Library::Racks => self.rig_presets_dir.clone(),
                 Library::Fx => self.fx_chains_dir.clone(),
             };

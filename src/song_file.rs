@@ -1,0 +1,262 @@
+//! Agent-authored song files. Compile a description against the saved rack
+//! library without touching a running engine, instantiating plugins, or
+//! depending on the order of the performer's current racks.
+use crate::config::libraries::{check_folder, Library};
+use crate::control::{name_str, MAX_RIGS};
+use crate::session::{RigPreset, Session};
+use crate::setlist::{ChartTimingInput, Part, PartRig, Song, StageLayout};
+use anyhow::{anyhow, ensure, Context, Result};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SongSpec {
+    /// Title and library name. One folder called <name>.ksalat-song.
+    name: String,
+    /// Original audio file. Paths are absolute over MCP and may be
+    /// relative to the description file in the song-build CLI.
+    backing: Option<PathBuf>,
+    backing_gain: Option<f32>,
+    /// Wait for Play on setlist changes (default true).
+    manual_start: Option<bool>,
+    bpm: Option<f32>,
+    time_signature: Option<Meter>,
+    stage_layout: Option<StageLayout>,
+    /// Inline ChordPro or plain text. Mutually exclusive with chart_file.
+    notes: Option<String>,
+    chart_file: Option<PathBuf>,
+    /// Inline timing data. Mutually exclusive with timing_file.
+    chart_timing: Option<ChartTimingInput>,
+    /// TSV or JSON chord timing, checked against the chart and recording.
+    timing_file: Option<PathBuf>,
+    /// Default on when any part has a time or chord cue.
+    follow_parts: Option<bool>,
+    /// In pedal order. Use an empty rigs list for a playback-only section.
+    parts: Vec<PartSpec>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Meter {
+    numerator: u8,
+    denominator: u8,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PartSpec {
+    name: String,
+    /// Start in the original recording. Use either seconds or at_chord.
+    at_seconds: Option<f64>,
+    /// One-based printed chord occurrence, excluding unprinted rests.
+    at_chord: Option<usize>,
+    rigs: Vec<RackSpec>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RackSpec {
+    /// Exact saved rack preset name. Repeating a name reuses its snapshot.
+    preset: String,
+    key_lo: Option<u8>,
+    key_hi: Option<u8>,
+    transpose: Option<i8>,
+    /// 0..1, defaults to the saved level.
+    level: Option<f32>,
+    /// -1..1, defaults to the saved pan.
+    pan: Option<f32>,
+}
+
+impl RackSpec {
+    fn resolve(&self, dir: &Path, loaded: &mut Vec<RigPreset>) -> Result<PartRig> {
+        let name = self.preset.trim();
+        let index = if let Some(i) = loaded.iter().position(|p| p.name == name) {
+            i
+        } else {
+            ensure!(loaded.len() < MAX_RIGS, "A song can use at most {MAX_RIGS} racks.");
+            let mut rack = RigPreset::load(&RigPreset::package_path(dir, name)?)
+                .with_context(|| format!("Cannot load rack preset '{name}'"))?;
+            ensure!(!rack.session.graph.nodes.is_empty(), "Rack preset '{name}' is empty.");
+            // The library filename is authoritative, also after a rename.
+            rack.name = name.to_owned();
+            loaded.push(rack);
+            loaded.len() - 1
+        };
+        let rack = &loaded[index];
+        let r = PartRig {
+            rig: index as u8,
+            key_lo: self.key_lo.unwrap_or(0),
+            key_hi: self.key_hi.unwrap_or(127),
+            transpose: self.transpose.unwrap_or(0),
+            level: self.level.unwrap_or(rack.mix.vol),
+            pan: Some(self.pan.unwrap_or(rack.mix.pan)),
+        };
+        ensure!(r.key_lo <= r.key_hi && r.key_hi <= 127, "Invalid key range for '{name}'.");
+        ensure!((-48..=48).contains(&r.transpose), "Transpose for '{name}' must be -48..48.");
+        ensure!((0.0..=1.0).contains(&r.level), "Level for '{name}' must be 0..1.");
+        ensure!(r.pan.is_some_and(|p| (-1.0..=1.0).contains(&p)), "Pan for '{name}' must be -1..1.");
+        Ok(r)
+    }
+}
+
+impl SongSpec {
+    /// Capture all dependencies before the atomic package swap. Call on the
+    /// CLI/MCP worker, never on a UI or audio callback.
+    pub(crate) fn build(
+        self,
+        base: Option<&Path>,
+        racks: &Path,
+        songs: &Path,
+        replace: bool,
+        check_only: bool,
+        history: &[Song],
+    ) -> Result<Value> {
+        let name = self.name.trim();
+        let destination = Session::song_path(songs, name)?;
+        if !check_only {
+            check_folder(songs).map_err(anyhow::Error::msg)?;
+            ensure!(
+                replace || !destination.try_exists()?,
+                "Song '{name}' already exists. Set replace explicitly to update it."
+            );
+        }
+        let resolve = |path: PathBuf| -> Result<PathBuf> {
+            let path = base.map_or_else(|| path.clone(), |dir| dir.join(&path));
+            ensure!(path.is_absolute(), "Use an absolute input path over MCP.");
+            ensure!(path.is_file(), "Missing input file '{}'.", path.display());
+            Ok(path)
+        };
+        ensure!(!self.parts.is_empty(), "A song needs a part.");
+        let mut song = Song::new(name, Vec::new());
+        song.manual_start = self.manual_start.unwrap_or(true);
+        song.backing_gain = self.backing_gain;
+        song.bpm = self.bpm;
+        song.time_sig = self
+            .time_signature
+            .map(|m| crate::transport::TimeSig::checked(m.numerator.into(), m.denominator.into()))
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
+        song.stage_layout = self.stage_layout.unwrap_or(StageLayout::Musician);
+        song.notes = match (self.chart_file, self.notes) {
+            (Some(_), Some(_)) => anyhow::bail!("Supply chart_file or notes, only one."),
+            (Some(file), None) => std::fs::read_to_string(resolve(file)?)?.trim_start_matches('\u{feff}').to_owned(),
+            (None, notes) => notes.unwrap_or_default(),
+        };
+        song.chart_timing = match (self.timing_file, self.chart_timing) {
+            (Some(_), Some(_)) => anyhow::bail!("Supply timing_file or chart_timing, only one."),
+            (Some(file), None) => ChartTimingInput::from_file(&resolve(file)?, &song.notes),
+            (None, Some(input)) => input.resolve(&song.notes),
+            (None, None) => Ok(vec![]),
+        }
+        .map_err(anyhow::Error::msg)?;
+        let mut presets = Vec::new();
+        for row in self.parts {
+            let mut part = Part::new(row.name.trim(), vec![]);
+            part.at_seconds = match (row.at_seconds, row.at_chord) {
+                (Some(_), Some(_)) => anyhow::bail!("'{}' has two start cues.", part.name),
+                (time, None) => time,
+                (None, Some(n)) => Some(
+                    n.checked_sub(1)
+                        .and_then(|i| song.chart_timing.iter().filter(|c| !c.is_rest()).nth(i))
+                        .ok_or_else(|| anyhow!("'{}' refers to missing chord {n}.", part.name))?
+                        .seconds,
+                ),
+            };
+            for spec in row.rigs {
+                let r = spec.resolve(racks, &mut presets)?;
+                ensure!(
+                    part.rigs.iter().all(|other| other.rig != r.rig),
+                    "Rack '{}' occurs twice in part '{}'.",
+                    spec.preset,
+                    part.name
+                );
+                part.set_rig(r);
+            }
+            song.parts.push(part);
+        }
+        let markers = song.parts.iter().any(|p| p.at_seconds.is_some());
+        song.follow_parts = self.follow_parts.unwrap_or(markers);
+        ensure!(!song.follow_parts || markers, "follow_parts needs a part cue.");
+        ensure!(
+            self.backing.is_some() || (!markers && song.chart_timing.is_empty()),
+            "Timed changes need a backing track."
+        );
+        let mut duration = None;
+        if let Some(file) = self.backing {
+            let file = resolve(file)?;
+            let seconds = crate::player::load_file(&file)
+                .with_context(|| format!("Cannot decode '{}'", file.display()))?
+                .duration();
+            ensure!(
+                song.chart_timing.iter().all(|c| c.seconds < seconds),
+                "Chord timing extends beyond the recording ({seconds:.3} s)."
+            );
+            for part in &song.parts {
+                ensure!(
+                    part.at_seconds.is_none_or(|t| t < seconds),
+                    "'{}' starts outside the recording ({seconds:.3} s).",
+                    part.name
+                );
+            }
+            duration = Some(seconds);
+            song.backing = Some(file.to_str().context("Audio path must be UTF-8.")?.to_owned());
+        }
+        let mut package = crate::ui::assemble_song(song, presets)?;
+        if !check_only {
+            package.setlist = package.save_with_history(&destination, true, history.iter())?;
+        }
+        let mut result = describe(&package);
+        result["path"] = json!(destination);
+        result["written"] = json!(!check_only);
+        result["duration"] = json!(duration);
+        Ok(result)
+    }
+}
+
+/// Read the finished file back without loading its plugins or selecting it.
+pub(crate) fn describe(s: &Session) -> Value {
+    let rigs: Vec<_> = s
+        .rig_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let device = s.rig_devices.get(i).copied().flatten().and_then(|d| s.hw_ports().get(&d));
+            let units: Vec<_> =
+                s.graph.nodes.iter().filter(|n| n.rig as usize == i).map(|n| name_str(&n.name)).collect();
+            json!({"rig":i, "name":name, "device":device, "units":units})
+        })
+        .collect();
+    json!({"name":s.name, "song":s.setlist.songs[0], "rigs":rigs})
+}
+
+pub(crate) fn inspect(dir: &Path, query: Option<&str>) -> Result<Value> {
+    if let Some(name) = query {
+        let path = Session::song_path(dir, name)?;
+        let mut info = Session::preview_song(&path, describe)?;
+        info["path"] = json!(path);
+        Ok(info)
+    } else {
+        Ok(json!({"songs": crate::session::list_songs(dir), "dir":dir}))
+    }
+}
+
+pub(crate) fn run_cli(args: &[String]) -> Result<()> {
+    let usage = "usage: kabelsalat song-build <description.json> [--check | --replace]";
+    let (input, rest) = args.split_first().context(usage)?;
+    ensure!(rest.is_empty() || rest == ["--check"] || rest == ["--replace"], "{usage}");
+    let file = std::path::absolute(input)?;
+    let spec: SongSpec = serde_json::from_slice(&std::fs::read(&file)?)?;
+    let result = spec.build(
+        file.parent(),
+        &Library::Racks.load(),
+        &Library::Songs.load(),
+        rest == ["--replace"],
+        rest == ["--check"],
+        &[],
+    )?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}

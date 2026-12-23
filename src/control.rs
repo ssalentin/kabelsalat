@@ -1194,6 +1194,9 @@ fn de_rig_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(NodeId, bool
 /// independent of tempo synchronization, and never move the master clock.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PlayerAction {
+    /// A physical press. Resolve against the live player, even if a second
+    /// press arrived before the UI could see the first one.
+    Toggle,
     Play,
     Pause,
     Stop,
@@ -1274,6 +1277,8 @@ pub enum Command {
     SetShowSounds { parts: crate::show::ShowParts },
     /// The active part as an index into `SetShowParts` (`None`: no part).
     SetShowPart { part: Option<usize> },
+    /// Bind timed part changes to this song and decode request only.
+    SetShowTrack { track: Option<(usize, u64)> },
     /// Per-SOURCE strip mix (#73): pan and mute/solo on one instrument /
     /// audio-in / generator node, applied to the node's own output (post its
     /// LEVEL knob — the strip fader) before anything downstream hears it, so
@@ -1684,12 +1689,13 @@ mod tests {
                 t
             } },
             Command::SetShowParts { parts: crate::show::ShowParts::new(vec![
-                crate::show::ShowPart { song: 0, zones: [RigZone::OPEN; MAX_RIGS] },
-                crate::show::ShowPart { song: 2, zones: [RigZone { live: false, key_hi: 59, transpose: 12, ..RigZone::OPEN }; MAX_RIGS] },
+                crate::show::ShowPart { song: 0, at_seconds: None, zones: [RigZone::OPEN; MAX_RIGS] },
+                crate::show::ShowPart { song: 2, at_seconds: Some(12.5), zones: [RigZone { live: false, key_hi: 59, transpose: 12, ..RigZone::OPEN }; MAX_RIGS] },
             ]) },
             Command::SetShowPart { part: Some(1) },
+            Command::SetShowTrack { track: Some((2, 47)) },
             Command::SetShowSounds { parts: crate::show::ShowParts::new(vec![
-                crate::show::ShowPart { song: 0, zones: [RigZone::OPEN; MAX_RIGS] },
+                crate::show::ShowPart { song: 0, at_seconds: None, zones: [RigZone::OPEN; MAX_RIGS] },
             ]) },
             Command::SeekPlayer { file: 2, seconds: 1.125 },
             Command::MatrixCcMap { source: SourceId::Hardware(1), dest: 1, cc: 74, param: Some(42), target: crate::matrix::CcTarget::PluginParam, scale: Default::default() },

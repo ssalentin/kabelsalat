@@ -7,16 +7,18 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Library {
     Sessions,
+    Songs,
     Racks,
     Fx,
 }
 
 impl Library {
-    pub const ALL: [Self; 3] = [Self::Sessions, Self::Racks, Self::Fx];
+    pub const ALL: [Self; 4] = [Self::Sessions, Self::Songs, Self::Racks, Self::Fx];
 
     pub fn field(self) -> &'static str {
         match self {
             Self::Sessions => "sessions_dir",
+            Self::Songs => "songs_dir",
             Self::Racks => "rig_presets_dir",
             Self::Fx => "fx_chains_dir",
         }
@@ -25,6 +27,7 @@ impl Library {
     pub fn label(self) -> &'static str {
         match self {
             Self::Sessions => "Sessions",
+            Self::Songs => "Songs",
             Self::Racks => "Rack presets",
             Self::Fx => "FX chains",
         }
@@ -38,6 +41,7 @@ impl Library {
         };
         root.join(match self {
             Self::Sessions => "kabelsalat-sessions",
+            Self::Songs => "kabelsalat-songs",
             Self::Racks => "kabelsalat-rig-presets",
             Self::Fx => "kabelsalat-fx-chains",
         })

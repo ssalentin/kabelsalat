@@ -130,12 +130,28 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
 ### Sessions, setlist, config & UI
 
 - `session.rs` — atomic `.ksalat/` session packages (with embedded `Setlist`),
-  `.ksalat-rig` presets, `.ksalat-fxchain` chains, undo/redo `History`, and
+  `.ksalat-song` packages, `.ksalat-rig` presets, `.ksalat-fxchain` chains,
+  undo/redo `History`, and
   starter templates (`FactoryPiano`, `FactoryEpiano`, `AmbientPad`,
   `SynthLead`, `AudioInput`). `session/backings.rs` resolves package audio
   relative to the session that supplied it. The staging directory holds
   media, state and JSON before the swap. Embedded files, chart timing or
-  sound groups require session format 2. Other sessions still write format 1.
+  sound groups require at least format 2. Song start policy, playback gain and
+  part cues require format 3. Sessions without these features retain format 1.
+- `song_file.rs` compiles a typed description from the CLI or MCP into a
+  one-song package. It resolves preset names, maps chord occurrences to file
+  seconds and decodes the recording before committing the package. Attached
+  builds run on a worker and never mutate the current set or the undo stack.
+- `ui/songs.rs` and `ui/songs/` own the library, running order, checks and
+  read-only views. The reader shares the Show chart renderer and keeps its
+  own scroll position. Selecting a file or part leaves the live gates alone.
+  Export starts from the song’s parts and alternate sounds, follows sends,
+  MIDI effects and macro references, then projects the graph via `remap_session`.
+  Open creates an independent working copy. Add resolves device names, reuses
+  matching independent racks, and remaps rack, node and macro IDs before
+  applying any change. Appending songs keeps the destination’s controls and
+  output assignments. Embedded audio is collected from its source package
+  when the destination is saved.
 - `setlist.rs`, `setlist/{controls,instances,sounds,timing}.rs`, `show.rs` — gapless setlists
   with songs, parts, per-rig key ranges/transpose/levels/pan/knobs,
   `ShowInstances` matching-instrument reuse across songs, song notes / ChordPro
@@ -151,12 +167,18 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   cursor. TSV and JSON v1 both resolve to `Song.chart_timing`. A separate
   index maps printed tags to events so a rest needs no ChordPro edit.
   Show mode scopes click permission to one song and file. Seeking a chord
-  checks the file ID again on the audio thread.
+  checks the file ID again on the audio thread. With `follow_parts` enabled,
+  `ShowParts` stores a second, time-sorted index built off the audio thread.
+  `SetShowTrack` binds the active song and file generation. Each block finds
+  the last applicable marker at the file position. Marker crossings, seeks
+  and wraps use the same release-safe gates as a pedal. Mix and knob recall
+  follow in the UI. Space and the Backing track pedal toggle the player in
+  the engine, independent of the master clock.
 - `config.rs` — permanent user settings in `~/.config/kabelsalat/config.json`
   (`ShowModeConfig`, port-keyed `ShowControlsConfig`, `audio_backend`,
   `plugin_sandbox`, `midi_through`, `reopen_last_session`, `reopen_last_rig`,
   `ui_scale`, `system_ime`, `plugin_dirs`, `plugin_favorites`, `plugin_recents`).
-  `config/libraries.rs` resolves the three machine-local library folders.
+  `config/libraries.rs` resolves the four machine-local library folders.
   The open session retains its own save directory across library changes.
 - `audio_doctor.rs` & `ui/audio_doctor.rs` — non-blocking Linux audio health
   probes (PipeWire quantum/rate, `rtkit`/`RLIMIT_RTPRIO`, CPU governor, USB

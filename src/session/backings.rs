@@ -170,7 +170,12 @@ pub(super) fn stage<'a>(
         }
         by_source.insert(source, reference.to_owned());
     }
-    for song in &mut list.songs {
+    // Keep established names in the destination first. Different songs
+    // imported from the library may each own a different audio/Backing.wav,
+    // even on an ordinary session save or autosave.
+    let mut order: Vec<_> = list.songs.iter_mut().collect();
+    order.sort_by_key(|s| s.backing_package.as_deref() != Some(&target));
+    for song in order {
         let Some(source) = song.backing_file()? else {
             continue;
         };
@@ -199,7 +204,7 @@ pub(super) fn stage<'a>(
                 song.name,
                 source.display()
             );
-            let reference = if collect {
+            let reference = if collect || (song.is_embedded() && song.backing_package.as_deref() != Some(&target)) {
                 ensure!(
                     crate::player::is_backing_file(&source),
                     "Unsupported backing file: {}",

@@ -95,6 +95,14 @@ impl GraphEngine {
         };
         let start = p.section.map_or(0.0, Section::start);
         match action {
+            PlayerAction::Toggle => {
+                let next = if p.enabled && !p.finished {
+                    PlayerAction::Stop
+                } else {
+                    PlayerAction::Play
+                };
+                return self.player_transport(file, next);
+            }
             PlayerAction::SetJumps { enabled } => p.jumps_enabled = enabled,
             PlayerAction::Pause => {
                 if !p.enabled || p.finished {
@@ -132,6 +140,7 @@ impl GraphEngine {
                 p.cue_seconds = Some(start);
                 p.pos = start * p.file_sr;
                 p.seek_fade.settle();
+                self.follow_playback(true);
             }
             PlayerAction::Restart => {
                 let running = p.enabled;

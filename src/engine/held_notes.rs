@@ -471,7 +471,7 @@ fn show_commands() -> [Command; 2] {
     let parts = SONGS.iter().enumerate().map(|(song, rigs)| {
         let mut zones = [RigZone::OPEN; crate::control::MAX_RIGS];
         zones[..2].copy_from_slice(rigs);
-        crate::show::ShowPart { song, zones }
+        crate::show::ShowPart { song, at_seconds: None, zones }
     });
     [Command::SetShowControls { controls }, Command::SetShowParts { parts: crate::show::ShowParts::new(parts.collect()) }]
 }

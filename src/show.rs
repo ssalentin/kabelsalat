@@ -165,6 +165,9 @@ impl ShowControl {
 pub struct ShowPart {
     /// Its song's index: stepping stays inside a song before it moves on.
     pub song: usize,
+    /// None when the song uses manual changes or the part has no cue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_seconds: Option<f64>,
     /// What every rig takes in this part (`Song::zones_for`).
     pub zones: [RigZone; MAX_RIGS],
 }
@@ -173,17 +176,37 @@ pub struct ShowPart {
 /// not copied: the app keeps each table it sent until the engine has let go
 /// of it (`ShowSent`), so the audio thread never frees one.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ShowParts(Arc<[ShowPart]>);
+pub struct ShowParts(Arc<Prepared>);
+
+#[derive(Debug, PartialEq)]
+struct Prepared {
+    parts: Vec<ShowPart>,
+    /// Sorted by song, then source time. Pedal order stays in `parts`.
+    cues: Vec<(usize, f64, usize)>,
+}
 
 impl ShowParts {
     pub fn new(parts: Vec<ShowPart>) -> Self {
-        Self(parts.into())
+        let mut cues = Vec::new();
+        let mut first = 0;
+        for (i, p) in parts.iter().enumerate() {
+            if i == 0 || p.song != parts[i - 1].song { first = i; }
+            if let Some(at) = p.at_seconds {
+                if cues.last().is_none_or(|&(song, _, _)| song != p.song) {
+                    // Before the first explicit cue, use the opening part.
+                    cues.push((p.song, 0.0, first));
+                }
+                cues.push((p.song, at, i));
+            }
+        }
+        cues.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        Self(Arc::new(Prepared { parts, cues }))
     }
 }
 
 impl Serialize for ShowParts {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(s)
+        self.0.parts.serialize(s)
     }
 }
 
@@ -222,6 +245,9 @@ pub struct Show {
     /// The same for notes: the instruments got its note-on and no note-off.
     held_note: [[u128; 16]; MAX_HW_DEVICES as usize],
     parts: Option<ShowParts>,
+    track: Option<(usize, u64)>,
+    last_cue: Option<usize>,
+    last_position: f64,
     /// The active part, as an index into `parts`.
     part: Option<usize>,
     /// Parts the engine stepped to itself.
@@ -273,7 +299,32 @@ impl Show {
     }
 
     pub fn current_zones(&self) -> Option<[RigZone; MAX_RIGS]> {
-        Some(self.parts.as_ref()?.0.get(self.part?)?.zones)
+        Some(self.parts.as_ref()?.0.parts.get(self.part?)?.zones)
+    }
+
+    pub fn bind_track(&mut self, track: Option<(usize, u64)>) {
+        self.track = track;
+        self.last_cue = None;
+    }
+
+    /// Follow the actual decoded file, even if the UI is hidden. A manual
+    /// change lasts until the next cue, deliberate jump or loop wrap.
+    pub fn follow_track(&mut self, file: u64, pos: f64, seek: bool) -> Option<[RigZone; MAX_RIGS]> {
+        let (song, bound) = self.track?;
+        if bound == 0 || bound != file { return None; }
+        let table = &self.parts.as_ref()?.0;
+        if table.parts.get(self.part?)?.song != song { return None; }
+        let end = table.cues.partition_point(|&(s, at, _)| s < song || (s == song && at <= pos + 1e-10));
+        let &(s, _, to) = table.cues.get(end.checked_sub(1)?)?;
+        if s != song { return None; }
+        let crossed = self.last_cue != Some(to) || pos < self.last_position;
+        self.last_position = pos;
+        self.last_cue = Some(to);
+        if (!crossed && !seek) || self.part == Some(to) { return None; }
+        match self.go(to) {
+            Take::Part(zones) => Some(zones),
+            _ => None,
+        }
     }
 
     pub fn set_part(&mut self, part: Option<usize>) {
@@ -357,7 +408,7 @@ impl Show {
 
     /// The first part of song `song`; a song without one selects nothing.
     fn select_song(&mut self, song: usize) -> Take {
-        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0[..]);
+        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0.parts[..]);
         match parts.iter().position(|p| p.song == song) {
             Some(to) => self.go(to),
             None => Take::Consumed,
@@ -365,7 +416,7 @@ impl Show {
     }
 
     fn go(&mut self, to: usize) -> Take {
-        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0[..]);
+        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0.parts[..]);
         let Some(part) = parts.get(to) else { return Take::Consumed };
         self.part = Some(to);
         self.steps += 1;
@@ -376,7 +427,7 @@ impl Show {
     /// `Setlist::next_song`/`prev_song` step, no further than either end.
     /// With no part active, to the first part of the first song.
     fn step_song(&mut self, forward: bool) -> Take {
-        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0[..]);
+        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0.parts[..]);
         let starts = |q: &usize| *q == 0 || parts[*q - 1].song != parts[*q].song;
         let to = match self.part.filter(|&p| p < parts.len()) {
             None => (0..parts.len()).find(starts),
@@ -393,7 +444,7 @@ impl Show {
     /// song first, then to the next (or previous) song, no further than
     /// either end. With no part active, to the first part.
     fn step(&mut self, forward: bool) -> Take {
-        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0[..]);
+        let parts = self.parts.as_ref().map_or(&[][..], |p| &p.0.parts[..]);
         let to = match self.part.filter(|&p| p < parts.len()) {
             None => (!parts.is_empty()).then_some(0),
             Some(p) if forward => (p + 1 < parts.len()).then_some(p + 1),
@@ -411,6 +462,7 @@ impl Show {
 #[derive(Default)]
 pub struct ShowSent {
     controls: ShowControls,
+    track: Option<(usize, u64)>,
     /// Every part table the engine may still hold, the one sent last at the end.
     parts: Vec<ShowParts>,
     /// The active part as the engine knows it. Set it when the engine moved
@@ -419,6 +471,12 @@ pub struct ShowSent {
 }
 
 impl ShowSent {
+    pub fn publish_track(&mut self, track: Option<(usize, u64)>, send: impl FnOnce(Command) -> bool) {
+        if track != self.track && send(Command::SetShowTrack { track }) {
+            self.track = track;
+        }
+    }
+
     /// Publish all affected parts and refresh the currently sounding gates
     /// in a single command. Keep ownership here until the engine lets go.
     pub fn change_sounds(&mut self, setlist: &crate::setlist::Setlist, send: impl FnOnce(Command) -> bool) -> bool {
@@ -448,7 +506,7 @@ impl ShowSent {
             self.controls = controls;
         }
         self.parts.retain(|p| Arc::strong_count(&p.0) > 1);
-        let sent = self.parts.last().map_or(&[][..], |p| &p.0[..]);
+        let sent = self.parts.last().map_or(&[][..], |p| &p.0.parts[..]);
         if !setlist.iter_show_parts().eq(sent.iter().copied()) {
             let parts = ShowParts::new(setlist.show_parts());
             if send(Command::SetShowParts { parts: parts.clone() }) {
@@ -477,7 +535,7 @@ mod tests {
 
     /// Each zone table as a one-part song.
     fn songs(zones: &[[RigZone; MAX_RIGS]]) -> ShowParts {
-        ShowParts::new(zones.iter().enumerate().map(|(song, &zones)| ShowPart { song, zones }).collect())
+        ShowParts::new(zones.iter().enumerate().map(|(song, &zones)| ShowPart { song, at_seconds: None, zones }).collect())
     }
 
     fn show(controls: &[ShowControl]) -> Show {
@@ -583,7 +641,7 @@ mod tests {
             Command::SetShowControls { controls },
             Command::SetShowParts { parts },
             Command::SetShowPart { part: Some(1) },
-        ] if controls[0].is_some_and(|c| c.msg == ShowMsg::Cc(80) && c.action == ShowAction::NextPart) && parts.0.len() == 2));
+        ] if controls[0].is_some_and(|c| c.msg == ShowMsg::Cc(80) && c.action == ShowAction::NextPart) && parts.0.parts.len() == 2));
         sent.publish(&sl, |c| {
             out.push(c);
             true
@@ -697,7 +755,7 @@ mod tests {
         let zones = |n: u8| part(RigZone { transpose: n as i8, ..RigZone::OPEN }, OFF);
         // Song 0 has two parts, song 1 one, song 2 none, song 3 one.
         let parts = [(0, 0), (0, 1), (1, 2), (3, 3)];
-        s.set_parts(ShowParts::new(parts.iter().map(|&(song, z)| ShowPart { song, zones: zones(z) }).collect()));
+        s.set_parts(ShowParts::new(parts.iter().map(|&(song, z)| ShowPart { song, at_seconds: None, zones: zones(z) }).collect()));
         assert_eq!(program(&mut s, PEDAL, 3), Take::Part(zones(3)), "program 3 is song 4");
         assert_eq!(program(&mut s, PEDAL, 0), Take::Part(zones(0)), "program 0 is song 1, at its first part");
         assert_eq!(program(&mut s, PEDAL, 0), Take::Part(zones(0)), "each program change acts: it has no release");
@@ -762,7 +820,7 @@ mod tests {
     /// Parts as `song`, each with zones that name its place.
     fn songs_of(parts: &[usize]) -> ShowParts {
         let zones = |i: usize| part(RigZone { transpose: i as i8, ..RigZone::OPEN }, OFF);
-        ShowParts::new(parts.iter().enumerate().map(|(i, &song)| ShowPart { song, zones: zones(i) }).collect())
+        ShowParts::new(parts.iter().enumerate().map(|(i, &song)| ShowPart { song, at_seconds: None, zones: zones(i) }).collect())
     }
 
     #[test]

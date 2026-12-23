@@ -1529,6 +1529,7 @@ mod tests {
     fn the_setlist_view_lists_every_action_and_the_tuner_shows_over_it() {
         let mut app = DemoApp::new_with_sink(None);
         app.stage_view = StageView::Setlist;
+        app.songs.setup = true;
         app.tuner_on = true;
         let ctx = egui::Context::default();
         frame(&mut app, &ctx);
@@ -1648,6 +1649,7 @@ mod tests {
         for size in [Vec2::new(1280.0, 1000.0), Vec2::new(781.0, 950.0)] {
             let mut app = gig(false);
             app.stage_view = StageView::Setlist;
+            app.songs.setup = true;
             app.show_learn = Some(ShowAction::TapTempo);
             super::super::offline_shots::shot(&mut app, size, &dir.join(format!("show-controls-{}x{}.png", size.x, size.y)));
         }

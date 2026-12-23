@@ -60,3 +60,47 @@ fn the_engines_show_actions_run_in_the_block_and_reach_no_instrument() {
     let presses = pub_.lock().unwrap().show_presses;
     assert_eq!([ShowAction::MasterMute, ShowAction::BackingTrack, ShowAction::Panic, ShowAction::TapTempo].map(|a| presses[a as usize]), [2, 2, 1, 4]);
 }
+
+#[test]
+fn playback_cues_release_transposed_keys_and_preserve_note_off_across_closed_gates() {
+    use crate::setlist::{Part, PartRig, Setlist, Song};
+    let (mut e, mut bus) = load_two_rigs(None, None);
+    let a = synth_of(&e, 0);
+    let b = synth_of(&e, 1);
+    let (mut tx, rx) = rtrb::RingBuffer::new(2);
+    let (back, _back_rx) = rtrb::RingBuffer::new(4);
+    e.set_player_channels(rx, back);
+    let mut file = crate::player::PlayerData::from_samples(vec![0.25; 48000 * 2], 48000);
+    file.id = 7;
+    file.autoplay = false;
+    tx.push(file).unwrap();
+    pads(&mut e, &mut bus, &[ShowAction::BackingTrack]);
+    let mut song = Song::new("Live", vec![
+        Part::new("Intro", vec![PartRig::new(0), PartRig::new(1)]),
+        Part::new("Solo", vec![PartRig { transpose: 12, ..PartRig::new(0) }]),
+    ]);
+    song.follow_parts = true;
+    song.parts[1].at_seconds = Some(0.25);
+    let mut list = Setlist::default();
+    list.songs.push(song);
+    list.select(0, 0);
+    list.learn(ShowAction::BackingTrack, Some(1), ShowMsg::Note(36));
+    let mut sent = crate::show::ShowSent::default();
+    sent.publish(&list, |cmd| bus.send(cmd));
+    sent.publish_track(Some((0, 7)), |cmd| bus.send(cmd));
+    play(&mut e, &mut bus, Command::SetRigZones { zones: list.active_zones() });
+    let log = play(&mut e, &mut bus, on(60));
+    assert!(log.contains(&(a, 60, true)) && log.contains(&(b, 60, true)), "{log:?}");
+    let log = play(&mut e, &mut bus, Command::SeekPlayer { file: 7, seconds: 0.3 });
+    assert!(log.contains(&(a, 255, false)), "release before transposing: {log:?}");
+    let log = play(&mut e, &mut bus, off(60));
+    assert!(log.contains(&(b, 60, false)), "closed gate still accepts releases: {log:?}");
+    assert!(!log.iter().any(|entry| entry.2));
+    hit(&mut e, &mut bus, 36);
+    assert!(e.player_pub().enabled);
+    assert_eq!(play(&mut e, &mut bus, on(61)), [(a, 73, true)]);
+    let log = hit(&mut e, &mut bus, 36);
+    assert!(!e.player_pub().enabled);
+    assert!(log.contains(&(a, 255, false)), "pedal stop returns to original pitch: {log:?}");
+    assert!(!play(&mut e, &mut bus, off(61)).iter().any(|entry| entry.2));
+}

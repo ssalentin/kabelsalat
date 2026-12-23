@@ -40,6 +40,9 @@ use crate::engine::GraphPub;
 /// One UI-owned tool call queued for the app frame: (tool, args, reply).
 pub type UiRequest = (String, Value, std::sync::mpsc::Sender<String>);
 
+/// Reading a compressed recording and staging a package can take several seconds.
+pub const SONG_BUILD_WAIT: Duration = Duration::from_secs(120);
+
 /// Requests the running app executes on its UI thread (`DemoApp::exec_tool`)
 /// — e.g. load_sound, whose synth state only the app's main thread owns.
 pub static UI_INBOX: Mutex<Vec<UiRequest>> = Mutex::new(Vec::new());
@@ -565,13 +568,16 @@ fn handle_line_full(
         Some("ui") => {
             let tool = req.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
             let args = req.get("args").cloned().unwrap_or(json!({}));
-            // Audio doctor probes devices/engine: allow more than one frame.
-            let wait = Duration::from_secs(if tool == "audio_doctor" {
-                15
+            let building = tool == "manage_setlist" && args["action"] == "build_song";
+            let wait = if building {
+                SONG_BUILD_WAIT
+            } else if tool == "audio_doctor" {
+                Duration::from_secs(15)
             } else {
-                5
-            });
+                Duration::from_secs(5)
+            };
             match ui_call_within(tool, args, wait) {
+                Ok(text) if building && text.starts_with("error:") => err_reply(text),
                 Ok(text) => json!({"ok": true, "data": text}),
                 Err(e) => err_reply(e),
             }
@@ -780,7 +786,12 @@ pub fn connect() -> anyhow::Result<UnixStream> {
 /// Tool calls are sequential, so a fresh connection per request is simple
 /// and robust (the server handles connections sequentially).
 pub fn request(req: &Value) -> anyhow::Result<Value> {
-    request_within(req, Duration::from_secs(5))
+    let wait = if req["op"] == "ui" && req["tool"] == "manage_setlist" && req["args"]["action"] == "build_song" {
+        SONG_BUILD_WAIT
+    } else {
+        Duration::from_secs(5)
+    };
+    request_within(req, wait)
 }
 
 /// `request` for a call that takes longer than a tool call usually does.

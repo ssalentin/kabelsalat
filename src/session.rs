@@ -54,13 +54,15 @@ use crate::engine::{RigMix, P_LEVEL, P_MIX, P_TIME, P_VOL, P_WARM};
 
 /// On-disk format version. Bump on breaking layout changes; `load` rejects
 /// versions it does not understand with a plain-language error.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 /// The manifest inside a package.
 pub const SESSION_FILE: &str = "session.json";
 /// Subdirectory holding opaque plugin state blobs.
 pub const STATE_DIR: &str = "state";
 /// Package directory extension.
 pub const PACKAGE_EXT: &str = "ksalat";
+/// A one-song session with its own audio and only the racks it needs.
+pub const SONG_EXT: &str = "ksalat-song";
 /// The manifest inside a single-rig preset package.
 pub const RIG_PRESET_FILE: &str = "rig.json";
 /// Package directory extension for single-rig presets.
@@ -324,8 +326,13 @@ impl Session {
     /// names, mixer strips, and setlist; the session name is not compared,
     /// nor are the port names, which a device plugged in later only adds to.
     pub fn same_content(&self, other: &Session) -> bool {
+        self.states == other.states && self.same_content_except_plugin_state(other)
+    }
+
+    /// Song imports compare plugin patches separately because some hosts
+    /// include transport metadata in an otherwise identical instrument.
+    pub(crate) fn same_content_except_plugin_state(&self, other: &Session) -> bool {
         self.params == other.params
-            && self.states == other.states
             && self.matrix == other.matrix
             && self.rig_names == other.rig_names
             && self.strips == other.strips
@@ -738,6 +745,39 @@ impl Session {
         validate_package_path(parent, name, PACKAGE_EXT, "session")
     }
 
+    pub fn song_path(parent: &Path, name: &str) -> Result<PathBuf> {
+        validate_package_path(parent, name, SONG_EXT, "song")
+    }
+
+    pub fn load_song(parent: &Path, name: &str) -> Result<Session> {
+        Self::load_song_file(&Self::song_path(parent, name)?)
+    }
+
+    pub fn load_song_file(package: &Path) -> Result<Session> {
+        Self::read_song_file(package, StateRead::Full)
+    }
+
+    /// Browsing needs only the validated manifest. Keep this temporary
+    /// representation local so it can't accidentally be opened or saved.
+    pub(crate) fn preview_song<T>(package: &Path, describe: impl FnOnce(&Self) -> T) -> Result<T> {
+        let session = Self::read_song_file(package, StateRead::CheckFiles)?;
+        Ok(describe(&session))
+    }
+
+    fn read_song_file(package: &Path, read: StateRead) -> Result<Session> {
+        if package.extension().is_none_or(|ext| ext != SONG_EXT) {
+            bail!("Choose a .ksalat-song folder.");
+        }
+        let session = Self::load_from_dir(package, SESSION_FILE, FORMAT_VERSION, "song", read)?;
+        let [song] = session.setlist.songs.as_slice() else {
+            bail!("A saved song must contain exactly one song.");
+        };
+        if song.parts.iter().flat_map(|p| &p.rigs).any(|r| !session.graph.nodes.iter().any(|n| n.rig == r.rig)) {
+            bail!("A rack used by '{}' is missing.", song.name);
+        }
+        Ok(session)
+    }
+
     /// Atomically save into the package directory `package` (e.g.
     /// `~/sessions/My Song.ksalat`). The previous package, if any, is replaced
     /// wholesale and is never modified in place; on any error it stays intact.
@@ -764,7 +804,10 @@ impl Session {
             // could also delete audio during its next whole-package swap.
             let extended = setlist.songs.iter().any(|song|
                 song.is_embedded() || !song.chart_timing.is_empty() || !song.sound_variants.is_empty());
-            self.write_to_dir(staging, &setlist, if extended { FORMAT_VERSION } else { 1 })
+            let playback = setlist.songs.iter().any(|song| song.manual_start
+                || song.backing_gain.is_some() || song.follow_parts
+                || song.parts.iter().any(|part| part.at_seconds.is_some()));
+            self.write_to_dir(staging, &setlist, if playback { FORMAT_VERSION } else if extended { 2 } else { 1 })
         })?;
         Ok(setlist)
     }
@@ -808,7 +851,7 @@ impl Session {
     /// exactly as saved; the caller restores blobs via `ClapVoiceMain::load_state`
     /// and re-issues knob values as `SetParam` commands.
     pub fn load(package: &Path) -> Result<Session> {
-        Self::load_from_dir(package, SESSION_FILE, FORMAT_VERSION, "session")
+        Self::load_from_dir(package, SESSION_FILE, FORMAT_VERSION, "session", StateRead::Full)
     }
 
     fn load_from_dir(
@@ -816,6 +859,7 @@ impl Session {
         manifest_file: &str,
         expected_format: u32,
         kind: &str,
+        read: StateRead,
     ) -> Result<Session> {
         let manifest_path = package.join(manifest_file);
         let text = fs::read_to_string(&manifest_path).with_context(|| {
@@ -834,7 +878,7 @@ impl Session {
                 expected_format
             );
         }
-        let states = read_state_files(package, &manifest.states, kind)?;
+        let states = read_state_files(package, &manifest.states, kind, read)?;
         let rig_types = rig_types_of(&manifest);
         let mut setlist = manifest.setlist;
         backings::bind(&mut setlist, package)?;
@@ -959,11 +1003,18 @@ fn write_state_files(dir: &Path, states: &[PluginState]) -> Result<Vec<StateRef>
     Ok(refs)
 }
 
-fn read_state_files(package: &Path, refs: &[StateRef], kind: &str) -> Result<Vec<PluginState>> {
+enum StateRead { Full, CheckFiles }
+
+fn read_state_files(package: &Path, refs: &[StateRef], kind: &str, read: StateRead) -> Result<Vec<PluginState>> {
     let mut states = Vec::new();
     for r in refs {
-        let rel = safe_relative(&r.file)?;
-        let data = fs::read(package.join(&rel)).with_context(|| {
+        let path = package.join(safe_relative(&r.file)?);
+        let data = match read {
+            StateRead::Full => fs::read(&path),
+            StateRead::CheckFiles => fs::metadata(&path).and_then(|meta| {
+                if meta.is_file() { Ok(Vec::new()) } else { Err(std::io::ErrorKind::InvalidData.into()) }
+            }),
+        }.with_context(|| {
             format!(
                 "The {kind} is missing its plugin state file '{}' (node {}).",
                 r.file, r.node
@@ -1452,7 +1503,7 @@ impl RigPreset {
                 RIG_PRESET_FORMAT_VERSION
             );
         }
-        let states = read_state_files(package, &manifest.states, "saved rack")?;
+        let states = read_state_files(package, &manifest.states, "saved rack", StateRead::Full)?;
         let mut session = Session::new(manifest.name.clone(), manifest.graph);
         for p in manifest.params {
             session.set_param(p.node, p.param, p.value);
@@ -1547,6 +1598,10 @@ pub fn delete_fx_chain(dir: &Path, name: &str) -> Result<()> {
 /// Sorted list of saved rig preset names in `dir`.
 pub fn list_rig_presets(dir: &Path) -> Vec<String> {
     list_packages(dir, RIG_PRESET_EXT)
+}
+
+pub fn list_songs(dir: &Path) -> Vec<String> {
+    list_packages(dir, SONG_EXT)
 }
 
 fn list_packages(dir: &Path, ext: &str) -> Vec<String> {

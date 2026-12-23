@@ -87,6 +87,10 @@ impl PartRig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     pub name: String,
+    /// Optional cue in the original recording. Stays with this part when
+    /// the performer changes the order used by the pedal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_seconds: Option<f64>,
     /// Default rigs for this part. A song's sound choice can take a listed
     /// rig's place. Closed gates still pass releases and let tails ring out.
     #[serde(default)]
@@ -109,6 +113,7 @@ impl Part {
     pub fn new(name: impl Into<String>, rigs: Vec<PartRig>) -> Self {
         Self {
             name: name.into(),
+            at_seconds: None,
             rigs,
             params: Vec::new(),
             plugin_params: Vec::new(),
@@ -195,6 +200,16 @@ impl StageLayout {
     fn is_split(&self) -> bool { *self == Self::Split }
 }
 
+pub(crate) fn check_part_times(parts: &[Part]) -> Result<(), String> {
+    let mut cues = std::collections::BTreeSet::new();
+    for at in parts.iter().filter_map(|p| p.at_seconds) {
+        if !at.is_finite() || at < 0.0 || !cues.insert(at.abs().to_bits()) {
+            return Err("Part times must be distinct, non-negative seconds.".into());
+        }
+    }
+    Ok(())
+}
+
 /// One song in the [`Setlist`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Song {
@@ -213,6 +228,15 @@ pub struct Song {
     /// External absolute path or a package-relative audio/<file> reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<String>,
+    /// Older setlists start the backing on song changes. A song prepared
+    /// for a manual start waits for Play or the backing-track pedal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_gain: Option<f32>,
+    /// Follow explicit part cues, independently of chart scrolling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_parts: bool,
     /// Origin of an embedded file. Never serialize machine-specific roots.
     #[serde(skip)]
     pub(crate) backing_package: Option<std::path::PathBuf>,
@@ -230,6 +254,12 @@ pub struct Song {
 }
 
 impl Song {
+    /// Prepared songs have a predictable level even if the previous track
+    /// was muted or very loud. Keep the shared level for legacy setlists.
+    pub(crate) fn playback_gain(&self, previous: f32) -> f32 {
+        self.backing_gain.unwrap_or(if self.manual_start || previous <= 0.0 { 0.8 } else { previous })
+    }
+
     pub fn new(name: impl Into<String>, parts: Vec<Part>) -> Self {
         Self {
             name: name.into(),
@@ -238,6 +268,9 @@ impl Song {
             time_sig: None,
             parts,
             backing: None,
+            manual_start: false,
+            backing_gain: None,
+            follow_parts: false,
             backing_package: None,
             notes: String::new(),
             chart_timing: Vec::new(),
@@ -498,7 +531,11 @@ impl Setlist {
             .iter()
             .enumerate()
             .flat_map(|(i, song)| {
-                song.parts.iter().map(move |part| ShowPart { song: i, zones: song.zones_for(part) })
+                song.parts.iter().map(move |part| ShowPart {
+                    song: i,
+                    at_seconds: if song.follow_parts { part.at_seconds } else { None },
+                    zones: song.zones_for(part),
+                })
             })
     }
 
@@ -763,6 +800,7 @@ impl Setlist {
         let s = self.songs.get_mut(song)?;
         let mut copy = s.parts.get(index)?.clone();
         copy.name = format!("{} copy", copy.name);
+        copy.at_seconds = None;
         let at = index + 1;
         s.parts.insert(at, copy);
         if let Some(pos) = &mut self.active {
@@ -950,6 +988,10 @@ impl Setlist {
             if song.parts.is_empty() {
                 bail!("Setlist song '{}' needs at least one part.", song.name);
             }
+            if song.backing_gain.is_some_and(|gain| !(0.0..=1.0).contains(&gain)) {
+                bail!("Song '{}' needs a playback level between 0 and 1.", song.name);
+            }
+            if let Err(e) = check_part_times(&song.parts) { bail!("Song '{}'. {e}", song.name); }
             if let Err(message) = sounds::check_layout(&song.sound_variants, |rig| graph.nodes.iter().any(|n| n.rig == rig)) {
                 bail!("Setlist song '{}'. {message}", song.name);
             }

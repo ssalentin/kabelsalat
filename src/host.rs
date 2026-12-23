@@ -3410,6 +3410,25 @@ pub fn patch_name_from_state(state: &[u8]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// Surge writes the host BPM on every save. Compare the rest of the sub3
+/// container verbatim, including the wavetable payload. Only the XML size
+/// (bytes 4..8) and this one numeric field are allowed to differ. Never
+/// rewrite a plugin's saved state or infer equality from a patch name.
+pub(crate) fn same_surge_patch(a: &[u8], b: &[u8]) -> bool {
+    fn parts(data: &[u8]) -> Option<(&[u8], &[u8])> {
+        if !data.starts_with(b"sub3") { return None; }
+        let len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+        let xml = std::str::from_utf8(data.get(32..32usize.checked_add(len)?)?).ok()?;
+        let tag = r#"<tempoOnSave v=""#;
+        let start = xml.find(tag)? + tag.len();
+        let end = start + xml[start..].find(r#"" />"#)?;
+        let bpm = xml[start..end].parse::<f64>().ok()?;
+        if !bpm.is_finite() { return None; }
+        Some((&data[8..32 + start], &data[32 + end..]))
+    }
+    parts(a).zip(parts(b)).is_some_and(|(x, y)| x == y)
+}
+
 /// Surge `.fxp` → the CLAP state blob `ClapVoiceMain::load_state` takes: an
 /// fxp is a 60-byte VST2 fxChunkSet header ("CcnK"… "FPCh"… chunk size)
 /// followed by the same `sub3` chunk Surge saves as its CLAP state.

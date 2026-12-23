@@ -6,6 +6,7 @@ kabelsalat is built for keyboardists, synth players, and live performers who wan
 
 ## What kabelsalat IS
 
+- **Play along with a prepared song.** Open a song with its recording, chart and instrument racks ready to play. Start it with Space or a pedal. Change sounds by hand or let the recording cue each part.
 - **A tactile, two-sided live rack:** Play on the front (knobs, switches, macros, scene morph, meters) and press **Tab** to flip to the back and patch audio and MIDI with physics-simulated cables that sag, swing, and pulse with live signal.
 - **Multi-format, crash-isolated plugin hosting:** Host **CLAP**, **LV2**, and **VST3** (native Linux and yabridge-bridged Windows `.vst3`) instruments, effects, and MIDI FX. Every hosted plugin runs in its own shared-memory `plugin-worker` sandbox so a crash or hang silences only that strip and restarts cleanly without interrupting the show. Built-in factory instruments (piano, electric piano, drums) and built-in DSP utilities work with zero external plugins.
 - **Multi-rack performance & MIDI matrix:** Run up to 32 independent racks simultaneously — or switch to *Only the shown rack plays* for silent ring-out sleep — fed from hardware controllers, instrument profiles, or the docked on-screen keyboard through a MIDI matrix with splits, channels, transpose, velocity ranges, MIDI FX strips, CC learn, and MIDI clock in/out.

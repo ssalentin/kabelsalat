@@ -504,6 +504,7 @@ impl ShowMode {
                         Pick::B { .. } => "Choose the first chord after the loop or B at end",
                         Pick::Idle if chart.detached => "Manual scroll",
                         Pick::Idle if self.jumps_enabled => "Click a chord or bar to jump",
+                        Pick::Idle if self.file_song.is_none() => "F2 for jumps and loops",
                         Pick::Idle => "Enable Jumps to seek",
                     };
                     format!("{}     ·     {hint}", at.written)

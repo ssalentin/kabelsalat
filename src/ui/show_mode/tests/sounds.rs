@@ -299,6 +299,8 @@ fn sound_editor_groups_only_matching_racks_and_round_trips_the_song_and_port_nam
     let ctx = egui::Context::default();
     let size = Vec2::new(1600.0, 1000.0);
     settle(&mut app, &ctx, size);
+    press(&mut app, &ctx, size, "Setup…");
+    settle(&mut app, &ctx, size);
     press(&mut app, &ctx, size, "Sound choices · Set up");
     for _ in 0..15 {
         frame(&mut app, &ctx, size, vec![]);

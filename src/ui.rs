@@ -180,6 +180,8 @@ use crate::theme::{alpha, mix};
 mod show_controls;
 mod macros_ui;
 mod show_mode;
+mod songs;
+pub(crate) use songs::assemble_song;
 mod song_sounds;
 mod song_timing;
 mod instruments;
@@ -1162,7 +1164,11 @@ fn remap_session(
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     let rules: Vec<SavedRule> = rules.into_iter()
-        .filter_map(|mut r| { r.dest = remap(r.dest)?; Some(r) })
+        .filter_map(|mut r| {
+            r.dest = remap(r.dest)?;
+            if let SourceId::MidiFx(node) = &mut r.source { *node = remap(*node)?; }
+            Some(r)
+        })
         .collect();
     if !rules.is_empty() {
         ns.set_matrix(serde_json::to_value(&rules).ok());
@@ -1800,6 +1806,7 @@ fn view_tooltip(view: StageView) -> &'static str {
         StageView::Mixer => "Mixer · key M",
         StageView::Matrix => "Matrix · key N",
         StageView::Setlist => "Setlist · key F12",
+        StageView::Songs => "Songs · Ctrl+F12",
         StageView::Plugins => "Plugins · key B",
         StageView::Settings => "Settings · key ,",
         StageView::Sessions => "Sessions",
@@ -2734,12 +2741,23 @@ struct Autosave {
     saved: Option<crate::session::Session>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SongStart {
+    /// A file or song was opened explicitly. Cue it at zero.
+    Prepare,
+    /// Setlist navigation follows the song's saved auto-start preference.
+    Follow,
+    /// An explicit Space press on an as-yet inactive song.
+    Play,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum StageView {
     #[default]
     Rack,
     Matrix,
     Mixer,
+    Songs,
     Setlist,
     Sessions,
     Plugins,
@@ -3245,6 +3263,8 @@ enum DropAt {
 
 struct UndoSnap {
     session: crate::session::Session,
+    /// Only a step that actually opened a song crosses a document boundary.
+    song_open: Option<songs::OpenContext>,
     rigs: Vec<crate::control::RigMeta>,
     mix: [crate::engine::RigMix; crate::control::MAX_RIGS],
     active: usize,
@@ -3327,7 +3347,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
         "manage_session" => matches!(act, "save" | "set_rack_locked"),
         "route_midi" => matches!(act, "set_device_instrument" | "set_input_name"),
         "manage_setlist" => match act {
-            "set_show_mode" | "seek_chord" | "set_jumps" => true,
+            "set_show_mode" | "seek_chord" | "set_jumps" | "save_song" | "build_song" => true,
             "set_show_control" => {
                 args.get("scope")
                     .and_then(|v| v.as_str())
@@ -3409,7 +3429,7 @@ fn tool_action_allowed_when_locked(name: &str, args: &serde_json::Value) -> bool
         "patch" => act == "flip_rack",
         "manage_racks" => act == "select",
         "manage_session" => act == "set_rack_locked",
-        "manage_setlist" => matches!(act, "select_part" | "select_sound"),
+        "manage_setlist" => matches!(act, "select_part" | "select_sound" | "prepare_song"),
         "transport" => matches!(act, "play" | "stop" | "tap_tempo"),
         "play_notes" => matches!(
             act,
@@ -4178,6 +4198,7 @@ struct DemoApp {
     load_rig_dialog: Option<Option<usize>>,
     /// Rig preset storage dir (isolated per test under `cfg(test)`).
     rig_presets_dir: std::path::PathBuf,
+    songs: songs::Library,
     /// What the saved-racks gallery lists, read once when it opens (and again
     /// after a save or delete), never per frame.
     saved_racks: Option<Vec<crate::session::RigPresetSummary>>,
@@ -4410,6 +4431,9 @@ struct DemoApp {
     /// node id. The engine builds new LV2 instances on every graph load, so
     /// sessions, rig edits and undo carry it and restore it.
     lv2_states: HashMap<u32, Vec<u8>>,
+    /// Preserve opaque patches across a save on a machine that cannot load
+    /// the instrument. A default patch must not overwrite the saved sound.
+    unrestored_patches: Vec<crate::session::PluginState>,
     lv2_editor_request: Option<(u32, String, String)>,
     /// Open native LV2 plugin GUI windows hosted in-process (`KABELSALAT_SANDBOX=0`).
     lv2_guis: Vec<(u32, crate::lv2::ui::Lv2UiHandle)>,
@@ -4745,6 +4769,7 @@ impl DemoApp {
             load_rig_dialog: None,
             saved_racks: None,
             rig_presets_dir: Self::default_rig_presets_dir(),
+            songs: songs::Library::default(),
             session_rig_names: Vec::new(),
             session_rig_devices: Vec::new(),
             load_as_rigs: None,
@@ -4874,6 +4899,7 @@ impl DemoApp {
             last_lv2_rev: 0,
             lv2_loaded: Vec::new(),
             lv2_states: HashMap::new(),
+            unrestored_patches: Vec::new(),
             lv2_editor_request: None,
             lv2_guis: Vec::new(),
             lv2_sandbox_guis: Vec::new(),
@@ -4908,6 +4934,7 @@ impl DemoApp {
         self.units.clear();
         self.cables.clear();
         self.base_graph = graph.clone();
+        self.unrestored_patches.retain(|p| graph.node(p.node).and_then(|n| n.kind.hosted_plugin_id()) == Some(p.plugin_id.as_str()));
         self.lv2_states.retain(|node, _| matches!(graph.node(*node).map(|n| &n.kind), Some(NodeKind::Lv2 { .. })));
         for node in &graph.nodes {
             self.units.push(make_unit(node));
@@ -5618,7 +5645,7 @@ impl DemoApp {
         self.help_cols = vec![
             col("Play", &[
                 (&["Tab"], "flip the rack · front plays, back patches"),
-                (&["Space"], "master play / stop (every metronome)"),
+                (&["Space"], "start / stop song playback, or master when no track is assigned"),
                 (&["Shift", "T"], "tap tempo (or TAP on a metronome)"),
                 (&["Ctrl", "T"], "tuner overlay"),
                 (&["drag"], "the BPM on a metronome to set the tempo"),
@@ -5645,11 +5672,12 @@ impl DemoApp {
                 (&["Enter", "right-click"], "empty rack space: quick-add a plugin"),
                 (&["M", "F10"], "mixer view (sources → rack bus → master)"),
                 (&["N", "F11"], "MIDI matrix view"),
+                (&["Ctrl", "F12"], "song library and part assignments"),
                 (&["F12"], "setlist view"),
                 (&["V"], "keyboard dock"),
                 (&["Q"], "left rail (racks, channels & session library)"),
                 (&["Ctrl", "O"], "quick session switcher & templates"),
-                (&["Ctrl", "S"], "save current session"),
+                (&["Ctrl", "S"], "save session"),
                 (&["Ctrl", "L"], "lock / unlock the rack for editing"),
                 (&[","], "settings"),
                 (&["I"], "MIDI + performance info"),
@@ -7184,6 +7212,8 @@ impl DemoApp {
         if self.stage_view == StageView::Plugins && !self.plugins_loaded {
             self.refresh_plugins();
         }
+        if self.stage_view == StageView::Songs { self.songs.refresh(); }
+        if self.stage_view == StageView::Setlist { self.songs.setup = false; }
     }
 
     // -- agent undo -------------------------------------------------------
@@ -7193,6 +7223,7 @@ impl DemoApp {
         let rigs = self.rig_snapshot.lock().map(|s| s.rigs.clone()).unwrap_or_default();
         Some(UndoSnap {
             session,
+            song_open: None,
             rigs,
             mix: self.rig_mix,
             active: self.active_rig,
@@ -8204,7 +8235,7 @@ impl DemoApp {
         // A restored track may have been cleared or replaced since the
         // snapshot. Leave a matching live backing completely untouched.
         if self.setlist_backing_song != self.active_backing() {
-            self.load_song_backing(false);
+            self.load_song_backing(SongStart::Prepare);
         }
         if let Ok(mut s) = self.rig_snapshot.lock() {
             s.rigs = list.iter().map(|r| crate::control::RigMeta { name: r.name.clone(), midi_device: r.midi_device }).collect();
@@ -8216,6 +8247,9 @@ impl DemoApp {
         self.active_rig = usize::MAX; // force set_active_rig to regroup
         self.set_active_rig(active);
         for i in 0..list.len() { self.send_rig_mix(i); }
+        if let Some(context) = snap.song_open {
+            context.restore(self);
+        }
         self.editor_status.clear();
         Ok(())
     }
@@ -8230,6 +8264,9 @@ impl DemoApp {
         };
         let mut current = self.capture_undo().ok_or_else(|| "could not capture the current racks".to_string())?;
         current.is_agent = target.is_agent;
+        if target.song_open.is_some() {
+            current.song_open = Some(songs::OpenContext::capture(self));
+        }
         if undo { self.undo_future.push(current) } else { self.undo_past.push(current) }
         let kind = if target.is_agent { "agent change" } else { "edit" };
         self.undo_job = None; // the next agent change starts a fresh step
@@ -8317,6 +8354,11 @@ impl DemoApp {
                     }
                 }
                 rig += 1;
+            }
+        }
+        for patch in &self.unrestored_patches {
+            if s.graph.node(patch.node).and_then(|n| n.kind.hosted_plugin_id()) == Some(patch.plugin_id.as_str()) {
+                s.set_plugin_state(patch.node, &patch.plugin_id, patch.data.clone());
             }
         }
         for (&node, state) in &self.lv2_states {
@@ -8558,13 +8600,13 @@ impl DemoApp {
         let clap_nodes: Vec<u32> = self.units.iter()
             .filter(|u| matches!(u.node_kind, UnitKind::Clap))
             .map(|u| u.node_id).collect();
+        self.unrestored_patches.clear();
         for (rig, node) in clap_nodes.iter().enumerate() {
             if let Some(st) = s.plugin_state(*node) {
-                if let Some(idx) = self.clap_pool_idx(rig) {
-                    if let Some(m) = self._surge_main.get_mut(idx) {
-                        let _ = m.load_state(&st.data);
-                    }
-                }
+                let restored = self.clap_pool_idx(rig)
+                    .and_then(|i| self._surge_main.get_mut(i))
+                    .is_some_and(|m| m.load_state(&st.data).is_ok());
+                if !restored { self.unrestored_patches.push(st.clone()); }
             }
         }
         // Rewire the engine, then publish every knob value.
@@ -8684,8 +8726,8 @@ impl DemoApp {
     /// active part, then `recall_setlist_part`.
     fn apply_setlist_part(&mut self) {
         self.send_rig_zones();
-        self.publish_show();
         self.recall_setlist_part();
+        self.publish_show();
     }
 
     /// Opening a saved song should use the same clock as selecting its part,
@@ -8709,6 +8751,23 @@ impl DemoApp {
         }
     }
 
+    /// Rack faders and pan live in the part, independently of saved node
+    /// knobs. Reopening a prepared set needs these levels before the first cue.
+    fn recall_part_mix(&mut self, racks: &[crate::setlist::PartRig]) {
+        let count = self.rig_count().min(Self::MAX_RIGS);
+        for pr in racks {
+            let r = pr.rig as usize;
+            if r < count {
+                self.rig_mix[r].vol = pr.level.clamp(0.0, 1.0);
+                if let Some(pan) = pr.pan {
+                    self.rig_mix[r].pan = pan.clamp(-1.0, 1.0);
+                }
+                self.ui_mix_grace[r] = self.ui_time + 0.6;
+                self.send_rig_mix(r);
+            }
+        }
+    }
+
     /// Update the song clock, recall the song-level rigs' levels and stored
     /// knobs, and switch the rack view to the first live rig if needed.
     fn recall_setlist_part(&mut self) {
@@ -8724,16 +8783,7 @@ impl DemoApp {
         let graph = self.mirror_graph();
         let (part_rigs, part_params) = (self.setlist.recalled_rigs(), self.setlist.recalled_params(&graph));
         let n_rigs = self.rig_count();
-        for pr in &part_rigs {
-            let r = pr.rig as usize;
-            if r < n_rigs && r < Self::MAX_RIGS {
-                self.rig_mix[r].vol = pr.level.clamp(0.0, 1.0);
-                if let Some(pan) = pr.pan {
-                    self.rig_mix[r].pan = pan.clamp(-1.0, 1.0);
-                }
-                self.send_rig_mix(r);
-            }
-        }
+        self.recall_part_mix(&part_rigs);
         self.recall_part_fx_and_plugin_params(&graph);
         self.recall_knob_params(&part_params);
         // A part may supply the split for a different, selected sound.
@@ -8749,13 +8799,13 @@ impl DemoApp {
         self.session_msg = format!("{song_name} · {part_name}");
     }
 
-    /// A switch into a song that names a backing track starts it in the file
-    /// player (at its gain, or 0.8 when it is off, with loop forced off so the
+    /// A switch into a song starts or silently prepares its track in the file
+    /// player (at the saved level or current level, with loop forced off so the
     /// track stops cleanly at the end of the song); a switch to a song without
     /// one stops the track a song started (#278). Parts of the same song leave
     /// it playing.
     fn follow_song_backing(&mut self) {
-        self.load_song_backing(true);
+        self.load_song_backing(SongStart::Follow);
     }
 
     fn active_backing(&self) -> Option<(usize, String)> {
@@ -8765,17 +8815,19 @@ impl DemoApp {
         })
     }
 
-    fn load_song_backing(&mut self, autoplay: bool) {
+    fn load_song_backing(&mut self, start: SongStart) {
         let cmds: Vec<Command> = match self.active_backing() {
-            Some(t) if !autoplay || self.setlist_backing_song.as_ref() != Some(&t) => {
+            Some(t) if start != SongStart::Follow || self.setlist_backing_song.as_ref() != Some(&t) => {
                 let Some(pc) = &self.player_ctrl else { return };
+                let song = &self.setlist.songs[t.0];
+                let autoplay = start == SongStart::Play || (start == SongStart::Follow && !song.manual_start);
                 let id = if autoplay { pc.play(&t.1) } else { pc.prepare(&t.1) };
                 self.player_request = Some((id, t.1.clone()));
                 self.setlist_backing_song = Some(t);
                 self.player.loop_on = false;
                 vec![
-                    Command::SetPlayerCfg { loop_on: Some(false), sync: None, beats: None, offset: None, bpm: None },
-                    Command::SetPlayer { gain: if self.player.gain > 0.0 { self.player.gain } else { 0.8 } },
+                    Command::SetPlayerCfg { loop_on: Some(false), sync: Some(false), beats: Some(0.0), offset: Some(0.0), bpm: None },
+                    Command::SetPlayer { gain: song.playback_gain(self.player.gain) },
                 ]
             }
             None if self.setlist_backing_song.is_some() => {
@@ -8924,6 +8976,7 @@ impl DemoApp {
                 serde_json::json!({
                     "index": pi,
                     "name": p.name,
+                    "at_seconds": p.at_seconds,
                     "rigs": rigs,
                     "fx": fx,
                     "params_count": p.params.len(),
@@ -8936,6 +8989,9 @@ impl DemoApp {
                 "bpm": s.bpm,
                 "time_signature": s.time_sig.map(|t| t.to_json()),
                 "backing": s.backing,
+                "manual_start": s.manual_start,
+                "backing_gain": s.backing_gain,
+                "follow_parts": s.follow_parts,
                 "notes": s.notes,
                 "chart_timing": s.chart_timing,
                 "sound_variants": s.sound_variants,
@@ -8964,6 +9020,14 @@ impl DemoApp {
     }
 
     fn exec_setlist_song_edit(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let flag = |name| args.get(name).map(|v| v.as_bool().ok_or_else(|| format!("{name} must be a boolean"))).transpose();
+        let manual_start = flag("manual_start")?;
+        let follow_parts = flag("follow_parts")?;
+        let gain = args.get("backing_gain").map(|v| {
+            if v.is_null() { return Ok(None); }
+            let value = v.as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or("backing_gain must be 0..1 or null")?;
+            Ok::<_, String>(Some(value as f32))
+        }).transpose()?;
         let layout = args.get("stage_layout").map(|v| serde_json::from_value::<crate::setlist::StageLayout>(v.clone()))
             .transpose().map_err(|e| format!("stage_layout: {e}"))?;
         let index = args.get("song").and_then(|v| v.as_u64()).map(|n| n as usize);
@@ -9010,6 +9074,8 @@ impl DemoApp {
                 let name = item.get("name").and_then(|v| v.as_str()).map(str::trim)
                     .filter(|s| !s.is_empty()).ok_or("each part needs a non-empty name")?;
                 let mut part = Part::new(name, Vec::new());
+                part.at_seconds = item.get("at_seconds").filter(|v| !v.is_null())
+                    .map(|v| v.as_f64().ok_or("at_seconds must be a number")).transpose()?;
                 if let Some(rigs) = item.get("rigs").and_then(|v| v.as_array()) {
                     for r in rigs {
                         let rig = r.get("rig").and_then(|v| v.as_u64()).ok_or("part rack needs 'rig' index")? as usize;
@@ -9058,6 +9124,7 @@ impl DemoApp {
                 }
                 out.push(part);
             }
+            crate::setlist::check_part_times(&out)?;
             Ok(out)
         };
         let parsed_parts = match args.get("parts") {
@@ -9105,6 +9172,14 @@ impl DemoApp {
                 self.setlist.songs[idx].backing = parse_backing(v)?;
                 self.setlist.songs[idx].backing_package = None;
             }
+            if let Some(v) = manual_start { self.setlist.songs[idx].manual_start = v; }
+            if let Some(v) = follow_parts { self.setlist.songs[idx].follow_parts = v; }
+            if let Some(v) = gain {
+                self.setlist.songs[idx].backing_gain = v;
+                if self.setlist.active.is_some_and(|p| p.song == idx) && self.song_player().is_some() {
+                    let _ = self.send_player(Command::SetPlayer { gain: v.unwrap_or(0.8) });
+                }
+            }
             if let Some(notes) = notes { self.setlist.songs[idx].notes = notes.to_owned(); }
             if let Some(timing) = timing { self.setlist.songs[idx].chart_timing = timing; }
             if let Some(groups) = sounds { self.setlist.songs[idx].sound_variants = groups; }
@@ -9136,6 +9211,9 @@ impl DemoApp {
                 }
             };
             let mut song = Song::new(name, parts);
+            song.manual_start = manual_start.unwrap_or(true);
+            song.follow_parts = follow_parts.unwrap_or(false);
+            song.backing_gain = gain.flatten();
             if let Some(layout) = layout { song.stage_layout = layout; }
             if let Some(b) = args.get("bpm").and_then(|v| v.as_f64()) {
                 let b = b as f32;
@@ -9184,9 +9262,17 @@ impl DemoApp {
         // Keep all commands of one update together, but don't contend with
         // live MIDI input for the producer on every unchanged frame.
         let mut writer = None;
-        self.show_sent.publish_with_controls(controls, &self.setlist, |cmd| {
+        let mut send = |cmd| {
             writer.get_or_insert_with(|| bus.lock().unwrap_or_else(|e| e.into_inner())).send(cmd)
+        };
+        self.show_sent.publish_with_controls(controls, &self.setlist, &mut send);
+        let track = self.setlist.current().and_then(|(song, _, pos)| {
+            let (index, path) = self.setlist_backing_song.as_ref()?;
+            let (file, playing) = self.player_request.as_ref()?;
+            (song.follow_parts && song.backing.is_some() && pos.song == *index && playing == path)
+                .then_some((*index, *file))
         });
+        self.show_sent.publish_track(track, send);
     }
 
     /// Recall the part the engine stepped to on a show control (#261). The
@@ -9204,8 +9290,14 @@ impl DemoApp {
         self.show_sent.part = part;
         let Some(pos) = part.and_then(|i| self.setlist.pos_at(i)) else { return };
         if self.setlist.active != Some(pos) {
+            // A cue or pedal within the current song shouldn't turn the
+            // page while the player is reading the next song.
+            let reading = self.stage_view == StageView::Songs
+                || (self.stage_view == StageView::Setlist && !self.songs.setup);
+            if !reading || self.setlist.active.is_none_or(|old| old.song != pos.song) {
+                self.setlist_edit_song = Some(pos.song);
+            }
             self.setlist.active = Some(pos);
-            self.setlist_edit_song = Some(pos.song);
             self.rig_zones = self.setlist.active_zones();
             self.recall_setlist_part();
         }
@@ -9474,6 +9566,8 @@ impl DemoApp {
                     "plugin_details" => "inspect_plugin",
                     "params" => "list_params",
                     "sessions" => "list_sessions",
+                    "songs" => "list_songs",
+                    "song_checks" => "get_song_checks",
                     "rig_presets" => "list_rig_presets",
                     "fx_chains" => "list_fx_chains",
                     "sends" => "get_sends",
@@ -9598,6 +9692,8 @@ impl DemoApp {
             "manage_setlist" => {
                 let act = action_of()?;
                 match act {
+                    "build_song" | "save_song" | "open_song" | "add_song" | "assign_rig" | "prepare_song" =>
+                        Ok(("library_song", Cow::Borrowed(args))),
                     "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
                     "select_sound" => Ok(("select_sound", Cow::Borrowed(args))),
                     "seek_chord" => Ok(("seek_chord", Cow::Borrowed(args))),
@@ -11076,6 +11172,18 @@ impl DemoApp {
                     Err(e) => format!("error: {e}"),
                 }
             }
+            "list_songs" => match crate::song_file::inspect(&self.songs.dir, args["query"].as_str()) {
+                Ok(data) => data.to_string(),
+                Err(e) => format!("error: {e:#}"),
+            },
+            "get_song_checks" => {
+                let issues = self.song_checks();
+                serde_json::json!({"ready": issues.is_empty(), "issues": issues}).to_string()
+            }
+            "library_song" => match self.library_song_tool(args) {
+                Ok(data) => data.to_string(),
+                Err(e) => format!("error: {e:#}"),
+            },
             "get_setlist" => self.setlist_json().to_string(),
             "audio_doctor" => self.audio_doctor_tool(),
             "set_setlist_song" => match self.exec_setlist_song(args) {
@@ -12611,6 +12719,12 @@ impl DemoApp {
     /// (`self.clock`); each edit goes through `set_midi_clock` like the
     /// agent's, so what the UI and the tools show cannot differ.
     fn midi_clock_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(egui::RichText::new("MIDI clock · external sync").color(theme::INK_2))
+            .id_salt("midi_clock_options")
+            .show(ui, |ui| self.midi_clock_options(ui));
+    }
+
+    fn midi_clock_options(&mut self, ui: &mut egui::Ui) {
         use crate::clocksend::CompMode;
         let cfg = self.clock.config();
         let wired = self.clock.wired_keys();
@@ -16855,6 +16969,10 @@ impl DemoApp {
                 self.audio_doctor_request(reply);
                 continue;
             }
+            if tool == "manage_setlist" && args["action"] == "build_song" {
+                self.build_song_request(args, reply);
+                continue;
+            }
             let out = match tool.as_str() {
                 t if UI_BRIDGE_TOOLS.contains(&t) => self.exec_tool_with_origin(&tool, &args, AgentOrigin::Remote),
                 t if t == crate::bridge::BEFORE_REMOTE_EDIT => {
@@ -16868,17 +16986,24 @@ impl DemoApp {
     }
 
 
-    /// Attach audio or import timed chords for the edited song in Setlist.
+    /// Dropping files in a reader must never edit the song being read.
     fn take_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if (name.ends_with(".tsv") || name.ends_with(".json")) && self.stage_view == StageView::Setlist {
+            let package = if name == crate::session::SESSION_FILE { path.parent().unwrap_or(path) } else { path };
+            if package.extension().is_some_and(|ext| ext == crate::session::SONG_EXT) {
+                self.stage_view = StageView::Songs;
+                self.songs.review_file(package.to_path_buf());
+                continue;
+            }
+            let editing = self.stage_view == StageView::Setlist && self.songs.setup && !self.rack_locked;
+            if (name.ends_with(".tsv") || name.ends_with(".json")) && editing {
                 if let Some(si) = self.setlist_edit_song {
                     self.set_chart_timing(si, Some(path));
                 }
-            } else if crate::player::is_backing_file(path) && self.stage_view == StageView::Setlist {
+            } else if crate::player::is_backing_file(path) && editing {
                 if let Some(si) = self.setlist_edit_song {
                     let abs = path.to_string_lossy().into_owned();
                     if let Ok(Some(checked)) = crate::setlist::backing_path(Some(&abs)) {
@@ -16887,7 +17012,11 @@ impl DemoApp {
                             song.backing = Some(checked);
                             song.backing_package = None;
                             let sname = song.name.clone();
-                            self.follow_song_backing();
+                            self.songs.checks = None;
+                            if self.setlist.active.is_some_and(|p| p.song == si) {
+                                self.load_song_backing(SongStart::Prepare);
+                                self.publish_show();
+                            }
                             self.notify_patch(&format!("Attached backing track to '{sname}'"));
                         }
                     }
@@ -17321,6 +17450,7 @@ impl DemoApp {
             let node = s.graph.node(old)?;
             if node.rig as usize == rig { Some(old - base) } else { None }
         });
+        rig_session.setlist = Default::default();
         rig_session.rig_names.clear();
         rig_session.rig_devices.clear(); // the preset's own is `midi_device`
         // The preset keeps its rig's mark as its only entry (#198).
@@ -17428,41 +17558,18 @@ impl DemoApp {
         let ns_existing = remap_session(&current, merged.clone(), remap_existing);
         let mut ns_preset = remap_session(&preset.session, merged.clone(), remap_preset);
         map_session_hw(&mut ns_preset, &preset_hw);
-        let mut combined = crate::session::Session::new("Racks", merged);
+        // A preset contributes its rack only. Keep the working songs, pedal
+        // controls, sends, strips, output routes and macros of the current set.
+        let mut combined = ns_existing;
+        combined.set_hw_ports(Default::default()); // both sides already use this run's ports
         combined.rig_names = list.iter().map(|r| r.name.clone()).collect();
+        combined.rig_devices = list.iter().map(|r| r.midi_device).collect();
         combined.rig_types = trimmed_marks(slots.iter().map(|slot| match *slot {
             RigSlot::Existing(o) => self.rig_mark(o),
             RigSlot::Preset => preset.session.rig_types.first().copied().flatten(),
         }).collect());
-        for src_sess in [&ns_existing, &ns_preset] {
-            for p in src_sess.params() {
-                combined.set_param(p.node, p.param, p.value);
-            }
-            for st in src_sess.plugin_states() {
-                combined.set_plugin_state(st.node, &st.plugin_id, st.data.clone());
-            }
-            for (&node, label) in src_sess.strip_knobs() {
-                combined.set_strip_knob(node, label.clone());
-            }
-        }
-        // Each rack keeps its layout (rack stacks), the loaded one included.
-        combined.set_places(ns_existing.places().iter().chain(ns_preset.places()).copied());
-        // Per-synth input selection and bound MIDI device of the loaded preset (#124, #322).
-        // Existing rigs' synths are restored from `voice_rows` after `apply_session`.
-        for m in ns_preset.midi_sources() {
-            combined.set_midi_sources(m.clone());
-        }
-        let mut rules: Vec<SavedRule> = Vec::new();
-        for src_sess in [&ns_existing, &ns_preset] {
-            if let Some(v) = src_sess.matrix() {
-                if let Ok(r) = serde_json::from_value::<Vec<SavedRule>>(v.clone()) {
-                    rules.extend(r);
-                }
-            }
-        }
-        if !rules.is_empty() {
-            combined.set_matrix(serde_json::to_value(&rules).ok());
-        }
+        songs::append_state(&mut combined, &ns_preset)?;
+        combined.validate()?;
 
         let mut mix = [crate::engine::RigMix::DEFAULT; crate::control::MAX_RIGS];
         for (i, slot) in slots.iter().enumerate() {
@@ -17859,17 +17966,18 @@ impl DemoApp {
                 let gap = if compact { 4.0 } else { 6.0 };
                 let seg_h = ROW_H - theme::SEGMENT_TRAY_PAD * 2.0;
 
-                let tight_views = win_w < 840.0;
+                let tight_views = win_w < 930.0;
                 let views = [
+                    ("Songs", StageView::Songs),
+                    (if tight_views { "Set" } else { "Setlist" }, StageView::Setlist),
                     ("Rack", StageView::Rack),
                     ("Mixer", StageView::Mixer),
                     ("Matrix", StageView::Matrix),
-                    (if tight_views { "Set" } else { "Setlist" }, StageView::Setlist),
                     (if tight_views { "Plug" } else { "Plugins" }, StageView::Plugins),
                 ];
                 let view_font = theme::medium_font(if tight_views { 12.0 } else { 12.5 });
                 let view_pad_x = if tight_views { 6.0 } else { theme::SEGMENT_PAD_X };
-                let view_widths: [f32; 5] = views.map(|(name, _)| theme::segmented_item_width(ui, name, view_font.clone(), view_pad_x));
+                let view_widths = views.map(|(name, _)| theme::segmented_item_width(ui, name, view_font.clone(), view_pad_x));
                 let view_tray_w = theme::segmented_tray_width(&view_widths);
                 let view_w = view_tray_w + 1.0 + 26.0 + gap * 2.0;
 
@@ -18400,8 +18508,14 @@ impl DemoApp {
             .and_then(|p| crate::session::Session::load(&p))
             .map_err(|e| format!("Load failed: {e}"))?;
         self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
+        self.songs.refresh();
+        self.songs.setup = false;
+        if self.setlist.current().is_some_and(|(song, _, _)| song.manual_start || song.follow_parts || song.is_embedded()) {
+            self.enable_song_racks();
+            self.recall_part_mix(&self.setlist.recalled_rigs());
+        }
         self.recall_song_clock();
-        self.load_song_backing(false);
+        self.load_song_backing(SongStart::Prepare);
         self.session_name = name.to_string();
         self.remember_session(dir, name);
         self.autosave_rebase();
@@ -18462,6 +18576,10 @@ impl DemoApp {
     /// Main-stage view for the gig's Setlist (#204): songs and parts over the
     /// loaded rigs, switched without cutting held notes or effect tails.
     fn setlist_stage(&mut self, ui: &mut egui::Ui) {
+        if !self.songs.setup {
+            self.songs_stage(ui);
+            return;
+        }
         let dir = self.effective_sessions_dir();
         self.setlist_stage_in(ui, &dir);
     }
@@ -18535,6 +18653,8 @@ impl DemoApp {
         let mut set_backing: Option<(usize, Option<String>)> = None;
         let mut split_rig: Option<(usize, usize, u8)> = None;
         let mut active_part_dirty = false;
+        let mut open_songs = false;
+        let mut running_order = false;
         let mut enter_show = false;
         let mut close_subpanels = false;
         let mut show_control_actions: Vec<show_controls::ShowControlAction> = Vec::new();
@@ -18552,7 +18672,7 @@ impl DemoApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if theme::primary_button(ui, "Show mode")
-                            .on_hover_text("the locked stage screen (F2): song, next part, next song, levels and Panic · ←/→ or PageUp/Dn step parts (Shift: songs), Space click, Shift+T tap, Ctrl+T tuner · hold Esc to leave")
+                            .on_hover_text("Locked stage screen (F2) · ←/→ or PageUp/Dn step parts (Shift for songs), Space starts/stops playback, Shift+T tap, Ctrl+T tuner · hold Esc to leave")
                             .clicked()
                         {
                             enter_show = true;
@@ -18615,7 +18735,7 @@ impl DemoApp {
                 let left_w = if two_col { (avail_w * 0.36).clamp(240.0, 360.0) } else { avail_w };
                 let right_w = if two_col { (avail_w - left_w - 25.0).max(260.0) } else { avail_w };
 
-                let draw_left = |ui: &mut egui::Ui,
+                let mut draw_left = |ui: &mut egui::Ui,
                                  setlist: &mut crate::setlist::Setlist,
                                  edit_song: &mut Option<usize>,
                                  new_song_name: &mut String,
@@ -18648,6 +18768,12 @@ impl DemoApp {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        if theme::wrapped_chip_button(ui, "Running order", false).clicked() {
+                            running_order = true;
+                        }
+                        if theme::wrapped_chip_button(ui, "Song library", false).clicked() {
+                            open_songs = true;
+                        }
                         if theme::wrapped_chip_button(ui, if *import_open { "Add song from session ▴" } else { "Add song from session ▾" }, *import_open)
                             .on_hover_text("Import a saved session's racks into this gig and create a song")
                             .clicked()
@@ -19365,7 +19491,9 @@ impl DemoApp {
             self.setlist_new_song_name.clear();
             let mut part = Part::new("Main", self.default_part_rigs());
             (part.params, part.plugin_params, part.fx) = self.capture_part_state(&part.rigs);
-            self.setlist.songs.push(Song::new(title, vec![part]));
+            let mut song = Song::new(title, vec![part]);
+            song.manual_start = true;
+            self.setlist.songs.push(song);
             self.setlist_edit_song = Some(self.setlist.songs.len() - 1);
         }
         if let Some(sess) = import_session {
@@ -19475,6 +19603,11 @@ impl DemoApp {
             if let Err(e) = self.split_part_rig_to_own_instance(si, pi, r) {
                 self.session_msg = e;
             }
+        }
+        if running_order { self.songs.setup = false; }
+        if open_songs {
+            self.songs.refresh();
+            self.stage_view = StageView::Songs;
         }
         if enter_show {
             self.set_show_mode(true);
@@ -21315,6 +21448,12 @@ impl DemoApp {
         );
         Self::settings_gap(ui);
 
+        Self::settings_row(ui, "Master transport", "Control the metronomes and MIDI clock separately from song playback.", |ui| {
+            if theme::chip_button(ui, if self.playing { "Stop master" } else { "Start master" }, self.playing).clicked() {
+                self.toggle_master();
+            }
+        });
+        Self::settings_gap(ui);
         let (enabled, bars) = (self.count_in_enabled, self.count_in_bars);
         let bars_label = |b: u8| if b == 1 { "1 bar".to_string() } else { format!("{b} bars") };
         Self::settings_row(ui, "Count-in", "Plays metronome clicks before master playback starts.", |ui| {
@@ -23873,7 +24012,55 @@ impl DemoApp {
         );
     }
 
+    fn consume_play_key(input: &mut egui::InputState) -> bool {
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key { key: Key::Space, pressed: true, repeat, modifiers, .. } = event {
+                if *modifiers == Modifiers::NONE {
+                    pressed |= !repeat;
+                    return false;
+                }
+            }
+            true
+        });
+        pressed
+    }
+
     fn toggle_play(&mut self) {
+        // A missing file, a stale decode or a pending load must never turn
+        // a musician's start signal into an unexpected click.
+        if self.stage_view == StageView::Songs && self.show_mode.is_none() && self.songs.previewing()
+            && self.setlist.current().is_none_or(|(song, _, _)| song.backing.is_none()) {
+            self.notify_patch("Open the song to start playback.");
+            return;
+        }
+        if self.setlist.current().is_none() {
+            let index = self.setlist_edit_song.unwrap_or(0);
+            if self.setlist.songs.get(index).is_some_and(|song| song.backing.is_some()) {
+                if self.player_ctrl.is_some() && self.setlist.songs[index].backing_file().ok().flatten().is_some()
+                    && self.setlist.select(index, 0).is_some() {
+                    self.load_song_backing(SongStart::Play);
+                    self.apply_setlist_part();
+                } else {
+                    self.notify_patch("Cannot start this song. Check its backing track.");
+                }
+                return;
+            }
+        }
+        if self.setlist.current().is_some_and(|(song, _, _)| song.backing.is_some()) {
+            let result = self.song_player()
+                .ok_or_else(|| "Song audio isn't ready. Check the backing track.".to_owned())
+                .and_then(|p| self.player_action(p.file, crate::control::PlayerAction::Toggle));
+            if let Err(message) = result {
+                self.notify_patch(&message);
+                self.show_error(message);
+            }
+            return;
+        }
+        self.toggle_master();
+    }
+
+    fn toggle_master(&mut self) {
         self.playing = !self.playing;
         self.ui_transport_grace = self.ui_time + 0.6;
         for u in &self.units {
@@ -24983,7 +25170,7 @@ impl DemoApp {
         let mut open_quick_add: Option<Option<Pos2>> = None;
         let mut unit_shortcut: Option<&'static str> = None;
         ctx.input_mut(|i| {
-            if i.consume_key(Modifiers::NONE, Key::Space) { toggle_play = true; }
+            toggle_play = Self::consume_play_key(i);
             if i.consume_key(Modifiers::SHIFT, Key::T) { tap_tempo = true; }
             if i.consume_key(Modifiers::COMMAND, Key::T) { toggle_tuner = true; }
             if i.consume_key(Modifiers::NONE, Key::F2) { enter_show_mode = true; }
@@ -25063,7 +25250,9 @@ impl DemoApp {
                 self.toggle_stage(StageView::Matrix);
             }
             // Setlist view (#204).
-            if i.consume_key(Modifiers::NONE, Key::F12) {
+            if i.consume_key(Modifiers::COMMAND, Key::F12) {
+                self.toggle_stage(StageView::Songs);
+            } else if i.consume_key(Modifiers::NONE, Key::F12) {
                 self.toggle_stage(StageView::Setlist);
             }
             // Letter shortcuts to the views (user 2026-11-15) — letters the
@@ -28757,13 +28946,15 @@ impl DemoApp {
                 }
             }
         }
-        if !loaded_session && self.reopen_last_rig {
-            if let Some(name) = last_rig.map(str::trim).filter(|n| !n.is_empty()) {
-                let _ = self.load_rig_preset_from_dir(rig_presets_dir, name, Some(0));
-            }
-        }
+        let loaded_rig = !loaded_session && self.reopen_last_rig
+            && last_rig.map(str::trim).filter(|n| !n.is_empty()).is_some_and(|name|
+                self.load_rig_preset_from_dir(rig_presets_dir, name, Some(0)).is_ok());
         if self.show_mode_cfg.start_in_show_mode {
             self.set_show_mode(true);
+        } else if (loaded_session && self.setlist.songs.iter().any(|song| song.backing.is_some()))
+            || (!loaded_session && !loaded_rig && !crate::session::list_songs(&self.songs.dir).is_empty())
+        {
+            self.stage_view = StageView::Songs;
         }
     }
 
@@ -28775,6 +28966,7 @@ impl DemoApp {
             "session": {
                 "autosave": self.autosave.enabled,
                 "sessions_dir": self.effective_sessions_dir(),
+                "songs_dir": self.songs.dir,
                 "rig_presets_dir": self.rig_presets_dir,
                 "fx_chains_dir": self.fx_chains_dir,
                 "reopen_last_session": self.reopen_last_session,
@@ -33076,6 +33268,7 @@ impl DemoApp {
             StageView::Rack => self.draw(ui),
             StageView::Matrix => self.matrix_stage(ui),
             StageView::Mixer => self.mixer_stage(ui),
+            StageView::Songs => self.songs_stage(ui),
             StageView::Setlist => self.setlist_stage(ui),
             StageView::Sessions => self.sessions_stage(ui),
             StageView::Plugins => self.plugins_stage(ui),
@@ -36436,11 +36629,12 @@ mod rig_switch_tests {
             assert!(app.dock_group_rect.is_positive());
             assert!(right <= width + 0.5, "{width} pt window: rightmost top-bar element at {right}");
             // And the bar still works there: the View buttons stay clickable
-            // (Mixer is the 2nd button of the View group).
+            // (Songs, Setlist, Rack, Mixer, Matrix, Plugins).
             let mut btns: Vec<Rect> = ctx.viewport(|v| v.prev_pass.widgets.get_layer(egui::LayerId::background())
                 .filter(|w| w.sense.senses_click() && app.view_group_rect.contains_rect(w.rect)).map(|w| w.rect).collect());
             btns.sort_by(|a, b| a.left().total_cmp(&b.left()));
-            let at = btns[1].center();
+            assert_eq!(btns.len(), 6, "all workspace buttons stay on screen");
+            let at = btns[3].center();
             let mut raw = egui::RawInput::default();
             raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
             raw.events = vec![egui::Event::PointerMoved(at),
@@ -37797,8 +37991,12 @@ mod split_bpm_tests {
         assert_eq!(app.stage_view, StageView::Settings);
         click(&mut app, &ctx, settings);
         assert_eq!(app.stage_view, StageView::Settings, "the active view stays selected");
-        let rack = app.view_group_rect.left_center() + Vec2::new(12.0, 0.0);
-        click(&mut app, &ctx, rack);
+        let mut views: Vec<Rect> = ctx.viewport(|v| v.prev_pass.widgets.get_layer(egui::LayerId::background())
+            .filter(|w| w.sense.senses_click() && app.view_group_rect.contains_rect(w.rect)).map(|w| w.rect).collect());
+        views.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        click(&mut app, &ctx, views[0].center());
+        assert_eq!(app.stage_view, StageView::Songs, "the song library comes first");
+        click(&mut app, &ctx, views[2].center());
         assert_eq!(app.stage_view, StageView::Rack, "Rack button returns to the rack");
         // Bottom panel toggles independently of the view.
         let kb = app.dock_group_rect.left_center() + Vec2::new(12.0, 0.0);
@@ -45688,6 +45886,7 @@ mod window_size_layout_tests {
                 a.setlist.set_program_selects_song(1, true);
                 a.show_learn = Some(crate::show::ShowAction::TapTempo);
                 a.stage_view = StageView::Setlist;
+                a.songs.setup = true;
             }),
         ];
 }
@@ -47355,6 +47554,7 @@ mod navigator_tests {
                 list_midi_ports(&mut app, &devices.map(|(_, port)| (port, "24:0")));
                 app.dock = dock;
                 app.stage_view = StageView::Setlist;
+                app.songs.setup = true;
                 let ctx = egui::Context::default();
                 for _ in 0..3 {
                     run_frame_at(&mut app, &ctx, size, vec![]);
@@ -47408,6 +47608,7 @@ mod navigator_tests {
             app.setlist.set_program_selects_song(1, true);
             app.select_setlist(1, 0).unwrap();
             app.stage_view = StageView::Setlist;
+            app.songs.setup = true;
             super::offline_shots::shot(&mut app, size, &dir.join(format!("setlist-program-{}x{}.png", size.x, size.y)));
         }
     }
@@ -49199,6 +49400,8 @@ mod precision_knob_tests {
             }
         }
 
+        let setup = find_all(&ctx, size, &mut t, &mut app, "Setup…");
+        click_at(&ctx, size, &mut t, &mut app, setup[0].center());
         let mut xs = find_all(&ctx, size, &mut t, &mut app, "×");
         xs.sort_by(|a, b| a.top().total_cmp(&b.top()));
         click_at(&ctx, size, &mut t, &mut app, xs[0].center());

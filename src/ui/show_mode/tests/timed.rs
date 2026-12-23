@@ -7,6 +7,47 @@ use crate::player::selftest::{sine_loop, Rig};
 use crate::setlist::{ChartCue, ChartTimingInput};
 
 #[test]
+fn space_plays_and_rewinds_the_song_without_a_click_even_on_rapid_presses() {
+    for show in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = timed(StageLayout::Musician);
+        app.set_show_mode(show);
+        let mut r = Rig::new();
+        let mut data = sine_loop();
+        data.autoplay = false;
+        data.id = 19;
+        r.load(data);
+        r.run(512, 127, |_, _, _| {});
+        app.player = r.engine.player_pub();
+        app.bus = Some(Arc::new(Mutex::new(std::mem::replace(&mut r.bus, crate::control::command_bus().0))));
+        settle(&mut app, &ctx, WIDE);
+        assert!(app.song_player().is_some(), "{:?} {:?}", app.player, app.player_request);
+        let press = key(Key::Space, true, Modifiers::NONE);
+        frame(&mut app, &ctx, WIDE, vec![press.clone()]);
+        // A held keyboard key must not stop the song on OS autorepeat.
+        let mut repeated = press;
+        if let egui::Event::Key { repeat, .. } = &mut repeated { *repeat = true; }
+        frame(&mut app, &ctx, WIDE, vec![repeated]);
+        frame(&mut app, &ctx, WIDE, vec![key(Key::Space, false, Modifiers::NONE)]);
+        let mut peak = 0.0f32;
+        r.run(2400, 127, |p, _, _| {
+            for sample in p { peak = peak.max(sample.abs()); }
+        });
+        assert!(peak > 0.1 && r.engine.player_pub().playing, "show={show}, peak={peak}, {:?}", r.engine.player_pub());
+        assert!(!app.playing && !r.engine.transport().playing);
+        // The last UI snapshot still says stopped. The engine owns the toggle.
+        tap(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        r.run(128, 128, |p, _, _| assert!(p.iter().all(|v| *v == 0.0)));
+        assert!(!r.engine.player_pub().playing && !r.engine.transport().playing);
+        assert_eq!(r.engine.player_pub().pos, 0.0);
+        app.player_request.as_mut().unwrap().0 += 1;
+        tap(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        r.run(128, 128, |p, _, _| assert!(p.iter().all(|v| *v == 0.0)));
+        assert!(!r.engine.player_pub().playing && !app.playing && !r.engine.transport().playing);
+    }
+}
+
+#[test]
 fn session_load_recalls_song_clock_over_session_defaults_without_starting_playback() {
     use crate::transport::TimeSig;
     let dir = std::env::temp_dir().join(format!("ksalat-song-clock-{}", std::process::id()));
@@ -509,4 +550,103 @@ fn chart_timing_file_import_is_atomic_and_can_be_cleared() {
     assert_eq!(app.setlist.songs[0].chart_timing, before);
     app.set_chart_timing(0, None);
     assert!(app.setlist.songs[0].chart_timing.is_empty());
+}
+
+#[test]
+fn songs_shortcut_shows_the_track_and_rack_map_in_separate_rows_and_text_has_priority() {
+    let ctx = egui::Context::default();
+    let mut app = timed(StageLayout::Musician);
+    app.set_show_mode(false);
+    settle(&mut app, &ctx, WIDE);
+    tap(&mut app, &ctx, Key::F12, Modifiers::COMMAND);
+    assert_eq!(app.stage_view, StageView::Songs);
+    for size in [WIDE, Vec2::new(1024.0,720.0), Vec2::new(640.0,850.0)] {
+        settle(&mut app, &ctx, size);
+        let labels = frame(&mut app, &ctx, size, vec![]);
+        let locate = |needle: &str| labels.iter().find(|(t,_)| t == needle)
+            .unwrap_or_else(|| panic!("Missing {needle} at {size:?} · {labels:?}")).1;
+        let title = locate("Show   F2");
+        let file = locate("stage.wav");
+        let action = locate("Stop");
+        let parts = locate("Parts & racks");
+        for old in ["Edit song", "Save song", "+ Part", "+ Saved rack", "Capture knobs", "+ New song"] {
+            assert!(!labels.iter().any(|(t,_)| t == old));
+        }
+        assert!(title.bottom() < file.top() && file.bottom() < action.top() && action.bottom() < parts.top(),
+            "song, playback and mapping must stack at {size:?}");
+        for r in [title, file, action, parts] {
+            assert!(r.left() >= 0.0 && r.right() <= size.x, "{size:?} · {r:?}");
+        }
+    }
+    settle(&mut app, &ctx, WIDE);
+    let labels = frame(&mut app, &ctx, WIDE, vec![]);
+    let search = labels.iter().find(|(t,_)| t == "Search songs").unwrap().1;
+    click(&mut app, &ctx, WIDE, search.center(), egui::PointerButton::Primary);
+    let (tx, mut rx) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(tx)));
+    tap(&mut app, &ctx, Key::Space, Modifiers::NONE);
+    while let Some(cmd) = rx.pop() {
+        assert!(!matches!(cmd, Command::PlayerTransport { .. } | Command::TransportPlay | Command::TransportStop));
+    }
+}
+
+#[test]
+fn running_order_and_chart_are_safe_to_read_while_the_song_plays() {
+    let mut app = timed(StageLayout::Musician);
+    app.set_show_mode(false);
+    let ctx = egui::Context::default();
+    let before = app.setlist.clone();
+    let request = app.player_request.clone();
+    app.stage_view = StageView::Setlist;
+    settle(&mut app, &ctx, WIDE);
+    let labels = frame(&mut app, &ctx, WIDE, vec![]);
+    assert!(labels.iter().any(|(t,_)| t.eq_ignore_ascii_case("Running order")));
+    for old in ["Add", "New song name…", "Pick audio…", "Clear timing", "Save knobs", "+ Part"] {
+        assert!(!labels.iter().any(|(t,_)| t == old));
+    }
+    let press = |app: &mut DemoApp, text: &str| {
+        let labels = frame(app,&ctx,WIDE,vec![]);
+        let rect = labels.iter().find(|(t,_)| t.trim() == text).unwrap_or_else(||
+            panic!("missing {text}: {:?}",labels.iter().map(|(t,_)| t).collect::<Vec<_>>())).1;
+        click(app,&ctx,WIDE,rect.center(),egui::PointerButton::Primary);
+    };
+    press(&mut app,"Chorus");
+    let labels = frame(&mut app,&ctx,WIDE, vec![]);
+    assert!(labels.iter().any(|(t,_)| t == "Recall part"));
+    assert_eq!(before,app.setlist);
+    press(&mut app,"Chart");
+    let labels = frame(&mut app,&ctx,WIDE,vec![]);
+    assert!(labels.iter().any(|(t,_)| t.contains("F2 for jumps")));
+    assert!(!labels.iter().any(|(t,_)| t.contains("Enable Jumps")));
+    press(&mut app, "02    Riders on the Storm");
+    assert_eq!(app.setlist_edit_song,Some(1));
+    assert_eq!(app.setlist,before);
+    assert_eq!(app.player_request,request);
+    assert!(app.player.playing);
+    let stepped = crate::engine::GraphPub { show_part: Some(1), show_steps: app.show_steps_seen + 1, ..Default::default() };
+    app.graph_pub = Some(Arc::new(Mutex::new(stepped)));
+    app.follow_show();
+    app.graph_pub = None;
+    assert_eq!(app.setlist.active, Some(crate::setlist::SetlistPos { song: 0, part: 1 }));
+    assert_eq!(app.setlist_edit_song, Some(1), "a cue must not turn the page");
+    assert_eq!(app.player_request, request);
+    press(&mut app,"Prepare");
+    assert_eq!(app.setlist.active.unwrap().song,1);
+    assert_eq!(app.setlist.active.unwrap().part,0);
+}
+
+#[test]
+fn reviewing_a_file_never_falls_through_to_the_master_click() {
+    let ctx = egui::Context::default();
+    let mut app = DemoApp::new_with_sink(None);
+    app.stage_view = StageView::Songs;
+    app.songs.review_file(std::env::temp_dir().join("ksalat-no-such-file.ksalat-song"));
+    let (tx, mut rx) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(tx)));
+    settle(&mut app, &ctx, WIDE);
+    tap(&mut app, &ctx, Key::Space, Modifiers::NONE);
+    assert!(!app.playing);
+    while let Some(cmd) = rx.pop() {
+        assert!(!matches!(cmd, Command::PlayerTransport { .. } | Command::TransportPlay | Command::TransportStop));
+    }
 }

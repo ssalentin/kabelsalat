@@ -263,25 +263,24 @@ pub(in crate::ui) fn append_state(out: &mut Session, new: &Session) -> Result<()
     let mut routes = out.out_routes().to_vec();
     routes.extend(new.out_routes().iter().copied().filter(|r| matches!(r.source, OutSource::Bus(_))));
     out.set_out_routes(routes);
-    let mut ids = HashMap::new();
-    for mut m in new.macros.clone() {
-        let id = crate::macros::free_id(&out.macros);
-        ids.insert(m.id, id);
-        m.id = id;
-        out.macros.push(m);
+    if out.macros.len() + new.macros.len() > crate::macros::MAX_MACROS {
+        anyhow::bail!("Loading this rack would exceed the session macro limit.");
     }
     let mut matrix = rules(out)?;
-    for mut rule in rules(new)? {
-        for mapping in &mut rule.edit.cc_map {
-            if mapping.target == CcTarget::Macro {
-                mapping.param = *ids.get(&mapping.param).ok_or_else(|| anyhow::anyhow!("Missing macro in song"))?;
-            }
+    DemoApp::filter_rack_rules(&mut matrix, &out.macros, &HashMap::new());
+    let mut ids = HashMap::new();
+    for mut m in new.macros.clone() {
+        if m.id == 0 || out.macros.iter().any(|other| other.id == m.id) {
+            let id = crate::macros::free_id(&out.macros);
+            ids.insert(m.id, id);
+            m.id = id;
         }
-        matrix.push(rule);
+        out.macros.push(m);
     }
-    if !matrix.is_empty() {
-        out.set_matrix(Some(serde_json::to_value(matrix)?));
-    }
+    let mut added = rules(new)?;
+    DemoApp::filter_rack_rules(&mut added, &new.macros, &ids);
+    matrix.extend(added);
+    out.set_matrix((!matrix.is_empty()).then(|| serde_json::to_value(&matrix)).transpose()?);
     Ok(())
 }
 

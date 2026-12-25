@@ -4356,6 +4356,7 @@ struct DemoApp {
     graph_pub: Option<Arc<Mutex<crate::engine::GraphPub>>>,
     /// Last engine graph revision the UI has seen/adopted.
     last_graph_rev: u64,
+    last_load_generation: u64,
     /// MIDI clock send (#85): settings + wiring shared with the clock
     /// thread. The real app swaps in `clocksend::global()`; tests keep
     /// their own, so none of them touches another's or the user's.
@@ -4867,6 +4868,7 @@ impl DemoApp {
             clock_in: crate::clockin::ClockInControl::new(),
             remote: Arc::default(),
             last_graph_rev: 0,
+            last_load_generation: 0,
             player_ctrl: None,
             player_retire_rx: None,
             player: crate::engine::PlayerPub::default(),
@@ -6785,6 +6787,9 @@ impl DemoApp {
             }
         }
         let graph_rev_changed = g.rev != self.last_graph_rev;
+        // A load sent by this UI already put the new session's values on
+        // screen. Its first publication may also include the next patch edit.
+        let same_load = self.last_load_generation == g.load_generation || self.voice_hold_rev.is_some();
         // The engine's voice binding. While it has not published the load
         // this app sent last, its table still describes the old graph.
         let voices = if self.voice_hold_rev == Some(g.rev) {
@@ -6832,6 +6837,7 @@ impl DemoApp {
             return;
         }
         self.last_graph_rev = g.rev;
+        self.last_load_generation = g.load_generation;
         // Mirror the engine's rules (covers remote MCP rule edits too).
         let mut edits = std::collections::HashMap::new();
         for r in &g.rules {
@@ -7078,16 +7084,20 @@ impl DemoApp {
             }
             return;
         }
-        // Preserve in-flight knob glides & cable draw-ins across the structural rebuild,
-        // and snapshot removed visible units/cables so they fade out instead of vanishing.
-        let mut knob_glides: Vec<(u32, Option<u32>, usize, f32, f32, f32)> = Vec::new();
-        for u in &self.units {
-            for (ki, k) in u.knobs.iter().enumerate() {
-                if k.glide_t < 1.0 {
-                    knob_glides.push((u.node_id, k.param, ki, k.display_value, k.glide_from, k.glide_t));
+        // A cable edit does not reload the processors. Keep the actual knob
+        // rows (including pending edits, reset defaults and sent values) and
+        // the off-face parameter mirror. Full loads may reuse the same IDs.
+        let mut controls = HashMap::new();
+        if same_load {
+            for u in &mut self.units {
+                let Some(old) = self.base_graph.node(u.node_id) else { continue };
+                if adopted.node(u.node_id).is_some_and(|n| n.kind == old.kind && n.rig == old.rig) {
+                    controls.insert(u.node_id, (std::mem::take(&mut u.knobs), u.main_from));
                 }
             }
         }
+        let mut params = std::mem::take(&mut self.node_params);
+        params.retain(|(node, _), _| controls.contains_key(node));
         let mut cable_draws: Vec<(u32, f32)> = self.cables.iter()
             .filter(|c| c.draw_in < 1.0)
             .map(|c| (c.id, c.draw_in))
@@ -7126,7 +7136,6 @@ impl DemoApp {
                 }
             }
         }
-        let carried = self.lv2_main_values();
         // build_rack starts loads with no rule edits, but this is an adoption:
         // the engine kept its matrix, and the rules mirrored above are it.
         // Dropping them stopped learned knobs from following, and the next
@@ -7136,17 +7145,21 @@ impl DemoApp {
         self.rule_edits = rules;
         self.strip_knobs.retain(|n, _| self.units.iter().any(|u| u.node_id == *n));
         self.unit_places.retain(|p| self.units.iter().any(|u| u.node_id == p.node));
-        self.lv2_main_restore = carried.into_iter().map(|p| (p, false)).collect();
-        for (nid, param, ki, disp, from, gt) in knob_glides {
-            if let Some(u) = self.units.iter_mut().find(|u| u.node_id == nid) {
-                let pos = param.and_then(|p| u.knobs.iter().position(|k| k.param == Some(p))).unwrap_or(ki);
-                if let Some(k) = u.knobs.get_mut(pos) {
-                    k.display_value = disp;
-                    k.glide_from = from;
-                    k.glide_t = gt;
-                }
+        for u in &mut self.units {
+            if let Some((knobs, main_from)) = controls.remove(&u.node_id) {
+                u.knobs = knobs;
+                u.main_from = main_from;
             }
         }
+        // The LV2 face may still be waiting for metadata. A control edited
+        // before resolution must appear at its current value when it arrives.
+        for p in self.lv2_main_values() {
+            params.insert((p.node, p.param), p.value as f32);
+        }
+        self.node_params = params;
+        self.lv2_main_restore = self.node_params.iter().map(|(&(node, param), &value)|
+            (crate::session::ParamValue { node, param, value: value as f64 }, false)
+        ).collect();
         for c in &mut self.cables {
             if let Some(&(_, d)) = cable_draws.iter().find(|&&(id, _)| id == c.id) {
                 c.draw_in = d;
@@ -8668,6 +8681,7 @@ impl DemoApp {
                 self.session_msg = format!("plugin state of node {node} not restored: {e}");
             }
         }
+        self.publish_macros();
         self.restore_session_rules(s);
         // Mixer strips (#72–77) follow their nodes through the remap: rows
         // only the UI touches (colour, collapse) and the engine's strip
@@ -9684,6 +9698,7 @@ impl DemoApp {
                     "set_input_name" => "set_midi_input_name",
                     "set_rule" => "set_matrix_rule",
                     "set_rig_source" => "set_rig_source",
+                    "set_rack_input" => "set_rack_input",
                     "set_rig_device" => "set_rig_device",
                     other => return Err(format!("error: route_midi: unknown action '{other}'")),
                 };
@@ -10303,6 +10318,19 @@ impl DemoApp {
                 }
                 out
             }
+            "set_rack_input" => {
+                let Some(rig) = args["rig"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                    return "error: set_rack_input needs a rack index (rig)".into();
+                };
+                let device = match self.resolve_hw_device_arg(&args["device"], false) {
+                    Ok(Some(d)) => d,
+                    Ok(None) => return "error: set_rack_input needs a device".into(),
+                    Err(e) => return format!("error: {e}"),
+                };
+                if let Err(e) = self.set_rack_input(rig, device) { return format!("error: {e}"); }
+                self.agent_activity.touch_rig(rig, now);
+                self.rigs_json().to_string()
+            }
             "set_rig_device" => {
                 let node = args.get("node").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
                 let device = match args.get("device") {
@@ -10324,8 +10352,8 @@ impl DemoApp {
                 }
                 self.agent_activity.record(origin, format!("Device → {}", self.unit_display_name(node)), vec![node], now);
                 match device {
-                    Some(d) => format!("rack {node} now listens only to hardware device {d} ({})", self.hw_device_label(d)),
-                    None => format!("rack {node} listens to any hardware device"),
+                    Some(d) => format!("voice {node} now listens only to hardware device {d} ({})", self.hw_device_label(d)),
+                    None => format!("voice {node} listens to any hardware device"),
                 }
             }
             "set_midi_input_name" => self.set_midi_input_name_tool(args, origin, now),
@@ -12165,6 +12193,103 @@ impl DemoApp {
         }
     }
 
+    /// Move the rack default, including the rule that LoadRigs created.
+    /// Stage all edits before enqueueing so conflicts and a full ring leave
+    /// the snapshot, voice rows and saved rules untouched.
+    fn set_rack_input(&mut self, rig: usize, device: u32) -> Result<(), String> {
+        if rig >= self.rig_count() || device as usize >= self.hw_devices.len() {
+            return Err("unknown rack or MIDI input".into());
+        }
+        let name = self.rig_name(rig);
+        let old = self.rig_snapshot.lock().map_err(|_| "rack snapshot unavailable")?
+            .rigs.get(rig).and_then(|r| r.midi_device);
+        let source = SourceId::Hardware(device);
+        let mut edits = self.rule_edits.clone();
+        let mut nodes = Vec::new();
+        let mut rules = Vec::new();
+        let mut slots = Vec::new();
+        for u in self.units.iter().filter(|u| u.rig as usize == rig) {
+            let node = u.node_id;
+            if matches!(u.node_kind, UnitKind::Clap) && !u.clap_fx {
+                let Some(slot) = self.voice_slot_of_node(node) else { continue };
+                // A layer pinned elsewhere or explicitly switched off stays there.
+                if !self.rig_sources[slot].1 || (self.rig_device[slot] != old
+                    && self.rig_device[slot] != Some(device)) { continue; }
+                slots.push(slot);
+            }
+            let control_only = u.clap_fx || (!u.lv2_inst
+                && !matches!(u.node_kind, UnitKind::MidiFx | UnitKind::Arp | UnitKind::Clap));
+            if control_only && !old.is_some_and(|d| edits.get(&(SourceId::Hardware(d), node))
+                .is_some_and(|e| e.cc_map.iter().any(|b| b.target == crate::matrix::CcTarget::Macro))) {
+                continue;
+            }
+            nodes.push(node);
+            let mut selected = edits.remove(&(source, node)).unwrap_or_default();
+            if let Some(from) = old.filter(|&d| d != device) {
+                if let Some(previous) = edits.remove(&(SourceId::Hardware(from), node)) {
+                    let shape = |e: &RuleEdit| RuleEdit {
+                        enabled: true, cc_only: false, cc_map: vec![], ..e.clone()
+                    };
+                    if !shape(&previous).is_default() {
+                        if !shape(&selected).is_default() && shape(&selected) != shape(&previous) {
+                            return Err(format!("conflicting MIDI rules on node {node}"));
+                        }
+                        selected = RuleEdit { cc_map: selected.cc_map, ..previous.clone() };
+                    }
+                    for binding in previous.cc_map {
+                        if selected.cc_map.iter().any(|b| b.cc == binding.cc && *b != binding) {
+                            return Err(format!("conflicting CC {} on node {node}", binding.cc));
+                        }
+                        selected.set_cc(binding);
+                    }
+                }
+            }
+            selected.enabled = true;
+            selected.cc_only = control_only;
+            edits.insert((source, node), selected);
+            for (&(src, dest), edit) in &mut edits {
+                if dest != node || !matches!(src, SourceId::Keys | SourceId::Hardware(_)) { continue; }
+                if src != source {
+                    // Independent controllers still operate their bindings.
+                    if edit.cc_map.is_empty() { edit.enabled = false; }
+                    else { edit.cc_only = true; }
+                }
+                let mut rule = crate::matrix::Rule::new(src, dest)
+                    .key_range(edit.key_lo, edit.key_hi).vel_range(edit.vel_lo, edit.vel_hi);
+                rule.channel = edit.channel;
+                rule.transpose = edit.transpose;
+                rule.enabled = edit.enabled;
+                rule.cc_only = edit.cc_only;
+                rule.cc_map = edit.cc_map.clone();
+                rules.push(rule);
+            }
+            if edits[&(source, node)].is_default() { edits.remove(&(source, node)); }
+        }
+        let mut snap = self.rig_snapshot.lock().map_err(|_| "rack snapshot unavailable")?;
+        if snap.rigs.get(rig).and_then(|r| r.midi_device) != old
+            || (rig >= snap.rigs.len() && !(rig == 0 && snap.rigs.is_empty())) {
+            return Err("rack changed during input assignment".into());
+        }
+        if let Some(bus) = &self.bus {
+            let cmd = Command::SetRackInput { rig: rig as u8, device, nodes, rules };
+            if !bus.lock().map_err(|_| "engine unavailable")?.send(cmd) {
+                return Err("engine command queue full".into());
+            }
+        }
+        if snap.rigs.is_empty() {
+            snap.rigs.push(crate::control::RigMeta { name, midi_device: None });
+        }
+        snap.rigs[rig].midi_device = Some(device);
+        drop(snap);
+        self.rule_edits = edits;
+        for slot in slots {
+            self.rig_sources[slot] = (false, true);
+            self.rig_device[slot] = Some(device);
+        }
+        self.sync_midi_knobs();
+        Ok(())
+    }
+
     /// Toggle one matrix cell live. Every instrument column has the same
     /// rows: the keyboard switch and a radio group of hardware (all / one
     /// device / off). CLAP columns store them as the voice's source filter
@@ -12211,7 +12336,10 @@ impl DemoApp {
     /// matrix rules (a missing rule routes): keyboard, any hardware, and
     /// the one device when not every hardware rule is on.
     fn lv2_sources(&self, node: u32) -> ((bool, bool), Option<u32>) {
-        let routes = |src: SourceId| self.rule_edits.get(&(src, node)).is_none_or(|e| e.enabled);
+        let bound = self.units.iter().find(|u| u.node_id == node).and_then(|u|
+            self.rig_snapshot.lock().ok()?.rigs.get(u.rig as usize)?.midi_device);
+        let routes = |src: SourceId| self.rule_edits.get(&(src, node))
+            .map_or_else(|| bound.is_none_or(|d| src == SourceId::Hardware(d)), |e| e.enabled && !e.cc_only);
         let hw: Vec<u32> = (0..crate::engine::MAX_HW_DEVICES).filter(|&d| routes(SourceId::Hardware(d))).collect();
         let dev = (hw.len() < crate::engine::MAX_HW_DEVICES as usize).then(|| hw.first().copied()).flatten();
         ((routes(SourceId::Keys), !hw.is_empty()), dev)
@@ -17434,6 +17562,31 @@ impl DemoApp {
         crate::session::rig_presets_dir()
     }
 
+    /// A binding belongs to a macro only at its home. In particular older
+    /// presets can contain bindings without any definitions. Never resolve
+    /// those against a coincidentally matching id in the destination.
+    fn filter_rack_rules(
+        rules: &mut Vec<SavedRule>,
+        macros: &[crate::macros::Macro],
+        ids: &std::collections::HashMap<u32, u32>,
+    ) {
+        rules.retain_mut(|r| {
+            r.edit.cc_map.retain_mut(|b| {
+                if b.target != crate::matrix::CcTarget::Macro { return true; }
+                if !macros.iter().any(|m| m.home == r.dest && m.id == b.param) { return false; }
+                if let Some(&id) = ids.get(&b.param) { b.param = id; }
+                true
+            });
+            !r.edit.cc_only || !r.edit.cc_map.is_empty()
+        });
+    }
+
+    fn rack_rules(s: &crate::session::Session, ids: &std::collections::HashMap<u32, u32>) -> Vec<SavedRule> {
+        let mut rules: Vec<SavedRule> = s.matrix().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        Self::filter_rack_rules(&mut rules, &s.macros, ids);
+        rules
+    }
+
     /// Snapshot ONE rig (units, cables, knobs, plugin states, matrix routes,
     /// mix, name, device, sources, patch names) with rig-relative node ids.
     fn capture_rig_preset(&mut self, rig: usize, preset_name: &str) -> anyhow::Result<crate::session::RigPreset> {
@@ -17457,7 +17610,12 @@ impl DemoApp {
         rig_session.rig_types = trimmed_marks(vec![self.rig_mark(rig)]);
         let midi_device = self.rig_snapshot.lock().ok()
             .and_then(|sn| sn.rigs.get(rig).and_then(|m| m.midi_device));
-        let rules: Vec<SavedRule> = rig_session.matrix().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        // A cross-rack performance control belongs to the session. Do not
+        // export a partial definition just because its home is local.
+        rig_session.macros.retain(|m| s.macros.iter().any(|original|
+            original.id == m.id && original.targets.len() == m.targets.len()));
+        let rules = Self::rack_rules(&rig_session, &Default::default());
+        rig_session.set_matrix((!rules.is_empty()).then(|| serde_json::to_value(&rules)).transpose()?);
         rig_session.set_hw_ports(self.hw_ports_in_use(&rules, &[midi_device]));
         let mut clap_meta = Vec::new();
         for (slot, nid) in self.clap_rigs() {
@@ -17555,13 +17713,13 @@ impl DemoApp {
             }
         };
 
-        let ns_existing = remap_session(&current, merged.clone(), remap_existing);
         let mut ns_preset = remap_session(&preset.session, merged.clone(), remap_preset);
         map_session_hw(&mut ns_preset, &preset_hw);
         // A preset contributes its rack only. Keep the working songs, pedal
         // controls, sends, strips, output routes and macros of the current set.
-        let mut combined = ns_existing;
-        combined.set_hw_ports(Default::default()); // both sides already use this run's ports
+        // Both sets of rules are already in this run's port order.
+        let mut combined = remap_session(&current, merged, remap_existing);
+        combined.set_hw_ports(Default::default());
         combined.rig_names = list.iter().map(|r| r.name.clone()).collect();
         combined.rig_devices = list.iter().map(|r| r.midi_device).collect();
         combined.rig_types = trimmed_marks(slots.iter().map(|slot| match *slot {
@@ -39546,6 +39704,143 @@ mod ui_polish_agent_tests {
             let mut buf = vec![0.0f32; 64 * 2];
             self.engine.render(&mut buf, 2);
         }
+    }
+
+    #[test]
+    fn patch_wiring_keeps_other_racks_and_secondary_effect_controls_through_reopen() {
+        use crate::session::Session;
+        use serde_json::json;
+        const URI: &str = "urn:test:stereo-wiring";
+        let mut app = DemoApp::new_with_sink(None);
+        app.plugins_loaded = true;
+        app.plugins_lv2 = vec![crate::lv2::Lv2PluginInfo {
+            uri: URI.into(), name: "Stereo".into(), num_ports: 12, ..Default::default()
+        }];
+        crate::lv2::set_control_infos_for_test(URI, (0..8).map(|index| crate::lv2::Lv2ControlInfo {
+            index, port_index: index + 4, name: format!("Control {index}"), symbol: format!("p{index}"),
+            min: 0.0, max: 1.0, default: 0.5, unit: String::new(), toggled: false, integer: false,
+            logarithmic: false, enumeration: false, scale_points: vec![],
+        }).collect());
+        let mut racks = Vec::new();
+        for i in 0..5 {
+            let mut g = Graph::default();
+            g.add_node(NodeKind::Keys, name_bytes("KEYS"));
+            g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
+            let synth = g.add_node(NodeKind::Clap { plugin_id: crate::control::ClapId::new(SURGE_ID) }, name_bytes("SYNTH"));
+            g.wire_instrument(synth);
+            if i < 4 {
+                g.edges.retain(|e| e.from.node != synth);
+                let mut from = synth;
+                for kind in [DspKind::Eq3, DspKind::Delay, DspKind::Reverb, DspKind::Gain] {
+                    let node = g.add_node(NodeKind::Dsp(kind), name_bytes("DSP"));
+                    assert!(g.connect_with_id(node, PortRef { node: from, port: 0 }, PortRef { node, port: 0 }, CPortKind::Audio));
+                    from = node;
+                }
+                for port in 0..2 {
+                    assert!(g.connect_with_id(10 + port as u32, PortRef { node: from, port: 0 }, PortRef { node: 1, port }, CPortKind::Audio));
+                }
+            }
+            racks.push(crate::control::Rig::new(format!("Rack {i}"), g, None));
+        }
+        let graph = crate::control::merge_rigs(&racks);
+        let mut session = Session::new("Wiring", graph.clone());
+        for n in &graph.nodes {
+            match &n.kind {
+                NodeKind::Clap { .. } => session.set_param(n.id, P_LEVEL, 0.48),
+                NodeKind::Dsp(kind) => for spec in crate::dsp::dsp_param_specs(kind) {
+                    let v = if n.rig == 0 { 0.49 } else { 0.23 };
+                    session.set_param(n.id, spec.engine_param, v);
+                },
+                _ => {}
+            }
+        }
+        let (bus, drain) = command_bus();
+        let mut engine = GraphEngine::new(Graph::default(), drain, 48000.0, vec![]);
+        engine.defer_lv2_for_test();
+        let published = Arc::new(Mutex::new(crate::engine::GraphPub::default()));
+        engine.set_graph_pub(published.clone());
+        engine.set_rig_snapshot(app.rig_snapshot.clone());
+        app.graph_pub = Some(published);
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+        let mut step = |app: &mut DemoApp| {
+            engine.render(&mut [0.0; 128], 2);
+            app.sync_from_engine();
+            app.sync_main_knobs();
+            app.publish_patch();
+        };
+        app.apply_session(&session).unwrap();
+        step(&mut app);
+        let lead = graph.nodes.iter().find(|n| n.rig == 4 && n.kind.is_hosted_voice()).unwrap().id;
+        let old: Vec<_> = graph.edges.iter().filter(|e| e.from.node == lead).collect();
+        assert_eq!(old.len(), 2);
+        let master = old[0].to.node;
+        let mut patch = |app: &mut DemoApp, args| {
+            let out = app.exec_tool_with_origin("patch", &args, AgentOrigin::Remote);
+            assert!(!out.starts_with("error"), "{out}");
+            step(app);
+            for p in session.params() {
+                assert_eq!(app.current_node_param(p.node, p.param, -1.0), p.value as f32, "{args}: {p:?}");
+            }
+        };
+        patch(&mut app, json!({"action":"add_node", "kind":"lv2", "uri":URI, "rig":4}));
+        let fx = app.base_graph.nodes.last().unwrap().id;
+        assert!(matches!(app.base_graph.node(fx).unwrap().kind, NodeKind::Lv2 { .. }));
+        assert!(!app.base_graph.edges.iter().any(|e| e.from.node == fx || e.to.node == fx));
+        let controls = [(5, 0.17f32), (7, 0.81)];
+        for (param, value) in controls {
+            patch(&mut app, json!({"action":"set_param", "node":fx, "param":param, "normalized":value}));
+        }
+        patch(&mut app, json!({"action":"connect", "from_node":lead, "to_node":fx}));
+        for e in &old { patch(&mut app, json!({"action":"disconnect", "id":e.id})); }
+        for port in 0..2 {
+            patch(&mut app, json!({"action":"connect", "from_node":fx, "to_node":master, "to_port":port}));
+        }
+        let path = Session::package_path(&DemoApp::sessions_dir(), "Stereo wiring regression").unwrap();
+        app.capture_session("Wired").unwrap().save(&path).unwrap();
+        let saved = Session::load(&path).unwrap();
+        app.apply_session(&saved).unwrap();
+        step(&mut app);
+        let reopened = app.capture_session("Reopened").unwrap();
+        for s in [&saved, &reopened] {
+            for p in session.params() {
+                assert_eq!(s.param(p.node, p.param).map(|v| v as f32), Some(p.value as f32), "{p:?}");
+            }
+            for (p, value) in controls { assert_eq!(s.param(fx, p).map(|v| v as f32), Some(value)); }
+            let mut expected: Vec<_> = graph.edges.iter().filter(|e| e.from.node != lead)
+                .map(|e| (e.from, e.to, e.kind)).collect();
+            expected.push((PortRef { node: lead, port: 0 }, PortRef { node: fx, port: 0 }, CPortKind::Audio));
+            for port in 0..2 {
+                expected.push((PortRef { node: fx, port: 0 }, PortRef { node: master, port }, CPortKind::Audio));
+            }
+            assert_eq!(s.graph.edges.len(), expected.len());
+            assert!(s.graph.edges.iter().all(|e| expected.contains(&(e.from, e.to, e.kind))));
+        }
+    }
+
+    #[test]
+    fn graph_adoption_keeps_pending_knobs_but_drops_values_on_node_reuse() {
+        let mut app = DemoApp::new_with_sink(None);
+        let mut g = Graph::default();
+        let id = g.add_node(NodeKind::Dsp(DspKind::Delay), name_bytes("DELAY"));
+        app.build_rack(&g, &[]);
+        app.units[0].knobs[0].set_immediate(0.73);
+        app.node_params.insert((id, 4), 0.21);
+        g.add_node(NodeKind::MasterOut, name_bytes("MASTER"));
+        let published = Arc::new(Mutex::new(crate::engine::GraphPub { rev: 1, graph: g, ..Default::default() }));
+        app.graph_pub = Some(published.clone());
+        app.sync_from_engine();
+        assert_eq!(app.units[0].knobs[0].value, 0.73);
+        assert_eq!(app.units[0].knobs[0].default, 0.4);
+        assert_eq!(app.node_params[&(id, 4)], 0.21);
+        {
+            let mut p = published.lock().unwrap();
+            p.rev += 1;
+            p.load_generation += 1;
+            p.graph.add_node(NodeKind::Keys, name_bytes("KEYS"));
+        }
+        app.sync_from_engine();
+        assert_eq!(app.units[0].knobs[0].value, 0.4);
+        assert!(!app.node_params.contains_key(&(id, 4)));
     }
 
     const TEST_ORGAN: &str = "urn:test:organ";

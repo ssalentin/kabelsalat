@@ -1418,6 +1418,15 @@ impl RigPreset {
         if !self.mix.vol.is_finite() || !self.mix.pan.is_finite() {
             bail!("The rack mixer settings contain a non-finite number.");
         }
+        let mut ids = std::collections::HashSet::new();
+        for m in &self.session.macros {
+            if !ids.insert(m.id) || self.session.graph.node(m.home).is_none()
+                || m.targets.iter().any(|t| self.session.graph.node(t.node).is_none()
+                    || t.target == crate::matrix::CcTarget::Macro)
+            {
+                bail!("Invalid or duplicate macro {} in saved rack.", m.id);
+            }
+        }
         for m in &self.clap_meta {
             match self.session.graph.node(m.node) {
                 Some(n) if n.kind.is_hosted_voice() => {}
@@ -1469,6 +1478,7 @@ impl RigPreset {
                 rig_name: self.rig_name.clone(),
                 graph: self.session.graph.clone(),
                 params: self.session.params().to_vec(),
+                macros: self.session.macros.clone(),
                 matrix: self.session.matrix().cloned(),
                 states: refs,
                 mix: self.mix,
@@ -1511,6 +1521,7 @@ impl RigPreset {
         for s in states {
             session.set_plugin_state(s.node, s.plugin_id, s.data);
         }
+        session.macros = manifest.macros;
         session.set_matrix(manifest.matrix);
         for (node, knob) in manifest.strip_knobs {
             session.set_strip_knob(node, knob);
@@ -1543,6 +1554,8 @@ struct RigPresetFile {
     graph: Graph,
     #[serde(default)]
     params: Vec<ParamValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    macros: Vec<crate::macros::Macro>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     matrix: Option<Value>,
     #[serde(default)]

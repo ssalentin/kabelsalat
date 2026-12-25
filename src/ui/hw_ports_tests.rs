@@ -469,3 +469,140 @@ fn an_imported_song_keeps_each_clap_synths_own_midi_device() {
     assert_eq!(engine_inputs_sources(&sent, node(&gig, "LEAD")), Some((true, true)));
     assert_eq!(engine_inputs_device(&sent, node(&gig, "LEAD")), Some(0));
 }
+
+#[test]
+fn rack_input_and_wind_macros_follow_the_port_and_survive_preset_collisions() {
+    use crate::macros::{Macro, MacroTarget};
+    use crate::matrix::CcTarget::{Macro as Binding, PluginParam};
+    use serde_json::json;
+    const M2: &str = "MOTU M2:M2 MIDI 1";
+    let ports = [(FM1_PORT, "12:0"), (U6_PORT, "16:0"), (M2, "20:0")];
+    let mut session = session_of(&[rig("Nord", surge(), "NORD"), rig("Wind", surge(), "WIND")]);
+    session.rig_devices = vec![Some(0), Some(1)];
+    let (mut app, _) = opened(&session, &ports);
+    let (tx, drain) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(tx)));
+    let mut engine = crate::engine::GraphEngine::new(Graph::default(), drain, 48000.0, vec![]);
+    let block = |e: &mut crate::engine::GraphEngine| e.render(&mut [0.0; 128], 2);
+    let send = |app: &DemoApp, cmd| assert!(app.bus.as_ref().unwrap().lock().unwrap().send(cmd));
+    app.apply_session(&session).unwrap();
+    let wind = node(&app, "WIND");
+    let nord = node(&app, "NORD");
+    for (id, name, home, dev, cc, params) in [
+        (1, "Breath", wind, 1, 11, vec![10, 11]),
+        (2, "Bite", wind, 1, 1, vec![12]),
+        (3, "Nord", nord, 0, 11, vec![50]),
+    ] {
+        app.macros.push(Macro { id, name: name.into(), home, value: 0.3, morph: false,
+            targets: params.iter().map(|&p| MacroTarget::new(home, p, PluginParam)).collect() });
+        app.set_cc_binding(SourceId::Hardware(dev), home, cc, Some(id), Binding);
+    }
+    app.publish_macros();
+    let note = |d| Command::NoteOn { note: 60, velocity: 0.8, source: SourceId::Hardware(d), channel: 0 };
+    send(&app, Command::TransportPlay);
+    send(&app, note(1));
+    block(&mut engine);
+    assert!(engine.note_log.contains(&(wind, 60, true)));
+    engine.note_log.clear();
+    let result = app.exec_tool("route_midi", &json!({"action":"set_rack_input", "rig":1, "device":M2}));
+    assert!(!result.starts_with("error"), "{result}");
+    assert!(app.exec_tool("inspect", &json!({"what":"rigs"})).contains("M2"));
+    assert_eq!(devices_into(&app, "WIND"), [M2]);
+    send(&app, note(1));
+    block(&mut engine);
+    assert_eq!(engine.note_log, [(wind, 255, false)]);
+    assert!(engine.transport_pub().playing);
+    let check = |app: &DemoApp, e: &mut crate::engine::GraphEngine, d, other| {
+        let w = node(app, "WIND");
+        let n = node(app, "NORD");
+        e.note_log.clear();
+        e.cc_log.clear();
+        e.cc_passthrough_log.clear();
+        send(app, note(d));
+        let source = SourceId::Hardware(d);
+        for cc in [11, 1, 2, 34] { send(app, Command::Cc { source, channel: 0, cc, value: 127 }); }
+        send(app, Command::PitchBend { source, channel: 0, value: 4095 });
+        send(app, Command::Cc { source: SourceId::Hardware(other), channel: 0, cc: 11, value: 127 });
+        block(e);
+        assert!(e.note_log.contains(&(w, 60, true)), "{:?}", e.note_log);
+        assert_eq!(e.cc_log, [(w, 10, 1.0), (w, 11, 1.0), (w, 12, 1.0), (n, 50, 1.0)]);
+        assert_eq!(e.cc_passthrough_log, [(w, 2, 127), (w, 34, 127), (w, 127, 95)]);
+    };
+    check(&app, &mut engine, 2, 0);
+    app.apply_cc_to_knobs(SourceId::Hardware(2), 0, 11, 127, false);
+    app.apply_cc_to_knobs(SourceId::Hardware(2), 0, 1, 0, false);
+    assert_eq!(app.macros.iter().map(|m| m.value).collect::<Vec<_>>(), [1.0, 0.0, 0.3]);
+    let saved = saved_and_loaded(&mut app, "wind-rack-input");
+    assert_eq!(saved.rig_devices, [Some(0), Some(2)]);
+    let path = crate::session::RigPreset::package_path(&app.rig_presets_dir, "Wind macros").unwrap();
+    app.macros.push(Macro { id: 4, name: "Shared".into(), home: wind, value: 0.5, morph: false,
+        targets: vec![MacroTarget::new(wind, 10, PluginParam), MacroTarget::new(nord, 50, PluginParam)] });
+    app.set_cc_binding(SourceId::Hardware(2), wind, 90, Some(4), Binding);
+    app.capture_rig_preset(1, "Wind macros").unwrap().save(&path).unwrap();
+    let preset = crate::session::RigPreset::load(&path).unwrap();
+    assert_eq!(preset.session.macros.len(), 2);
+    assert_eq!(preset.session.macros[0].value, 1.0);
+    assert_eq!(preset.session.macros[1].value, 0.0);
+    let mut invalid = preset.clone();
+    invalid.session.macros[0].targets[0].node = u32::MAX;
+    assert!(invalid.validate().is_err());
+    let mut duplicate = preset.clone();
+    duplicate.session.macros[1].id = duplicate.session.macros[0].id;
+    assert!(duplicate.validate().is_err());
+    assert_eq!(preset.midi_device, Some(2));
+    list_midi_ports(&mut app, &[(M2, "32:0"), (FM1_PORT, "36:0"), (U6_PORT, "40:0")]);
+    app.apply_session(&saved).unwrap();
+    check(&app, &mut engine, 0, 1);
+    let mut other = session_of(&[rig("Nord", surge(), "NORD")]);
+    other.rig_devices = vec![Some(1)];
+    app.apply_session(&other).unwrap();
+    let n = node(&app, "NORD");
+    app.macros.push(Macro { id: 1, home: n, name: "Nord".into(), morph: false, value: 0.0,
+        targets: vec![MacroTarget::new(n, 50, PluginParam)] });
+    app.set_cc_binding(SourceId::Hardware(1), n, 11, Some(1), Binding);
+    for target in [None, Some(1)] {
+        app.apply_rig_preset(&preset, target).unwrap();
+        assert_eq!(app.macros.len(), 3);
+        assert_eq!(devices_into(&app, "WIND"), [M2]);
+        check(&app, &mut engine, 0, 1);
+    }
+    let mut legacy = preset;
+    legacy.session.macros.clear();
+    app.apply_rig_preset(&legacy, Some(1)).unwrap();
+    assert_eq!(app.macros.len(), 1);
+    assert!(cc_sources(&app, "WIND").is_empty());
+}
+
+#[test]
+fn rack_input_preserves_layer_overrides_and_rejects_conflicts_atomically() {
+    use crate::matrix::CcTarget;
+    let mut lead = rig("Lead", surge(), "LEAD");
+    let layer = lead.graph.add_node(surge(), name_bytes("LAYER"));
+    assert!(lead.graph.connect_with_id(3, PortRef { node: 0, port: 0 }, PortRef { node: layer, port: 0 }, CPortKind::Midi));
+    let mut s = session_of(&[lead]);
+    s.rig_devices = vec![Some(0)];
+    let (mut app, _) = opened(&s, &[(FM1_PORT, "12:0"), (U6_PORT, "16:0"), (PAD_PORT, "20:0")]);
+    let lead = node(&app, "LEAD");
+    app.set_voice_inputs(layer, (false, true), Some(2));
+    let old = SourceId::Hardware(0);
+    let new = SourceId::Hardware(1);
+    app.rule_edits.insert((old, lead), RuleEdit { key_lo: 55, transpose: 7, ..Default::default() });
+    app.set_cc_binding(old, lead, 11, Some(1), CcTarget::Knob);
+    app.set_cc_binding(new, lead, 11, Some(2), CcTarget::Knob);
+    let before = app.rule_edits.clone();
+    assert!(app.set_rack_input(0, 1).is_err());
+    assert!(app.rule_edits == before);
+    assert_eq!(app.effective_rig_midi_device(0), Some(0));
+    app.set_cc_binding(new, lead, 11, None, CcTarget::Knob);
+    app.set_rack_input(0, 1).unwrap();
+    assert_eq!(synth_inputs(&app, "LAYER"), (false, true, Some(PAD_PORT.into())));
+    assert_eq!(synth_inputs(&app, "LEAD"), (false, true, Some(U6_PORT.into())));
+    assert!(app.rule_edits[&(new, lead)] == before[&(old, lead)]);
+    assert!(!app.rule_edits.contains_key(&(old, lead)));
+    let (tx, _drain) = crate::control::command_bus();
+    app.bus = Some(Arc::new(Mutex::new(tx)));
+    while app.bus.as_ref().unwrap().lock().unwrap().send(Command::TransportStop) {}
+    assert!(app.set_rack_input(0, 0).is_err());
+    assert_eq!(app.effective_rig_midi_device(0), Some(1));
+    assert_eq!(devices_into(&app, "LEAD"), [U6_PORT]);
+}

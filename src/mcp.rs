@@ -8435,7 +8435,7 @@ mod tests {
         let query = serde_json::from_value(json!({"what":"songs","query":"Solo"})).unwrap();
         let info = tool_json(&server.inspect(Parameters(query)));
         assert_eq!(saved["song"],info["song"]);
-        assert_eq!(info["song"]["backing"], "audio/song.wav");
+        assert_eq!(info["song"]["backing"], "audio/song.flac");
         assert!(server.state.lock().unwrap().setlist.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -8819,7 +8819,7 @@ mod tests {
         assert!(!other.join("Show.ksalat").exists());
         manage(json!({"action":"save", "name":"Second"}));
         let copied = crate::session::Session::load(&other.join("Second.ksalat")).unwrap();
-        assert_eq!(copied.setlist.songs[0].backing.as_deref(), Some("audio/jam.wav"));
+        assert_eq!(copied.setlist.songs[0].backing.as_deref(), Some("audio/jam.flac"));
         crate::player::load_file(&copied.setlist.songs[0].backing_file().unwrap().unwrap()).unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }

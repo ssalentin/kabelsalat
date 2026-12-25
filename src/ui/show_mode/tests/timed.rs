@@ -118,7 +118,7 @@ fn session_load_prepares_portable_audio_silently_until_play_and_save_as_keeps_th
     app.player = r.state();
     app.save_session_as(&dir, "Tour").unwrap();
     assert_eq!(app.song_player().unwrap().file, prepared.file);
-    assert!(app.player_request.as_ref().unwrap().1.ends_with("Tour.ksalat/audio/backing.wav"));
+    assert!(app.player_request.as_ref().unwrap().1.ends_with("Tour.ksalat/audio/backing.flac"));
     app.follow_song_backing();
     r.run(4800, 113, |p, _, _| assert!(p[0] > 0.3));
     assert!((r.engine.player_pub().pos - 0.2).abs() < 0.0001);
@@ -568,7 +568,7 @@ fn songs_shortcut_shows_the_track_and_rack_map_in_separate_rows_and_text_has_pri
         let title = locate("Show   F2");
         let file = locate("stage.wav");
         let action = locate("Stop");
-        let parts = locate("Parts & racks");
+        let parts = locate("Overview");
         for old in ["Edit song", "Save song", "+ Part", "+ Saved rack", "Capture knobs", "+ New song"] {
             assert!(!labels.iter().any(|(t,_)| t == old));
         }

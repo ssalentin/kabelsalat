@@ -155,7 +155,7 @@ fn opening_from_an_empty_session_recalls_the_first_part_and_never_redirects_auto
     assert_eq!(app.rig_zones[1].transpose, 5);
     assert_eq!(app.focus_rig(), None);
     assert!(!app.playing);
-    assert!(app.active_backing().unwrap().1.ends_with("Midnight.ksalat-song/audio/Backing.wav"));
+    assert!(app.active_backing().unwrap().1.ends_with("Midnight.ksalat-song/audio/Backing.flac"));
     assert!(app.open_library_song("Missing", EditBy::User).is_err());
     assert_eq!(app.setlist.songs[0].name, "Midnight");
     let result = app.add_library_song("Midnight", true, EditBy::User).unwrap();
@@ -628,4 +628,114 @@ fn agent_builds_a_finished_song_without_touching_live_state_or_the_source_materi
     app.songs.review_file(path);
     assert!(matches!(app.songs.preview, Some(Ok(_))));
     assert_eq!(app.setlist, initial, "review must leave the live song untouched");
+}
+
+#[test]
+fn section_timeline_helpers_strip_timestamps_and_compute_spans_and_bars() {
+    assert_eq!(review::strip_leading_timestamp("00:03 · Intro"), "Intro");
+    assert_eq!(review::strip_leading_timestamp("1:25 - A1 · Turnaround"), "A1 · Turnaround");
+    assert_eq!(review::strip_leading_timestamp("01:02:03 · Finale"), "Finale");
+    assert_eq!(review::strip_leading_timestamp("Verse 1"), "Verse 1");
+    assert_eq!(review::strip_leading_timestamp("00:03 · "), "00:03 · ");
+
+    let mut song = Song::new(
+        "Demo",
+        vec![
+            Part { at_seconds: Some(3.0), ..Part::new("00:03 · Intro", vec![PartRig::new(0)]) },
+            Part { at_seconds: Some(15.0), ..Part::new("00:15 · Verse", vec![PartRig::new(0), PartRig::new(1)]) },
+        ],
+    );
+    song.chart_timing = vec![
+        crate::setlist::ChartCue { seconds: 0.0, chord: "".into(), bar: Some(0), beat: Some(1), section: Some("Count-in".into()) },
+        crate::setlist::ChartCue { seconds: 3.0, chord: "Am".into(), bar: Some(1), beat: Some(1), section: Some("Intro".into()) },
+        crate::setlist::ChartCue { seconds: 9.0, chord: "F".into(), bar: Some(4), beat: Some(1), section: Some("Intro".into()) },
+        crate::setlist::ChartCue { seconds: 15.0, chord: "C".into(), bar: Some(9), beat: Some(1), section: Some("Verse".into()) },
+        crate::setlist::ChartCue { seconds: 21.0, chord: "G".into(), bar: Some(12), beat: Some(1), section: Some("Verse".into()) },
+    ];
+    let racks = vec![
+        review::Column { rig: 0, name: "Keys".into(), device: "Lower".into(), instruments: "Piano".into(), fx: String::new(), nodes: vec![] },
+        review::Column { rig: 1, name: "Pad".into(), device: "Upper".into(), instruments: "Pad".into(), fx: "Reverb".into(), nodes: vec![] },
+    ];
+    let entries = review::build_rack_entries(&song, &racks);
+    let (spans, timed, end) = review::build_section_spans(&song, Some(30.0), &entries);
+    assert!(timed);
+    assert_eq!(end, 30.0);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].short_label, "Intro");
+    assert_eq!(spans[0].duration, Some(12.0));
+    assert_eq!(spans[0].bars, Some((1, 4)));
+    assert_eq!(spans[0].chord_count, 2);
+    assert_eq!(spans[0].active_entries, vec![true, false]);
+    assert_eq!(spans[1].duration, Some(15.0));
+    assert_eq!(spans[1].bars, Some((9, 12)));
+    assert_eq!(spans[1].active_entries, vec![true, true]);
+
+    let widths = review::layout_span_widths(&[1.0, 1.0, 20.0], 220.0, 24.0);
+    assert_eq!(widths.len(), 3);
+    assert!((widths.iter().sum::<f32>() - 220.0).abs() < 0.01);
+    assert!(widths[0] >= 24.0 && widths[1] >= 24.0);
+
+    let untimed = Song::new("Free", vec![Part::new("A", vec![]), Part::new("B", vec![])]);
+    let (u_spans, is_timed, _) = review::build_section_spans(&untimed, None, &[]);
+    assert!(!is_timed);
+    assert_eq!(u_spans.len(), 2);
+    assert!(u_spans.iter().all(|s| s.duration.is_none()));
+}
+
+#[test]
+fn song_overview_renders_dense_variants_and_untimed_songs_and_clicks_only_inspect() {
+    let mut app = DemoApp::new_with_sink(None);
+    let mut s = concert();
+    let mut dense_parts = Vec::new();
+    for i in 0..17 {
+        let mut p = Part::new(format!("{:02}:{:02} · Part {i}", (i * 30) / 60, (i * 30) % 60), vec![PartRig::new(1), PartRig::new(3)]);
+        p.at_seconds = Some((i * 30) as f64 + 1.0);
+        dense_parts.push(p);
+    }
+    s.setlist.songs[1].parts = dense_parts;
+    app.apply_session(&s).unwrap();
+    app.stage_view = StageView::Setlist;
+    let before = app.setlist.clone();
+    let ctx = egui::Context::default();
+    let render = |app: &mut DemoApp, w: f32, h: f32, events: Vec<egui::Event>| -> Vec<(String, Rect)> {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h)));
+        raw.events = events;
+        let mut out = ctx.run_ui(raw, |ui| app.songs_stage(ui));
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &shape.shape {
+                texts.push((t.galley.job.text.clone(), Rect::from_min_size(t.pos, t.galley.size())));
+            }
+        }
+        texts
+    };
+    let wide_texts = render(&mut app, 1280.0, 800.0, vec![]);
+    assert!(wide_texts.iter().any(|(t, _)| t == "STRUCTURE"));
+    assert!(wide_texts.iter().any(|(t, _)| t == "RACKS"));
+    assert!(wide_texts.iter().any(|(t, _)| t.contains("Variants:")));
+    assert!(!wide_texts.iter().any(|(t, _)| t == "100%"), "no unlabeled 100% cells in overview: {wide_texts:?}");
+    let narrow_texts = render(&mut app, 640.0, 800.0, vec![]);
+    assert!(narrow_texts.iter().any(|(t, _)| t == "STRUCTURE"));
+    assert!(narrow_texts.iter().any(|(t, _)| t == "RACKS"));
+    // Clicking Next inspection button moves only Reader::part, never live setlist.
+    let next = wide_texts.iter().find(|(t, _)| t == "›").unwrap().1.center();
+    let _ = render(
+        &mut app,
+        1280.0,
+        800.0,
+        vec![
+            egui::Event::PointerMoved(next),
+            egui::Event::PointerButton { pos: next, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton { pos: next, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ],
+    );
+    assert_eq!(app.setlist, before, "inspecting sections must never switch live sound");
+
+    // Untimed song renders cleanly too.
+    app.setlist_edit_song = Some(0);
+    let untimed_texts = render(&mut app, 1280.0, 800.0, vec![]);
+    assert!(untimed_texts.iter().any(|(t, _)| t == "STRUCTURE"));
+    assert!(untimed_texts.iter().any(|(t, _)| t == "Full range"));
 }

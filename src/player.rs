@@ -387,9 +387,36 @@ fn unsupported(format: u16, bits: u16) -> String {
     format!("unsupported WAV (format {format}, {bits}-bit): 16/24-bit PCM or 32-bit float")
 }
 
+/// Header-only summary of a backing track for song previews and pre-show
+/// checks without decoding audio on the UI thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackingInfo {
+    pub duration: Option<f64>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub bits: Option<u16>,
+    pub format: String,
+    pub bytes: u64,
+}
+
+/// Read only container/codec headers for a backing file. Never decodes packets.
+pub fn probe_backing_info(path: &Path) -> anyhow::Result<BackingInfo> {
+    anyhow::ensure!(path.is_file(), "choose a regular audio file");
+    let bytes = std::fs::metadata(path)?.len();
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+        wav_info(path)
+    } else {
+        formats::probe_info(path, bytes)
+    }
+}
+
 /// How long a WAV the player can read lasts, from its chunk headers alone:
 /// the pre-show check looks at every backing track of a show (#278).
 pub fn wav_seconds(path: &Path) -> anyhow::Result<f64> {
+    wav_info(path)?.duration.ok_or_else(|| anyhow::anyhow!("WAV missing fmt/data chunks"))
+}
+
+pub(crate) fn wav_info(path: &Path) -> anyhow::Result<BackingInfo> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -419,7 +446,15 @@ pub fn wav_seconds(path: &Path) -> anyhow::Result<f64> {
                 anyhow::bail!(unsupported(format, bits));
             }
             let size = size.min(len.saturating_sub(file.stream_position()?));
-            return Ok(size as f64 / (channels as u64 * bits as u64 / 8 * rate as u64) as f64);
+            let duration = size as f64 / (channels as u64 * bits as u64 / 8 * rate as u64) as f64;
+            return Ok(BackingInfo {
+                duration: Some(duration),
+                sample_rate: Some(rate),
+                channels: Some(channels),
+                bits: Some(bits),
+                format: "WAV".to_owned(),
+                bytes: len,
+            });
         } else {
             file.seek(SeekFrom::Current((size + (size & 1)) as i64))?;
         }
@@ -495,6 +530,18 @@ mod wav_format_tests {
         std::fs::write(&text, b"just some text, not audio").unwrap();
         assert_eq!(wav_seconds(&text).unwrap_err().to_string(), "not a RIFF/WAVE file");
         assert!(wav_seconds(&dir.join("gone.wav")).is_err());
+        let p = dir.join("meta.wav");
+        let frame = (2 * 24 / 8) as usize;
+        let bytes = wav_bytes(1, 24, 48000, 2, &vec![0u8; frame * 48_000]);
+        std::fs::write(&p, &bytes).unwrap();
+        let info = probe_backing_info(&p).unwrap();
+        assert_eq!(info.format, "WAV");
+        assert_eq!(info.sample_rate, Some(48000));
+        assert_eq!(info.channels, Some(2));
+        assert_eq!(info.bits, Some(24));
+        assert_eq!(info.bytes, bytes.len() as u64);
+        assert!((info.duration.unwrap() - 1.0).abs() < 1e-9);
+        assert!((info.duration.unwrap() - load_file(&p).unwrap().duration()).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

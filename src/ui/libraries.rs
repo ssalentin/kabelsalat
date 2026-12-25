@@ -185,7 +185,8 @@ mod tests {
         app.setlist.songs.push(song);
         app.setlist.select(0, 0).unwrap();
         app.save_session_backings(&dir, "Live", true).unwrap();
-        let original = dir.join("Live.ksalat/audio/song.wav");
+        let original = dir.join("Live.ksalat/audio/song.flac");
+        let original_bytes = std::fs::read(&original).unwrap();
         app.push_user_undo();
         app.setlist.songs[0].backing = None;
         app.setlist.songs[0].backing_package = None;
@@ -196,7 +197,7 @@ mod tests {
             .songs[0]
             .backing
             .is_none());
-        assert_eq!(std::fs::read(&original).unwrap(), wave(0.1));
+        assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
         app.undo_agent(true).unwrap();
         assert_eq!(
             app.active_backing().unwrap().1,
@@ -208,17 +209,18 @@ mod tests {
         app.setlist.songs[0].backing_package = None;
         app.save_session_backings(&dir, "Live", true).unwrap();
         let replacement = app.active_backing().unwrap().1;
-        assert!(replacement.ends_with("audio/song-2.wav"));
+        assert!(replacement.ends_with("audio/song-2.flac"));
+        let replacement_bytes = std::fs::read(&replacement).unwrap();
         app.undo_agent(true).unwrap();
         assert_eq!(
             std::fs::read(app.active_backing().unwrap().1).unwrap(),
-            wave(0.1)
+            original_bytes
         );
         app.autosave_now(&dir);
         app.undo_agent(false).unwrap();
         assert_eq!(
             std::fs::read(app.active_backing().unwrap().1).unwrap(),
-            wave(0.8)
+            replacement_bytes
         );
         app.save_session_as(&dir, "Tour").unwrap();
         assert_eq!(

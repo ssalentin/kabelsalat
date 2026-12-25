@@ -260,3 +260,174 @@ pub(crate) fn run_cli(args: &[String]) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
+
+/// Losslessly convert embedded 16/24-bit integer PCM WAV files inside a
+/// `.ksalat-song` package to FLAC, verifying bit-exact decoded PCM before
+/// atomically swapping the package directory.
+pub(crate) fn compress_song_package(pkg: &Path, dry_run: bool) -> Result<Value> {
+    let pkg = std::path::absolute(pkg)?;
+    let manifest = crate::session::SESSION_FILE;
+    let id = crate::session::package_id(&pkg, manifest)?
+        .with_context(|| format!("Song package not found: {}", pkg.display()))?;
+    let session = Session::load_song_file(&pkg)?;
+    let mut targets = Vec::new();
+    for (i, song) in session.setlist.songs.iter().enumerate() {
+        if !song.is_embedded() {
+            continue;
+        }
+        let Some(file) = song.backing_file()? else {
+            continue;
+        };
+        if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+            continue;
+        }
+        ensure!(file.is_file(), "Missing audio file '{}'.", file.display());
+        if crate::session::wav_flac_eligible(&file)?.is_none() {
+            continue;
+        }
+        let before = std::fs::metadata(&file)?.len();
+        targets.push((i, file, before));
+    }
+    if targets.is_empty() {
+        return Ok(json!({
+            "path": pkg,
+            "status": "skipped",
+            "reason": "no eligible embedded PCM WAV files",
+        }));
+    }
+    let before_bytes: u64 = targets.iter().map(|(_, _, sz)| *sz).sum();
+    if dry_run {
+        return Ok(json!({
+            "path": pkg,
+            "status": "would_compress",
+            "files": targets.len(),
+            "before_bytes": before_bytes,
+        }));
+    }
+    let mut originals = Vec::with_capacity(targets.len());
+    for (i, file, _) in &targets {
+        let data = crate::player::load_file(file)
+            .with_context(|| format!("Cannot decode '{}'", file.display()))?;
+        originals.push((*i, data));
+    }
+    let parent = pkg.parent().context("Song package has no parent directory.")?;
+    let basename = pkg.file_name().and_then(|s| s.to_str()).context("Invalid package name.")?;
+    let staging_root = parent.join(format!(".{basename}.compress-{}", crate::session::unique_suffix()));
+    std::fs::create_dir(&staging_root)?;
+    let staging = staging_root.join(basename);
+    let result = (|| -> Result<Value> {
+        let saved = session.save_with_backings(&staging, true)?;
+        let verified = Session::load_song_file(&staging)?;
+        let mut after_bytes = 0u64;
+        let mut samples_verified = 0u64;
+        let mut checked_files = std::collections::BTreeSet::new();
+        for (i, orig) in &originals {
+            let song = &verified.setlist.songs[*i];
+            let flac_ref = song.backing.as_deref().context("Missing backing reference after compression.")?;
+            ensure!(
+                Path::new(flac_ref).extension().is_some_and(|e| e.eq_ignore_ascii_case("flac")),
+                "Expected FLAC output for '{}', got '{flac_ref}'.",
+                song.name
+            );
+            let flac_path = song.backing_file()?.context("Missing FLAC file after compression.")?;
+            let dec = crate::player::load_file(&flac_path)
+                .with_context(|| format!("Cannot decode compressed '{}'", flac_path.display()))?;
+            ensure!(
+                dec.sample_rate == orig.sample_rate && dec.samples == orig.samples,
+                "Decoded PCM mismatch after FLAC compression for '{}'.",
+                flac_path.display()
+            );
+            samples_verified += dec.samples.len() as u64;
+            if checked_files.insert(flac_path.clone()) {
+                after_bytes += std::fs::metadata(&flac_path)?.len();
+            }
+        }
+        crate::session::swap_verified_package(&pkg, &staging, manifest, Some(id))?;
+        let _ = saved;
+        let saved_bytes = before_bytes.saturating_sub(after_bytes);
+        Ok(json!({
+            "path": pkg,
+            "status": "compressed",
+            "files": checked_files.len(),
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "saved_bytes": saved_bytes,
+            "samples_verified": samples_verified,
+        }))
+    })();
+    let _ = std::fs::remove_dir_all(&staging_root);
+    result
+}
+
+pub(crate) fn run_compress_cli(args: &[String]) -> Result<()> {
+    let usage = "usage: kabelsalat song-compress [--dry-run] [<package.ksalat-song>...]";
+    let mut dry_run = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        if arg == "--dry-run" {
+            dry_run = true;
+        } else if arg.starts_with('-') {
+            anyhow::bail!("{usage}");
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
+    if paths.is_empty() {
+        let dir = Library::Songs.load();
+        for name in crate::session::list_songs(&dir) {
+            paths.push(Session::song_path(&dir, &name)?);
+        }
+    }
+    let mut results = Vec::with_capacity(paths.len());
+    for pkg in paths {
+        results.push(compress_song_package(&pkg, dry_run)?);
+    }
+    println!("{}", serde_json::to_string_pretty(&results)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_song_package_converts_legacy_wav_losslessly_and_is_idempotent() {
+        let root = std::env::temp_dir().join(format!("ksalat-song-compress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg = root.join("Demo.ksalat-song");
+        let samples: Vec<f32> = (0..9600).map(|i| (i as f32 * 0.05).sin() * 0.7).collect();
+        let wav_bytes = crate::analysis::Clip { sample_rate: 48000, channels: 2, samples }.wav();
+        let mut s = Session::new("Demo", crate::control::Graph::default());
+        s.setlist.songs.push(crate::setlist::Song::new("Demo", vec![crate::setlist::Part::new("Intro", vec![])]));
+        s.save(&pkg).unwrap();
+        let audio_dir = pkg.join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let wav_path = audio_dir.join("backing.wav");
+        std::fs::write(&wav_path, &wav_bytes).unwrap();
+        let manifest_path = pkg.join(crate::session::SESSION_FILE);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        doc["format"] = json!(crate::session::FORMAT_VERSION);
+        doc["setlist"]["songs"][0]["backing"] = json!("audio/backing.wav");
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let orig = crate::player::load_file(&wav_path).unwrap();
+
+        let dry = compress_song_package(&pkg, true).unwrap();
+        assert_eq!(dry["status"], "would_compress");
+        assert!(wav_path.is_file());
+
+        let done = compress_song_package(&pkg, false).unwrap();
+        assert_eq!(done["status"], "compressed");
+        assert_eq!(done["samples_verified"], orig.samples.len() as u64);
+        assert!(!wav_path.exists());
+        let reloaded = Session::load_song_file(&pkg).unwrap();
+        assert_eq!(reloaded.setlist.songs[0].backing.as_deref(), Some("audio/backing.flac"));
+        let flac_path = reloaded.setlist.songs[0].backing_file().unwrap().unwrap();
+        let dec = crate::player::load_file(&flac_path).unwrap();
+        assert_eq!(dec.sample_rate, orig.sample_rate);
+        assert_eq!(&dec.samples[..], &orig.samples[..]);
+
+        let again = compress_song_package(&pkg, false).unwrap();
+        assert_eq!(again["status"], "skipped");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

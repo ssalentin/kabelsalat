@@ -521,12 +521,16 @@ hardware and external apps.
 
 Open **Songs** (**Ctrl+F12**) and click a title to review the finished file.
 You can also drop a `.ksalat-song` folder or its `session.json` onto the
-app. **Parts & racks** shows which instruments play in each section. Select
-a row to read its keyboard ranges, levels and transposition without changing
-what you hear. [**Chart**](shots/songs-chart.png) shows the score. You can read ahead while the
-current song plays.
+app. **Overview** shows a proportional **Structure** timeline with total length,
+bars, section durations, orchestration markers and a live playhead. On dense
+songs, **All N sections** expands a full clickable index. Click any section or
+step with **‹ / ›** to inspect its **Racks** cards below — showing each MIDI
+input, instrument/FX chain, keyboard split bar, explicitly labeled **Level**,
+**Transpose**, **Pan**, sound variants and section presence strip — without
+changing what you hear. [**Chart**](shots/songs-chart.png) shows the score. You
+can read ahead while the current song plays.
 
-<p align="center"><img src="shots/songs.png" width="95%" alt="Northern Lights ready to play with the current and next chords and a table of levels for each part and rack"/></p>
+<p align="center"><img src="shots/songs.png" width="95%" alt="Northern Lights ready to play with a proportional section timeline, time ruler, duration and bar metadata, and rack overview cards with keyboard ranges and labeled levels"/></p>
 
 - **Open** or double-click the title to load a working copy with its racks,
   sounds, keyboard assignments, recording and chart. The first part is
@@ -557,7 +561,9 @@ by default. Older setlists keep their auto-start behavior.
 
 The agent builds a `.ksalat-song` folder in `~/kabelsalat-songs` by default.
 It contains the recording, chart, resolved timings and snapshots of the
-required racks. Keep the whole folder together when moving it. Later preset
+required racks. Eligible 16- and 24-bit integer PCM WAV backings are packed
+losslessly as FLAC (32-bit float WAVs and already-compressed formats stay
+verbatim). Keep the whole folder together when moving it. Later preset
 changes leave these sounds intact. Plugins and external sample libraries
 must be installed on the stage machine.
 
@@ -600,6 +606,11 @@ the fifth printed chord. Each preset name refers to a saved rack.
   `follow_parts=false` keeps them for reference. `manual_start=false`
   starts audio on a setlist change. An empty `rigs` array is valid for a
   playback-only part.
+- `kabelsalat song-compress [--dry-run] [<package.ksalat-song>...]` converts
+  embedded 16/24-bit integer PCM WAV files inside existing song packages
+  losslessly to FLAC, verifying bit-exact decoded PCM before swapping each
+  package directory atomically. Pass no paths to scan your configured song
+  library.
 - On the attached app, `open_song` and `add_song` take a library `name`.
   `prepare_song` takes a zero-based `song`. `save_song` snapshots an
   existing arrangement. `assign_rig` takes the preset `name`, `song`
@@ -630,7 +641,7 @@ Shift+PageDown** for songs), hardware pedals, or **Program change picks the
 song**. MCP manages setlists through `manage_setlist` and `inspect` (`what:
 "setlist"`).
 
-<p align="center"><img src="shots/setlist.png" width="85%" alt="Setlist running order with a song selected for review and the current live part still indicated"/></p>
+<p align="center"><img src="shots/setlist.png" width="85%" alt="Setlist running order with a song selected for review, its section timeline and rack overview cards, and the current live part still indicated"/></p>
 
 ### Choose sounds for each keyboard
 

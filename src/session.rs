@@ -1138,7 +1138,27 @@ fn safe_relative(file: &str) -> Result<PathBuf> {
 // Atomic file writes
 // ---------------------------------------------------------------------------
 
-fn unique_suffix() -> String {
+pub(crate) fn wav_flac_eligible(source: &Path) -> Result<Option<u64>> {
+    backings::wav_flac_eligible(source)
+}
+
+pub(crate) fn package_id(package: &Path, manifest: &str) -> Result<Option<(u64, u64)>> {
+    package_identity(package, manifest, true)
+}
+
+pub(crate) fn swap_verified_package(
+    package: &Path,
+    staging: &Path,
+    manifest: &str,
+    expected: Option<(u64, u64)>,
+) -> Result<()> {
+    if package_identity(package, manifest, true)? != expected {
+        bail!("{} changed during compression. Try again.", package.display());
+    }
+    swap_package(package, staging)
+}
+
+pub(crate) fn unique_suffix() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2088,25 +2108,30 @@ mod tests {
         let json = manifest(&pkg);
         assert_eq!(json["format"], 2);
         assert!(!json.to_string().contains(dir.to_str().unwrap()));
-        assert_eq!(json["setlist"]["songs"][0]["backing"], "audio/138 BPM.wav");
+        assert_eq!(json["setlist"]["songs"][0]["backing"], "audio/138 BPM.flac");
         assert_eq!(packed, Session::load(&pkg).unwrap().setlist);
         assert_eq!(fs::read(&track).unwrap(), test_recording(0.5));
+        let expected_audio = crate::player::load_file(&track).unwrap();
         fs::remove_file(track).unwrap();
         let moved = dir.join("Moved.ksalat");
         fs::rename(&pkg, &moved).unwrap();
         let mut s = Session::load(&moved).unwrap();
         let media = s.setlist.songs[0].backing_file().unwrap().unwrap();
-        assert_eq!(media, moved.join("audio/138 BPM.wav"));
+        assert_eq!(media, moved.join("audio/138 BPM.flac"));
+        let compressed_bytes = fs::read(&media).unwrap();
         for i in 0..3 {
             s.master_mute = i % 2 == 0;
             s.save(&moved).unwrap();
-            assert_eq!(fs::read(&media).unwrap(), test_recording(0.5));
+            assert_eq!(fs::read(&media).unwrap(), compressed_bytes);
         }
-        assert_eq!(crate::player::load_file(&media).unwrap().duration(), 0.01);
+        let decoded = crate::player::load_file(&media).unwrap();
+        assert_eq!(decoded.duration(), 0.01);
+        assert_eq!(decoded.sample_rate, expected_audio.sample_rate);
+        assert_eq!(&decoded.samples[..], &expected_audio.samples[..]);
         let copy = dir.join("Copy.ksalat");
         let saved = s.save_with_backings(&copy, false).unwrap();
         fs::write(media, test_recording(-0.2)).unwrap();
-        assert_eq!(fs::read(saved.songs[0].backing_file().unwrap().unwrap()).unwrap(), test_recording(0.5));
+        assert_eq!(fs::read(saved.songs[0].backing_file().unwrap().unwrap()).unwrap(), compressed_bytes);
         assert_eq!(saved, Session::load(&copy).unwrap().setlist);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2124,9 +2149,104 @@ mod tests {
         fs::copy(&a, &c).unwrap();
         let saved = backing_session(&[&a, &b, &a, &c]).save_with_backings(&pkg, true).unwrap();
         let refs: Vec<_> = saved.songs.iter().map(|s| s.backing.as_deref().unwrap()).collect();
-        assert_eq!(refs, ["audio/track.wav", "audio/track-2.wav", "audio/track.wav", "audio/track.wav"]);
+        assert_eq!(refs, ["audio/track.flac", "audio/track-2.flac", "audio/track.flac", "audio/track.flac"]);
         assert_eq!(fs::read_dir(pkg.join("audio")).unwrap().count(), 2);
-        assert_eq!(fs::read(pkg.join(refs[1])).unwrap(), test_recording(-0.5));
+        assert_eq!(
+            &crate::player::load_file(&pkg.join(refs[1])).unwrap().samples[..],
+            &crate::player::load_file(&b).unwrap().samples[..]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_backings_compress_pcm_wav_losslessly_and_preserve_float_and_flac() {
+        fn build_wav(format: u16, bits: u16, sr: u32, ch: u16, data: &[u8]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(b"RIFF");
+            b.extend(((36 + data.len()) as u32).to_le_bytes());
+            b.extend(b"WAVEfmt ");
+            b.extend(16u32.to_le_bytes());
+            b.extend(format.to_le_bytes());
+            b.extend(ch.to_le_bytes());
+            b.extend(sr.to_le_bytes());
+            b.extend((sr * u32::from(ch) * u32::from(bits) / 8).to_le_bytes());
+            b.extend((ch * bits / 8).to_le_bytes());
+            b.extend(bits.to_le_bytes());
+            b.extend(b"data");
+            b.extend((data.len() as u32).to_le_bytes());
+            b.extend(data);
+            b
+        }
+        let dir = test_dir("audio-flac");
+        let frames = 4800usize;
+        // 16-bit stereo including i16::MIN / i16::MAX edge values.
+        let mut pcm16 = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let l = if i == 0 { i16::MIN } else if i == 1 { i16::MAX } else { ((i as f32 * 0.03).sin() * 24000.0) as i16 };
+            let r = ((i as f32 * 0.05).cos() * 18000.0) as i16;
+            pcm16.extend_from_slice(&l.to_le_bytes());
+            pcm16.extend_from_slice(&r.to_le_bytes());
+        }
+        let wav16 = dir.join("stereo16.wav");
+        fs::write(&wav16, build_wav(1, 16, 48000, 2, &pcm16)).unwrap();
+        // 24-bit stereo including min/max edge values.
+        let mut pcm24 = Vec::with_capacity(frames * 6);
+        for i in 0..frames {
+            let l: i32 = if i == 0 { -8_388_608 } else if i == 1 { 8_388_607 } else { ((i as f64 * 0.02).sin() * 5_000_000.0) as i32 };
+            let r: i32 = ((i as f64 * 0.04).cos() * 3_000_000.0) as i32;
+            pcm24.extend_from_slice(&l.to_le_bytes()[..3]);
+            pcm24.extend_from_slice(&r.to_le_bytes()[..3]);
+        }
+        let wav24 = dir.join("stereo24.wav");
+        fs::write(&wav24, build_wav(1, 24, 48000, 2, &pcm24)).unwrap();
+        // 32-bit float stays verbatim .wav to preserve exact float precision.
+        let mut f32_bytes = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            f32_bytes.extend_from_slice(&((i as f32 * 0.01).sin() * 1.1).to_le_bytes());
+        }
+        let wav32 = dir.join("float32.wav");
+        let wav32_raw = build_wav(3, 32, 48000, 1, &f32_bytes);
+        fs::write(&wav32, &wav32_raw).unwrap();
+
+        let pkg = dir.join("Pack.ksalat");
+        let saved = backing_session(&[&wav16, &wav24, &wav32]).save_with_backings(&pkg, true).unwrap();
+        assert_eq!(saved.songs[0].backing.as_deref(), Some("audio/stereo16.flac"));
+        assert_eq!(saved.songs[1].backing.as_deref(), Some("audio/stereo24.flac"));
+        assert_eq!(saved.songs[2].backing.as_deref(), Some("audio/float32.wav"));
+
+        for (src, song) in [(&wav16, &saved.songs[0]), (&wav24, &saved.songs[1])] {
+            let orig = crate::player::load_file(src).unwrap();
+            let flac_path = pkg.join(song.backing.as_deref().unwrap());
+            let dec = crate::player::load_file(&flac_path).unwrap();
+            assert_eq!(dec.sample_rate, orig.sample_rate);
+            assert_eq!(dec.frames(), orig.frames());
+            assert_eq!(dec.duration(), orig.duration());
+            assert_eq!(&dec.samples[..], &orig.samples[..], "lossless mismatch for {}", src.display());
+        }
+        assert_eq!(fs::read(pkg.join("audio/float32.wav")).unwrap(), wav32_raw);
+
+        // Existing .flac passes through byte-identical.
+        let flac_src = pkg.join("audio/stereo16.flac");
+        let flac_raw = fs::read(&flac_src).unwrap();
+        let pkg2 = dir.join("Repack.ksalat");
+        let saved2 = backing_session(&[&flac_src]).save_with_backings(&pkg2, true).unwrap();
+        assert_eq!(saved2.songs[0].backing.as_deref(), Some("audio/stereo16.flac"));
+        assert_eq!(fs::read(pkg2.join("audio/stereo16.flac")).unwrap(), flac_raw);
+
+        // Legacy embedded .wav repacks to .flac when saved with collect=true and no history.
+        let legacy = dir.join("Legacy.ksalat-song");
+        let mut legacy_session = backing_session(&[&wav16]);
+        legacy_session.save(&legacy).unwrap();
+        fs::create_dir(legacy.join("audio")).unwrap();
+        fs::copy(&wav16, legacy.join("audio/stereo16.wav")).unwrap();
+        legacy_session.setlist.songs[0].backing = Some("audio/stereo16.wav".into());
+        let manifest_path = legacy.join(SESSION_FILE);
+        let text = fs::read_to_string(&manifest_path).unwrap().replace(&wav16.to_string_lossy().to_string(), "audio/stereo16.wav");
+        fs::write(&manifest_path, text).unwrap();
+        let loaded = Session::load_song_file(&legacy).unwrap();
+        let repacked = loaded.save_with_backings(&legacy, true).unwrap();
+        assert_eq!(repacked.songs[0].backing.as_deref(), Some("audio/stereo16.flac"));
+        assert!(!legacy.join("audio/stereo16.wav").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2138,19 +2258,20 @@ mod tests {
         fs::write(&track, test_recording(0.3)).unwrap();
         backing_session(&[&track]).save_with_backings(&pkg, true).unwrap();
         let old = fs::read(pkg.join(SESSION_FILE)).unwrap();
+        let old_flac = fs::read(pkg.join("audio/track.flac")).unwrap();
         let broken = backing_session(&[&track, &dir.join("missing.mp3")]);
         assert!(broken.save_with_backings(&pkg, true).is_err());
         assert_eq!(fs::read(pkg.join(SESSION_FILE)).unwrap(), old);
-        assert_eq!(fs::read(pkg.join("audio/track.wav")).unwrap(), test_recording(0.3));
+        assert_eq!(fs::read(pkg.join("audio/track.flac")).unwrap(), old_flac);
         assert!(!broken.setlist.songs[0].is_embedded());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-        fs::remove_file(pkg.join("audio/track.wav")).unwrap();
+        fs::remove_file(pkg.join("audio/track.flac")).unwrap();
         let mut s = Session::load(&pkg).unwrap();
         assert!(s.save(&pkg).is_err());
         assert_eq!(fs::read(pkg.join(SESSION_FILE)).unwrap(), old);
         s.setlist.songs[0].backing = Some(track.to_str().unwrap().into());
         s.save_with_backings(&pkg, true).unwrap();
-        assert_eq!(fs::read(pkg.join("audio/track.wav")).unwrap(), test_recording(0.3));
+        assert_eq!(fs::read(pkg.join("audio/track.flac")).unwrap(), old_flac);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2164,12 +2285,12 @@ mod tests {
         backing_session(&[&original]).save_with_backings(&pkg, true).unwrap();
         let path = pkg.join(SESSION_FILE);
         let json = fs::read_to_string(&path).unwrap();
-        for reference in ["../track.wav", "audio/../track.wav", "audio/", "audio//track.wav", "audio/sub/track.wav", "audio/.", "audio/..", r"audio/..\\track.wav"] {
-            fs::write(&path, json.replace("audio/track.wav", reference)).unwrap();
+        for reference in ["../track.flac", "audio/../track.flac", "audio/", "audio//track.flac", "audio/sub/track.flac", "audio/.", "audio/..", r"audio/..\\track.flac"] {
+            fs::write(&path, json.replace("audio/track.flac", reference)).unwrap();
             assert!(Session::load(&pkg).is_err(), "{reference}");
         }
         fs::write(&path, &json).unwrap();
-        let media = pkg.join("audio/track.wav");
+        let media = pkg.join("audio/track.flac");
         assert!(backing_session(&[&media]).save(&pkg).is_err());
         let loaded = Session::load(&pkg).unwrap();
         fs::remove_file(&media).unwrap();

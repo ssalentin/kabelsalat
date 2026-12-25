@@ -12,6 +12,35 @@ pub fn is_backing_file(path: &Path) -> bool {
         .iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+pub(super) fn probe_info(path: &Path, bytes: u64) -> Result<super::BackingInfo> {
+    let mut hint = Hint::new();
+    let format = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| {
+            hint.with_extension(ext);
+            ext.to_ascii_uppercase()
+        })
+        .unwrap_or_default();
+    let file = std::fs::File::open(path)?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let reader = symphonia::default::get_probe()
+        .probe(&hint, stream, Default::default(), Default::default())?;
+    let track = reader.default_track(TrackType::Audio).context("no audio track")?;
+    let params = track.codec_params.as_ref().and_then(|c| c.audio()).context("unknown audio codec")?;
+    let sample_rate = params.sample_rate;
+    let channels = params.channels.as_ref().map(|c| c.count() as u16);
+    let bits = params.bits_per_sample.map(|b| b as u16);
+    let duration = track
+        .time_base
+        .and_then(|tb| track.duration.and_then(|d| tb.calc_duration(d)))
+        .map(|t| t.as_secs_f64())
+        .or_else(|| {
+            track.num_frames.and_then(|n| sample_rate.filter(|&sr| sr > 0).map(|sr| n as f64 / sr as f64))
+        });
+    Ok(super::BackingInfo { duration, sample_rate, channels, bits, format, bytes })
+}
+
 pub(super) fn decode(path: &Path, current: impl Fn() -> bool) -> Result<PlayerData> {
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
@@ -138,6 +167,15 @@ mod tests {
                 assert!((data.duration() - 1.0).abs() < tolerance, "{codec}: {}", data.duration());
                 assert!(data.samples.chunks_exact(2).all(|s| s[0] == s[1]));
                 assert!(data.samples.iter().any(|x| x.abs() > 0.05));
+                if ext == "flac" {
+                    let info = super::super::probe_backing_info(&path).unwrap();
+                    assert_eq!(info.format, "FLAC");
+                    assert_eq!(info.sample_rate, Some(44100));
+                    assert_eq!(info.channels, Some(1));
+                    assert!(info.bits.is_some());
+                    assert_eq!(info.bytes, std::fs::metadata(&path).unwrap().len());
+                    assert!((info.duration.unwrap() - data.duration()).abs() < 1e-6);
+                }
                 eprintln!("{codec}/{ext}: {} frames", data.frames());
             }
             let bad = dir.join("broken.mp3");

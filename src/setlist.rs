@@ -8,10 +8,12 @@
 //! sounding until released and reverb/delay tails ring out.
 
 mod controls;
+mod groups;
 mod instances;
 mod sounds;
 mod timing;
 pub(crate) use sounds::{check_sound_groups, SoundGroup};
+pub(crate) use groups::{InstrumentLayout, Subgroup};
 pub(crate) use timing::{validate_chart_timing, ChartCue, ChartTimingInput};
 pub use controls::msg_label;
 pub(crate) use controls::{control_json, parse_show_control_args, ParsedShowControl};
@@ -251,6 +253,9 @@ pub struct Song {
     /// lists its ordinary default rack so earlier sessions work unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sound_variants: Vec<SoundGroup>,
+    /// Presentation belongs to the song, even when two songs share sounds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruments: Vec<InstrumentLayout>,
 }
 
 impl Song {
@@ -275,6 +280,7 @@ impl Song {
             notes: String::new(),
             chart_timing: Vec::new(),
             sound_variants: Vec::new(),
+            instruments: Vec::new(),
         }
     }
 }
@@ -431,6 +437,11 @@ pub struct FootSwitch {
 #[serde(default)]
 pub struct Setlist {
     pub songs: Vec<Song>,
+    /// The common rack when no song is selected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub free_instruments: Vec<InstrumentLayout>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub free_sounds: Vec<SoundGroup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<SetlistPos>,
     /// Every show action's learned control, then the devices whose program
@@ -453,18 +464,33 @@ impl Setlist {
     /// omit the `"setlist"` field in `session.json`).
     pub fn is_empty(&self) -> bool {
         self.songs.is_empty()
+            && self.free_instruments.is_empty()
+            && self.free_sounds.is_empty()
             && self.controls.is_empty()
             && self.next_cc.is_none()
             && self.prev_cc.is_none()
             && self.program_devices.is_empty()
     }
 
-    /// The zone table for the engine right now (every rig open without an
-    /// active part).
+    pub fn has_gates(&self) -> bool {
+        self.active.is_some() || !self.free_sounds.is_empty()
+    }
+
+    /// Without an active part, every layer is open except standby variants.
     pub fn active_zones(&self) -> [RigZone; MAX_RIGS] {
         match self.current() {
             Some((song, part, _)) => song.zones_for(part),
-            None => [RigZone::OPEN; MAX_RIGS],
+            None => {
+                let mut zones = [RigZone::OPEN; MAX_RIGS];
+                for group in &self.free_sounds {
+                    for &rig in &group.rigs {
+                        if let Some(zone) = zones.get_mut(rig as usize) {
+                            zone.live = rig == group.selected;
+                        }
+                    }
+                }
+                zones
+            }
         }
     }
 
@@ -842,7 +868,10 @@ impl Setlist {
         node_map: impl Fn(NodeId) -> Option<NodeId>,
     ) -> Self {
         let mut out = self.clone();
+        groups::remap(&mut out.free_instruments, &node_map);
+        sounds::remap_choices(&mut out.free_sounds, &mut [], &rig_map);
         for song in &mut out.songs {
+            groups::remap(&mut song.instruments, &node_map);
             song.remap_sounds(&rig_map);
             for part in &mut song.parts {
                 let mut rigs = Vec::with_capacity(part.rigs.len());
@@ -894,7 +923,11 @@ impl Setlist {
     /// Drop references to rigs or nodes no longer present in `graph`.
     pub fn prune_to_graph(&mut self, graph: &Graph) {
         let has_rig = |r: u8| graph.nodes.iter().any(|n| n.rig == r);
+        let keep = |id| graph.node(id).map(|_| id);
+        groups::remap(&mut self.free_instruments, keep);
+        sounds::remap_choices(&mut self.free_sounds, &mut [], |r| has_rig(r).then_some(r));
         for song in &mut self.songs {
+            groups::remap(&mut song.instruments, keep);
             song.remap_sounds(|r| has_rig(r).then_some(r));
             for part in &mut song.parts {
                 part.rigs.retain(|pr| has_rig(pr.rig));
@@ -981,7 +1014,12 @@ impl Setlist {
 
     /// Plain-language integrity check run by `Session::validate`.
     pub fn validate(&self, graph: &Graph) -> Result<()> {
+        groups::validate(&self.free_instruments, graph)?;
+        if let Err(message) = sounds::check_layout(&self.free_sounds, |rig| graph.nodes.iter().any(|n| n.rig == rig)) {
+            bail!("Free play. {message}");
+        }
         for (si, song) in self.songs.iter().enumerate() {
+            groups::validate(&song.instruments, graph)?;
             if song.name.trim().is_empty() {
                 bail!("Setlist song {} needs a name.", si + 1);
             }

@@ -84,7 +84,7 @@ fn project(s: &Session, ids: &[usize]) -> Session {
     out
 }
 
-pub(super) fn extract(mut s: Session, index: usize, name: &str) -> Result<Session> {
+pub(in crate::ui) fn extract(mut s: Session, index: usize, name: &str) -> Result<Session> {
     ensure!(index < s.setlist.songs.len(), "Choose a song first.");
     let mut song = s.setlist.songs.remove(index);
     song.name = name.trim().to_owned();
@@ -152,13 +152,13 @@ fn same_rack(current: &Session, saved: &Session) -> bool {
         && current.same_content_except_plugin_state(saved)
 }
 
-pub(super) struct Import {
+pub(in crate::ui) struct Import {
     pub session: Session,
     pub shared: usize,
     pub added: usize,
 }
 
-pub(super) fn merge(cur: &Session, source: &Session, share: bool) -> Result<Import> {
+pub(in crate::ui) fn merge(cur: &Session, source: &Session, share: bool) -> Result<Import> {
     // A standalone backing-only song gets an empty workspace on Open.
     // In a setlist it uses no rack slots, even with sharing disabled.
     if !source.graph.nodes.iter().any(|n| source.setlist.songs.iter().any(|song| song.uses_rig(n.rig))) {
@@ -169,6 +169,8 @@ pub(super) fn merge(cur: &Session, source: &Session, share: bool) -> Result<Impo
     }
     let (graphs, old) = split_rigs(&cur.graph);
     let mut racks: Vec<_> = graphs.into_iter().enumerate().map(|(i, g)| rack(cur, i, g)).collect();
+    // Building from group presets can start with no regular racks at all.
+    if cur.graph.nodes.is_empty() { racks.clear(); }
     let (incoming, src) = split_rigs(&source.graph);
     let count = racks.len();
     let mut dest = Vec::new();
@@ -284,22 +286,33 @@ pub(in crate::ui) fn append_state(out: &mut Session, new: &Session) -> Result<()
     Ok(())
 }
 
-/// Assemble a song off the UI thread, using only the supplied preset files.
 /// Two machines can have assigned the same MIDI index to different ports.
-pub(crate) fn assemble_song(song: Song, mut presets: Vec<crate::session::RigPreset>) -> Result<Session> {
-    use crate::session::{HwIndexMap, MidiSources};
+fn align_preset_ports(session: &mut Session, ports: &mut Vec<String>) -> Result<crate::session::HwIndexMap> {
+    let mut extra = Vec::new();
+    let listed: Vec<_> = ports.iter().map(String::as_str).collect();
+    let map = crate::session::HwIndexMap::new(session.hw_ports(), &listed, |port| {
+        let idx = ports.len() + extra.len();
+        extra.push(port.to_owned());
+        Some(idx as u32)
+    });
+    ports.extend(extra);
+    ensure!(ports.len() <= crate::engine::MAX_HW_DEVICES as usize, "Too many MIDI inputs in this song.");
+    // Validate before rewriting so a malformed matrix is never dropped.
+    rules(session)?;
+    map_session_hw(session, &map);
+    Ok(map)
+}
+
+/// Assemble a song off the UI thread, using only the supplied preset files.
+pub(crate) fn assemble_song(
+    song: Song,
+    mut presets: Vec<crate::session::RigPreset>,
+    groups: Vec<(String, Session, Vec<usize>)>,
+) -> Result<Session> {
+    use crate::session::MidiSources;
     let mut ports = Vec::<String>::new();
     let mut racks = Vec::new();
     for p in &mut presets {
-        let mut extra = Vec::new();
-        let listed: Vec<_> = ports.iter().map(String::as_str).collect();
-        let map = HwIndexMap::new(p.session.hw_ports(), &listed, |port| {
-            let idx = ports.len() + extra.len();
-            extra.push(port.to_owned());
-            Some(idx as u32)
-        });
-        ports.extend(extra);
-        ensure!(ports.len() <= crate::engine::MAX_HW_DEVICES as usize, "Too many MIDI inputs in this song.");
         for voice in &p.clap_meta {
             if !p.session.midi_sources().iter().any(|m| m.node == voice.node) {
                 p.session.set_midi_sources(MidiSources {
@@ -310,9 +323,7 @@ pub(crate) fn assemble_song(song: Song, mut presets: Vec<crate::session::RigPres
                 });
             }
         }
-        // Validate before rewriting so a malformed matrix is never dropped.
-        rules(&p.session)?;
-        map_session_hw(&mut p.session, &map);
+        let map = align_preset_ports(&mut p.session, &mut ports)?;
         let device = p.midi_device.map(|d| map.get(d));
         let name = if p.rig_name.trim().is_empty() { &p.name } else { &p.rig_name };
         racks.push(Rig::new(name, p.session.graph.clone(), device));
@@ -322,7 +333,6 @@ pub(crate) fn assemble_song(song: Song, mut presets: Vec<crate::session::RigPres
     out.rig_names = racks.iter().map(|r| r.name.clone()).collect();
     out.rig_devices = racks.iter().map(|r| r.midi_device).collect();
     out.rig_types = trimmed_marks(presets.iter().map(|p| p.session.rig_types.first().copied().flatten()).collect());
-    out.set_hw_ports(ports.into_iter().enumerate().map(|(i, name)| (i as u32, name)).collect());
     for (i, p) in presets.into_iter().enumerate() {
         let new = remap_session(&p.session, out.graph.clone(), |node| {
             p.session.graph.node(node)?;
@@ -332,5 +342,15 @@ pub(crate) fn assemble_song(song: Song, mut presets: Vec<crate::session::RigPres
     }
     let name = song.name.clone();
     out.setlist.songs.push(song);
+    for (_, mut group, parts) in groups {
+        align_preset_ports(&mut group, &mut ports)?;
+        out = merge(&out, &group, false)?.session;
+        let mut payload = out.setlist.songs.pop().expect("group validated on load");
+        let song = &mut out.setlist.songs[0];
+        song.instruments.append(&mut payload.instruments);
+        song.sound_variants.append(&mut payload.sound_variants);
+        for i in parts { song.parts[i].add_instrument_group(&payload.parts[0]); }
+    }
+    out.set_hw_ports(ports.into_iter().enumerate().map(|(i, name)| (i as u32, name)).collect());
     extract(out, 0, &name)
 }

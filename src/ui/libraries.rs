@@ -9,6 +9,7 @@ impl DemoApp {
         self.undo_past
             .iter()
             .chain(&self.undo_future)
+            .filter_map(|step| match step { UndoStep::Rack(snap) => Some(snap), UndoStep::Groups(_) => None })
             .flat_map(|snap| snap.session.setlist.songs.iter())
     }
 

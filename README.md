@@ -73,7 +73,8 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - [Open a song with its racks](docs/GUIDE.md#open-a-prepared-song), press **Space** to start the backing and play along. Review the song's section timeline (length, bars, live playhead) and rack overview cards below before you play. An agent prepares the files with saved sounds, timed changes and lossless FLAC audio. Read ahead, switch by pedal or follow the recording, and add songs to a setlist.
 
 **Play & build racks**
-- **Build a chain without leaving the rack.** Open **+ Add unit**, preview the signal path, choose a strip, and press **Ctrl+Enter** to add the next effect. → [Quick-add](docs/GUIDE.md#favorites-recents-and-quick-add)
+- **Play the whole song from [one rack](docs/GUIDE.md#one-rack-for-the-song).** See both keyboards, their MIDI ports, active sounds and levels together. Name and fold stacks, switch one sound, save a group preset or flip the whole rack with **Tab**.
+- **Build a chain without leaving the rack.** Press **Enter**, preview the signal path, choose a strip, and press **Ctrl+Enter** to add the next effect. → [Quick-add](docs/GUIDE.md#favorites-recents-and-quick-add)
 - **Read the signal path while you play.** Monitor notes, levels and stereo output, shape the EQ curve, or flip the rack and select a unit to trace its cables. → [Read the rack](docs/GUIDE.md#read-the-rack)
 - **Factory sounds & on-screen keyboard (`V`):** built-in piano, FM electric piano, and drum kit, plus a docked **Keys | Pads** on-screen surface with pitch/mod wheels, macros, X/Y pad, scale fold, sustain, and 16 General MIDI drum pads. → [Factory sounds and the on-screen keyboard](docs/GUIDE.md#factory-sounds-and-the-on-screen-keyboard)
 - **Live audio inputs & tuner (`Ctrl+T`):** wire microphones or guitars through **Audio In** nodes with gain, monitoring, and a built-in pitch tuner. → [Audio inputs and the tuner](docs/GUIDE.md#audio-inputs-and-the-tuner)

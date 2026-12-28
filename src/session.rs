@@ -54,7 +54,7 @@ use crate::engine::{RigMix, P_LEVEL, P_MIX, P_TIME, P_VOL, P_WARM};
 
 /// On-disk format version. Bump on breaking layout changes; `load` rejects
 /// versions it does not understand with a plain-language error.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 /// The manifest inside a package.
 pub const SESSION_FILE: &str = "session.json";
 /// Subdirectory holding opaque plugin state blobs.
@@ -63,6 +63,8 @@ pub const STATE_DIR: &str = "state";
 pub const PACKAGE_EXT: &str = "ksalat";
 /// A one-song session with its own audio and only the racks it needs.
 pub const SONG_EXT: &str = "ksalat-song";
+/// A reusable instrument or subgroup, without a chart or backing track.
+pub const GROUP_EXT: &str = "ksalat-group";
 /// The manifest inside a single-rig preset package.
 pub const RIG_PRESET_FILE: &str = "rig.json";
 /// Package directory extension for single-rig presets.
@@ -749,6 +751,21 @@ impl Session {
         validate_package_path(parent, name, SONG_EXT, "song")
     }
 
+    pub fn group_path(parent: &Path, name: &str) -> Result<PathBuf> {
+        validate_package_path(parent, name, GROUP_EXT, "instrument group")
+    }
+
+    pub fn load_group(parent: &Path, name: &str) -> Result<Session> {
+        let session = Self::load(&Self::group_path(parent, name)?)?;
+        let [song] = session.setlist.songs.as_slice() else { bail!("Choose an instrument group preset.") };
+        if song.parts.len() != 1 || song.parts[0].rigs.is_empty() || song.instruments.len() != 1
+            || song.sound_variants.len() > 1 || song.backing.is_some()
+        {
+            bail!("'{name}' is not an instrument group preset.");
+        }
+        Ok(session)
+    }
+
     pub fn load_song(parent: &Path, name: &str) -> Result<Session> {
         Self::load_song_file(&Self::song_path(parent, name)?)
     }
@@ -807,7 +824,8 @@ impl Session {
             let playback = setlist.songs.iter().any(|song| song.manual_start
                 || song.backing_gain.is_some() || song.follow_parts
                 || song.parts.iter().any(|part| part.at_seconds.is_some()));
-            self.write_to_dir(staging, &setlist, if playback { FORMAT_VERSION } else if extended { 2 } else { 1 })
+            let version = if setlist.has_instrument_layout() { FORMAT_VERSION } else if playback { 3 } else if extended { 2 } else { 1 };
+            self.write_to_dir(staging, &setlist, version)
         })?;
         Ok(setlist)
     }
@@ -1635,6 +1653,10 @@ pub fn list_rig_presets(dir: &Path) -> Vec<String> {
 
 pub fn list_songs(dir: &Path) -> Vec<String> {
     list_packages(dir, SONG_EXT)
+}
+
+pub fn list_groups(dir: &Path) -> Vec<String> {
+    list_packages(dir, GROUP_EXT)
 }
 
 fn list_packages(dir: &Path, ext: &str) -> Vec<String> {

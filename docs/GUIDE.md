@@ -12,6 +12,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Factory sounds and the on-screen keyboard](#factory-sounds-and-the-on-screen-keyboard)
   - [Audio inputs and the tuner](#audio-inputs-and-the-tuner)
 - [Build racks](#build-racks)
+  - [One rack for the song](#one-rack-for-the-song)
   - [Patch with real cables](#patch-with-real-cables)
   - [Zoom the rack](#zoom-the-rack)
   - [Arrange a rack in stacks](#arrange-a-rack-in-stacks)
@@ -62,21 +63,17 @@ for scope and design principles. Press **?** in the app for every keyboard short
 
 ### Navigate racks, sessions and plugins
 
-Everything you build is a **rack**: an instrument or audio input with its effects,
-its MIDI routing, and its own channel in the mixer — played on the front and
-patched on the back (**Tab**). A **session** holds up to 32 racks that all sound
-at once. Above the rack, **Save rack…** saves the rack you see under a name, and
-**Load rack…** opens your **saved racks** as cards (name, units, save time):
-**Replace** puts one in place of the rack you see, or pick **Add as a new rack**
-to load it beside the others.
+Open **Rack** to play the current song or use **Free play** without a
+song. Every keyboard has its own area in the [same rack](#one-rack-for-the-song).
+Turn a knob on the front or press **Tab** to patch on the back. A session
+can still hold up to 32 individual patches with their own mixer channels.
 
-<p align="center"><img src="shots/saved-racks.png" width="85%" alt="The saved racks gallery over the Rack view: a card per saved rack with its name, units and save time, Replace and Delete buttons, and the choice to replace rack 2 or add the saved rack as a new rack"/></p>
-
-One top bar holds the session, the racks, and the views. The **session pill**
-on the left (`● Untitled ▾`, teal once saved) opens a popover to save, load, or
-delete sessions and start from a template (**Ctrl+O**). While the left rail is
-closed, the bar shows the racks as compact pills: the active one with a live
-level bar, the others with activity indicators, and **+** adds a rack.
+The **session pill** on the left (`● Untitled ▾`, teal once saved) opens a
+popover to save, load or delete sessions and start from a template (**Ctrl+O**).
+For a single patch, choose **⋯ → Open individual patch** on its stack.
+**Save rack…** and **Load rack…** there still work with your saved racks.
+Choose **Replace** or **Add as a new rack** in the gallery. **Esc** returns
+to the whole rack.
 
 Press **Q** (or the rail button left of the session pill) to open the
 **left rail**. Its **Racks** tab lists every rack with its MIDI input, level,
@@ -135,6 +132,43 @@ note and cent offset from the input ring.
 
 ## Build racks
 
+### One rack for the song
+
+Open a [prepared song](#open-a-prepared-song), then choose **Rack**.
+The header of each instrument shows its name, actual MIDI port, active
+sounds and level. The part decides which instruments play and their key ranges.
+Choose **Inputs** to reveal the Keys panels when several patches are loaded.
+
+![Yamaha N100 playing Bounce Piano and Warm Strings beside Nord Electro on Musette, with a shared hall return and one master](shots/song-rack.png)
+
+- **Switch one sound.** In this song the Yamaha plays both stacks marked
+  **LAYER** together. Choose **Analog Lead** on the Nord to replace Musette.
+  The Yamaha stays on its own input. The choice is the same one used by the
+  song and Show mode. **⋯ → Sound choices…** sets up alternatives on a
+  single MIDI input. Unchecked sounds follow the part independently.
+- **Organize the devices.** Use **+ Group** on an instrument, name the stack
+  and check the units it should contain. The stack’s **⋯** menu lets you
+  rename it, change membership, move it earlier or later, or ungroup it.
+  **Ctrl**-drag a unit into another stack on the same instrument. This moves
+  the faceplate and leaves the cables and MIDI routing in place.
+- **Fold a stack or keyboard** with its chevron. You can still read the
+  active sound and switch variants on a folded keyboard. Expand it to edit
+  the devices again. Save the session or song to keep the layout.
+- **Trace the signal.** The shared effects area identifies the sends feeding
+  a return. Hover over the heading for more connections. **Tab** exposes
+  the jacks for every expanded stack and the separate inputs to the common
+  master. Use the mixer for sends between independent patches.
+- **Reuse a group.** Choose **⋯ → Save group preset…** on an instrument or
+  a stack containing a sound. **Group presets** adds a copy with its input,
+  inserts, returns and stack names to the current part or to free play.
+  Group presets use `.ksalat-group` packages in the saved racks folder.
+
+![Back of the same rack with MIDI and audio cables and labelled master inputs](shots/song-rack-back.png)
+
+**Free play** leaves the song and opens the session’s sounds together.
+You can organize them and choose variants separately. Reopen the song to
+return to its layout.
+
 ### Read the rack
 
 The Keys panel lights the notes you play and names chords using the same
@@ -155,11 +189,11 @@ saturation curve to change the drive.
 
 ### Patch with real cables
 
-Press **Tab** or choose **Patch cables** to turn the rack around.
+Press **Tab** or choose **Cables** to turn the rack around.
 Click a unit to trace its inputs and outputs through the patch. Click the
 background to clear the selection. On larger panels, the name above each
 connected jack identifies the other end. A number after the name counts
-additional connections. The line underneath shows activity. Choose **Play controls** to return. Drag from jack to
+additional connections. The line underneath shows activity. Press **Tab** again to return. Drag from jack to
 jack to connect, drag a plug to move it, or pull it off to unplug. Cables sag,
 swing under physics, and glow or pulse when audio or MIDI flows. Hover any jack
 to trace connected cables (dimming unrelated routes) and view a live port tooltip
@@ -204,9 +238,9 @@ the two-stack demo patch.
 
 ### Arrange a rack in stacks
 
-By default a rack lays itself out with Keys on the left, Master on the right,
-and one stack (column) per instrument with its effects below it. You can arrange
-the layout per rack:
+In **⋯ → Open individual patch**, Keys is on the left and Master on the
+right. Each instrument has its own column with its effects below it.
+The individual patch keeps its own arrangement.
 
 - **Move a unit:** hold **Ctrl** and drag a unit plate into another stack, at
   another height in its stack, or over the side edges to open a new stack.
@@ -221,10 +255,10 @@ the layout per rack:
 
 ### Run several racks at once
 
-**+ Rack** adds an independent setup with its own MIDI routing, instruments,
-effects, and mixer bus. A session holds up to 32 racks sounding simultaneously;
-switch the viewed rack with **1–9**, **← / →**, the Left Rail, or the top-bar
-pills.
+Use **+ Add → New sound** or pick a saved rack under **+ Add**. Each sound
+has its own MIDI routing, instruments, effects and mixer bus. When a song is
+active the new sound joins the current part. Press **Q** to find an individual
+patch. In that view, **1–9** and **← / →** still switch patches.
 
 #### Only the shown rack plays
 
@@ -322,12 +356,12 @@ background without interrupting audio. Folders persist in `config.json`
 
 ### Favorites, recents and quick-add
 
-Choose **+ Add unit**, press **Enter** on the rack or right-click empty rack
+Choose **+ Add → Add unit…**, press **Enter** on the rack or right-click empty rack
 space. Type a plugin name, vendor, format or saved FX chain. Use **↑ / ↓** to
 highlight a result and **Tab / Shift+Tab** to cycle filters. **Home**, **End**
 and **Page Up / Page Down** navigate the full list.
 
-For example, load **Factory E-piano** with **F6** and open **+ Add unit**.
+For example, load **Factory E-piano** with **F6** and press **Enter**.
 Choose **EQ 3**. The preview shows the existing delay and reverb, then the
 new EQ before the rack bus. Press **Ctrl+Enter** to insert the EQ and keep
 searching. Type **Limiter** and press **Enter** to finish. **Ctrl+Z** removes
@@ -601,6 +635,12 @@ the fifth printed chord. Each preset name refers to a saved rack.
   ]
 }
 ```
+
+A part can also use saved instrument groups. For example,
+`{"name":"Verse","group_presets":["Yamaha layers","Nord patches"]}`
+loads both saved groups with their subgroups and sound choices. Combine
+`group_presets` with `rigs` for additional layers. Repeating the same
+group name in another part reuses the loaded sounds.
 
 - `kabelsalat song-build song.json --check` resolves the preset names,
   decodes the audio and validates the chart and cues. Paths are relative
@@ -1069,7 +1109,7 @@ section of `inspect(what="config")`.
 
 ### Keep an eye on the engine
 
-The **DSP** chip in the rig strip shows buffer CPU usage (amber ≥ 70 %, red ≥
+The **DSP** chip in the top bar shows buffer CPU usage (amber ≥ 70 %, red ≥
 90 %) and xrun count. Click it for **Engine info**: sample rate, buffer size
 (adjustable live from 64 to 2048 frames), I/O counts, late blocks, and sorted
 per-unit render times. Toggle **Rack CPU · F3** to show per-unit load bars
@@ -1130,9 +1170,16 @@ The MCP server exposes **13 focused workflow tools**, **6 live JSON resources**,
 and **6 starter prompts**:
 
 - **13 tools:**
-  - `inspect` *(read-only)* — query `graph`, `status`, `engine_info`, `rigs`, `channels`, `plugins`, `midi_fx`, `plugin_details`, `params`, `sessions`, `songs`, `song_checks`, `rig_presets`, `fx_chains`, `sends`, `output_routes`, `strip_knobs`, `matrix`, `cc_maps`, `instrument_profiles`, `setlist`, `show_controls`, `keyboard`, `macros`, `audio_outputs`, `audio_devices`, `midi_clock`, `plugin_folders`, `config`
+  - `inspect` *(read-only)* — query `graph`, `status`, `engine_info`, `rigs`, `instruments`, `channels`, `plugins`, `midi_fx`, `plugin_details`, `params`, `sessions`, `songs`, `song_checks`, `rig_presets`, `fx_chains`, `sends`, `output_routes`, `strip_knobs`, `matrix`, `cc_maps`, `instrument_profiles`, `setlist`, `show_controls`, `keyboard`, `macros`, `audio_outputs`, `audio_devices`, `midi_clock`, `plugin_folders`, `config`
   - `patch` — `add_node`, `remove_node`, `duplicate_node`, `rename_node`, `set_bypass`, `connect`, `disconnect`, `add_insert`, `remove_insert`, `save_fx_chain`, `insert_fx_chain`, `set_param`, `reset_params`, `randomize_params`, `set_audio_in`, `set_plugin_favorite`, `flip_rack`
   - `manage_racks` — `add`, `clone`, `rename`, `delete` (`confirm: true`), `select` (`only` focus mode), `save_preset`, `load_preset`, `load_rigs`
+    - With `--attach`, get `source`, node IDs, MIDI ports and candidate sounds
+      from `inspect(what="instruments")`. Use `set_groups` with that `source`,
+      an optional display `name`, `folded` and an ordered `groups` array of
+      `{name, nodes, folded}`. Set `alternatives` and the selected `rig` with
+      `set_variants`, or switch just the active `rig` with `select_sound`.
+      `save_group` takes `source`, `name` and an optional zero-based
+      `subgroup`. `load_group` adds the named preset to the open rack.
   - `manage_session` — `save`, `load`, `load_template`, `undo`, `redo`, `set_rack_locked`
   - `mix` — `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, `collapse_strip`, `set_strip_knob`
   - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rack_input`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name` (accepts renamed port names for `source` and `device` when attached)

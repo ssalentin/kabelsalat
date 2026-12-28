@@ -491,7 +491,7 @@ impl DemoApp {
     /// The quick-add picker, drawn over the rack while it is open.
     pub(super) fn quick_add_ui(&mut self, ctx: &egui::Context) {
         let Some(mut qa) = self.quick_add.take() else { return };
-        if self.stage_view != StageView::Rack {
+        if !self.stage_view.is_rack() {
             self.close_quick_add(ctx);
             return;
         }
@@ -680,12 +680,16 @@ impl DemoApp {
             qa.reveal = true;
         }
         if let Some(pick) = picked {
+            let in_workspace = self.stage_view == StageView::Instruments;
             match pick {
                 Pick::Chain(name, source) => self.ui_insert_fx_chain(&name, self.active_rig as u8, source),
                 Pick::Plugin(act, key) => {
                     self.run_browser_action(act, Some(key));
                     self.notify_patch(&self.plugin_msg.clone());
                 }
+            }
+            if in_workspace && self.stage_view == StageView::Rack {
+                self.stage_view = StageView::Instruments;
             }
             if !keys.more {
                 self.close_quick_add(ctx);

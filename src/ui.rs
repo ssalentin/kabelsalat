@@ -4117,10 +4117,6 @@ struct DemoApp {
     session_rig_devices: Vec<Option<u32>>,
     /// Set by edit_rigs: the next engine load is LoadRigs, not LoadGraph.
     load_as_rigs: Option<(Vec<crate::control::Rig>, usize)>,
-    /// Previous frame's keyboard-focus state: losing focus drains held keys
-    /// so note-offs can't orphan (vibez lesson, docs/vibez-notes.md).
-    had_kb_focus: bool,
-
     /// Input selection (keyboard, hardware) per CLAP unit. The keyboard is
     /// ONE source: on-screen clicks and laptop typing. A slot table: one
     /// entry per CLAP unit in unit order (`clap_rigs`), refit by
@@ -4690,7 +4686,6 @@ impl DemoApp {
             session_rig_names: Vec::new(),
             session_rig_devices: Vec::new(),
             load_as_rigs: None,
-            had_kb_focus: true,
             rig_sources: Vec::new(),
             octave: 4,
             held_keys: Vec::new(),
@@ -6468,23 +6463,24 @@ impl DemoApp {
         })
     }
 
+    fn release_laptop_keys(&mut self) {
+        while let Some((_, semi)) = self.held_keys.pop() {
+            self.current_source = SourceId::Keys;
+            self.fire_keys(semi, 0.0);
+        }
+    }
+
     fn handle_laptop_key(&mut self, key: Key, pressed: bool, repeat: bool) {
         // Laptop typing and on-screen clicks are one Keyboard source.
         self.current_source = SourceId::Keys;
         if pressed && !repeat {
             if key == Key::Z {
-                let held: Vec<_> = self.held_keys.drain(..).collect();
-                for (_, semi) in held {
-                    self.fire_keys(semi, 0.0);
-                }
+                self.release_laptop_keys();
                 self.octave = self.octave.saturating_sub(1).max(1);
                 return;
             }
             if key == Key::X {
-                let held: Vec<_> = self.held_keys.drain(..).collect();
-                for (_, semi) in held {
-                    self.fire_keys(semi, 0.0);
-                }
+                self.release_laptop_keys();
                 self.octave = (self.octave + 1).min(7);
                 return;
             }
@@ -22428,6 +22424,11 @@ impl DemoApp {
             }
             Self::dock_key_hit(bed, p).map(|s| base + s)
         };
+        // The last pointer position can outlive window focus.
+        if !ui.input(|i| i.focused) {
+            self.release_kb_drag_note();
+            return bed;
+        }
         if bed_resp.is_pointer_button_down_on() {
             if let Some(p) = bed_resp.interact_pointer_pos() {
                 if bed.contains(p) {
@@ -25214,6 +25215,13 @@ impl DemoApp {
         let mut open_quick_add: Option<Option<Pos2>> = None;
         let mut unit_shortcut: Option<&'static str> = None;
         ctx.input_mut(|i| {
+            // Like Show, count a held page-turn pedal or live shortcut once.
+            // Text fields and quick-add handle their own repeats before this.
+            i.events.retain(|event| !matches!(event, egui::Event::Key {
+                pressed: true, repeat: true,
+                key: Key::PageUp | Key::PageDown | Key::ArrowLeft | Key::ArrowRight | Key::T,
+                ..
+            }));
             toggle_play = Self::consume_play_key(i);
             if i.consume_key(Modifiers::SHIFT, Key::T) { tap_tempo = true; }
             if i.consume_key(Modifiers::COMMAND, Key::T) { toggle_tuner = true; }
@@ -33278,14 +33286,10 @@ impl DemoApp {
         // Laptop keys (disabled while any text field has focus). Losing
         // keyboard focus drains held keys so note-offs can't orphan (vibez
         // lesson, docs/vibez-notes.md).
-        let kb_focus = !typing(&ctx) && ctx.input(|i| i.focused);
-        if !kb_focus && self.had_kb_focus && !self.held_keys.is_empty() {
-            self.current_source = SourceId::Keys;
-            let held: Vec<_> = self.held_keys.drain(..).collect();
-            for (_, semi) in held { self.fire_keys(semi, 0.0); }
-        }
-        self.had_kb_focus = kb_focus;
-        if !typing(&ctx) {
+        if typing(&ctx) || !ctx.input(|i| i.focused) {
+            // A final key press can arrive in the same frame as focus loss.
+            self.release_laptop_keys();
+        } else {
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
                 if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = ev {
@@ -33549,6 +33553,12 @@ impl DemoApp {
     /// and plugin main-thread pumps keep running when Wayland withholds frame
     /// callbacks from an occluded or off-workspace window (`PassMode::LogicOnly`).
     fn run_logic(&mut self, ctx: &egui::Context) {
+        // A hidden Wayland window may never paint the release. In logic-only
+        // passes egui refreshes raw.focused but leaves InputState::focused stale.
+        if !ctx.input(|i| i.raw.focused) {
+            self.release_laptop_keys();
+            self.release_kb_drag_note();
+        }
         self.frame_feeds(ctx);
         self.sync_main_knobs();
         self.sync_midi_knobs();
@@ -34576,16 +34586,47 @@ mod multi_rig_ui_tests {
     }
 
     #[test]
-    fn held_keys_drain_on_focus_loss() {
-        let mut app = two_rig_app();
-        // Simulate a held laptop key, then focus loss (had_kb_focus true →
-        // the ui() drain path fires note-offs and empties the held set).
+    fn live_input_occluded_window_releases_laptop_and_pointer_notes_once() {
+        let events = Arc::new(Mutex::new(Vec::<NoteEvent>::new()));
+        let log = events.clone();
+        let mut app = DemoApp::new_with_sink(Some(Box::new(move |e| log.lock().unwrap().push(e))));
+        let ctx = egui::Context::default();
         app.handle_laptop_key(Key::A, true, false);
-        assert_eq!(app.held_keys.len(), 1);
-        app.current_source = SourceId::Keys;
-        let held: Vec<_> = app.held_keys.drain(..).collect();
-        for (_, semi) in held { app.fire_keys(semi, 0.0); }
-        assert!(app.held_keys.is_empty());
+        let laptop = app.held_keys[0].1;
+        app.kb_press(45, 0.8, 0);
+        app.kb_drag_note = Some(45);
+        app.current_source = SourceId::Hardware(3);
+        // No painting pass follows when switching workspaces on Wayland.
+        for focused in [true, false, false] {
+            let raw = egui::RawInput { focused, ..Default::default() };
+            let _ = ctx.run_logic(&raw, |ctx| app.run_logic(ctx));
+            assert_eq!(app.kb_drag_note.is_some(), focused);
+            assert_eq!(!app.held_keys.is_empty(), focused);
+        }
+        let events = events.lock().unwrap();
+        let mut released: Vec<_> = events.iter().filter(|e| e.velocity == 0.0 && e.source == SourceId::Keys)
+            .map(|e| e.note as usize).collect();
+        released.sort_unstable();
+        let mut expected = [45, laptop];
+        expected.sort_unstable();
+        assert_eq!(released, expected);
+    }
+
+    #[test]
+    fn live_input_focus_loss_with_pending_keypress_cannot_orphan_a_note() {
+        let mut app = DemoApp::new_with_sink(None);
+        let ctx = egui::Context::default();
+        let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        for (focused, events, held) in [
+            (true, vec![press(Key::A)], 1),
+            (false, vec![press(Key::S)], 0),
+            (true, vec![], 0),
+        ] {
+            let raw = egui::RawInput { focused, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+            assert_eq!(app.held_keys.len(), held);
+        }
     }
 
     #[test]
@@ -36936,6 +36977,19 @@ mod rig_switch_tests {
         assert_eq!(app.active_rig, 1, "2 selects the second rack");
         frame(&mut app, &ctx, key(Key::Num1));
         assert_eq!(app.active_rig, 0, "1 selects the first rack");
+    }
+
+    #[test]
+    fn live_input_holding_rack_switch_or_tuner_does_not_toggle_back() {
+        let (mut app, ctx) = two_rigs();
+        for (key, modifiers) in [(Key::ArrowRight, Modifiers::NONE), (Key::T, Modifiers::COMMAND)] {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(modifiers), event(true)]);
+            frame(&mut app, &ctx, vec![event(true)]);
+            frame(&mut app, &ctx, vec![event(false), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            assert_eq!(app.active_rig, 1);
+            assert_eq!(app.tuner_on, key == Key::T);
+        }
     }
 
     #[test]

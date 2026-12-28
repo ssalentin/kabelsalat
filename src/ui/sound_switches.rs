@@ -97,9 +97,6 @@ impl DemoApp {
                 if b.port == other.port && b.channel == other.channel && b.cc == other.cc {
                     return Err("Same CC as the other switch");
                 }
-                if b.port == other.port && !b.name.is_empty() && b.name == other.name {
-                    return Err("Macro already on the other switch");
-                }
             }
         }
         Ok(d)
@@ -151,6 +148,31 @@ impl DemoApp {
         }
         if slot.targets[0].is_none() {
             return Err("No matching macro on this input");
+        }
+        let other = self
+            .setlist
+            .current()
+            .and_then(|(song, _, _)| song.sound_switches[1 - index].as_ref());
+        if let Some(other) = other.filter(|other| other.port == b.port) {
+            let inputs = self.sound_inputs();
+            let selected = |id| slot.targets.iter().flatten().any(|t| t.id == id);
+            for m in self.macros.iter().filter(|m| m.name == other.name) {
+                if self
+                    .macro_home_rig(m.home)
+                    .is_none_or(|r| inputs.get(r as usize).copied().flatten() != Some(device))
+                {
+                    continue;
+                }
+                for x in self.macros.iter().filter(|x| selected(x.id)) {
+                    if x.targets.iter().any(|a| {
+                        m.targets
+                            .iter()
+                            .any(|z| (a.node, a.param, a.target) == (z.node, z.param, z.target))
+                    }) {
+                        return Err("Shared parameter with the other switch");
+                    }
+                }
+            }
         }
         Ok(slot)
     }

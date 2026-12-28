@@ -997,6 +997,20 @@ Open **Show** (F2). **Auto Balance** starts on, including for older songs. Click
 
 For the measurement procedure and limitations see [Auto Balance checks](AUTO-BALANCE.md).
 
+### Sound switches
+
+Start a song and open **Settings → Show → Sound switches**. Both slots start empty. Choose **Learn** for one button, send its on and off states (127 then 0) and check the displayed input, channel and CC. For a latching button this can take two presses. Breath (CC2/34), bite (CC1), notes and pitch bend do not select a switch. Use **Cancel** and retry if another control registered. Repeat separately for the second button.
+
+Choose a macro, its **On value** and the button mode, then confirm with **Assign** and save the session. **Latching** follows the transmitted state. **Hold** follows a momentary button while pressed. Both treat 64 and above as on. **Toggle** changes once per press and ignores repeated highs until release. **Edit** adjusts a mapping and **Clear** removes it for this song.
+
+- For a synth layer, put a continuous gain macro on the synth and start it at zero. Keep the layer routed so notes and releases still arrive. Avoid a stepped mute for a smooth fade.
+- For a solo delay, map a second macro to wet level and set its normal value first. Off returns to that value. Filter, growl and damping work the same way when exposed by a plugin.
+- Use the same macro name across layers of one input to move them together. Up to eight matching macros can participate per button. Only live racks respond. The full macro travel takes 120 ms. A change of song resets the switches.
+
+An assigned CC replaces the instrument’s normal function on that input and channel, including pedal functions. Check existing assignments before confirming. Show and Matrix conflicts, ignored CCs, duplicate switches and ambiguous ports prevent activation. In Show, **Inactive** means no matching rack is live. **Check MIDI** means the assignment could not be resolved. The example uses simulated inputs.
+
+![Two learned sound switches in Show](shots/ewi-switches.png)
+
 ### Control a live rack
 
 Click **Show** in the main bar or press **F2**. In the song's **Sound choices**, group preloaded racks by keyboard. For example, put N100 Comping first with Rhodes and Clav, then Nord. Tap **Clav** to change just that input. The check mark follows the active sound. A group that sits out the current part stays off.

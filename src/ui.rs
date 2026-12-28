@@ -9386,6 +9386,7 @@ impl DemoApp {
             }
         }
         if let Some(bus) = &self.bus {
+            self.switches_sent = Default::default();
             let cmd = match rigs {
                 Some((rigs, active)) => Command::LoadRigs { rigs, active },
                 None => Command::LoadGraph { graph: graph.clone() },
@@ -33398,6 +33399,9 @@ impl DemoApp {
     /// What every frame serves, whatever the screen shows: agents, the
     /// engine's publications, plugins, scans and hardware MIDI.
     fn frame_feeds(&mut self, ctx: &egui::Context) {
+        if self.stage_view != StageView::Settings || self.settings_page != SettingsPage::Show {
+            self.switch_editor = None;
+        }
         // Before remote edits: a part they pick this frame
         // wins over a foot-switch step the engine took before it.
         self.follow_show();

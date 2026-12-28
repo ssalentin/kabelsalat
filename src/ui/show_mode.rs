@@ -528,7 +528,7 @@ impl DemoApp {
         let rigs = if self.show_mode_cfg.show_rig_meters {
             (0..self.rig_count())
                 .filter(|&r| self.rig_zones.get(r).is_none_or(|z| z.live))
-                .map(|r| (self.rig_name(r), self.rig_levels.get(r).copied().unwrap_or(0.0)))
+                .map(|r| (self.balance_label(r,self.rig_name(r)), self.rig_levels.get(r).copied().unwrap_or(0.0)))
                 .collect()
         } else {
             Vec::new()
@@ -617,6 +617,8 @@ impl DemoApp {
         let clock = p.layout_no_wrap(clock_now(self.show_mode_cfg.clock_24h), theme::medium_font(40.0), theme::INK);
         let clock_x = reg.top.right() - clock.size().x;
         p.galley(Pos2::new(clock_x, reg.top.center().y - clock.size().y / 2.0), clock, theme::INK);
+        let clock_x = clock_x - 202.0;
+        self.balance_button(ui,Rect::from_min_size(Pos2::new(clock_x,reg.top.center().y-16.0),Vec2::new(188.0,32.0)));
         if !board.indicators.is_empty() {
             let mut ix = reg.top.left() + top_cap.x + 18.0;
             for &(text, col) in &board.indicators {
@@ -1088,6 +1090,9 @@ pub(super) mod tests {
         assert_eq!(app.playing, playing, "no key other than Space toggles transport");
         assert_eq!(app.tuner_on, tuner, "no key other than Ctrl+T toggles tuner");
         assert!((app.bpm - bpm).abs() < 1e-6, "no key other than Shift+T changes tempo");
+        // The click grid includes the song's Auto Balance button. Restore
+        // just that stage preference before comparing the whole session.
+        if !app.balance_on() { app.toggle_balance(); }
         assert!(protected(&mut app) == before, "the patch, mix and setlist are as they were");
         assert_eq!((app.stage_view, app.dock, app.nav_open, app.show_help), screen, "nothing opened behind the screen");
 

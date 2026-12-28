@@ -234,6 +234,9 @@ pub struct Song {
     /// for a manual start waits for Play or the backing-track pedal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual_start: bool,
+    /// Opt out of automatic stage gain trims. Absent in older packages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_balance: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing_gain: Option<f32>,
     /// Follow explicit part cues, independently of chart scrolling.
@@ -274,6 +277,7 @@ impl Song {
             parts,
             backing: None,
             manual_start: false,
+            manual_balance: false,
             backing_gain: None,
             follow_parts: false,
             backing_package: None,

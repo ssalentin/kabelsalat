@@ -77,6 +77,7 @@ pub enum ShowAction {
     Group2A,
     #[serde(rename = "group_2_b")]
     Group2B,
+    AutoBalance,
 
     /// Program change N selects the first part of song N+1 (#208). A
     /// program with no song, or a CC, selects nothing.
@@ -84,7 +85,7 @@ pub enum ShowAction {
 }
 
 impl ShowAction {
-    pub const ALL: [ShowAction; 19] = [
+    pub const ALL: [ShowAction; 20] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -103,12 +104,13 @@ impl ShowAction {
         ShowAction::Group1B,
         ShowAction::Group2A,
         ShowAction::Group2B,
+        ShowAction::AutoBalance,
         ShowAction::SongOfProgram,
     ];
 
     /// The actions one control each is learned for, in the order the app
     /// lists them. `SongOfProgram` is chosen per device instead.
-    pub const LEARNED: [ShowAction; 18] = [
+    pub const LEARNED: [ShowAction; 19] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -127,6 +129,7 @@ impl ShowAction {
         ShowAction::Group1B,
         ShowAction::Group2A,
         ShowAction::Group2B,
+        ShowAction::AutoBalance,
     ];
 
     pub fn macro_slot(self) -> Option<usize> {
@@ -154,6 +157,7 @@ impl ShowAction {
             ShowAction::Group1B => "group_1_b",
             ShowAction::Group2A => "group_2_a",
             ShowAction::Group2B => "group_2_b",
+            ShowAction::AutoBalance => "auto_balance",
             ShowAction::SongOfProgram => "song_of_program",
         }
     }
@@ -182,6 +186,7 @@ impl ShowAction {
             ShowAction::Group1B => "1 · Macro B (CC)",
             ShowAction::Group2A => "2 · Macro A (CC)",
             ShowAction::Group2B => "2 · Macro B (CC)",
+            ShowAction::AutoBalance => "Auto Balance",
             ShowAction::SongOfProgram => "Program change picks the song",
         }
     }
@@ -284,7 +289,6 @@ pub enum Take {
 
 /// The engine's show state. It neither allocates nor frees: a replaced part
 /// table is still held by the app that sent it.
-#[derive(Default)]
 pub struct Show {
     controls: ShowControls,
     /// Per slot: the control is down (its last value was 64 or above).
@@ -307,6 +311,32 @@ pub struct Show {
     steps: u64,
     /// Presses per action (`ShowAction as usize`).
     presses: [u64; ShowAction::ALL.len()],
+}
+
+impl Default for Show {
+    fn default() -> Self {
+        Self {
+            controls: NO_SHOW_CONTROLS, down: [false; MAX_SHOW_CONTROLS],
+            held_cc: Default::default(), held_note: Default::default(),
+            parts: None, track: None, last_cue: None, last_position: 0.0,
+            part: None, steps: 0, presses: Default::default(),
+        }
+    }
+}
+
+// Serde's built-in array support ends at 32. Keep old, shorter tables readable.
+pub(crate) mod wire_controls {
+    use super::*;
+    pub fn serialize<S: Serializer>(t: &ShowControls, s: S) -> Result<S::Ok, S::Error> {
+        t.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ShowControls, D::Error> {
+        let v = Vec::<Option<ShowControl>>::deserialize(d)?;
+        let mut table = NO_SHOW_CONTROLS;
+        let dst = table.get_mut(..v.len()).ok_or_else(|| serde::de::Error::custom("too many Show controls"))?;
+        dst.copy_from_slice(&v);
+        Ok(table)
+    }
 }
 
 impl Show {
@@ -512,7 +542,6 @@ impl Show {
 
 /// What a frontend last sent the engine of its setlist, so a frame sends
 /// only what changed.
-#[derive(Default)]
 pub struct ShowSent {
     controls: ShowControls,
     track: Option<(usize, u64)>,
@@ -521,6 +550,12 @@ pub struct ShowSent {
     /// The active part as the engine knows it. Set it when the engine moved
     /// the part itself, so the frontend does not send that move back.
     pub part: Option<usize>,
+}
+
+impl Default for ShowSent {
+    fn default() -> Self {
+        Self { controls: NO_SHOW_CONTROLS, track: None, parts: Vec::new(), part: None }
+    }
 }
 
 impl ShowSent {

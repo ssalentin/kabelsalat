@@ -6,7 +6,7 @@ use crate::session::Session;
 use crate::setlist::{Part, PartRig, Setlist, SetlistPos, Song};
 use std::path::PathBuf;
 
-mod package;
+pub(super) mod package;
 pub(super) use package::append_state;
 pub(crate) use package::assemble_song;
 
@@ -163,8 +163,8 @@ impl DemoApp {
                 self.record_user_undo(snap);
             }
             EditBy::Agent => {
-                if let Some(step) = self.undo_past.last_mut().filter(|s| s.is_agent) {
-                    step.song_open.get_or_insert(context);
+                if let Some(UndoStep::Rack(step)) = self.undo_past.last_mut() {
+                    if step.is_agent { step.song_open.get_or_insert(context); }
                 }
             }
         }
@@ -199,28 +199,7 @@ impl DemoApp {
         let snap = self.capture_undo().ok_or_else(|| anyhow::anyhow!("Could not capture the current racks."))?;
         let merged = package::merge(&snap.session, &source, share)?;
         let index = self.setlist.songs.len();
-        if merged.added == 0 {
-            self.setlist = merged.session.setlist.clone();
-        } else {
-            let count = self.rig_count();
-            let (_, old) = crate::control::split_rigs(&snap.session.graph);
-            let (_, bases) = crate::control::split_rigs(&merged.session.graph);
-            let mut rows = snap.voices.clone();
-            for voice in &mut rows {
-                if let Some(node) = snap.session.graph.node(voice.node) {
-                    let r = node.rig as usize;
-                    voice.node = bases[r] + (voice.node - old[r]);
-                }
-            }
-            self.apply_session(&merged.session)?;
-            self.restore_voice_rows(&rows);
-            for i in 0..count {
-                self.rig_mix[i] = snap.mix[i];
-                self.ui_mix_grace[i] = self.ui_time + 0.6;
-                self.send_rig_mix(i);
-            }
-            self.set_active_rig(snap.active);
-        }
+        self.apply_import(&snap, &merged.session, merged.added)?;
         if by == EditBy::User {
             self.record_user_undo(snap);
         }
@@ -229,6 +208,34 @@ impl DemoApp {
         self.setlist_edit_song = Some(index);
         self.publish_show();
         Ok(merged)
+    }
+
+    /// Rebuild only when new sounds were added. Keep every pre-existing
+    /// voice, mixer level and selection across node-id rebasing.
+    pub(super) fn apply_import(&mut self, snap: &UndoSnap, session: &Session, added: usize) -> anyhow::Result<()> {
+        if added == 0 {
+            self.setlist = session.setlist.clone();
+        } else {
+            let count = self.rig_count();
+            let (_, old) = crate::control::split_rigs(&snap.session.graph);
+            let (_, bases) = crate::control::split_rigs(&session.graph);
+            let mut rows = snap.voices.clone();
+            for voice in &mut rows {
+                if let Some(node) = snap.session.graph.node(voice.node) {
+                    let r = node.rig as usize;
+                    voice.node = bases[r] + (voice.node - old[r]);
+                }
+            }
+            self.apply_session(session)?;
+            self.restore_voice_rows(&rows);
+            for i in 0..count {
+                self.rig_mix[i] = snap.mix[i];
+                self.ui_mix_grace[i] = self.ui_time + 0.6;
+                self.send_rig_mix(i);
+            }
+            self.set_active_rig(snap.active);
+        }
+        Ok(())
     }
 
     fn assign_saved_rack(&mut self, index: usize, part: usize, name: &str) -> anyhow::Result<usize> {

@@ -53,7 +53,11 @@ struct PartSpec {
     at_seconds: Option<f64>,
     /// One-based printed chord occurrence, excluding unprinted rests.
     at_chord: Option<usize>,
+    #[serde(default)]
     rigs: Vec<RackSpec>,
+    /// Saved instrument groups. Reuse a name in multiple parts to preload it once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    group_presets: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -153,6 +157,7 @@ impl SongSpec {
         }
         .map_err(anyhow::Error::msg)?;
         let mut presets = Vec::new();
+        let mut groups = Vec::<(String, Session, Vec<usize>)>::new();
         for row in self.parts {
             let mut part = Part::new(row.name.trim(), vec![]);
             part.at_seconds = match (row.at_seconds, row.at_chord) {
@@ -174,6 +179,18 @@ impl SongSpec {
                     part.name
                 );
                 part.set_rig(r);
+            }
+            for name in row.group_presets {
+                let name = name.trim();
+                let index = song.parts.len();
+                if let Some((_, _, parts)) = groups.iter_mut().find(|(n, _, _)| n == name) {
+                    ensure!(!parts.contains(&index), "Group '{name}' occurs twice in part '{}'.", part.name);
+                    parts.push(index);
+                } else {
+                    let preset = Session::load_group(racks, name)
+                        .with_context(|| format!("Cannot open group preset '{name}'"))?;
+                    groups.push((name.to_owned(), preset, vec![index]));
+                }
             }
             song.parts.push(part);
         }
@@ -204,7 +221,7 @@ impl SongSpec {
             duration = Some(seconds);
             song.backing = Some(file.to_str().context("Audio path must be UTF-8.")?.to_owned());
         }
-        let mut package = crate::ui::assemble_song(song, presets)?;
+        let mut package = crate::ui::assemble_song(song, presets, groups)?;
         if !check_only {
             package.setlist = package.save_with_history(&destination, true, history.iter())?;
         }

@@ -137,9 +137,20 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   relative to the session that supplied it. The staging directory holds
   media, state and JSON before the swap. Embedded files, chart timing or
   sound groups require at least format 2. Song start policy, playback gain and
-  part cues require format 3. Sessions without these features retain format 1.
+  part cues require format 3. Instrument layouts and free-play variants
+  require format 4. Each save uses the lowest applicable format.
+- `ui/workspace.rs` and `ui/workspace/` project the current song or free play
+  into the existing front, back and hit-test geometry. The projection groups
+  sources by real input filters, follows audio downstream and MIDI upstream,
+  and separates shared processing. `setlist/groups.rs` keeps named stacks
+  keyed by source and member node IDs across graph rebasing and song import.
+  Layout edits and their undo steps leave the running plugins alone. Only
+  sound choices change gates. A `.ksalat-group` preset transports its
+  dependencies in a one-part package and merges them into the destination
+  without adding a setlist entry.
 - `song_file.rs` compiles a typed description from the CLI or MCP into a
-  one-song package. It resolves preset names, maps chord occurrences to file
+  one-song package. It resolves named rack and group presets, reuses them
+  across parts, maps chord occurrences to file
   seconds and decodes the recording before committing the package. Attached
   builds run on a worker and never mutate the current set or the undo stack.
 - `ui/songs.rs` and `ui/songs/` own the library, running order, checks and
@@ -152,7 +163,7 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   applying any change. Appending songs keeps the destination’s controls and
   output assignments. Embedded audio is collected from its source package
   when the destination is saved.
-- `setlist.rs`, `setlist/{controls,instances,sounds,timing}.rs`, `show.rs` — gapless setlists
+- `setlist.rs`, `setlist/{controls,groups,instances,sounds,timing}.rs`, `show.rs` — gapless setlists
   with songs, parts, per-rig key ranges/transpose/levels/pan/knobs,
   `ShowInstances` matching-instrument reuse across songs, song notes / ChordPro
   charts, and engine-intercepted MIDI `ShowControl` bindings (`NextSong`,

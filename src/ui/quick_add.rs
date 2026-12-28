@@ -333,6 +333,23 @@ impl DemoApp {
             self.notify_rack_locked();
             return;
         }
+        // A pedal jump can leave the individual patch selection on a
+        // different song. Never insert an effect into that hidden patch.
+        if self.stage_view == StageView::Instruments {
+            if let Some((song, part, _)) = self.setlist.current() {
+                if !song.uses_rig(self.active_rig as u8) {
+                    if self.focus_rig().is_some() {
+                        self.notify_patch("Choose Play all inputs before adding to this song.");
+                        return;
+                    }
+                    let Some(target) = part.rigs.first().or_else(|| song.parts.iter().find_map(|p| p.rigs.first())) else {
+                        self.notify_patch("Add a sound first with + Add → New sound or Group presets.");
+                        return;
+                    };
+                    self.set_active_rig(target.rig as usize);
+                }
+            }
+        }
         // Start the background scan if it has not run (rule 57); built-in
         // units are listed at once.
         let _ = self.plugin_lists_ready();
@@ -491,7 +508,7 @@ impl DemoApp {
     /// The quick-add picker, drawn over the rack while it is open.
     pub(super) fn quick_add_ui(&mut self, ctx: &egui::Context) {
         let Some(mut qa) = self.quick_add.take() else { return };
-        if self.stage_view != StageView::Rack {
+        if !self.stage_view.is_rack() {
             self.close_quick_add(ctx);
             return;
         }
@@ -680,11 +697,24 @@ impl DemoApp {
             qa.reveal = true;
         }
         if let Some(pick) = picked {
+            let in_workspace = self.stage_view == StageView::Instruments;
+            if in_workspace && self.setlist.current().is_some_and(|(song, _, _)| !song.uses_rig(self.active_rig as u8)) {
+                self.notify_patch("The song changed. Reopen Add unit for the new song.");
+                self.close_quick_add(ctx);
+                return;
+            }
+            let count = self.rig_count();
             match pick {
                 Pick::Chain(name, source) => self.ui_insert_fx_chain(&name, self.active_rig as u8, source),
                 Pick::Plugin(act, key) => {
                     self.run_browser_action(act, Some(key));
                     self.notify_patch(&self.plugin_msg.clone());
+                }
+            }
+            if in_workspace && self.stage_view == StageView::Rack {
+                self.stage_view = StageView::Instruments;
+                if self.rig_count() > count {
+                    self.join_current_part(count);
                 }
             }
             if !keys.more {
@@ -942,6 +972,42 @@ mod tests {
             .min_by(|a, c| a.1.top().total_cmp(&c.1.top()))
             .map(|(t, _)| t.clone());
         assert_eq!(first.as_deref(), Some("Reverb"), "the plugin added last heads the list");
+    }
+
+    #[test]
+    fn quick_add_uses_the_current_song_and_new_sounds_join_only_the_playing_part() {
+        use crate::setlist::{Part, PartRig, Song};
+        let mut app = app();
+        app.load_multi_rig_demo();
+        app.setlist.songs = vec![
+            Song::new("Previous", vec![Part::new("Verse", vec![PartRig::new(0)])]),
+            Song::new("Next", vec![
+                Part::new("Intro", vec![PartRig::new(1)]),
+                Part::new("End", vec![PartRig::new(1)]),
+            ]),
+        ];
+        app.set_active_rig(0);
+        app.select_setlist(1, 0).unwrap();
+        app.stage_view = StageView::Instruments;
+        let count = app.rig_count();
+        let previous = app.setlist.songs.clone();
+        let mut b = Bench::new(SIZE);
+        b.settle(&mut app);
+        b.key(&mut app, Key::Enter, Modifiers::NONE);
+        b.frame(&mut app);
+        assert_eq!(app.active_rig, 1);
+        b.type_text(&mut app, "dexed");
+        b.key(&mut app, Key::Enter, Modifiers::SHIFT);
+        b.settle(&mut app);
+        assert_eq!(app.stage_view, StageView::Instruments);
+        assert_eq!(app.rig_count(), count + 1, "{}", app.plugin_msg);
+        assert_eq!(app.setlist.songs[0], previous[0]);
+        assert_eq!(app.setlist.songs[1].parts[1], previous[1].parts[1]);
+        assert!(app.setlist.songs[1].parts[0].rigs.iter().any(|r| r.rig as usize == count));
+        assert!(app.rig_zones[count].live);
+        assert!(app.units.iter().enumerate().any(|(i, u)| u.rig as usize == count && app.visible(i) && app.is_instrument_unit(u)));
+        app.undo_agent(true).unwrap();
+        assert_eq!(app.setlist.songs, previous);
     }
 
     #[test]

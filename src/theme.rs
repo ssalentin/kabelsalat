@@ -854,7 +854,7 @@ pub fn ghost_icon_chip(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Respons
     )
 }
 
-/// Accent-outlined action button for repeated card CTAs (matches [`add_rig_button`]):
+/// Accent-outlined action button for repeated card CTAs.
 /// spares solid tomato for singular primary CTAs while clearly signaling the primary card action.
 pub fn accent_outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     styled_chip_button(
@@ -914,61 +914,6 @@ pub fn danger_button(ui: &mut egui::Ui, text: &str, filled: bool) -> egui::Respo
         )
     })
     .inner
-}
-
-/// Action button for adding a rig in the rig strip: same 26px chip height and
-/// padding as [`chip_button`], distinguished by an accent-tinted hairline and
-/// tomato `+` glyph (Hurricane's accent-plus motif) while keeping cream label text.
-pub fn add_rig_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.scope(|ui| {
-        let base_stroke = mix(HAIRLINE, ACCENT, 0.45);
-        let base = egui::style::WidgetVisuals {
-            bg_fill: DARK_PANEL_HI,
-            weak_bg_fill: DARK_PANEL_HI,
-            bg_stroke: Stroke::new(1.0, base_stroke),
-            corner_radius: RADIUS_CONTROL.into(),
-            fg_stroke: Stroke::new(1.0, CREAM),
-            expansion: 0.0,
-        };
-        let hot_fill = mix(DARK_PANEL_HI, CREAM, 0.07);
-        let hot = egui::style::WidgetVisuals {
-            bg_fill: hot_fill,
-            weak_bg_fill: hot_fill,
-            bg_stroke: Stroke::new(1.0, ACCENT),
-            fg_stroke: Stroke::new(1.0, CREAM),
-            ..base
-        };
-        let v = ui.visuals_mut();
-        v.widgets.inactive = base;
-        v.widgets.hovered = hot;
-        v.widgets.active = hot;
-        v.widgets.open = base;
-        ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
-        let mut job = egui::text::LayoutJob::default();
-        job.append(
-            "+",
-            0.0,
-            egui::TextFormat {
-                font_id: medium_font(12.5),
-                color: ACCENT_BRIGHT,
-                ..Default::default()
-            },
-        );
-        job.append(
-            &format!(" {label}"),
-            0.0,
-            egui::TextFormat {
-                font_id: medium_font(12.5),
-                color: CREAM,
-                ..Default::default()
-            },
-        );
-        ui.add(
-            egui::Button::new(job)
-                .corner_radius(RADIUS_CONTROL)
-                .min_size(egui::vec2(0.0, CONTROL_H)),
-        )
-    }).inner
 }
 
 // ---------------------------------------------------------------------------
@@ -1489,6 +1434,18 @@ impl Dropdown {
         );
 
         resp
+    }
+
+    /// Open the same dropdown from an existing icon button.
+    pub fn show_button_menu(self, anchor: &egui::Response, add_contents: impl FnOnce(&mut DropdownMenu<'_>)) {
+        show_dropdown_popup(
+            egui::Popup::menu(anchor),
+            anchor.id.with("button_menu"),
+            self.popup_min_width.unwrap_or(200.0).clamp(140.0, 380.0),
+            self.max_popup_height,
+            self.text_size,
+            add_contents,
+        );
     }
 
     /// Open a context menu (right-click on `anchor`) using the same Hurricane

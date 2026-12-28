@@ -229,7 +229,7 @@ struct SetlistPartArg {
 struct InspectArgs {
     /// Target state/catalog to inspect:
     /// `graph` | `status` | `engine_info` | `rigs` | `channels` | `plugins` | `midi_fx` |
-    /// `plugin_details` | `params` | `songs` | `song_checks` | `sessions` | `rig_presets` | `fx_chains` | `sends` |
+    /// `plugin_details` | `params` | `songs` | `song_checks` | `instruments` | `sessions` | `rig_presets` | `fx_chains` | `sends` |
     /// `output_routes` | `strip_knobs` | `matrix` | `cc_maps` | `instrument_profiles` |
     /// `setlist` | `show_controls` | `keyboard` | `macros` | `audio_outputs` |
     /// `audio_devices` | `midi_clock` | `plugin_folders` | `config`.
@@ -393,8 +393,23 @@ struct PatchArgs {
 /// Arguments for `manage_racks`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ManageRacksArgs {
-    /// Rack action: `add` | `clone` | `rename` | `delete` | `select` | `save_preset` | `load_preset` | `load_rigs`.
+    /// Rack action, including attached instrument groups (see inspect(what="instruments")).
     action: String,
+    /// One source node of the instrument being edited, from inspect(what="instruments").
+    #[serde(default)]
+    source: Option<u32>,
+    /// set_groups: ordered subgroups and their member node ids. Omit to keep them.
+    #[serde(default)]
+    groups: Option<Vec<crate::setlist::Subgroup>>,
+    /// set_groups: fold the instrument header while keeping the sound visible.
+    #[serde(default)]
+    folded: Option<bool>,
+    /// set_variants: exclusive choices on this input (0-based rigs), [] for layers.
+    #[serde(default)]
+    alternatives: Option<Vec<u8>>,
+    /// save_group: 0-based subgroup, or omit to save the complete instrument.
+    #[serde(default)]
+    subgroup: Option<usize>,
     /// 0-based rig index (`clone`, `rename`, `delete`, `select`, `save_preset`, `load_preset`).
     #[serde(default)]
     rig: Option<usize>,
@@ -1194,7 +1209,7 @@ fn apply_headless_session(st: &mut State, mut s: crate::session::Session) -> Res
     st.rig_types = s.rig_types;
     s.setlist.prune_to_graph(&st.graph);
     st.setlist = s.setlist;
-    if st.setlist.active.is_some() {
+    if st.setlist.has_gates() {
         let _ = send_setlist_zones(st);
         recall_song_clock(st);
     }
@@ -4847,7 +4862,7 @@ impl McpServer {
         }
         st.open_session = None;
         st.setlist = s.setlist.clone();
-        if st.setlist.active.is_some() {
+        if st.setlist.has_gates() {
             let _ = send_setlist_zones(&mut st);
         }
         // A single-graph load leaves no rig list (the app's multi-rig path
@@ -6029,6 +6044,12 @@ impl McpServer {
             "matrix" => self.get_matrix(),
             "cc_maps" => self.list_cc_maps(args.node, args.source),
             "instrument_profiles" => self.list_instrument_profiles(),
+            "instruments" => {
+                if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                    return tool_err("inspect(what='instruments') needs the running app (kabelsalat mcp --attach)");
+                }
+                Self::ui_bridge_tool("inspect", json!({"what": "instruments"}))
+            }
             "setlist" => self.get_setlist(),
             "show_controls" => self.get_show_controls(),
             "keyboard" => self.get_keyboard_state(),
@@ -6039,7 +6060,7 @@ impl McpServer {
             "plugin_folders" => self.list_plugin_folders(),
             "config" => self.get_config(),
             other => tool_err(format!(
-                "unknown inspect target '{other}' (use graph|status|engine_info|rigs|channels|plugins|midi_fx|plugin_details|params|sessions|rig_presets|fx_chains|sends|output_routes|strip_knobs|matrix|cc_maps|instrument_profiles|setlist|show_controls|keyboard|macros|audio_outputs|audio_devices|midi_clock|plugin_folders|config)"
+                "unknown inspect target '{other}' (use graph|status|engine_info|rigs|channels|plugins|midi_fx|plugin_details|params|instruments|sessions|rig_presets|fx_chains|sends|output_routes|strip_knobs|matrix|cc_maps|instrument_profiles|setlist|show_controls|keyboard|macros|audio_outputs|audio_devices|midi_clock|plugin_folders|config)"
             )),
         }
     }
@@ -6158,6 +6179,16 @@ impl McpServer {
 
     fn handle_manage_racks(&self, args: ManageRacksArgs) -> Result<CallToolResult, McpError> {
         match args.action.trim() {
+            action @ ("set_groups" | "set_variants" | "select_sound" | "save_group" | "load_group") => {
+                if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
+                    return tool_err(format!("{action} needs the running app (kabelsalat mcp --attach)"));
+                }
+                Self::ui_bridge_tool("manage_racks", json!({
+                    "action": action, "source": args.source, "rig": args.rig, "name": args.name,
+                    "groups": args.groups, "folded": args.folded, "alternatives": args.alternatives,
+                    "subgroup": args.subgroup, "confirm": args.confirm,
+                }))
+            }
             "add" => self.add_rig(args.name, args.plugin_id, args.cid),
             "clone" => self.clone_rig(args.rig, args.name),
             "rename" => {
@@ -6197,7 +6228,7 @@ impl McpServer {
                 self.load_rigs(rigs, args.active)
             }
             other => tool_err(format!(
-                "unknown manage_racks action '{other}' (use add|clone|rename|delete|select|save_preset|load_preset|load_rigs)"
+                "unknown manage_racks action '{other}' (use add|clone|rename|delete|select|save_preset|load_preset|load_rigs|set_groups|set_variants|select_sound|save_group|load_group)"
             )),
         }
     }
@@ -6652,7 +6683,7 @@ impl McpServer {
 #[tool_router]
 impl McpServer {
     /// Read-only state and catalog inspection across the live rack, engine, plugins, mixer, MIDI, setlist, and config.
-    #[tool(name = "inspect", description = "Inspect kabelsalat state or plugin catalogs (read-only). Set `what` to: graph | status | engine_info | rigs | channels | plugins | midi_fx | plugin_details | params | sessions | songs | song_checks | rig_presets | fx_chains | sends | output_routes | strip_knobs | matrix | cc_maps | instrument_profiles | setlist | show_controls | keyboard | macros | audio_outputs | audio_devices | midi_clock | plugin_folders | config.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "inspect", description = "Inspect kabelsalat state or plugin catalogs (read-only). Set `what` to: graph | status | engine_info | rigs | channels | plugins | midi_fx | plugin_details | params | sessions | songs | song_checks | instruments | rig_presets | fx_chains | sends | output_routes | strip_knobs | matrix | cc_maps | instrument_profiles | setlist | show_controls | keyboard | macros | audio_outputs | audio_devices | midi_clock | plugin_folders | config.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn inspect(&self, Parameters(args): Parameters<InspectArgs>) -> Result<CallToolResult, McpError> {
         self.handle_inspect(args)
     }
@@ -6664,7 +6695,7 @@ impl McpServer {
     }
 
     /// Create, clone, rename, select, delete, or preset-manage racks (rigs).
-    #[tool(name = "manage_racks", description = "Add, clone, rename, delete (requires `confirm: true`), select/focus (`only`), save/load single-rack presets, or bulk-load rigs. `action`: add | clone | rename | delete | select | save_preset | load_preset | load_rigs.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_racks", description = "Add, clone, rename, delete (requires `confirm: true`), select/focus (`only`), save/load single-rack presets, or bulk-load rigs. `action`: add | clone | rename | delete | select | save_preset | load_preset | load_rigs. With --attach, inspect instruments first. Use source with set_groups (name, folded, ordered groups), set_variants (alternatives, selected rig), select_sound (rig), save_group (name, optional subgroup, confirm to replace), or load_group (name) into the current song part or free play.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_racks(&self, Parameters(args): Parameters<ManageRacksArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_racks(args)
     }
@@ -6688,7 +6719,7 @@ impl McpServer {
     }
 
     /// Manage live setlist songs/parts, Show mode, and pedal/MIDI show controls.
-    #[tool(name = "manage_setlist", description = "Build a finished song offline with build_song(spec), using named rack presets and absolute paths. Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: build_song | save_song | open_song | add_song | assign_rig | prepare_song | set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_setlist", description = "Build a finished song offline with build_song(spec), using named rack presets, per-part group_presets and absolute paths. Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: build_song | save_song | open_song | add_song | assign_rig | prepare_song | set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_setlist(&self, Parameters(args): Parameters<ManageSetlistArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_setlist(args)
     }

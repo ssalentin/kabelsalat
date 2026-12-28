@@ -37,17 +37,7 @@ impl DemoApp {
         let slots = self.clap_rigs();
         for unit in self.units.iter().filter(|u| self.is_instrument_unit(u)) {
             let r = unit.rig as usize;
-            let input = if unit.lv2_inst {
-                let mut ports = (0..crate::engine::MAX_HW_DEVICES).filter(|&d| {
-                    self.rule_edits.get(&(SourceId::Hardware(d), unit.node_id)).is_none_or(|e| e.enabled && !e.cc_only)
-                });
-                ports.next().filter(|_| ports.next().is_none())
-            } else {
-                slots.iter().find(|(_, n)| *n == unit.node_id).and_then(|&(slot, _)| {
-                    self.rig_sources.get(slot).filter(|s| s.1)?;
-                    self.rig_device.get(slot).copied().flatten()
-                })
-            };
+            let input = self.unit_sound_input(unit, &slots);
             if !seen[r] {
                 inputs[r] = input;
                 seen[r] = true;
@@ -56,6 +46,21 @@ impl DemoApp {
             }
         }
         inputs
+    }
+
+    /// One source of truth for both the rack view and sound selection.
+    pub(super) fn unit_sound_input(&self, unit: &Unit, slots: &[(usize, u32)]) -> Option<u32> {
+        if unit.lv2_inst {
+            let mut ports = (0..crate::engine::MAX_HW_DEVICES).filter(|&d| {
+                self.rule_edits.get(&(SourceId::Hardware(d), unit.node_id)).is_none_or(|e| e.enabled && !e.cc_only)
+            });
+            ports.next().filter(|_| ports.next().is_none())
+        } else {
+            slots.iter().find(|(_, n)| *n == unit.node_id).and_then(|&(slot, _)| {
+                self.rig_sources.get(slot).filter(|s| s.1)?;
+                self.rig_device.get(slot).copied().flatten()
+            })
+        }
     }
 
     pub(super) fn sound_editor(&self) -> Editor {

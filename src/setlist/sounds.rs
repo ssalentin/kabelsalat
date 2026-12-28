@@ -102,31 +102,35 @@ impl Song {
     /// accidentally silence the whole instrument. Keep its split on a
     /// surviving member if the part would otherwise lose its last one.
     pub(super) fn remap_sounds(&mut self, map: impl Fn(u8) -> Option<u8>) {
-        self.sound_variants.retain_mut(|group| {
-            let Some((selected, new_selected)) =
-                std::iter::once(group.selected).chain(group.rigs.iter().copied()).find_map(|r| map(r).map(|new| (r, new)))
-            else {
-                return false;
-            };
-            for part in &mut self.parts {
-                let member = |r| group.rigs.contains(&r);
-                if !part.rigs.iter().any(|p| member(p.rig) && map(p.rig).is_some()) {
-                    if let Some(p) = part.rigs.iter_mut().find(|p| member(p.rig)) {
-                        p.rig = selected;
-                    }
-                }
-            }
-            let mut mapped = Vec::new();
-            for r in group.rigs.iter().copied().filter_map(&map) {
-                if !mapped.contains(&r) {
-                    mapped.push(r);
-                }
-            }
-            group.rigs = mapped;
-            group.selected = new_selected;
-            group.rigs.len() >= 2
-        });
+        remap_choices(&mut self.sound_variants, &mut self.parts, map);
     }
+}
+
+pub(super) fn remap_choices(groups: &mut Vec<SoundGroup>, parts: &mut [Part], map: impl Fn(u8) -> Option<u8>) {
+    groups.retain_mut(|group| {
+        let Some((selected, new_selected)) =
+            std::iter::once(group.selected).chain(group.rigs.iter().copied()).find_map(|r| map(r).map(|new| (r, new)))
+        else {
+            return false;
+        };
+        for part in parts.iter_mut() {
+            let member = |r| group.rigs.contains(&r);
+            if !part.rigs.iter().any(|p| member(p.rig) && map(p.rig).is_some()) {
+                if let Some(p) = part.rigs.iter_mut().find(|p| member(p.rig)) {
+                    p.rig = selected;
+                }
+            }
+        }
+        let mut mapped = Vec::new();
+        for r in group.rigs.iter().copied().filter_map(&map) {
+            if !mapped.contains(&r) {
+                mapped.push(r);
+            }
+        }
+        group.rigs = mapped;
+        group.selected = new_selected;
+        group.rigs.len() >= 2
+    });
 }
 
 impl Setlist {

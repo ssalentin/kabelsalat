@@ -62,7 +62,7 @@ impl DemoApp {
             self.stereo.hold[i] = peak.max(self.stereo.hold[i] - dt * 0.25);
         }
         self.stereo.reduction = -20.0 * gain.clamp(1e-5, 1.0).log10();
-        if self.show_mode.is_some() || self.stage_view != StageView::Rack {
+        if self.show_mode.is_some() || !self.stage_view.is_rack() {
             return;
         }
         for u in &mut self.units {
@@ -93,7 +93,8 @@ impl DemoApp {
             return None;
         }
         let r = self.unit_rects[i];
-        let mut y = r.top() + if self.joint_units.contains(&i) { 82.0 } else { 68.0 };
+        let short = self.stage_view == StageView::Instruments && r.width() >= 268.0 && (184.0..203.0).contains(&r.height());
+        let mut y = r.top() + if short { 64.0 } else if self.stage_view != StageView::Instruments && self.joint_units.contains(&i) { 82.0 } else { 68.0 };
         if matches!(u.node_kind, UnitKind::Keys) {
             for (_, b) in [self.split_rects(i), self.scale_rects(i)].into_iter().flatten() {
                 y = y.max(b.bottom() + 12.0);
@@ -106,11 +107,12 @@ impl DemoApp {
         }
         let panel = Rect::from_min_max(
             Pos2::new(r.left() + FACE_X, y),
-            Pos2::new(r.right() - FACE_PAD_R, self.knob_row_y(i) - KNOB_R - 19.0),
+            Pos2::new(r.right() - FACE_PAD_R, self.knob_row_y(i) - KNOB_R - if short { 10.0 } else { 19.0 }),
         );
         let min_h = match u.node_kind {
             UnitKind::Master => 88.0,
             UnitKind::Keys => 64.0,
+            _ if short => 38.0,
             _ => 46.0,
         };
         (panel.width() >= 114.0 && panel.height() >= min_h).then_some(panel)
@@ -442,10 +444,11 @@ impl DemoApp {
         let header = if r.height() > 105.0 { 26.0 } else { 0.0 };
         if header > 0.0 {
             let line = Rect::from_min_size(r.min, Vec2::new(r.width(), 16.0));
+            let suffix = if r.width() < 160.0 { "" } else { " reduction" };
             self.panel_label(
                 p,
                 line,
-                &format!("Limiter    {:.1} dB reduction", self.stereo.reduction.abs()),
+                &format!("Limiter    {:.1} dB{suffix}", self.stereo.reduction.abs()),
                 12.0,
                 theme::CREAM_META,
             );

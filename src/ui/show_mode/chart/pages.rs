@@ -33,7 +33,10 @@ impl Chart {
         let room = height - 2.0 * EDGE;
         let mut lines = Vec::with_capacity(self.rows.len());
         for (i, row) in self.rows.iter().enumerate() {
-            if row.bottom - row.y <= room {
+            // Engraved measures are indivisible and already fit the viewport.
+            // At large offsets rounding can put a full-height row just over
+            // the limit. Splitting at glyph bounds would drop its beat ruler.
+            if !row.measures.is_empty() || row.bottom - row.y <= room {
                 lines.push(Line {
                     top: row.y,
                     bottom: row.bottom,
@@ -114,15 +117,10 @@ impl Chart {
     }
 
     pub(super) fn block_title<'a>(&'a self, page: Block, timeline: &'a timeline::Timeline) -> &'a str {
-        let name = timeline.section_at_tag(page.first);
         if let Some(i) = page.heading {
-            let printed = crate::ui::songs::structure::strip_leading_timestamp(&self.rows[i].job.text);
-            // Keep a descriptive heading even when the time track uses a short code.
-            if name.is_none_or(|n| !n.starts_with(printed)) {
-                return printed;
-            }
+            return &self.rows[i].job.text;
         }
-        name.unwrap_or("Song notes")
+        timeline.section_at_tag(page.first).unwrap_or("Song notes")
     }
 
     /// Return the beginning of the remaining space for the live bar/beat.

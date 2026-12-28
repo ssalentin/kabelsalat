@@ -833,8 +833,8 @@ Open a [prepared song](#open-a-prepared-song) and choose **Chart**.
 Press **F2** and use Split or Musician (**N**) for the stage view.
 Press **Space** to play. The highlighted chord follows the recording
 through tempo changes, pauses, seeks and loops. The top panel shows your
-place within the section. **Chart bar** and **Beat** identify the change
-in the written score.
+place within the section. **Chart bar** gives the bar number in the
+whole song.
 
 The agent supplies the recording, ChordPro text and timing together.
 To update an older session by hand, open **Setlist → Setup…**, select
@@ -842,6 +842,26 @@ the song and use **Pick audio…**, **Edit notes** and
 [**Import timing…**](shots/setlist-timing.png). The editor also accepts
 UTF-8 `.tsv` or `.json` timing files by drag and drop. Save the session to
 keep the timing with the chart.
+
+#### Read the beats in a bar
+
+In **Songs → Chart** and **Show**, vertical lines separate bars. The
+line beneath a chord shows how long to hold it. In 4/4, two chords on
+**1** and **3** each last two beats. A chord on every beat gives you four
+equal spaces. A change between beats sits between the numbers. Chords keep their
+extensions and bass notes. The start of the line marks the exact entry
+even when the name needs extra space.
+
+<p align="center"><img src="shots/show-rhythm.png" width="95%" alt="Chorus 1 with four chord changes in bar 14, the third beat highlighted and the next block ready on the right"/></p>
+
+The bright count and moving dot follow the recording, even while you
+[hold a chord through beat two](shots/show-rhythm-held.png). Pause to
+freeze them. The pulse uses the time between known beats and stops at
+the last known beat. With only timed bar boundaries, the lines show
+the recorded lengths without assuming a meter.
+Where the timing is unclear, the chart keeps the written order and any
+known counts. Compare [a change between beats](shots/show-rhythm-sync.png)
+with [four changes on a small screen](shots/show-rhythm-compact.png).
 
 #### Read ahead on stage
 
@@ -894,7 +914,7 @@ on screen. **File loop** previews the opening block at the end of the file.
 Press **A/B on** to release the loop at the current position. Jumping outside
 the loop also releases it. **File loop** keeps its own setting throughout.
 
-<p align="center"><img src="shots/show-ab-loop.png" width="82%" alt="A 0.946 second loop from Am on beat 3 through G on beat 4, with direct jumps still locked"/></p>
+<p align="center"><img src="shots/show-ab-loop.png" width="82%" alt="A two-second loop over four changes in bar 14 with direct jumps locked"/></p>
 
 #### Write or export an open time track
 
@@ -920,6 +940,14 @@ seconds	bar	beat	chord	section	rest
 2.250	2	1	C		false
 3.960	3	1			true
 ```
+
+Use `|` for bar lines. Set the song's time signature, or supply it in
+a ChordPro `{time: 4/4}` directive or subtitle. In the notes editor,
+`| [C] [G]@3 |` and `| [C] @3 [G] |` both put G on beat three.
+The reader hides the markup. An explicit `beat` in the time track takes
+precedence. For a change within a beat, give each chord its own timestamp
+and repeat the beat number or leave the later beat field blank. The
+chart uses the timestamps between known beats to place the change.
 
 - **TSV** requires `seconds` and `chord`. Use tabs between fields, a decimal
   point, and one row per bracketed chord in order, including duplicates.

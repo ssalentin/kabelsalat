@@ -593,7 +593,8 @@ impl DemoApp {
     }
 
     fn show_paint(&mut self, ui: &mut egui::Ui) {
-        let screen = ui.ctx().content_rect();
+        let mut screen = ui.ctx().content_rect();
+        self.switch_status(ui, &mut screen);
         let p = ui.painter().clone();
         let mut board = self.board();
         let layout = self.stage_layout();

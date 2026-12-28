@@ -453,6 +453,13 @@ fn auto_balance_stage_window() {
             let mut app = duo(StageLayout::Musician);
             app.player.gain = 0.8;
             let levels = Arc::new(crate::engine::EdgeLevels::new());
+            if std::env::var_os("KS_SWITCH_SHOT").is_some() {
+                app=switch_fixture();
+                app.setlist.songs[0].sound_switches=[(87,"Layer"),(85,"Echo")].map(|(cc,name)|Some(crate::sound_switch::Binding{port:"Stage Organ".into(),cc,channel:2,name:name.into(),amount:127,..Default::default()}));
+                app.switches_sent=app.sound_switch_plan();
+                levels.switches.store(13,std::sync::atomic::Ordering::Relaxed);
+                app.set_show_mode(true);
+            }
             levels.set_test_trim(0, -1.2);
             levels.set_test_trim(1, -4.5);
             levels.set_test_trim(crate::control::MAX_RIGS, -2.0);
@@ -461,4 +468,128 @@ fn auto_balance_stage_window() {
         }),
     )
     .unwrap();
+}
+
+fn switch_fixture() -> DemoApp {
+    use crate::macros::{Macro, MacroTarget};
+    let mut app = duo(StageLayout::Musician);
+    app.set_show_mode(false);
+    app.stage_view = StageView::Settings;
+    app.settings_page = SettingsPage::Show;
+    for (rig, name) in [(0, "Layer"), (2, "Layer"), (0, "Echo")] {
+        let home = app
+            .units
+            .iter()
+            .find(|u| u.rig == rig && matches!(u.node_kind, UnitKind::Clap))
+            .unwrap()
+            .node_id;
+        app.macros.push(Macro {
+            id: 801 + app.macros.len() as u32,
+            home,
+            name: name.into(),
+            morph: false,
+            value: 0.15,
+            targets: vec![MacroTarget::new(
+                home,
+                if name == "Echo" { 1 } else { 0 },
+                crate::matrix::CcTarget::Knob,
+            )],
+        });
+    }
+    app
+}
+
+#[test]
+fn sound_switch_learn_waits_for_a_clean_cycle_and_explicit_confirmation() {
+    let mut app = switch_fixture();
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1600.0, 1600.0);
+    settle(&mut app, &ctx, size);
+    let send =
+        |app: &mut DemoApp, bytes: &[u8]| hw_midi_in(0, bytes, &app.hw_queues(), &app.hw_direct);
+    for (i, (cc, name)) in [(87, "Layer"), (85, "Echo")].into_iter().enumerate() {
+        let labels = frame(&mut app, &ctx, size, vec![]);
+        let rect = labels
+            .iter()
+            .filter(|(t, _)| t == "Learn")
+            .nth(i)
+            .unwrap()
+            .1;
+        click(
+            &mut app,
+            &ctx,
+            size,
+            rect.center(),
+            egui::PointerButton::Primary,
+        );
+        for msg in [
+            [0xb2, 2, 127],
+            [0xb2, 34, 127],
+            [0xb2, 1, 127],
+            [0x92, 64, 96],
+            [0xe2, 0, 127],
+            [0x82, 64, 0],
+            [0xb2, cc, 127],
+        ] {
+            send(&mut app, &msg);
+        }
+        let labels = frame(&mut app, &ctx, size, vec![]);
+        assert!(
+            labels
+                .iter()
+                .any(|(t, _)| t.contains(&format!("Ch 3 · CC{cc}"))),
+            "{labels:?}"
+        );
+        assert!(app.setlist.songs[0].sound_switches[i].is_none());
+        send(&mut app, &[0xb2, cc, 0]);
+        settle(&mut app, &ctx, size);
+        press(&mut app, &ctx, size, name);
+        assert!(app.setlist.songs[0].sound_switches[i].is_none());
+        let count = if i == 0 { 2 } else { 1 };
+        press(&mut app, &ctx, size, &format!("Assign to {count} macro(s)"));
+        let saved = app.setlist.songs[0].sound_switches[i].as_ref().unwrap();
+        assert_eq!(
+            (saved.cc, saved.channel, saved.port.as_str()),
+            (cc, 2, "Stage Organ")
+        );
+    }
+    app.setlist.songs[0].sound_switches[1]
+        .as_mut()
+        .unwrap()
+        .name = "Layer".into();
+    assert!(app.sound_switch_plan().slots.iter().all(Option::is_none));
+    app.setlist.songs[0].sound_switches[1]
+        .as_mut()
+        .unwrap()
+        .name = "Echo".into();
+    app.hw_direct.set_ignored_ccs(0, &[87]);
+    assert!(app.sound_switch_plan().slots[0].is_none());
+    app.hw_direct.set_ignored_ccs(0, &[]);
+    let key = (SourceId::Hardware(0), 9999);
+    let mut rule = RuleEdit::default();
+    rule.set_cc(crate::matrix::CcMapping {
+        cc: 85,
+        param: 1,
+        target: crate::matrix::CcTarget::Knob,
+        scale: Default::default(),
+    });
+    app.rule_edits.insert(key, rule);
+    assert!(app.sound_switch_plan().slots[1].is_none());
+    app.rule_edits.get_mut(&key).unwrap().channel = Some(1);
+    assert!(app.sound_switch_plan().slots[1].is_some());
+    app.rule_edits.remove(&key);
+    let encoded = serde_json::to_string(&app.setlist.songs[0]).unwrap();
+    let saved: crate::setlist::Song = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(saved.sound_switches, app.setlist.songs[0].sound_switches);
+    let plan = app.sound_switch_plan();
+    assert_eq!(plan.slots[0].unwrap().targets.iter().flatten().count(), 2);
+    app.setlist.learn(
+        crate::show::ShowAction::NextSong,
+        Some(0),
+        crate::show::ShowMsg::Cc(87),
+    );
+    assert!(app.sound_switch_plan().slots[0].is_none());
+    assert!(app.sound_switch_plan().slots[1].is_some());
+    app.select_setlist(1, 0).unwrap();
+    assert_eq!(app.sound_switch_plan(), Default::default());
 }

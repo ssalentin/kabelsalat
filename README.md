@@ -93,6 +93,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 **Controllers, tempo & live shows**
 - **MIDI learn, profiles, macros & scene morph:** learn knobs, buttons, faders, mutes, and sends; load instrument CSV profiles; map macros and A/B scene morphs; send or follow MIDI clock; count in any time signature. → [Controllers](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller), [Macros and scene morph](docs/GUIDE.md#one-control-for-several-parameters-macros-and-scene-morph)
 - **[Auto Balance in Show](docs/GUIDE.md#auto-balance-in-show).** Keep the lead clear over comping and playback, with temporary gain cuts and a MIDI switch for manual mixing.
+- **[Sound switches](docs/GUIDE.md#sound-switches).** Learn two wind-controller buttons per song to bring in a layer or lift an effect.
 - **[Control a live rack](docs/GUIDE.md#control-a-live-rack).** Open Show from the main bar, switch sounds with pads and pick up rack macros with physical faders.
 - **Choose a sound for each keyboard.** Switch between preloaded racks in Show mode. The backing track keeps playing and each song remembers your choices across part changes. → [Sound choices](docs/GUIDE.md#choose-sounds-for-each-keyboard)
 - **Practise from a ChordPro chart.** Import TSV or JSON timing to highlight each change as the backing plays. Enable **Jumps** for the current song or choose two chords or bars for an A/B loop. → [Timed chord charts](docs/GUIDE.md#follow-the-backing-track-on-a-chord-chart)

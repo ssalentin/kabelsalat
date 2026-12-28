@@ -810,6 +810,7 @@ impl DemoApp {
         );
         Self::settings_gap(ui);
 
+        self.switch_settings(ui);
         // 2. Permanent MIDI show controls
         theme::section_label(ui, "Show controls");
         ui.add_space(4.0);

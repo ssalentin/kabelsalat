@@ -47,6 +47,7 @@ mod rope;
 mod session;
 mod setlist;
 mod show;
+mod sound_switch;
 mod song_file;
 mod theme;
 mod transport;

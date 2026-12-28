@@ -47878,7 +47878,10 @@ mod navigator_tests {
                 };
                 for (d, (name, _)) in devices.iter().enumerate() {
                     let mut row = program_row(&visible_texts(&mut app, &ctx, size, vec![]), name);
-                    for _ in 0..20 {
+                    // At narrow widths each learned action occupies two lines
+                    // before the program devices. Allow two wheel ticks per action.
+                    let max_ticks = 2 * crate::show::ShowAction::LEARNED.len() + devices.len();
+                    for _ in 0..max_ticks {
                         if row.is_some() {
                             break;
                         }

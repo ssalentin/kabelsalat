@@ -259,6 +259,9 @@ pub struct Song {
     /// Presentation belongs to the song, even when two songs share sounds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instruments: Vec<InstrumentLayout>,
+    /// Confirmed hardware switch assignments, scoped to this song.
+    #[serde(default, skip_serializing_if = "crate::sound_switch::empty")]
+    pub sound_switches: crate::sound_switch::Bindings,
 }
 
 impl Song {
@@ -285,6 +288,7 @@ impl Song {
             chart_timing: Vec::new(),
             sound_variants: Vec::new(),
             instruments: Vec::new(),
+            sound_switches: Default::default(),
         }
     }
 }

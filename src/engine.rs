@@ -1311,12 +1311,14 @@ pub struct EdgeLevels {
     stereo: AtomicU64,
     limiter_gain: AtomicU32,
     slots: [AtomicU64; EDGE_LEVEL_SLOTS],
+    pub(crate) switches: AtomicU32,
 }
 
 impl EdgeLevels {
     pub fn new() -> Self {
         Self {
             trims: std::array::from_fn(|_| AtomicU32::new(0)),
+            switches: AtomicU32::new(0),
             slots: std::array::from_fn(|_| AtomicU64::new(0)),
             stereo: AtomicU64::new(0),
             limiter_gain: AtomicU32::new(1.0f32.to_bits()),
@@ -2377,6 +2379,7 @@ pub struct GraphEngine {
     focus_rig: Option<u8>,
     /// Show controls and the setlist parts they step through (#261).
     show: crate::show::Show,
+    sound_switches: sound_switches::Switches,
     /// The session's macros (#289). Shared with the frontend that sent the
     /// table, so replacing it frees nothing here.
     macros: Option<crate::macros::MacroTable>,
@@ -2637,6 +2640,7 @@ impl GraphEngine {
             zones_wanted: [RigZone::OPEN; MAX_RIGS],
             focus_rig: None,
             show: crate::show::Show::default(),
+            sound_switches: Default::default(),
             macros: None,
             tap: crate::transport::TapTempo::new(),
             clock_frames: 0,
@@ -6379,6 +6383,7 @@ impl GraphEngine {
     /// their own turn, so no event queue takes the same 128 note-offs twice.
     /// Allocation-free.
     fn panic(&mut self) {
+        self.sound_switches.release();
         for s in self.voices.iter_mut().filter(|s| s.node != NodeId::MAX) {
             for ch in 0..16 {
                 s.voice.send_cc_rt(ch, 64, 0);
@@ -6744,6 +6749,7 @@ impl GraphEngine {
                     self.release_all(id);
                 }
                 let had_sys = self.graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::SystemAudio));
+                self.sound_switches = Default::default();
                 self.graph = graph;
                 if had_sys && !self.graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::SystemAudio)) {
                     self.set_system_gain(0.0);
@@ -7041,6 +7047,7 @@ impl GraphEngine {
             Command::SetFocusRig { rig } => self.set_focus_rig(rig),
             Command::SetAutoBalance { enabled, groups, leads } => self.balance.configure(enabled, groups, leads),
             Command::SetShowControls { controls } => self.show.set_controls(controls),
+            Command::SetSoundSwitches { plan } => self.sound_switches.configure(plan),
             Command::SetShowParts { parts } => self.show.set_parts(parts),
             Command::SetShowSounds { parts } => {
                 self.balance.reset();
@@ -7206,6 +7213,7 @@ impl GraphEngine {
                 if self.show_takes(source, channel, crate::show::ShowMsg::Cc(cc), value) {
                     return;
                 }
+                if self.sound_switches.take(source, channel, cc, value) { return; }
                 let msg = MidiMsg::cc(channel, cc, value);
                 self.matrix.route_into(source, msg, &mut self.route_out);
                 if cc == 64 {
@@ -7791,6 +7799,7 @@ impl GraphEngine {
         // emit sound in the same block the events arrived in.
         let fx_frames = data.len() / ch;
         self.clock_frames += fx_frames as u64;
+        self.tick_sound_switches(fx_frames);
         self.pump_midi_fx(fx_frames);
         // Attach freshly-opened input captures (UI opened a device for a node):
         // a (node, ring consumer) pair, swapped in place of any stale consumer.
@@ -8809,6 +8818,7 @@ pub mod setlist_test;
 pub mod setlist_switch_test;
 pub(crate) mod gain_ramp;
 mod balance;
+mod sound_switches;
 #[cfg(test)]
 mod macros_test;
 

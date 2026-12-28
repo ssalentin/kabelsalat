@@ -178,6 +178,7 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 use crate::theme::{alpha, mix};
 
 mod show_controls;
+mod sound_switches;
 mod show_feedback;
 mod auto_balance;
 mod macros_ui;
@@ -3916,6 +3917,8 @@ struct DemoApp {
     setlist: crate::setlist::Setlist,
     /// When armed, the next hardware CC, note-on or program change is
     /// learned for that show action (#277).
+    switch_editor: Option<sound_switches::Editor>,
+    switches_sent: crate::sound_switch::Plan,
     show_learn: Option<crate::show::ShowAction>,
     /// The engine's copy of the setlist's show controls and parts (#261).
     balance_sent: Option<auto_balance::Plan>,
@@ -4579,6 +4582,8 @@ impl DemoApp {
             rig_zones: [crate::control::RigZone::OPEN; crate::control::MAX_RIGS],
             ui_zone_grace: -1.0,
             setlist: crate::setlist::Setlist::default(),
+            switch_editor: None,
+            switches_sent: Default::default(),
             show_learn: None,
             balance_sent: None,
             free_manual_balance: false,
@@ -8572,6 +8577,8 @@ impl DemoApp {
         self.sync_macro_knobs();
         self.begin_load_fade();
         self.show_pickup.fill(None);
+        self.switch_editor = None;
+        self.switches_sent = Default::default();
         self.setlist = s.setlist.clone();
         self.setlist.prune_to_graph(&s.graph);
         self.sync_clap_slots(&s.graph, None);
@@ -9256,6 +9263,10 @@ impl DemoApp {
             (song.follow_parts && song.backing.is_some() && pos.song == *index && playing == path)
                 .then_some((*index, *file))
         });
+        let plan = self.sound_switch_plan();
+        if self.switches_sent != plan && send(Command::SetSoundSwitches { plan }) {
+            self.switches_sent = plan;
+        }
         self.show_sent.publish_track(track, send);
     }
 
@@ -33481,6 +33492,7 @@ impl DemoApp {
                 if let Some(l) = self.hw_leds.get_mut(d as usize) { *l = 1.0; }
             }
             self.last_midi = Some(self.midi_event_text(src, &format!("CC{cc} {val}")));
+            if self.sound_switch_cc(src, ch, cc, val) { continue; }
             let learning = self.show_learn.is_some();
             if self.show_control_msg(src, ch, crate::show::ShowMsg::Cc(cc), val >= 64) {
                 if !learning { self.show_macro_cc(src, ch, cc, val); }

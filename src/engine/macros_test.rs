@@ -205,3 +205,46 @@ fn a_morph_from_a_to_b_moves_every_stored_parameter_monotonically() {
         last = now;
     }
 }
+
+#[test]
+fn sound_switch_edges_are_exclusive_and_restore_a_nonzero_base_smoothly() {
+    use crate::sound_switch::{Mode,Plan,Slot,Target};
+    for mode in [Mode::Absolute,Mode::Momentary,Mode::Toggle] {
+        let mut r=rack();
+        let m=swell(&r);
+        let mut targets=[None;8];
+        targets[0]=Some(Target{id:m.id,rig:0,base:0.25});
+        let slot=Slot{device:0,channel:3,cc:84,mode,amount:127,targets};
+        let plan=Plan{song:1,slots:[Some(slot),None]};
+        r.bus.send(Command::SetMacros{macros:MacroTable::new(vec![m.clone()])});
+        r.bus.send(Command::SetMacro{id:m.id,value:0.25});
+        r.bus.send(Command::SetSoundSwitches{plan});
+        r.block();
+        let base=r.engine.rig_mix[0].vol;
+        assert!(r.midi([0xb1,84,127]).is_empty());
+        assert_eq!(r.engine.rig_mix[0].vol,base);
+        let first=r.midi([0xb3,84,127]);
+        assert_eq!(first.len(),3);
+        assert!((r.engine.rig_mix[0].vol-base).abs()<0.01);
+        r.midi([0xb3,84,127]);
+        for _ in 0..100 {r.block();}
+        assert_eq!(r.engine.rig_mix[0].vol,0.25);
+        assert_eq!(r.engine.edge_levels.switches.load(std::sync::atomic::Ordering::Relaxed)&1,1);
+        r.midi([0xb3,84,0]);
+        if mode==Mode::Toggle {
+            for _ in 0..100 {r.block();}
+            assert_eq!(r.engine.rig_mix[0].vol,0.25);
+            r.midi([0xb3,84,127]);
+            r.midi([0xb3,84,0]);
+        }
+        for _ in 0..100 {r.block();}
+        assert_eq!(r.engine.rig_mix[0].vol,base);
+        r.midi([0xb3,84,127]);
+        for _ in 0..100 {r.block();}
+        r.bus.send(Command::SetSoundSwitches{plan:Default::default()});
+        r.block();
+        assert!((r.engine.rig_mix[0].vol-0.25).abs()<0.01);
+        for _ in 0..100 {r.block();}
+        assert_eq!(r.engine.rig_mix[0].vol,base);
+    }
+}

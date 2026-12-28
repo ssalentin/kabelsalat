@@ -1276,6 +1276,7 @@ pub enum Command {
     },
     /// Group index per rack, lead rack bitset and the song's stage preference.
     SetAutoBalance { enabled: bool, groups: [u8; MAX_RIGS], leads: u32 },
+    SetSoundSwitches { plan: crate::sound_switch::Plan },
     /// Every setlist part's zones in setlist order, the table a
     /// `ShowAction::NextPart`/`PrevPart` steps through. Kept across graph
     /// loads. Sent as JSON, it is a list of `MAX_RIGS`-zone lists.

@@ -329,3 +329,69 @@ fn sound_editor_groups_only_matching_racks_and_round_trips_the_song_and_port_nam
     assert_eq!(live(&restored), [0, 1]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn show_pad_cycles_only_one_keyboard_and_absolute_cc_picks_up_the_active_macro() {
+    use crate::show::{ShowAction, ShowMsg};
+    let mut app = duo(StageLayout::Musician);
+    let player = app.player_request.clone();
+    let mut snapshot = crate::engine::GraphPub::default();
+    snapshot.show_presses[ShowAction::Sound1 as usize] = 1;
+    app.graph_pub = Some(Arc::new(Mutex::new(snapshot)));
+    app.follow_show_presses();
+    app.follow_show_presses();
+    assert_eq!(live(&app), [1, 2]);
+    assert_eq!(app.player_request, player);
+    let home = app.units.iter().find(|u| u.rig == 2).unwrap().node_id;
+    app.macros.push(crate::macros::Macro {
+        id: 501, name: "Level".into(), home, value: 0.5, morph: false, targets: vec![],
+    });
+    app.setlist.learn(ShowAction::Group1A, Some(0), ShowMsg::Cc(22));
+    let src = SourceId::Hardware(0);
+    app.show_macro_cc(src, 0, 22, 6);
+    assert_eq!(app.macros.last().unwrap().value, 0.5);
+    app.show_macro_cc(src, 0, 22, 63);
+    app.show_macro_cc(src, 0, 22, 112);
+    assert_eq!(app.macros.last().unwrap().value, 112.0 / 127.0);
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    app.show_output = Some(tx);
+    app.send_show_feedback();
+    app.send_show_feedback();
+    assert_eq!(rx.try_recv().unwrap(), [0xb0, 22, 112]);
+    assert!(rx.try_recv().is_err());
+    app.set_macro_value(501, 0.25);
+    app.show_macro_cc(src, 0, 22, 113);
+    assert_eq!(app.macros.last().unwrap().value, 0.25);
+}
+
+#[test]
+#[ignore = "renders the isolated stage fixture for visual review"]
+fn show_controller_shot() {
+    let dir = std::path::PathBuf::from(std::env::var("KABELSALAT_SHOTS").unwrap());
+    let mut app = duo(StageLayout::Musician);
+    for (rig, name, value) in [(0, "Level", 0.72), (0, "Drive", 0.34), (1, "Level", 0.65), (1, "Tone", 0.48)] {
+        let home = app.units.iter().find(|u| u.rig == rig).unwrap().node_id;
+        app.macros.push(crate::macros::Macro {
+            id: 501 + app.macros.len() as u32, name: name.into(), home, value, morph: false, targets: vec![],
+        });
+    }
+    crate::ui::offline_shots::shot(&mut app, Vec2::new(1440.0, 900.0), &dir.join("show-controller.png"));
+}
+
+#[test]
+fn show_navigation_opens_stage_and_the_macro_bar_changes_the_selected_rack() {
+    let mut app = duo(StageLayout::Musician);
+    app.set_show_mode(false);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1440.0, 900.0);
+    settle(&mut app, &ctx, size);
+    press(&mut app, &ctx, size, "Show");
+    assert!(app.show_mode.is_some());
+    let home = app.units.iter().find(|u| u.rig == 0).unwrap().node_id;
+    app.macros.push(crate::macros::Macro {
+        id: 501, name: "Level".into(), home, value: 0.25, morph: false, targets: vec![],
+    });
+    settle(&mut app, &ctx, size);
+    press(&mut app, &ctx, size, "Level 25");
+    assert!((app.macros.last().unwrap().value - 0.5).abs() < 0.02);
+}

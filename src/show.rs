@@ -61,13 +61,30 @@ pub enum ShowAction {
     BackingTrack,
     /// The app opens or leaves Show mode (#437).
     ShowMode,
+    #[serde(rename = "sound_1")]
+    Sound1,
+    #[serde(rename = "sound_2")]
+    Sound2,
+    #[serde(rename = "sound_3")]
+    Sound3,
+    #[serde(rename = "sound_4")]
+    Sound4,
+    #[serde(rename = "group_1_a")]
+    Group1A,
+    #[serde(rename = "group_1_b")]
+    Group1B,
+    #[serde(rename = "group_2_a")]
+    Group2A,
+    #[serde(rename = "group_2_b")]
+    Group2B,
+
     /// Program change N selects the first part of song N+1 (#208). A
     /// program with no song, or a CC, selects nothing.
     SongOfProgram,
 }
 
 impl ShowAction {
-    pub const ALL: [ShowAction; 11] = [
+    pub const ALL: [ShowAction; 19] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -78,12 +95,20 @@ impl ShowAction {
         ShowAction::MasterMute,
         ShowAction::BackingTrack,
         ShowAction::ShowMode,
+        ShowAction::Sound1,
+        ShowAction::Sound2,
+        ShowAction::Sound3,
+        ShowAction::Sound4,
+        ShowAction::Group1A,
+        ShowAction::Group1B,
+        ShowAction::Group2A,
+        ShowAction::Group2B,
         ShowAction::SongOfProgram,
     ];
 
     /// The actions one control each is learned for, in the order the app
     /// lists them. `SongOfProgram` is chosen per device instead.
-    pub const LEARNED: [ShowAction; 10] = [
+    pub const LEARNED: [ShowAction; 18] = [
         ShowAction::NextSong,
         ShowAction::PrevSong,
         ShowAction::NextPart,
@@ -94,7 +119,19 @@ impl ShowAction {
         ShowAction::MasterMute,
         ShowAction::BackingTrack,
         ShowAction::ShowMode,
+        ShowAction::Sound1,
+        ShowAction::Sound2,
+        ShowAction::Sound3,
+        ShowAction::Sound4,
+        ShowAction::Group1A,
+        ShowAction::Group1B,
+        ShowAction::Group2A,
+        ShowAction::Group2B,
     ];
+
+    pub fn macro_slot(self) -> Option<usize> {
+        (self as usize).checked_sub(Self::Group1A as usize).filter(|&i| i < 4)
+    }
 
     /// The name tools and sessions use.
     pub fn id(self) -> &'static str {
@@ -109,6 +146,14 @@ impl ShowAction {
             ShowAction::MasterMute => "master_mute",
             ShowAction::BackingTrack => "backing_track",
             ShowAction::ShowMode => "show_mode",
+            ShowAction::Sound1 => "sound_1",
+            ShowAction::Sound2 => "sound_2",
+            ShowAction::Sound3 => "sound_3",
+            ShowAction::Sound4 => "sound_4",
+            ShowAction::Group1A => "group_1_a",
+            ShowAction::Group1B => "group_1_b",
+            ShowAction::Group2A => "group_2_a",
+            ShowAction::Group2B => "group_2_b",
             ShowAction::SongOfProgram => "song_of_program",
         }
     }
@@ -129,6 +174,14 @@ impl ShowAction {
             ShowAction::MasterMute => "Master mute",
             ShowAction::BackingTrack => "Backing track",
             ShowAction::ShowMode => "Show mode",
+            ShowAction::Sound1 => "Next sound · 1",
+            ShowAction::Sound2 => "Next sound · 2",
+            ShowAction::Sound3 => "Next sound · 3",
+            ShowAction::Sound4 => "Next sound · 4",
+            ShowAction::Group1A => "1 · Macro A (CC)",
+            ShowAction::Group1B => "1 · Macro B (CC)",
+            ShowAction::Group2A => "2 · Macro A (CC)",
+            ShowAction::Group2B => "2 · Macro B (CC)",
             ShowAction::SongOfProgram => "Program change picks the song",
         }
     }

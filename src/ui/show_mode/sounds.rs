@@ -54,6 +54,7 @@ impl DemoApp {
         let pitch = ((rect.width() - gaps) / count).max(min_button + 6.0);
         let base = pitch * count + gaps;
         let mut clicked = None;
+        let mut change = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.shrink_clip_rect(rect);
             egui::ScrollArea::horizontal()
@@ -87,7 +88,30 @@ impl DemoApp {
                             None => group.instrument.clone(),
                         };
                         let ink = if status.is_some() { theme::CABLE_AMBER } else { theme::CABLE_CYAN };
-                        let g = fitted(&p, &name, if compact { 15.0 } else { 19.0 }, 12.0, width, ink);
+                        let mut title_width = width;
+                        if status.is_none() {
+                            let cell = (width * 0.30).min(138.0);
+                            let controls = self.macros.iter()
+                                .filter(|m| self.macro_home_rig(m.home) == Some(group.selected)).take(2);
+                            title_width -= cell * controls.clone().count() as f32;
+                            for (i, m) in controls.enumerate() {
+                                let area = Rect::from_min_size(Pos2::new(x + title_width + cell * i as f32 + 3.0, origin.y),
+                                    Vec2::new(cell - 4.0, rect.height() - button_h - 2.0));
+                                let resp = ui.interact(area, ui.id().with(("show-macro", m.id)), egui::Sense::click_and_drag())
+                                    .on_hover_text(&m.name);
+                                if let Some(at) = resp.interact_pointer_pos() {
+                                    change = Some((m.id, ((at.x - area.left()) / area.width()).clamp(0.0, 1.0)));
+                                }
+                                p.rect_filled(area, 3.0, theme::HAIRLINE);
+                                let mut fill = area;
+                                fill.max.x = area.left() + area.width() * m.value;
+                                p.rect_filled(fill, 3.0, theme::CHIP_ON.gamma_multiply(0.35));
+                                let label = format!("{} {:.0}", m.name, m.value * 100.0);
+                                let g = fitted(&p, &label, 13.0, 10.0, area.width() - 4.0, theme::CREAM);
+                                p.galley(area.center() - g.size() * 0.5, g, theme::CREAM);
+                            }
+                        }
+                        let g = fitted(&p, &name, if compact { 15.0 } else { 19.0 }, 12.0, title_width, ink);
                         p.galley(Pos2::new(x, origin.y), g, ink);
                         let labels: Vec<_> = group.rigs.iter().map(|&r| self.rig_name(r as usize)).collect();
                         let prefix = button_prefix(&labels);
@@ -162,6 +186,7 @@ impl DemoApp {
                     }
                 });
         });
+        if let Some((id, value)) = change { self.set_macro_value(id, value as f64); }
         if let Some((si, instrument, rig)) = clicked {
             if let Err(message) = self.select_song_sound(si, &instrument, rig) {
                 self.show_error(message);

@@ -178,6 +178,7 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 use crate::theme::{alpha, mix};
 
 mod show_controls;
+mod show_feedback;
 mod macros_ui;
 mod show_mode;
 mod songs;
@@ -4023,6 +4024,9 @@ struct DemoApp {
     macros_sent: crate::macros::MacrosSent,
     /// `GraphPub::show_steps` last followed.
     show_steps_seen: u64,
+    show_output: Option<std::sync::mpsc::SyncSender<[u8; 3]>>,
+    show_feedback: [Option<[u8; 3]>; 4],
+    show_pickup: [Option<(usize, u32, SourceId, u8, u8, f32)>; 4],
     /// `GraphPub::show_presses` last followed.
     show_presses_seen: [u64; crate::show::ShowAction::ALL.len()],
     /// The tuner a show control opens (#277).
@@ -4678,6 +4682,9 @@ impl DemoApp {
             macros: Vec::new(),
             macros_sent: crate::macros::MacrosSent::default(),
             show_steps_seen: 0,
+            show_output: None,
+            show_feedback: [None; 4],
+            show_pickup: [None; 4],
             show_presses_seen: [0; crate::show::ShowAction::ALL.len()],
             tuner_on: false,
             tuner_rect: Rect::NOTHING,
@@ -8606,6 +8613,7 @@ impl DemoApp {
         self.macros = s.macros.clone();
         self.sync_macro_knobs();
         self.begin_load_fade();
+        self.show_pickup.fill(None);
         self.setlist = s.setlist.clone();
         self.setlist.prune_to_graph(&s.graph);
         self.sync_clap_slots(&s.graph, None);
@@ -18137,7 +18145,7 @@ impl DemoApp {
                 let view_pad_x = if tight_views { 6.0 } else { theme::SEGMENT_PAD_X };
                 let view_widths = views.map(|(name, _)| theme::segmented_item_width(ui, name, view_font.clone(), view_pad_x));
                 let view_tray_w = theme::segmented_tray_width(&view_widths);
-                let view_w = view_tray_w + 1.0 + 26.0 + gap * 2.0;
+                let view_w = theme::primary_button_width(ui, "Show") + gap + view_tray_w + 1.0 + 26.0 + gap * 2.0;
 
                 let kb_lbl = if compact_docks { "Keys" } else { "Keyboard" };
                 let dock_font = theme::medium_font(if compact_docks { 12.0 } else { 12.5 });
@@ -18327,6 +18335,9 @@ impl DemoApp {
                             },
                         ).inner;
                         self.view_group_rect = vgroup;
+                        if theme::primary_button(ui, "Show").on_hover_text("Open Show · F2").clicked() {
+                            self.set_show_mode(true);
+                        }
                         if let Some(view) = pick {
                             if view == StageView::Rack || view != self.stage_view { self.toggle_stage(view); }
                         }
@@ -33460,6 +33471,7 @@ impl DemoApp {
         // wins over a foot-switch step the engine took before it.
         self.follow_show();
         self.follow_show_presses();
+        self.send_show_feedback();
         self.serve_ui_inbox();
         self.poll_audio_doctor();
         self.sync_from_engine();
@@ -33549,7 +33561,9 @@ impl DemoApp {
                 if let Some(l) = self.hw_leds.get_mut(d as usize) { *l = 1.0; }
             }
             self.last_midi = Some(self.midi_event_text(src, &format!("CC{cc} {val}")));
+            let learning = self.show_learn.is_some();
             if self.show_control_msg(src, ch, crate::show::ShowMsg::Cc(cc), val >= 64) {
+                if !learning { self.show_macro_cc(src, ch, cc, val); }
                 continue;
             }
             let learned = self.feed_cc_learn(src, cc, val);
@@ -34463,6 +34477,7 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                 }
             }
             let mut app = DemoApp::new_with_sink(sink);
+            if with_audio { app.show_output = show_feedback::connect(); }
             app.audio_backend_err = no_output;
             app.stage_clock = stage_clock;
             // Scan plugins in the background from the start, so the browser
@@ -47863,7 +47878,10 @@ mod navigator_tests {
                 };
                 for (d, (name, _)) in devices.iter().enumerate() {
                     let mut row = program_row(&visible_texts(&mut app, &ctx, size, vec![]), name);
-                    for _ in 0..20 {
+                    // At narrow widths each learned action occupies two lines
+                    // before the program devices. Allow two wheel ticks per action.
+                    let max_ticks = 2 * crate::show::ShowAction::LEARNED.len() + devices.len();
+                    for _ in 0..max_ticks {
                         if row.is_some() {
                             break;
                         }

@@ -308,7 +308,11 @@ impl DemoApp {
             }
             ShowControlAction::SaveEdit => {
                 let Some(mut edit) = self.show_control_edit.take() else { return };
-                match parse_edit_msg(edit.kind, &edit.number_text) {
+                match parse_edit_msg(edit.kind, &edit.number_text).and_then(|msg| {
+                    if edit.action.macro_slot().is_some() && !matches!(msg, ShowMsg::Cc(_)) {
+                        Err("Choose an absolute CC for a macro".into())
+                    } else { Ok(msg) }
+                }) {
                     Ok(msg) => {
                         let displaced = self.persist_show_control(
                             edit.action,
@@ -429,7 +433,9 @@ impl DemoApp {
         let SourceId::Hardware(device) = source else {
             return false;
         };
-        if let Some(action) = self.show_learn.filter(|_| press) {
+        if let Some(action) = self.show_learn.filter(|a| {
+            if a.macro_slot().is_some() { matches!(msg, ShowMsg::Cc(_)) } else { press }
+        }) {
             if let ShowMsg::Cc(cc) = msg {
                 if self.cc_chatter.is_chattering(source, cc, self.ui_time) {
                     return false;
@@ -452,6 +458,29 @@ impl DemoApp {
             .any(|c| c.takes(device, channel, msg))
     }
 
+    pub(super) fn show_macro_cc(&mut self, src: SourceId, ch: u8, cc: u8, value: u8) {
+        let SourceId::Hardware(device) = src else { return };
+        let Some(slot) = self.effective_show_controls().iter().flatten()
+            .find(|c| c.takes(device, ch, ShowMsg::Cc(cc))).and_then(|c| c.action.macro_slot()) else { return };
+        let Some((song, part, pos)) = self.setlist.current() else { return };
+        let Some(group) = song.sound_variants.get(slot / 2) else { return };
+        if group.split_source(part).is_none() || self.focus_rig().is_some() { return }
+        let inputs = self.sound_inputs();
+        if group.device(&song.sound_variants, |r| inputs.get(r as usize).copied().flatten()).is_none() { return }
+        let Some(m) = self.macros.iter().filter(|m| self.macro_home_rig(m.home) == Some(group.selected))
+            .nth(slot % 2) else { return };
+        let id = m.id;
+        let v = value as f32 / 127.0;
+        // An external edit or a different destination disarms the fader.
+        let previous = (pos.song, id, src, ch, cc, m.value);
+        if self.show_pickup[slot] != Some(previous) && (v - m.value).abs() > 1.5 / 127.0 {
+            self.show_pickup[slot] = None;
+            return;
+        }
+        self.show_pickup[slot] = Some((pos.song, id, src, ch, cc, v));
+        self.set_macro_value(id, v as f64);
+    }
+
     /// Do what the engine counted presses of and only the app can do: the
     /// tuner, recording, and Show mode; a Panic or a tap also shows here.
     pub(super) fn follow_show_presses(&mut self) {
@@ -461,6 +490,20 @@ impl DemoApp {
         drop(g);
         let seen = std::mem::replace(&mut self.show_presses_seen, now);
         let moved = |a: ShowAction| now[a as usize].wrapping_sub(seen[a as usize]);
+        for (index, action) in [ShowAction::Sound1, ShowAction::Sound2, ShowAction::Sound3, ShowAction::Sound4].into_iter().enumerate() {
+            let count = moved(action);
+            if count == 0 { continue }
+            let Some((song, part, pos)) = self.setlist.current() else { continue };
+            let Some(group) = song.sound_variants.get(index) else { continue };
+            if group.split_source(part).is_none() { continue }
+            let Some(i) = group.rigs.iter().position(|&r| r == group.selected) else { continue };
+            let next = group.rigs[(i + count as usize % group.rigs.len()) % group.rigs.len()];
+            if next != group.selected {
+                if let Err(message) = self.select_song_sound(pos.song, &group.instrument.clone(), next) {
+                    self.show_error(message);
+                }
+            }
+        }
         if moved(ShowAction::Tuner) % 2 == 1 {
             self.tuner_on = !self.tuner_on;
         }
@@ -1282,7 +1325,7 @@ mod tests {
     const PEDAL: u32 = 1;
 
     /// Tall enough for the whole list: in a shorter window it scrolls.
-    const SIZE: Vec2 = Vec2::new(1280.0, 1900.0);
+    const SIZE: Vec2 = Vec2::new(1280.0, 2900.0);
 
     fn frame(app: &mut DemoApp, ctx: &egui::Context) {
         let mut raw = egui::RawInput {
@@ -1381,6 +1424,7 @@ mod tests {
     /// The press of each action's control, as raw bytes: notes, CCs and
     /// program changes on several channels.
     fn press_of(i: usize) -> Vec<u8> {
+        if i >= 14 { return vec![0xB0, 80 + i as u8, 127]; }
         match i % 3 {
             0 => vec![0x90 | (i as u8 % 4), 36 + i as u8, 100],
             1 => vec![0xB0 | (i as u8 % 4), 80 + i as u8, 127],
@@ -1461,6 +1505,9 @@ mod tests {
         assert!(s.app.show_mode.is_none(), "second ShowMode press leaves Show mode");
         s.tap(&press_of(idx(ShowAction::BackingTrack)));
         assert_eq!(s.presses(ShowAction::BackingTrack), 1, "the backing track's press reached the engine");
+        for a in ShowAction::LEARNED.into_iter().skip(idx(ShowAction::Sound1)) {
+            s.tap(&press_of(idx(a)));
+        }
         for a in ShowAction::LEARNED {
             assert!(s.presses(a) >= 1, "{a:?} was never pressed");
         }

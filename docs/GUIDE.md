@@ -152,8 +152,9 @@ Choose **Inputs** to reveal the Keys panels when several patches are loaded.
   **Ctrl**-drag a unit into another stack on the same instrument. This moves
   the faceplate and leaves the cables and MIDI routing in place.
 - **Fold a stack or keyboard** with its chevron. You can still read the
-  active sound and switch variants on a folded keyboard. Expand it to edit
-  the devices again. Save the session or song to keep the layout.
+  active sound and switch variants on a [folded keyboard](shots/song-rack-folded.png).
+  The remaining devices get more room. Expand it to edit the devices again.
+  Save the session or song to keep the layout.
 - **Trace the signal.** The shared effects area identifies the sends feeding
   a return. Hover over the heading for more connections. **Tab** exposes
   the jacks for every expanded stack and the separate inputs to the common

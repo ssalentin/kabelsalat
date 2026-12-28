@@ -62,39 +62,7 @@ fn format_audio_spec(info: &BackingInfo) -> String {
     parts.join(" · ")
 }
 
-/// Remove a redundant leading `MM:SS · ` (or `M:SS - `) prefix from a timed
-/// section's name when rendering compact timeline blocks.
-pub(super) fn strip_leading_timestamp(name: &str) -> &str {
-    let s = name.trim_start();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() && i < 2 {
-        i += 1;
-    }
-    if i == 0 || i + 3 > bytes.len() || bytes[i] != b':' {
-        return name;
-    }
-    if !bytes[i + 1].is_ascii_digit() || !bytes[i + 2].is_ascii_digit() {
-        return name;
-    }
-    i += 3;
-    if i + 3 <= bytes.len()
-        && bytes[i] == b':'
-        && bytes[i + 1].is_ascii_digit()
-        && bytes[i + 2].is_ascii_digit()
-    {
-        i += 3;
-    }
-    let rest = s[i..].trim_start();
-    let Some(ch) = rest.chars().next() else {
-        return name;
-    };
-    if !matches!(ch, '·' | '•' | '-' | '–' | '—') {
-        return name;
-    }
-    let after = rest[ch.len_utf8()..].trim();
-    if after.is_empty() { name } else { after }
-}
+pub(super) use super::structure::strip_leading_timestamp;
 
 fn row_button(ui: &mut Ui, text: &str, width: f32, selected: bool) -> egui::Response {
     let (fill, ink) = if selected { (theme::ACCENT, theme::PAPER_SINK) } else { (theme::DARK_PANEL_HI, theme::INK) };
@@ -849,13 +817,7 @@ pub(super) fn build_section_spans(
         return (spans, false, n as f64);
     }
 
-    let mut starts = Vec::with_capacity(n);
-    let mut prev = 0.0;
-    for (i, part) in song.parts.iter().enumerate() {
-        let s = part.at_seconds.unwrap_or(if i == 0 { 0.0 } else { prev }).max(0.0);
-        starts.push(s);
-        prev = s;
-    }
+    let starts: Vec<_> = structure::part_starts(song).collect();
     let max_start = starts.iter().copied().fold(0.0_f64, f64::max);
     let last_cue = song.chart_timing.last().map(|c| c.seconds).unwrap_or(0.0);
     let timeline_end = total_duration
@@ -1176,10 +1138,8 @@ impl Reader {
                         theme::ACCENT
                     } else if resp.hovered() {
                         theme::UNIT_FACE_HOVER
-                    } else if i % 2 == 0 {
-                        theme::UNIT_FACE
                     } else {
-                        theme::DARK_PANEL_HI
+                        structure::section_fill(i)
                     };
                     ui.painter().rect_filled(block, 3.0, fill);
                     if is_live && !is_selected {
@@ -1231,31 +1191,9 @@ impl Reader {
                             ui.painter().galley(Pos2::new(block.left() + inner_pad, block.top() + 25.0), g, sub_ink);
                         }
                     } else if w >= 22.0 {
-                        let compact_text = if w >= 42.0 {
-                            let full_w = ui
-                                .painter()
-                                .layout_no_wrap(span.short_label.clone(), theme::medium_font(11.5), title_ink)
-                                .size()
-                                .x;
-                            if full_w <= text_w {
-                                span.short_label.as_str().to_owned()
-                            } else {
-                                let head = span.short_label.split('·').next().unwrap_or(&span.short_label).trim();
-                                let head_w = ui
-                                    .painter()
-                                    .layout_no_wrap(head.to_owned(), theme::medium_font(11.5), title_ink)
-                                    .size()
-                                    .x;
-                                if head != span.short_label && head_w <= text_w {
-                                    head.to_owned()
-                                } else {
-                                    format!("{:02}", i + 1)
-                                }
-                            }
-                        } else {
-                            format!("{:02}", i + 1)
-                        };
-                        if let Some(g) = truncate_to_width(ui.painter(), &compact_text, theme::medium_font(11.0), title_ink, text_w) {
+                        if let Some(g) = structure::compact_label(
+                            ui.painter(), &span.short_label, i, 11.0, text_w, title_ink,
+                        ) {
                             let y = block.center().y - g.size().y * 0.5;
                             let x = block.center().x - g.size().x * 0.5;
                             ui.painter().galley(Pos2::new(x, y), g, title_ink);

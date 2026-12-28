@@ -18,6 +18,7 @@ enum EditBy {
 }
 mod check;
 mod review;
+pub(super) mod structure;
 
 /// Opening a file creates an untitled working copy. Carry the original
 /// document through that undo step without redirecting ordinary edits

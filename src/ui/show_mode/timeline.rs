@@ -1,8 +1,12 @@
 //! A read-only view of the score at the player's published file position.
-//! Score sections are deliberately independent of the live setlist parts.
+//! Timed part names are a fallback for scores without section information.
+//! Looking up a section never recalls a part or changes a sound.
 use super::*;
 use crate::engine::PlayerPub;
 use crate::setlist::{parse_chart, validate_chart_timing, ChartCue, ChartDirective, ChartLine, ChartSegment, Song};
+use crate::ui::songs::structure;
+
+mod strip;
 
 #[derive(Default)]
 pub(super) struct Timeline {
@@ -10,15 +14,25 @@ pub(super) struct Timeline {
     cues: Vec<ChartCue>,
     /// Printed chord ordinal → time-track event. A rest need not be printed.
     pub(super) tag_events: Vec<usize>,
+    markers: Vec<(f64, String)>,
     sections: Vec<Section>,
     invalid: bool,
 }
 
 struct Section {
     first: usize,
+    start: f64,
     heading: Option<usize>,
     name: String,
     bars: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Playhead {
+    elapsed: f64,
+    duration: f64,
+    ab: Option<(f64, f64)>,
+    active_section: Option<usize>,
 }
 
 /// One frame. The pinned readout and the scrollable chart use the same cue.
@@ -29,8 +43,9 @@ pub(super) struct Position {
     /// Keep a page under the player's position even during an unprinted
     /// rest, without leaving any chord highlighted.
     pub page_tag: usize,
+    /// First and last printed tags reached by the loop. B is exclusive.
+    pub repeat: Option<(usize, usize)>,
     pub heading: Option<usize>,
-    pub first: Option<usize>,
     pub written: String,
     section: String,
     location: String,
@@ -53,19 +68,24 @@ pub(super) fn clock(seconds: f64) -> String {
 impl Timeline {
     /// Build the section index only when the score changes. Prefer the
     /// optional TSV labels, falling back to ChordPro section headings.
-    pub fn update(&mut self, song: &Song) {
-        if self.notes == song.notes && self.cues == song.chart_timing {
+    pub fn update(&mut self, song: &Song, duration: f64) {
+        let timed = song.parts.iter().any(|part| part.at_seconds.is_some());
+        let markers = || structure::part_starts(song).zip(&song.parts).enumerate()
+            .filter(move |(i, (time, part))| timed && *time < duration && (*i == 0 || part.at_seconds.is_some()))
+            .map(|(_, (time, part))| (time, part.name.as_str()));
+        if self.notes == song.notes && self.cues == song.chart_timing
+            && markers().eq(self.markers.iter().map(|(time, name)| (*time, name.as_str())))
+        {
             return;
         }
+        self.markers = markers().map(|(time, name)| (time, name.to_owned())).collect();
         self.notes.clone_from(&song.notes);
         self.cues.clone_from(&song.chart_timing);
         self.sections.clear();
         self.tag_events.clear();
         let lines = parse_chart(&song.notes);
-        self.invalid = validate_chart_timing(&self.cues, &lines).is_err();
-        if self.invalid || self.cues.is_empty() {
-            return;
-        }
+        self.invalid = !self.cues.is_empty() && validate_chart_timing(&self.cues, &lines).is_err();
+        if self.invalid { return; }
         self.tag_events.extend(self.cues.iter().enumerate().filter_map(|(i, c)| (!c.is_rest()).then_some(i)));
         let mut headings = vec![None; self.cues.len()];
         let mut heading = None;
@@ -90,11 +110,28 @@ impl Timeline {
                 let name = label.or_else(|| heading.as_ref().map(|(_, t)| t.as_str())).unwrap_or("");
                 self.sections.push(Section {
                     first: i,
+                    start: cue.seconds,
                     name: name.to_owned(),
                     heading: heading.map(|(r, _)| r),
                     bars: cue.bar.map(|bar| (bar, bar)),
                 });
-            } else if let Some(section) = self.sections.last_mut() {
+            }
+        }
+        if !self.markers.is_empty() && self.sections.iter().all(|s| s.name.is_empty()) {
+            self.sections = self.markers.iter().map(|(time, name)| {
+                let first = self.cues.partition_point(|c| c.seconds < *time);
+                Section {
+                    first, start: *time, name: name.clone(), heading: None,
+                    bars: self.cues.get(first).and_then(|c| c.bar).map(|bar| (bar, bar)),
+                }
+            }).collect();
+            self.sections.sort_by(|a, b| a.start.total_cmp(&b.start));
+            self.sections.dedup_by(|a, b| a.start == b.start);
+        }
+        for i in 0..self.sections.len() {
+            let end = self.sections.get(i + 1).map_or(self.cues.len(), |s| s.first);
+            let section = &mut self.sections[i];
+            for cue in self.cues[section.first..end].iter().skip(1) {
                 if cue.is_rest() && cue.bar.is_none() { continue; }
                 section.bars = match (section.bars, cue.bar) {
                     (Some((first, last)), Some(bar)) if bar >= last => Some((first, bar)),
@@ -102,28 +139,66 @@ impl Timeline {
                 };
             }
         }
+        // Do this after grouping the original labels: a display suffix must
+        // never cause an extra section on the next cue. Preserve explicit
+        // names such as "Chorus 2" when the author already numbered them.
+        let mut names = std::collections::HashMap::<String, usize>::new();
+        for section in &mut self.sections {
+            section.name = structure::strip_leading_timestamp(&section.name).trim().to_owned();
+            *names.entry(section.name.to_lowercase()).or_default() += 1;
+        }
+        let mut occurrences = std::collections::HashMap::<String, usize>::new();
+        for section in &mut self.sections {
+            let key = section.name.to_lowercase();
+            if !key.is_empty() && names[&key] > 1 {
+                let n = occurrences.entry(key.clone()).or_default();
+                *n += 1;
+                while names.contains_key(&format!("{key} {n}")) { *n += 1; }
+                section.name.push_str(&format!(" {n}"));
+            }
+        }
+    }
+
+    pub fn cue_at_tag(&self, tag: usize) -> Option<&ChartCue> {
+        self.tag_events.get(tag).map(|&event| &self.cues[event])
+    }
+
+    pub fn section_at_tag(&self, tag: usize) -> Option<&str> {
+        let event = *self.tag_events.get(tag)?;
+        let end = self.sections.partition_point(|s| s.first <= event);
+        let name = &self.sections[end.checked_sub(1)?].name;
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn playhead(&self, p: PlayerPub) -> Option<Playhead> {
+        if self.invalid || self.sections.is_empty() || self.cues.last().is_some_and(|c| c.seconds >= p.duration) {
+            return None;
+        }
+        let elapsed = if p.loop_on { p.pos.rem_euclid(p.duration) } else { p.pos.min(p.duration) };
+        let active_section = self.sections.partition_point(|s| s.start <= elapsed.next_up()).checked_sub(1)
+            .filter(|_| !p.pending);
+        Some(Playhead { elapsed, duration: p.duration, ab: p.ab, active_section })
     }
 
     pub fn position(&self, player: Option<PlayerPub>, song: &Song, bpm: f32) -> Result<Position, &'static str> {
         if self.invalid { return Err("Check chord timing"); }
         let p = player.ok_or("Backing not loaded")?;
-        if self.cues.last().is_none_or(|cue| cue.seconds >= p.duration) {
-            return Err("Timing exceeds track");
-        }
+        let head = self.playhead(p).filter(|_| !self.cues.is_empty()).ok_or("Timing exceeds track")?;
         let looping = p.loop_on || p.ab.is_some();
         let (a, b) = p.ab.unwrap_or((0.0, p.duration));
         let ended = p.pos >= p.duration && !looping;
-        let pos = if p.loop_on { p.pos.rem_euclid(p.duration) } else { p.pos };
+        let pos = head.elapsed;
         // Conversion to and from fractional file frames can put a freshly
         // cued position one floating point step below the exact timestamp.
         let after = if p.pending { 0 } else { self.cues.partition_point(|c| c.seconds <= pos.next_up()) };
         let index = after.checked_sub(1).filter(|_| !ended);
         let cue = index.map(|i| &self.cues[i]);
-        let section_end = self.sections.partition_point(|s| s.first < after);
-        let section = section_end.checked_sub(1).map(|i| &self.sections[i]).filter(|_| !ended);
+        let section_end = head.active_section.map_or(0, |i| i + 1);
+        let section = head.active_section.map(|i| &self.sections[i]);
         let next_section = self.sections.get(section_end);
         let next = self.cues.get(after).filter(|c| c.seconds < b);
         let location = match (section, cue, index) {
+            (Some(s), Some(_), Some(i)) if i < s.first => format!("Section {} / {}", section_end, self.sections.len()),
             (Some(s), Some(c), Some(i)) => {
                 let mut text = match (s.bars, c.bar) {
                     (_, Some(0)) => "Pickup".to_owned(),
@@ -140,6 +215,7 @@ impl Timeline {
             }
             _ if ended => "End of track".into(),
             _ if p.pending => "Waiting for downbeat".into(),
+            _ if cue.is_some() => "Lead-in".into(),
             _ => "Before first chord".into(),
         };
         let until = |t: f64| {
@@ -157,12 +233,12 @@ impl Timeline {
         let progress = cue.map_or(0.0, |c| ((pos - c.seconds) / (end - c.seconds)).clamp(0.0, 1.0) as f32);
         let restart = self.cues.partition_point(|c| c.seconds <= a.next_up()).saturating_sub(1);
         let next_chord = next.or_else(|| looping.then(|| &self.cues[restart]).filter(|c| c.seconds < b));
-        let restart_section = self.sections.partition_point(|s| s.first <= restart).saturating_sub(1);
-        let direct = next_section.filter(|s| self.cues[s.first].seconds < b);
+        let restart_section = self.sections.partition_point(|s| s.start <= a.next_up()).saturating_sub(1);
+        let direct = next_section.filter(|s| s.start < b);
         let upcoming = direct.or_else(|| looping.then(|| &self.sections[restart_section])
-            .filter(|s| self.cues[s.first].seconds < b));
+            .filter(|s| s.start < b));
         let change = upcoming.map_or(b, |s| {
-            let time = self.cues[s.first].seconds;
+            let time = s.start;
             if direct.is_some() { time } else { b + (time - a).max(0.0) }
         });
         let written = match cue {
@@ -174,13 +250,18 @@ impl Timeline {
             _ => format!("{} / {}", clock(pos), clock(p.duration)),
         };
         let page_tag = self.tag_events.partition_point(|&event| event < after).saturating_sub(1);
+        let repeat = looping.then(|| {
+            let first = self.tag_events.partition_point(|&i| self.cues[i].seconds <= a.next_up()).saturating_sub(1);
+            let last = self.tag_events.partition_point(|&i| self.cues[i].seconds < b).saturating_sub(1);
+            (first, last)
+        });
         Ok(Position {
             file: p.file,
             ab: p.ab,
             index: index.filter(|&event| self.tag_events[page_tag] == event).map(|_| page_tag),
             page_tag,
+            repeat,
             heading: section.and_then(|s| s.heading),
-            first: section.map(|s| s.first),
             written,
             section: section.map(|s| s.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(&song.name).to_owned(),
             location,
@@ -260,18 +341,20 @@ impl Position {
     }
 
     pub fn paint_next(&self, p: &egui::Painter, rect: Rect, board: &Board) {
-        let left = rect.with_max_x(rect.left() + rect.width() * 0.65);
+        let split = rect.left() + rect.width() * 0.58;
+        let left = rect.with_max_x(split - 10.0);
+        let right = rect.with_min_x(split + 10.0);
         let label = format!("{}   {}", self.section_hint, self.section_wait);
-        line(p, band(left, 0.0, 0.37), label.trim_end(), 18.0, theme::CREAM_MID);
-        line(p, band(left, 0.37, 1.0), &self.next_section, 36.0, theme::CREAM);
-        let right = rect.with_min_x(left.right() + 16.0);
+        let caption_end = (left.left() + left.width() * 0.48).min(left.left() + 220.0);
+        line(p, left.with_max_x(caption_end - 10.0), label.trim_end(), 18.0, theme::CREAM_MID);
+        line(p, left.with_min_x(caption_end), &self.next_section, 28.0, theme::CREAM);
+        let summary = format!("{}    ·    {}", board.song, board.tempo);
         if let Some(name) = board.part.as_deref().filter(|_| self.show_setup) {
-            let summary = format!("{}    ·    {}", board.song, board.tempo);
-            line(p, band(right, 0.0, 0.4), &summary, 18.0, theme::CREAM_MID);
-            line(p, band(right, 0.4, 1.0), &format!("Sound setup   {name}"), 24.0, theme::CREAM_META);
+            let x = right.left() + right.width() * 0.48;
+            line(p, right.with_max_x(x - 8.0), &summary, 17.0, theme::CREAM_MID);
+            line(p, right.with_min_x(x + 8.0), &format!("Sound setup   {name}"), 18.0, theme::CREAM_META);
         } else {
-            line(p, band(right, 0.0, 0.4), &board.song, 18.0, theme::CREAM_MID);
-            line(p, band(right, 0.4, 1.0), &board.tempo, 24.0, theme::CREAM_META);
+            line(p, right, &summary, 20.0, theme::CREAM_META);
         }
     }
 }
@@ -289,7 +372,7 @@ mod tests {
             "seconds\tchord\trest\n0\tG\t\n0.2\t\ttrue\n0.5\tAm\t\n1\t\ttrue".into()
         ).resolve(&song.notes).unwrap();
         let mut timeline = Timeline::default();
-        timeline.update(&song);
+        timeline.update(&song, 1.5);
         let at = |pos| timeline.position(Some(PlayerPub { pos, duration: 1.5, playing: true, ..Default::default() }), &song, 138.0).unwrap();
         assert_eq!(timeline.tag_events, vec![0, 2]);
         let rest = at(0.2);
@@ -311,7 +394,7 @@ mod tests {
             "seconds\tchord\tbar\tbeat\n0\tC\t0\t4\n0.435\tG\t1\t1\n1.304\tAm\t1\t3\n1.739\tF\t1\t4".into()
         ).resolve(&song.notes).unwrap();
         let mut timeline = Timeline::default();
-        timeline.update(&song);
+        timeline.update(&song, 2.5);
         let mut p = PlayerPub { pos: 1.5, duration: 2.5, playing:true, ab: Some((0.435,1.739)), ..Default::default() };
         for file_loop in [false, true] {
             p.loop_on = file_loop;
@@ -339,7 +422,7 @@ mod tests {
             "seconds\tchord\tbar\tsection\n0.25\tD\t0\tStart\n1\tEm\t1\t\n3.5\tEm\t2\t\n4.75\tPause\t2\t\n6\tEm\t3\t\n8.24\tG\t4\tEnd".into()
         ).resolve(&song.notes).unwrap();
         let mut t = Timeline::default();
-        t.update(&song);
+        t.update(&song, 10.0);
         let at = |pos, bpm, pending: bool, loop_on| {
             t.position(Some(PlayerPub { pos, duration: 10.0, sync: true, eff_bpm: 120.0, playing: !pending, pending, loop_on, ..Default::default() }), &song, bpm).unwrap()
         };
@@ -349,7 +432,8 @@ mod tests {
         assert!(playing(0.25).location.starts_with("Pickup"));
         let second = playing(3.5);
         assert_eq!(second.index, Some(2));
-        assert_eq!(second.section, "A");
+        assert_eq!(second.section, "A 1");
+        assert_eq!(second.next_section, "A 2");
         assert_eq!(second.location, "Bar 2 / 2    ·    Section 2 / 4");
         assert_eq!(second.next_chord, "Pause");
         assert_eq!(second.chord_wait, "in 1.3 s");
@@ -359,7 +443,7 @@ mod tests {
         assert_eq!(faster.chord_wait, "in 0.7 s");
         assert_eq!(playing(4.75).chord, "Pause");
         let reprise = playing(6.0);
-        assert_eq!(reprise.section, "A");
+        assert_eq!(reprise.section, "A 2");
         assert_eq!(reprise.next_section, "End");
         assert_ne!(second.heading, reprise.heading);
         assert!(reprise.location.ends_with("Section 3 / 4"));

@@ -6,6 +6,8 @@ use crate::engine::PlayerPub;
 use crate::player::selftest::{sine_loop, Rig};
 use crate::setlist::{ChartCue, ChartTimingInput};
 
+mod rolling;
+
 #[test]
 fn space_plays_and_rewinds_the_song_without_a_click_even_on_rapid_presses() {
     for show in [false, true] {

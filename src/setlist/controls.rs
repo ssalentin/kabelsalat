@@ -134,6 +134,9 @@ pub(crate) fn parse_show_control_args(args: &Value) -> Result<(ParsedShowControl
     let (Some(msg), None) = (given.next(), given.next()) else {
         return Err("give one of cc, note or program (0..127), or clear: true".into());
     };
+    if action.macro_slot().is_some() && !matches!(msg, ShowMsg::Cc(_)) {
+        return Err("Show macros require an absolute CC".into());
+    }
     Ok((
         ParsedShowControl::Bind {
             action,

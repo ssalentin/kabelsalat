@@ -118,6 +118,11 @@ impl DemoApp {
                 return Err("Audio command queue full. Try the sound change again.".into());
             }
         }
+        for (i, slots) in self.show_pickup.chunks_exact_mut(2).enumerate() {
+            if old.get(i) != self.setlist.songs[song].sound_variants.get(i) {
+                slots.fill(None);
+            }
+        }
         self.rig_zones = self.setlist.active_zones();
         self.ui_zone_grace = self.ui_time + 0.6;
         Ok(())

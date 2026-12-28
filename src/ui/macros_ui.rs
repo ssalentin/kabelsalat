@@ -111,7 +111,7 @@ impl DemoApp {
         }
     }
 
-    fn macro_home_rig(&self, home: u32) -> Option<u8> {
+    pub(super) fn macro_home_rig(&self, home: u32) -> Option<u8> {
         self.units.iter().find(|u| u.node_id == home).map(|u| u.rig)
     }
 

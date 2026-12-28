@@ -5286,7 +5286,8 @@ impl GraphEngine {
                 }
             }
             // The app's own: done from the published presses.
-            Take::Act(ShowAction::Tuner | ShowAction::ShowMode) => {}
+            Take::Act(ShowAction::Tuner | ShowAction::ShowMode
+                | ShowAction::Sound1 | ShowAction::Sound2 | ShowAction::Sound3 | ShowAction::Sound4 | ShowAction::Group1A | ShowAction::Group1B | ShowAction::Group2A | ShowAction::Group2B) => {}
             Take::Act(ShowAction::NextSong | ShowAction::PrevSong | ShowAction::NextPart | ShowAction::PrevPart | ShowAction::SongOfProgram) => {}
         }
         true

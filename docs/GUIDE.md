@@ -914,6 +914,26 @@ For a controller attached to the app, read `player.file_id` from
 and a zero-based `chord_index` into the **event array**, counting rests.
 The app rejects a stale file ID. `player.jumps_enabled` reports the lock.
 
+### Control a live rack
+
+Click **Show** in the main bar or press **F2**. In the song's **Sound choices**, group preloaded racks by keyboard. For example, put N100 Comping first with Rhodes and Clav, then Nord. Tap **Clav** to change just that input. The check mark follows the active sound. A group that sits out the current part stays off.
+
+Show uses the first two macros on each selected rack in their stored order. Drag the value bars beside the instrument name. For a consistent controller layout, map macro A to mixer level and B to a playable parameter such as filter cutoff on both racks. Use the same group order across songs. The controls reuse rack macros and their targets without copying instruments.
+
+1. In **Settings → Show**, use **Learn** for Next/Previous song and part and for **Next sound · 1** through **4**. Use momentary pads or buttons. A Note On, a CC rising to 64 or above, or a specific Program Change advances the selection. Release before pressing again. The last sound wraps to the first.
+2. Learn **1 · Macro A (CC)** with an absolute fader and **1 · Macro B (CC)** with a knob. Repeat for group 2. Move slowly through the displayed value until the control takes over (within 1.5 MIDI steps). A new target or an on-screen edit requires pickup again. Use distinct CCs. Show consumes these messages before instrument mappings. Settings saves bindings by port. Session bindings take precedence.
+3. For optional feedback, set `KABELSALAT_SHOW_OUTPUT` to one exact MIDI output port name before launching the app. A single connected surface receives changed macro values on the mapped CC and channel (channel 1 for any-channel mappings). Disable MIDI thru back to the input. Restart after reconnecting the output. This sends no pad colours, display text or motor commands.
+
+![Show with separate keyboard sounds and active rack macro controls](shots/show-controller.png)
+
+#### Choosing a controller for Linux ARM64
+
+Start with [MIDI 1.0 channel messages](https://midi.org/summary-of-midi-1-0-messages). Use Note for pads, CC for continuous controls and Program Change for presets or song numbers. Check that ALSA lists the ports with `aconnect -l`. These recommendations depend on USB MIDI support and have not been verified on physical ARM64 hardware.
+
+- **Novation Launch Control XL 3** is the first choice for multiple faders. Use a [Custom Mode](https://userguides.novationmusic.com/hc/en-gb/articles/26190535820562-Using-Custom-Modes-on-the-Launch-Control-XL-3) with absolute CC and momentary buttons. Ableton integration is unnecessary. Prepare the template on a machine supported by the vendor editor if needed.
+- **[Behringer X-TOUCH MINI](https://behringer.com/en/products/0808-AAF)** is a compact alternative with eight push encoders, 16 buttons and one fader. Use standard MIDI mode and configure absolute output. Verify LED ring behaviour separately.
+- **Mackie Control** is an established DAW surface protocol with [V-Pots and context-dependent assignments](https://support.apple.com/en-bn/guide/logicpro-css/ctls722275cd/mac). Its relative controls and device feedback need a dedicated driver. Leave MC mode off for this workflow.
+
 ### Run the show from a pedal
 
 Bind hardware pedals, pads, or preset switches under **Setlist → Setup… → Show controls**

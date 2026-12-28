@@ -1270,7 +1270,12 @@ pub enum Command {
     /// The show controls (#261): hardware messages the engine takes for a
     /// show action before the matrix, so no instrument sees them. Replaces
     /// the whole table; kept across graph loads.
-    SetShowControls { controls: crate::show::ShowControls },
+    SetShowControls {
+        #[serde(with = "crate::show::wire_controls")]
+        controls: crate::show::ShowControls,
+    },
+    /// Group index per rack, lead rack bitset and the song's stage preference.
+    SetAutoBalance { enabled: bool, groups: [u8; MAX_RIGS], leads: u32 },
     /// Every setlist part's zones in setlist order, the table a
     /// `ShowAction::NextPart`/`PrevPart` steps through. Kept across graph
     /// loads. Sent as JSON, it is a list of `MAX_RIGS`-zone lists.
@@ -1686,6 +1691,7 @@ mod tests {
             Command::SetFocusRig { rig: Some(2) },
             Command::SetFocusRig { rig: None },
             Command::Cc { source: SourceId::Hardware(1), channel: 2, cc: 74, value: 99 },
+            Command::SetAutoBalance { enabled: true, groups: std::array::from_fn(|r| r as u8), leads: 1 },
             Command::SetShowControls { controls: {
                 let mut t = crate::show::NO_SHOW_CONTROLS;
                 t[0] = Some(crate::show::ShowControl { device: Some(1), channel: None, msg: crate::show::ShowMsg::Cc(64), action: crate::show::ShowAction::PrevPart });

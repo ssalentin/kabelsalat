@@ -395,3 +395,63 @@ fn show_navigation_opens_stage_and_the_macro_bar_changes_the_selected_rack() {
     press(&mut app, &ctx, size, "Level 25");
     assert!((app.macros.last().unwrap().value - 0.5).abs() < 0.02);
 }
+
+#[test]
+fn auto_balance_defaults_on_and_remembers_click_and_midi_by_song() {
+    let mut app = duo(StageLayout::Musician);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1440.0, 900.0);
+    settle(&mut app, &ctx, size);
+    let mix = app.rig_mix;
+    assert!(app.balance_on());
+    press(&mut app, &ctx, size, "Auto Balance");
+    assert!(!app.balance_on());
+    let saved = serde_json::to_string(&app.setlist.songs[0]).unwrap();
+    let loaded: crate::setlist::Song = serde_json::from_str(&saved).unwrap();
+    assert!(loaded.manual_balance);
+    app.select_setlist(1, 0).unwrap();
+    assert!(app.balance_on());
+    app.select_setlist(0, 0).unwrap();
+    assert!(!app.balance_on());
+    let mut g = crate::engine::GraphPub::default();
+    g.show_presses[crate::show::ShowAction::AutoBalance as usize] = 1;
+    app.graph_pub = Some(Arc::new(Mutex::new(g)));
+    app.follow_show_presses();
+    app.follow_show_presses();
+    assert!(app.balance_on());
+    assert_eq!(app.rig_mix, mix);
+}
+
+#[test]
+#[ignore = "isolated Wayland fixture for scripts/shot.sh"]
+fn auto_balance_stage_window() {
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("kabelsalat")
+            .with_title("Kabelsalat stage fixture")
+            .with_inner_size([1440.0, 900.0]),
+        event_loop_builder: Some(Box::new(|builder| {
+            builder.with_any_thread(true);
+        })),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "kabelsalat",
+        options,
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(theme::visuals());
+            theme::install_spacing(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
+            let mut app = duo(StageLayout::Musician);
+            app.player.gain = 0.8;
+            let levels = Arc::new(crate::engine::EdgeLevels::new());
+            levels.set_test_trim(0, -1.2);
+            levels.set_test_trim(1, -4.5);
+            levels.set_test_trim(crate::control::MAX_RIGS, -2.0);
+            app.edge_levels = Some(levels);
+            Ok(Box::new(app))
+        }),
+    )
+    .unwrap();
+}

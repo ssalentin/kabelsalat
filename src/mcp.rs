@@ -714,7 +714,7 @@ struct ManageSetlistArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on: Option<bool>,
     /// `set_show_control`: `next_song` | `prev_song` | `next_part` | `prev_part` | `panic` |
-    /// `tap_tempo` | `tuner` | `master_mute` | `backing_track` | `show_mode` | `song_of_program`,
+    /// `tap_tempo` | `tuner` | `master_mute` | `backing_track` | `show_mode` | `auto_balance` | `song_of_program`,
     /// `sound_1` through `sound_4`, or `group_1_a` through `group_2_b` (absolute CC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     show_action: Option<String>,

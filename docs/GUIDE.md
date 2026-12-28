@@ -955,6 +955,20 @@ For a controller attached to the app, read `player.file_id` from
 and a zero-based `chord_index` into the **event array**, counting rests.
 The app rejects a stale file ID. `player.jumps_enabled` reports the lock.
 
+### Auto Balance in Show
+
+Open **Show** (F2). **Auto Balance** starts on, including for older songs. Click the button beside the clock to switch to **Manual**. Click again to resume. Each song remembers its own choice when saved. Without an active song the choice lasts for the current app instance. Leaving Show smoothly removes all automatic cuts.
+
+![Auto Balance in Show with separate keyboard and backing corrections](shots/auto-balance.png)
+
+- **Read the mix.** A negative dB value next to a keyboard or rack meter is the current automatic cut. The music note on the button shows the backing cut. No number means approximately 0 dB. The volume and macro controls still show your settings.
+- **Assign a pedal.** In **Settings → Show**, choose **Learn** beside **Auto Balance**. Use a momentary CC, note or program change. A CC triggers on crossing 64 upwards. Release it before the next press.
+- **Identify the lead.** Include the standalone word `Lead` or `Solo` in the active rack name for about 4 dB of priority over comping. Other racks have equal priority. Racks sharing one identifiable hardware input share a trim, preserving their layer ratios. Sounds already mixed inside a single rack stay together. For independent trims, use separate racks and inputs.
+- **Set the musical levels first.** Auto Balance hears the post-fader mix. It can reduce a loud instrument by up to 7 dB and the backing by up to 6 dB. It cannot raise an inaudible source or fix clipping inside a plugin. Pre-fader sends stay independent. The master limiter remains in place.
+- **Play a phrase.** The detector compares sustained activity, including the playing backing. There is no need to run a calibration passage. Without playback it compares the live groups alone. A solo or rack focus returns to manual levels. The detector ignores released notes and very quiet audio. During gaps it holds the correction briefly and then eases back.
+
+For the measurement procedure and limitations see [Auto Balance checks](AUTO-BALANCE.md).
+
 ### Control a live rack
 
 Click **Show** in the main bar or press **F2**. In the song's **Sound choices**, group preloaded racks by keyboard. For example, put N100 Comping first with Rhodes and Clav, then Nord. Tap **Clav** to change just that input. The check mark follows the active sound. A group that sits out the current part stays off.

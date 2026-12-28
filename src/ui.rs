@@ -179,6 +179,7 @@ use crate::theme::{alpha, mix};
 
 mod show_controls;
 mod show_feedback;
+mod auto_balance;
 mod macros_ui;
 mod show_mode;
 mod songs;
@@ -3917,6 +3918,8 @@ struct DemoApp {
     /// learned for that show action (#277).
     show_learn: Option<crate::show::ShowAction>,
     /// The engine's copy of the setlist's show controls and parts (#261).
+    balance_sent: Option<auto_balance::Plan>,
+    free_manual_balance: bool,
     show_sent: crate::show::ShowSent,
     /// Macros and rig morphs (#289, #214), and what the engine has of them.
     macros: Vec<crate::macros::Macro>,
@@ -4577,6 +4580,8 @@ impl DemoApp {
             ui_zone_grace: -1.0,
             setlist: crate::setlist::Setlist::default(),
             show_learn: None,
+            balance_sent: None,
+            free_manual_balance: false,
             show_sent: crate::show::ShowSent::default(),
             macros: Vec::new(),
             macros_sent: crate::macros::MacrosSent::default(),
@@ -9241,6 +9246,10 @@ impl DemoApp {
             writer.get_or_insert_with(|| bus.lock().unwrap_or_else(|e| e.into_inner())).send(cmd)
         };
         self.show_sent.publish_with_controls(controls, &self.setlist, &mut send);
+        let plan = self.balance_plan();
+        if self.balance_sent != Some(plan) && send(plan.command()) {
+            self.balance_sent = Some(plan);
+        }
         let track = self.setlist.current().and_then(|(song, _, pos)| {
             let (index, path) = self.setlist_backing_song.as_ref()?;
             let (file, playing) = self.player_request.as_ref()?;

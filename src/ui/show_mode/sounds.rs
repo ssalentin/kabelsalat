@@ -85,7 +85,7 @@ impl DemoApp {
                             None if base > rect.width() + 0.5 => {
                                 format!("{}    ·    {}", group.instrument, self.rig_name(group.selected as usize))
                             }
-                            None => group.instrument.clone(),
+                            None => self.balance_label(group.selected as usize,group.instrument.clone()),
                         };
                         let ink = if status.is_some() { theme::CABLE_AMBER } else { theme::CABLE_CYAN };
                         let mut title_width = width;

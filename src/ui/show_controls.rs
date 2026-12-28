@@ -504,6 +504,9 @@ impl DemoApp {
                 }
             }
         }
+        if moved(ShowAction::AutoBalance) % 2 == 1 {
+            self.toggle_balance();
+        }
         if moved(ShowAction::Tuner) % 2 == 1 {
             self.tuner_on = !self.tuner_on;
         }

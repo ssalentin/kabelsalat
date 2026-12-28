@@ -1305,6 +1305,7 @@ pub const EDGE_LEVEL_SLOTS: usize = 16 * MAX_RIGS;
 /// collision the losing edge just reads silence. Written once per block by
 /// the render path (allocation-free, lock-free); smoothing happens in the UI.
 pub struct EdgeLevels {
+    trims: [AtomicU32; MAX_RIGS + 1],
     // Master mix before physical output remapping. Both peaks belong to
     // the same render block even if the UI reads while audio is running.
     stereo: AtomicU64,
@@ -1315,10 +1316,20 @@ pub struct EdgeLevels {
 impl EdgeLevels {
     pub fn new() -> Self {
         Self {
+            trims: std::array::from_fn(|_| AtomicU32::new(0)),
             slots: std::array::from_fn(|_| AtomicU64::new(0)),
             stereo: AtomicU64::new(0),
             limiter_gain: AtomicU32::new(1.0f32.to_bits()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_trim(&self, r: usize, db: f32) {
+        self.trims[r].store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn trim_db(&self, r: usize) -> f32 {
+        self.trims.get(r).map_or(0.0, |v| f32::from_bits(v.load(Ordering::Relaxed)))
     }
 
     fn publish_master(&self, [l, r]: [f32; 2], gain: f32) {
@@ -2351,6 +2362,7 @@ pub struct GraphEngine {
     active_rig: usize,
     // Per-rig mixer (SetRigMix): vol/pan/mute/solo applied at each rig's
     // MasterOut when summing. Fixed MAX_RIGS slots — no allocation on the audio path.
+    balance: balance::Balance,
     rig_mix: [RigMix; MAX_RIGS],
     /// Each rig fader's gain on its way to the mix's (#274): a new fader
     /// value, a mute or another rig's solo moves it over `gain_ramp::RAMP_S`.
@@ -2618,6 +2630,7 @@ impl GraphEngine {
             cc_passthrough_log: Vec::new(),
             rig_meta: Vec::new(),
             active_rig: 0,
+            balance: balance::Balance::new(sample_rate as f32),
             rig_mix: [RigMix::DEFAULT; MAX_RIGS],
             rig_gain: [gain_ramp::GainRamp::UNITY; MAX_RIGS],
             rig_zones: [RigZone::OPEN; MAX_RIGS],
@@ -3274,6 +3287,7 @@ impl GraphEngine {
     /// at the next bar line when sync is on and the transport rolls, else
     /// now. Retires whatever file it replaces.
     fn load_player(&mut self, d: PlayerData) {
+        self.balance.reset();
         let old = self.player.take();
         if let Some(b) = d.bpm {
             self.player_cfg.bpm = b;
@@ -4700,6 +4714,9 @@ impl GraphEngine {
         (self.lv2_state_answers, self.lv2_restores)
     }
 
+    #[cfg(test)]
+    pub(crate) fn balance_energy(&self, r: usize) -> (f64, f64) { self.balance.measured[r] }
+
     /// Lock-free per-edge audio levels for the UI's breathing/flowing cables.
     pub fn edge_levels_handle(&self) -> Arc<EdgeLevels> {        self.edge_levels.clone()
     }
@@ -5286,7 +5303,7 @@ impl GraphEngine {
                 }
             }
             // The app's own: done from the published presses.
-            Take::Act(ShowAction::Tuner | ShowAction::ShowMode
+            Take::Act(ShowAction::Tuner | ShowAction::ShowMode | ShowAction::AutoBalance
                 | ShowAction::Sound1 | ShowAction::Sound2 | ShowAction::Sound3 | ShowAction::Sound4 | ShowAction::Group1A | ShowAction::Group1B | ShowAction::Group2A | ShowAction::Group2B) => {}
             Take::Act(ShowAction::NextSong | ShowAction::PrevSong | ShowAction::NextPart | ShowAction::PrevPart | ShowAction::SongOfProgram) => {}
         }
@@ -7022,9 +7039,11 @@ impl GraphEngine {
             }
             Command::SetRigZones { zones } => self.set_rig_zones(zones),
             Command::SetFocusRig { rig } => self.set_focus_rig(rig),
+            Command::SetAutoBalance { enabled, groups, leads } => self.balance.configure(enabled, groups, leads),
             Command::SetShowControls { controls } => self.show.set_controls(controls),
             Command::SetShowParts { parts } => self.show.set_parts(parts),
             Command::SetShowSounds { parts } => {
+                self.balance.reset();
                 self.show.set_parts(parts);
                 if let Some(zones) = self.show.current_zones() {
                     self.set_rig_zones(zones);
@@ -8121,6 +8140,8 @@ impl GraphEngine {
         let ply = self.player.is_some() && !self.player_gain_ramp.is_silent();
         let mut peak = 0.0f32;
         let mut acc_v = std::mem::take(&mut self.lv2_in);
+        self.balance.begin(self.focus_rig.is_some() || self.rig_mix.iter().any(|m| m.solo)
+            || self.strips.iter().any(|(_, m)| m.solo));
         let mut rig_v = std::mem::take(&mut self.rig_buf);
         let routed = self.hw_active;
         let mut outs_v = std::mem::take(&mut self.out_mix);
@@ -8183,6 +8204,10 @@ impl GraphEngine {
                         taps.tap(&mut self.pdc, &mut self.send_fades, from, true, 1.0, rig_buf);
                     }
                     fader.apply(rig_buf);
+                    self.balance.measure(rig, rig_buf, live && self.rig_zones[rig].live && self.rig_notes_down[rig] != 0, 1.0);
+                    self.balance.apply(rig, rig_buf, frames);
+                    #[cfg(test)]
+                    self.balance.measure_output(rig, rig_buf);
                     if live && sends {
                         taps.tap(&mut self.pdc, &mut self.send_fades, from, false, 1.0, rig_buf);
                     }
@@ -8296,15 +8321,27 @@ impl GraphEngine {
                 }
             }
             if ply {
+                self.balance.measure(balance::BACKING, &self.player_buf[..n2], true, self.player_gain_ramp.now().0);
+                let (mut trim, step) = self.balance.ramp(balance::BACKING, frames);
                 let dest = match self.route_slot(OutSource::Player) {
                     Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
                     None => &mut acc[..],
                 };
-                for (d, s) in dest.chunks_exact_mut(2).zip(self.player_buf[..n2].chunks_exact(2)) {
-                    let g = self.player_gain_ramp.tick().0;
+                #[cfg(test)]
+                let measured = self.balance.measured[balance::BACKING].0 != 0.0;
+                for (_i, (d, s)) in dest.chunks_exact_mut(2).zip(self.player_buf[..n2].chunks_exact(2)).enumerate() {
+                    trim += step;
+                    let g = self.player_gain_ramp.tick().0 * trim;
+                    #[cfg(test)]
+                    if measured {
+                        rig_v[_i * 2] = s[0] * g;
+                        rig_v[_i * 2 + 1] = s[1] * g;
+                    }
                     d[0] += s[0] * g;
                     d[1] += s[1] * g;
                 }
+                #[cfg(test)]
+                if measured { self.balance.measure_output(balance::BACKING, &rig_v[..n2]); }
             }
             let insert_ramp = (gain_ramp::RAMP_S * self.sample_rate) as u32;
             for ins in &plan.master_inserts {
@@ -8414,6 +8451,7 @@ impl GraphEngine {
         }
         self.node_timer.end_block();
         self.lv2_in = acc_v;
+        self.balance.finish(frames, &self.edge_levels.trims);
         self.rig_buf = rig_v;
         self.bus_acc = bus_acc;
         self.out_mix = outs_v;
@@ -8770,6 +8808,7 @@ pub mod analysis_test;
 pub mod setlist_test;
 pub mod setlist_switch_test;
 pub(crate) mod gain_ramp;
+mod balance;
 #[cfg(test)]
 mod macros_test;
 

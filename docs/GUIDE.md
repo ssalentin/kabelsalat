@@ -696,8 +696,8 @@ shown rack plays** to use the independent switches.
 In [Split on a small display](shots/show-sounds-compact.png), the current
 section and the countdown stay in view when you scroll ahead. **Follow**
 returns to the playing chord and keeps both sound choices. On a
-[short landscape display](shots/show-musician-compact.png), Musician puts
-the bar and Follow beside the score to leave room for a full chord row.
+[short landscape display](shots/show-rolling-compact.png), Musician can
+put chords inline with their lyrics to keep both columns in view.
 
 The optional song field `sound_variants` uses absolute zero-based session rack
 indices for both `rigs` and `selected`. Each group needs a distinct instrument
@@ -802,7 +802,28 @@ the song and use **Pick audio…**, **Edit notes** and
 UTF-8 `.tsv` or `.json` timing files by drag and drop. Save the session to
 keep the timing with the chart.
 
-<p align="center"><img src="shots/show-timed-chart.png" width="95%" alt="Musician view with Dm7 highlighted, G7 coming up and Jumps off while the backing plays"/></p>
+#### Read ahead on stage
+
+In **Musician** (**N**), read the highlighted chord in the left column.
+**Next block** on the right shows the upcoming chords and lyrics, with
+the section name and starting bar or time. When the first chord of that
+block sounds, the same lines move to the left and a new preview appears.
+Long sections can span several blocks. The lines stay still between turns.
+**Split** also shows both columns when the chart has enough room. A narrow
+chart keeps one block in view. Resizing refits the lines around the playing
+chord.
+
+<p align="center"><img src="shots/show-rolling-preview.png" width="95%" alt="Verse 2 is still playing on the left while the first lines of Chorus 2 are visible on the right"/></p>
+
+The strip beneath the chart spans the recording. Wider sections last
+longer. The dot follows the backing and the blue highlight identifies
+the current section. Repeated headings appear as **Chorus 1**, **Chorus 2**
+and so on. Narrow sections can show their number. The strip stays visible
+when you pause, read ahead or switch layouts. It uses the timing labels
+or ChordPro headings, falling back to timed song parts when the chart
+has no section names. Viewing the strip never recalls a sound.
+
+<p align="center"><img src="shots/show-rolling-turn.png" width="95%" alt="Chorus 2 is now on the left, its next block is on the right and its section is highlighted on the timeline"/></p>
 
 Scroll or press **↑ / ↓** to read ahead. **Follow** brings the current
 chord back into view. With **Jumps off**, tapping the score leaves the audio
@@ -825,6 +846,10 @@ selection works with **Jumps off**. Press **Esc** to cancel a selection.
 The track returns to A and repeats up to B. Press **Play** or **Resume** if
 the player was silent. An amber outline marks the repeated chords. **Back
 to A** counts down to the return when the loop ends before the next section.
+The amber line on the strip marks A to B. The last block in a loop
+[previews the block containing A](shots/show-rolling-loop.png).
+A loop inside one block keeps a single copy of it
+on screen. **File loop** previews the opening block at the end of the file.
 Press **A/B on** to release the loop at the current position. Jumping outside
 the loop also releases it. **File loop** keeps its own setting throughout.
 

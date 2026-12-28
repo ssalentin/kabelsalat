@@ -66,7 +66,7 @@ impl ShowMode {
     pub(super) fn read_chart(&mut self, ui: &mut egui::Ui, rect: Rect, song: &crate::setlist::Song,
         part: usize, player: Option<crate::engine::PlayerPub>, bpm: f32) {
         let position = if player.is_some() && !song.chart_timing.is_empty() {
-            self.timeline.update(song);
+            self.timeline.update(song, player.map_or(0.0, |p| p.duration));
             self.timeline.position(player, song, bpm).ok()
         } else { None };
         self.draw_chart(ui, rect, song, part, true, position.as_ref(), None);
@@ -112,13 +112,14 @@ struct Regions {
     bottom: Rect,
 }
 
-fn regions(screen: Rect, meter_rows: usize) -> Regions {
+fn regions(screen: Rect, meter_rows: usize, music_stand: bool) -> Regions {
     let margin = if screen.width() < 900.0 { 16.0 } else { 24.0 };
     // At practice-window heights, reclaim spacing before shrinking the
     // playing chord. The full transport and two sound groups can coexist.
-    let short = screen.height() < 650.0;
-    let gap = if short { 8.0 } else { 16.0 };
-    let r = screen.shrink2(Vec2::new(margin, if short { 10.0 } else { margin }));
+    let short = screen.height() < 650.0 || (music_stand && screen.height() < 820.0);
+    let tight = music_stand && screen.height() < 560.0;
+    let gap = if tight { 6.0 } else if short { 8.0 } else { 16.0 };
+    let r = screen.shrink2(Vec2::new(margin, if tight { 6.0 } else if short { 10.0 } else { margin }));
     let (top_h, next_h, bottom_h) = if short { (40.0, 46.0, 80.0) } else { (48.0, 64.0, 80.0) };
     let meters_h = meter_rows as f32 * (METER_ROW_H + METER_GAP) - METER_GAP;
     let top = Rect::from_min_size(r.min, Vec2::new(r.width(), top_h));
@@ -604,7 +605,9 @@ impl DemoApp {
         let meters = std::iter::once(("Master", board.master, Some(board.master_peak)))
             .chain(board.rigs.iter().map(|(n, l)| (n.as_str(), *l, None)))
             .take(cols * fit_rows);
-        let mut reg = regions(screen, (board.rigs.len() + 1).div_ceil(cols).min(fit_rows));
+        let music_stand = board.has_notes && layout == StageLayout::Musician
+            && self.setlist.current().is_some_and(|(s, _, _)| !s.chart_timing.is_empty());
+        let mut reg = regions(screen, (board.rigs.len() + 1).div_ceil(cols).min(fit_rows), music_stand);
         let sounds = self.setlist.current().filter(|(song, _, _)| !song.sound_variants.is_empty())
             .map(|_| reg.sound_strip());
 
@@ -654,6 +657,7 @@ impl DemoApp {
         self.sync_show_backing();
         let player = self.song_player();
         let mut position = None;
+        let mut playhead = None;
         let mut timing_warning = None;
         if let Some(show) = &mut self.show_mode {
             if show.notes_song != board.song_idx {
@@ -663,9 +667,12 @@ impl DemoApp {
                 show.chart = chart::Chart::default();
                 show.timeline = timeline::Timeline::default();
             }
-            if board.has_notes && !jumping && !controls {
-                if let Some((song, _, _)) = self.setlist.current().filter(|(s, _, _)| !s.chart_timing.is_empty()) {
-                    show.timeline.update(song);
+            if let Some((song, _, _)) = self.setlist.current().filter(|(s, _, _)| {
+                !s.chart_timing.is_empty() || s.parts.iter().any(|part| part.at_seconds.is_some())
+            }) {
+                show.timeline.update(song, player.map_or(0.0, |p| p.duration));
+                playhead = player.and_then(|p| show.timeline.playhead(p));
+                if board.has_notes && !jumping && !controls && !song.chart_timing.is_empty() {
                     match show.timeline.position(player, song, self.bpm) {
                         Ok(p) => position = Some(p),
                         Err(warning) => timing_warning = Some(warning),
@@ -683,7 +690,13 @@ impl DemoApp {
         } else if board.has_notes || jumping {
             if reg.hero.width() >= 760.0 {
                 let split_gap = 16.0;
-                let hero_w = ((reg.hero.width() - split_gap) * 0.56).round();
+                let available = reg.hero.width() - split_gap;
+                let mut hero_w = (available * 0.56).round();
+                if position.is_some() && available >= 1160.0 {
+                    // Keep both music columns on laptop-sized split screens
+                    // while retaining at least 540 points for the readout.
+                    hero_w = hero_w.min(available - 620.0);
+                }
                 let h = Rect::from_min_size(reg.hero.min, Vec2::new(hero_w, reg.hero.height()));
                 let n = Rect::from_min_max(Pos2::new(h.right() + split_gap, reg.hero.top()), reg.hero.max);
                 (h, Some(n))
@@ -734,7 +747,13 @@ impl DemoApp {
         }
 
         // Next part / next song.
-        let next = reg.next;
+        let mut next = reg.next;
+        if let (Some(show), Some(head)) = (&self.show_mode, playhead) {
+            let rail = next.with_max_y(next.top() + next.height() * 0.52);
+            show.timeline.paint_strip(&p, rail, head, position.is_none());
+            next.min.y = rail.bottom();
+        }
+        let name_size = if playhead.is_some() { next.height() * 0.8 } else { 44.0 };
         match (&position, &board.next_part, &board.next) {
             (Some(at), _, _) => at.paint_next(&p, next, &board),
             (_, Some(np), Some(ns)) => {
@@ -742,20 +761,20 @@ impl DemoApp {
                 let l_cap = caption(&p, Pos2::new(next.left(), next.center().y - 9.0), "Next part", 16.0, theme::INK_2);
                 let np_x = next.left() + l_cap.x + 12.0;
                 let np_w = (split_x - 16.0 - np_x).max(40.0);
-                let np_g = fitted(&p, np, 38.0, 20.0, np_w, theme::LIVE_TEAL);
+                let np_g = fitted(&p, np, name_size.min(38.0), name_size.min(20.0), np_w, theme::LIVE_TEAL);
                 p.galley(Pos2::new(np_x, next.center().y - np_g.size().y / 2.0), np_g, theme::LIVE_TEAL);
 
                 let r_x = split_x + 8.0;
                 let r_cap = caption(&p, Pos2::new(r_x, next.center().y - 9.0), "Next song", 16.0, theme::INK_2);
                 let ns_x = r_x + r_cap.x + 12.0;
                 let ns_w = (next.right() - ns_x).max(40.0);
-                let ns_g = fitted(&p, ns, 38.0, 20.0, ns_w, theme::INK);
+                let ns_g = fitted(&p, ns, name_size.min(38.0), name_size.min(20.0), ns_w, theme::INK);
                 p.galley(Pos2::new(ns_x, next.center().y - ns_g.size().y / 2.0), ns_g, theme::INK);
             }
             (_, Some(np), None) => {
                 let label = caption(&p, Pos2::new(next.left(), next.center().y - 11.0), "Next part", 20.0, theme::INK_2);
                 let name_x = next.left() + label.x + 20.0;
-                let name = fitted(&p, np, 44.0, 24.0, (next.right() - name_x).max(40.0), theme::LIVE_TEAL);
+                let name = fitted(&p, np, name_size.min(44.0), name_size.min(24.0), (next.right() - name_x).max(40.0), theme::LIVE_TEAL);
                 p.galley(Pos2::new(name_x, next.center().y - name.size().y / 2.0), name, theme::LIVE_TEAL);
             }
             (_, None, _) => {
@@ -765,7 +784,7 @@ impl DemoApp {
                     Some(n) => (n.as_str(), theme::INK),
                     None => ("End of the setlist", theme::INK_2),
                 };
-                let name = fitted(&p, text, 44.0, 24.0, next.right() - name_x, color);
+                let name = fitted(&p, text, name_size.min(44.0), name_size.min(24.0), next.right() - name_x, color);
                 p.galley(Pos2::new(name_x, next.center().y - name.size().y / 2.0), name, color);
             }
         }

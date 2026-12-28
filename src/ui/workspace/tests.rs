@@ -320,6 +320,8 @@ fn instrument_and_section_presets_carry_the_right_branches_and_leave_the_destina
     app.apply_session(&empty).unwrap();
     app.load_group("Solo", true).unwrap();
     assert!(app.setlist.songs.is_empty());
+    assert_eq!(app.workspace().instruments[0].name, "Nord Electro");
+    assert_eq!(app.workspace().instruments[0].port, "ESI MIDIMATE eX · Port 2");
     assert_eq!(app.workspace().instruments[0].active, ["Analog Lead"]);
     assert_eq!(app.workspace().instruments[0].layout.groups[0].name, "Lead");
     crate::session::remove_package(&solo_path, crate::session::SESSION_FILE).unwrap();
@@ -445,6 +447,34 @@ fn the_common_front_has_real_faces_displays_and_working_knobs_on_both_keyboards(
     assert_eq!(app.active_rig, app.units[fx].rig as usize);
     assert_eq!(app.workspace().instruments[0].active, ["Bounce Piano", "Warm Strings"]);
     assert_eq!(app.stage_view, StageView::Instruments);
+}
+
+#[test]
+fn both_sides_of_the_song_rack_share_a_bounded_font_atlas_across_zoom_levels() {
+    let mut app = app_with(&prepared());
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    let size = Vec2::new(1200., 675.);
+    for _ in 0..3 {
+        frame(&mut app, &ctx, size, vec![]);
+    }
+    let mut snapshots = Vec::new();
+    for _ in 0..2 {
+        for side in [Side::Front, Side::Back] {
+            app.side = side;
+            app.flip_to = side;
+            for z in RACK_ZOOM_STEPS {
+                app.zoom_rack_at(z, app.xf.pivot);
+                frame(&mut app, &ctx, size, vec![]);
+                let rack = &app.workspace_ui.layout;
+                assert_eq!(rack.instruments.len(), 2);
+                assert_eq!(rack.stacks.len(), 4);
+            }
+        }
+        snapshots.push(ctx.fonts(|f| (f.font_atlas_fill_ratio(), f.font_image_size())));
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+    assert!(snapshots[1].0 < 0.5, "{snapshots:?}");
 }
 
 #[test]

@@ -118,6 +118,28 @@ enum Action {
 }
 
 impl DemoApp {
+    /// Both New sound and Shift+Enter in the unit picker add a playable
+    /// patch. It belongs to this part only, just like a loaded group.
+    pub(super) fn join_current_part(&mut self, index: usize) {
+        if let Some(pos) = self.setlist.active {
+            let mix = self.rig_mix[index];
+            let pr = crate::setlist::PartRig {
+                level: mix.vol,
+                pan: Some(mix.pan),
+                ..crate::setlist::PartRig::new(index as u8)
+            };
+            let (params, plugin_params, fx) = self.capture_part_state(&[pr]);
+            let part = &mut self.setlist.songs[pos.song].parts[pos.part];
+            part.set_rig(pr);
+            part.params.extend(params);
+            part.plugin_params.extend(plugin_params);
+            part.fx.extend(fx);
+            self.send_rig_zones();
+            self.publish_show();
+        }
+        self.songs.checks = None;
+    }
+
     fn workspace_action(&mut self, rack: &Workspace, action: Action) -> Result<()> {
         match action {
             Action::Open(source, edit) => {
@@ -161,24 +183,8 @@ impl DemoApp {
                     self.edit_rigs(None);
                 }
                 ensure!(self.rig_count() > count, "Could not add this sound.");
-                if let Some(pos) = self.setlist.active {
-                    let mix = self.rig_mix[count];
-                    let pr = crate::setlist::PartRig {
-                        level: mix.vol,
-                        pan: Some(mix.pan),
-                        ..crate::setlist::PartRig::new(count as u8)
-                    };
-                    let (params, plugin_params, fx) = self.capture_part_state(&[pr]);
-                    let part = &mut self.setlist.songs[pos.song].parts[pos.part];
-                    part.set_rig(pr);
-                    part.params.extend(params);
-                    part.plugin_params.extend(plugin_params);
-                    part.fx.extend(fx);
-                    self.send_rig_zones();
-                    self.publish_show();
-                }
+                self.join_current_part(count);
                 self.record_user_undo(before);
-                self.songs.checks = None;
             }
             Action::Fold(source, index) => {
                 let mut layout = rack.find(source)?.layout.clone();

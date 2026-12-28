@@ -9,6 +9,12 @@ use crate::ui::songs::package;
 impl DemoApp {
     pub(super) fn group_session(&mut self, inst: &Instrument, section: Option<usize>, name: &str) -> Result<Session> {
         let mut layout = inst.layout.clone();
+        // A single saved sound no longer has the variant selector that
+        // supplied its keyboard name. Keep the musician's name in the
+        // preset, but resolve the actual port again on the target machine.
+        if layout.name.is_empty() && inst.device.is_some_and(|d| inst.name != self.hw_default_device_label(d)) {
+            layout.name.clone_from(&inst.name);
+        }
         if let Some(g) = section {
             let group = layout.groups.get(g).ok_or_else(|| anyhow::anyhow!("Choose a group first."))?;
             layout.sources.retain(|n| group.nodes.contains(n));

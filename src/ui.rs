@@ -3085,6 +3085,15 @@ fn zoom_shapes(painter: &egui::Painter, first: egui::layers::ShapeIdx, t: egui::
     });
     let layout = |job: egui::text::LayoutJob| ctx.fonts_mut(|f| f.layout_job(job));
     for cs in &mut taken {
+        // A whole instrument rack can have many more labels than the
+        // viewport. Don't rasterize every zoom size of off-screen text.
+        // Test in draw space before transforming either the clip or label.
+        if let Shape::Text(label) = &cs.shape {
+            if !cs.clip_rect.intersects(label.visual_bounding_rect().expand(3.0)) {
+                cs.shape = Shape::Noop;
+                continue;
+            }
+        }
         cs.clip_rect = t * cs.clip_rect;
         zoom_shape(&mut cs.shape, t, ppp, &layout);
     }

@@ -2,9 +2,11 @@
 //! galleys. Steady-state painting visits just the lines inside the viewport.
 use super::*;
 use super::timeline::Position;
-use crate::setlist::{ChartDirective, ChartLine, ChartSegment};
+use super::score::Content;
+use crate::setlist::{ChartDirective, ChartSegment};
 use egui::text::LayoutJob;
 
+mod music;
 mod pages;
 use pages::{Block, Spread};
 
@@ -13,6 +15,8 @@ use pages::{Block, Spread};
 const EDGE: f32 = 5.0;
 
 struct Row {
+    line: usize,
+    measures: Vec<music::Measure>,
     y: f32,
     bottom: f32,
     job: LayoutJob,
@@ -79,7 +83,7 @@ fn bar_hits(text: &egui::Galley, hits: &[ChordHit]) -> Vec<(Rect, usize)> {
 
 #[derive(Default)]
 pub(super) struct Chart {
-    source: String,
+    revision: u64,
     width: f32,
     scale: f32,
     large: bool,
@@ -95,58 +99,6 @@ pub(super) struct Chart {
     active: Option<usize>,
     file: Option<u64>,
     pub(super) detached: bool,
-}
-
-/// A pipe-delimited measure line has no lyrics. Keep each bar on the
-/// same baseline as its chords and align successive four-bar phrases.
-/// Preserve beat annotations such as "@3" and fall back to normal wrapping
-/// whenever the contents would need to be shrunk to illegibility.
-fn measures(p: &egui::Painter, segments: &[ChartSegment], size: f32, width: f32) -> Option<(LayoutJob, Vec<usize>)> {
-    let pipe = |s: &ChartSegment| matches!(s, ChartSegment::Text(t) if t.trim() == "|");
-    if segments.len() < 3 || !pipe(segments.first()?) || !pipe(segments.last()?) { return None; }
-    let bars = segments[1..segments.len() - 1].split(pipe);
-    let divider = egui::TextFormat::simple(theme::medium_font(size), theme::CREAM_DIM);
-    let measure = |s: &str, fmt: &egui::TextFormat| p.layout_no_wrap(s.to_owned(), fmt.font_id.clone(), fmt.color).size().x;
-    let line = measure("|", &divider);
-    let cell = (width - line - 4.0) / bars.clone().count() as f32;
-    let mut job = LayoutJob::default();
-    let mut chords = Vec::new();
-    job.append("|", 0.0, divider.clone());
-    for bar in bars {
-        let mut pieces = Vec::new();
-        for segment in bar {
-            let (s, is_chord) = match segment {
-                ChartSegment::Text(t) if t.trim().is_empty() => continue,
-                ChartSegment::Text(t) if t.trim().strip_prefix('@').is_some_and(|s| s.parse::<u32>().is_ok()) => (t.trim(), false),
-                ChartSegment::Chord(c) => (c.as_str(), true),
-                _ => return None,
-            };
-            pieces.push((s, is_chord));
-        }
-        let mut font_size = size;
-        let gap = size * 0.22;
-        let available = cell - line - 10.0;
-        let (formats, free) = loop {
-            let formats: Vec<_> = pieces.iter().map(|&(_, chord)| {
-                if chord {
-                    egui::TextFormat::simple(theme::medium_font(font_size), theme::CABLE_AMBER)
-                } else {
-                    egui::TextFormat::simple(theme::medium_font(font_size * 0.68), theme::CREAM_META)
-                }
-            }).collect();
-            let content = pieces.iter().zip(&formats).map(|(&(s, _), f)| measure(s, f)).sum::<f32>()
-                + gap * pieces.len().saturating_sub(1) as f32;
-            if content <= available { break (formats, (cell - line - content) * 0.5); }
-            font_size -= 1.0;
-            if font_size < 15.0 { return None; }
-        };
-        for (i, ((text, chord), format)) in pieces.into_iter().zip(formats).enumerate() {
-            if chord { chords.push(job.sections.len()); }
-            job.append(text, if i == 0 { free } else { gap }, format);
-        }
-        job.append("|", free, divider.clone());
-    }
-    Some((job, chords))
 }
 
 /// Align each chord with the syllable after it, allowing space for long
@@ -175,7 +127,7 @@ fn chord_pair(p: &egui::Painter, segments: &[ChartSegment], size: f32, width: f3
             return None;
         }
     }
-    if lyrics.is_empty() || job.text.is_empty() {
+    if lyrics.iter().all(|(t, _)| t.trim().is_empty()) || job.text.is_empty() {
         return None;
     }
     job.append("\n", 0.0, chord);
@@ -194,15 +146,14 @@ impl Chart {
         self.detached = false;
     }
 
-    fn layout(&mut self, p: &egui::Painter, notes: &str, width: f32, height: f32, large: bool, timed: bool, rolling: bool) {
+    fn layout(&mut self, p: &egui::Painter, timeline: &timeline::Timeline, width: f32, height: f32, large: bool, timed: bool, rolling: bool) {
         let scale = p.ctx().pixels_per_point();
-        if self.source == notes && self.width == width && self.scale == scale && self.large == large
+        if self.revision == timeline.revision && self.width == width && self.scale == scale && self.large == large
             && self.timed == timed && self.rolling == rolling && (!timed || self.page_height == height)
         {
             return;
         }
-        self.source.clear();
-        self.source.push_str(notes);
+        self.revision = timeline.revision;
         self.width = width;
         self.scale = scale;
         self.large = large;
@@ -214,23 +165,22 @@ impl Chart {
         self.height = if timed { EDGE } else { 0.0 };
         self.part = None;
         self.active = None;
-        let mut after = 0;
         let size = if rolling {
             // Leave room for two chord/lyric pairs when possible.
             (width / 17.0).min((height - 2.0 * EDGE) / 5.6).clamp(21.0, 32.0).floor()
         } else if large { 32.0 } else { (width / 25.0).clamp(18.0, 25.0) };
         let fmt = |factor, color| egui::TextFormat::simple(theme::medium_font(size * factor), color);
-        for line in crate::setlist::parse_chart(notes) {
+        for (line, source) in timeline.score.lines.iter().enumerate() {
             let mut job = LayoutJob::default();
             job.wrap.max_width = width;
             let mut section = false;
             let mut chord_sections = Vec::new();
-            match line {
-                ChartLine::Blank => {
+            match &source.content {
+                Content::Blank => {
                     self.height += size * 0.55;
                     continue;
                 }
-                ChartLine::Directive { kind, text } => {
+                Content::Heading(kind, text) => {
                     let style = match kind {
                         ChartDirective::Title => fmt(1.2, theme::CREAM),
                         ChartDirective::Subtitle => fmt(0.9, theme::CREAM_META),
@@ -242,14 +192,18 @@ impl Chart {
                             fmt(0.95, theme::CABLE_CYAN)
                         }
                     };
-                    job.append(&text, 0.0, style);
+                    let title = if timed && section {
+                        timeline.printed_heading(source.first, text)
+                    } else { text };
+                    job.append(title, 0.0, style);
                 }
-                ChartLine::Line(segments) => {
-                    let bar_line = timed && matches!(segments.first(), Some(ChartSegment::Text(t)) if t.trim() == "|");
-                    if let Some(grid) = bar_line.then(|| measures(p, &segments, size, width)).flatten() {
-                        (job, chord_sections) = grid;
-                    } else if let Some(pair) = ((large || rolling) && !bar_line && (!timed || height >= size * 2.5 + 2.0 * EDGE))
-                        .then(|| chord_pair(p, &segments, size, width)).flatten() {
+                Content::Music(bars) => {
+                    self.music(p, line, source.first, bars, size);
+                    continue;
+                }
+                Content::Words(segments) => {
+                    if let Some(pair) = ((large || rolling) && (!timed || height >= size * 2.5 + 2.0 * EDGE))
+                        .then(|| chord_pair(p, segments, size, width)).flatten() {
                         // The paired layout puts all chord sections before the lyrics.
                         chord_sections.extend(0..segments.iter().filter(|s| matches!(s, ChartSegment::Chord(_))).count());
                         job = pair;
@@ -259,8 +213,8 @@ impl Chart {
                             match seg {
                                 ChartSegment::Chord(c) => {
                                     chord_sections.push(job.sections.len());
-                                    let lead = if chord { size * 0.35 } else { 0.0 };
-                                    job.append(&format!("[{c}]"), lead, fmt(1.0, theme::CABLE_AMBER));
+                                    let lead = if chord || job.text.ends_with(|c: char| !c.is_whitespace()) { size * 0.35 } else { 0.0 };
+                                    job.append(c, lead, fmt(1.0, theme::CABLE_AMBER));
                                     chord = true;
                                 }
                                 ChartSegment::Text(t) => {
@@ -269,7 +223,7 @@ impl Chart {
                                     } else {
                                         0.0
                                     };
-                                    job.append(&t, lead, egui::TextFormat::simple(FontId::proportional(size), theme::CREAM));
+                                    job.append(t, lead, egui::TextFormat::simple(FontId::proportional(size), theme::CREAM));
                                     chord = false;
                                 }
                             }
@@ -280,11 +234,11 @@ impl Chart {
             let y = self.height;
             let text = p.layout_job(job.clone());
             let bottom = y + text.size().y;
-            let hits = chord_hits(&text, &chord_sections, after);
-            after += chord_sections.len();
+            let hits = chord_hits(&text, &chord_sections, source.first);
+            let after = source.after;
             self.height = bottom + size * 0.25;
             let bars = if timed { bar_hits(&text, &hits) } else { Vec::new() };
-            self.rows.push(Row { y, bottom, job, section, after, hits, bars });
+            self.rows.push(Row { line, y, bottom, job, section, after, hits, bars, measures: Vec::new() });
         }
         if timed { self.paginate(p, height); }
     }
@@ -334,7 +288,7 @@ impl Chart {
             self.resume_follow();
         }
         self.part = None;
-        self.active = at.heading;
+        self.active = at.heading.map(|line| self.rows.partition_point(|r| r.line < line));
         if self.detached {
             if self.pinned.is_some_and(|(offset, _)| (offset - *scroll).abs() > 0.5) {
                 self.pinned = None;
@@ -443,6 +397,7 @@ impl Chart {
                         theme::ACCENT,
                     );
                 }
+                row.paint_music(&p, pos, text.size().y, at.filter(|_| x == 0.0 || self.detached));
                 p.galley(pos, text, theme::CREAM);
             }
         }
@@ -492,7 +447,7 @@ impl ShowMode {
             body.width() - 24.0
         };
         let chart = &mut self.chart;
-        chart.layout(&p, &song.notes, width, body.height(), large, at.is_some(), rolling);
+        chart.layout(&p, &self.timeline, width, body.height(), large, at.is_some(), rolling);
         let spread = if let Some(at) = at {
             chart.follow_player(at, &mut self.notes_scroll_y)
         } else {
@@ -536,9 +491,9 @@ impl ShowMode {
                         Pick::Idle if chart.detached => "Manual scroll",
                         Pick::Idle if self.jumps_enabled => "Click a chord or bar to jump",
                         Pick::Idle if self.file_song.is_none() => "F2 for jumps and loops",
-                        Pick::Idle => "Enable Jumps to seek",
+                        Pick::Idle => "",
                     };
-                    format!("{}     ·     {hint}", at.written)
+                    if hint.is_empty() { at.written.clone() } else { format!("{}     ·     {hint}", at.written) }
                 } else if right - left < 210.0 {
                     at.written.replacen("Chart bar ", "Bar ", 1).replace("  ·  ", " · ")
                 } else { at.written.clone() };

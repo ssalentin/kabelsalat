@@ -7,6 +7,7 @@ use crate::player::selftest::{sine_loop, Rig};
 use crate::setlist::{ChartCue, ChartTimingInput};
 
 mod rolling;
+mod rhythm;
 
 #[test]
 fn space_plays_and_rewinds_the_song_without_a_click_even_on_rapid_presses() {
@@ -530,7 +531,8 @@ fn no_mark_or_seek_for_a_wrong_pending_decode_stale_song_or_invalid_chart() {
             _ => { app.player.duration = 232.0; app.setlist.songs[0].notes.push_str("\n[F]"); }
         }
         let texts = frame(&mut app, &ctx, WIDE, vec![]);
-        assert!(texts.iter().any(|(t, _)| t.contains("[Am]")), "plain chart remains available");
+        assert!(texts.iter().any(|(t, _)| t.contains("Am")), "plain chart remains available");
+        assert!(!texts.iter().any(|(t, _)| t.contains("[Am]")));
         assert!(highlight(&mut app, &ctx, WIDE).is_none());
         assert!(app.seek_chord(0, 19, 1).is_err());
     }

@@ -19,6 +19,7 @@ mod backing;
 use backing::Pick;
 mod chart;
 mod jump;
+mod score;
 mod sounds;
 mod timeline;
 
@@ -65,8 +66,8 @@ impl ShowMode {
     /// its own scrolling state and never arms live chart jumps.
     pub(super) fn read_chart(&mut self, ui: &mut egui::Ui, rect: Rect, song: &crate::setlist::Song,
         part: usize, player: Option<crate::engine::PlayerPub>, bpm: f32) {
+        self.timeline.update(song, player.map_or(0.0, |p| p.duration));
         let position = if player.is_some() && !song.chart_timing.is_empty() {
-            self.timeline.update(song, player.map_or(0.0, |p| p.duration));
             self.timeline.position(player, song, bpm).ok()
         } else { None };
         self.draw_chart(ui, rect, song, part, true, position.as_ref(), None);
@@ -670,7 +671,7 @@ impl DemoApp {
                 show.timeline = timeline::Timeline::default();
             }
             if let Some((song, _, _)) = self.setlist.current().filter(|(s, _, _)| {
-                !s.chart_timing.is_empty() || s.parts.iter().any(|part| part.at_seconds.is_some())
+                board.has_notes || !s.chart_timing.is_empty() || s.parts.iter().any(|part| part.at_seconds.is_some())
             }) {
                 show.timeline.update(song, player.map_or(0.0, |p| p.duration));
                 playhead = player.and_then(|p| show.timeline.playhead(p));
@@ -1594,7 +1595,8 @@ pub(super) mod tests {
             settle(&mut app, &ctx, size);
             let texts = frame(&mut app, &ctx, size, vec![]);
             let has_substr = |want: &str| texts.iter().any(|(t, _)| t.contains(want));
-            for want in ["Moonlight Drive", "Verse", "Riders on the Storm", "Panic", "Verse 1", "[Am]", "swim to the", "[G]", "Chorus"] {
+            assert!(!has_substr("[Am]") && !has_substr("[G]"));
+            for want in ["Moonlight Drive", "Verse", "Riders on the Storm", "Panic", "Verse 1", "Am", "swim to the", "G", "Chorus"] {
                 assert!(has_substr(want), "{size:?}: show mode with notes should show {want:?}, got {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>());
             }
             let window = Rect::from_min_size(Pos2::ZERO, size);

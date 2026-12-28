@@ -3,7 +3,7 @@
 //! Looking up a section never recalls a part or changes a sound.
 use super::*;
 use crate::engine::PlayerPub;
-use crate::setlist::{parse_chart, validate_chart_timing, ChartCue, ChartDirective, ChartLine, ChartSegment, Song};
+use crate::setlist::{parse_chart, validate_chart_timing, ChartCue, ChartDirective, Song};
 use crate::ui::songs::structure;
 
 mod strip;
@@ -12,6 +12,9 @@ mod strip;
 pub(super) struct Timeline {
     notes: String,
     cues: Vec<ChartCue>,
+    meter: Option<crate::transport::TimeSig>,
+    pub(super) score: score::Score,
+    pub(super) revision: u64,
     /// Printed chord ordinal → time-track event. A rest need not be printed.
     pub(super) tag_events: Vec<usize>,
     markers: Vec<(f64, String)>,
@@ -47,6 +50,8 @@ pub(super) struct Position {
     pub repeat: Option<(usize, usize)>,
     pub heading: Option<usize>,
     pub written: String,
+    /// Zero-based position, only between recorded beat anchors.
+    pub beat: Option<f64>,
     section: String,
     location: String,
     chord: String,
@@ -73,7 +78,7 @@ impl Timeline {
         let markers = || structure::part_starts(song).zip(&song.parts).enumerate()
             .filter(move |(i, (time, part))| timed && *time < duration && (*i == 0 || part.at_seconds.is_some()))
             .map(|(_, (time, part))| (time, part.name.as_str()));
-        if self.notes == song.notes && self.cues == song.chart_timing
+        if self.notes == song.notes && self.cues == song.chart_timing && self.meter == song.time_sig
             && markers().eq(self.markers.iter().map(|(time, name)| (*time, name.as_str())))
         {
             return;
@@ -85,22 +90,22 @@ impl Timeline {
         self.tag_events.clear();
         let lines = parse_chart(&song.notes);
         self.invalid = !self.cues.is_empty() && validate_chart_timing(&self.cues, &lines).is_err();
+        if !self.invalid {
+            self.tag_events.extend(self.cues.iter().enumerate().filter_map(|(i, c)| (!c.is_rest()).then_some(i)));
+        }
+        self.meter = song.time_sig;
+        self.score = score::Score::new(lines, self.meter, &self.cues, &self.tag_events);
+        self.revision += 1;
         if self.invalid { return; }
-        self.tag_events.extend(self.cues.iter().enumerate().filter_map(|(i, c)| (!c.is_rest()).then_some(i)));
         let mut headings = vec![None; self.cues.len()];
         let mut heading = None;
-        let mut printed = self.tag_events.iter();
-        // Row numbers match Chart::layout, which skips blank lines.
-        for (row, line) in lines.into_iter().filter(|l| *l != ChartLine::Blank).enumerate() {
-            match line {
-                ChartLine::Directive { kind: ChartDirective::Section, text } => heading = Some((row, text)),
-                ChartLine::Line(segments) => {
-                    for segment in segments {
-                        if !matches!(segment, ChartSegment::Chord(_)) { continue; }
-                        if let Some(&event) = printed.next() { headings[event] = heading.take(); }
-                    }
-                }
-                _ => {}
+        // Logical source lines stay stable when one phrase wraps into
+        // several systems at a smaller column width.
+        for (row, line) in self.score.lines.iter().enumerate() {
+            if let score::Content::Heading(ChartDirective::Section, text) = &line.content {
+                heading = Some((row, text.clone()));
+            } else if line.first < line.after {
+                if let Some(&event) = self.tag_events.get(line.first) { headings[event] = heading.take(); }
             }
         }
         for (i, (cue, heading)) in self.cues.iter().zip(headings).enumerate() {
@@ -144,7 +149,7 @@ impl Timeline {
         // names such as "Chorus 2" when the author already numbered them.
         let mut names = std::collections::HashMap::<String, usize>::new();
         for section in &mut self.sections {
-            section.name = structure::strip_leading_timestamp(&section.name).trim().to_owned();
+            section.name = score::heading(structure::strip_leading_timestamp(&section.name).trim());
             *names.entry(section.name.to_lowercase()).or_default() += 1;
         }
         let mut occurrences = std::collections::HashMap::<String, usize>::new();
@@ -168,6 +173,12 @@ impl Timeline {
         let end = self.sections.partition_point(|s| s.first <= event);
         let name = &self.sections[end.checked_sub(1)?].name;
         (!name.is_empty()).then_some(name)
+    }
+
+    pub fn printed_heading<'a>(&'a self, tag: usize, title: &'a str) -> &'a str {
+        let printed = structure::strip_leading_timestamp(title);
+        // Keep detailed printed titles when the time track uses short codes.
+        self.section_at_tag(tag).filter(|name| name.starts_with(printed)).unwrap_or(printed)
     }
 
     pub fn playhead(&self, p: PlayerPub) -> Option<Playhead> {
@@ -241,15 +252,23 @@ impl Timeline {
             let time = s.start;
             if direct.is_some() { time } else { b + (time - a).max(0.0) }
         });
+        let page_tag = self.tag_events.partition_point(|&event| event < after).saturating_sub(1);
+        let printed = index.filter(|&event| self.tag_events[page_tag] == event).map(|_| page_tag);
+        let beat = printed.and_then(|tag| self.score.beat(tag, pos));
         let written = match cue {
             Some(c) if c.bar.is_some() => {
                 let mut bar = match c.bar { Some(0) => "Pickup".to_owned(), Some(n) => format!("Chart bar {n}"), None => unreachable!() };
-                if let Some(beat) = c.beat { bar.push_str(&format!("  ·  Beat {beat}")); }
+                if let Some(b) = beat {
+                    bar.push_str(&format!("  ·  Beat {}", b.floor() as u32 + 1));
+                } else if let Some(b) = c.beat {
+                    // Without another anchor this is a written entry only.
+                    let label = if self.meter.is_some() { "Starts on" } else { "Beat" };
+                    bar.push_str(&format!("  ·  {label} {b}"));
+                }
                 bar
             }
             _ => format!("{} / {}", clock(pos), clock(p.duration)),
         };
-        let page_tag = self.tag_events.partition_point(|&event| event < after).saturating_sub(1);
         let repeat = looping.then(|| {
             let first = self.tag_events.partition_point(|&i| self.cues[i].seconds <= a.next_up()).saturating_sub(1);
             let last = self.tag_events.partition_point(|&i| self.cues[i].seconds < b).saturating_sub(1);
@@ -258,7 +277,8 @@ impl Timeline {
         Ok(Position {
             file: p.file,
             ab: p.ab,
-            index: index.filter(|&event| self.tag_events[page_tag] == event).map(|_| page_tag),
+            index: printed,
+            beat,
             page_tag,
             repeat,
             heading: section.and_then(|s| s.heading),

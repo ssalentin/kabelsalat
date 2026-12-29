@@ -1,6 +1,11 @@
 use super::*;
 use crate::control::MAX_RIGS;
 
+fn is_lead_name(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphanumeric())
+        .any(|s| s.eq_ignore_ascii_case("lead") || s.eq_ignore_ascii_case("solo"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Plan {
     enabled: bool,
@@ -55,13 +60,33 @@ impl DemoApp {
             if device.is_some() {
                 plan.groups[r] = inputs[..=r].iter().position(|d| d == device).unwrap_or(r) as u8;
             }
-            if self.rig_zones.get(r).is_none_or(|z| z.live)
-                && self
-                    .rig_name(r)
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|s| s.eq_ignore_ascii_case("lead") || s.eq_ignore_ascii_case("solo"))
-            {
+            if self.rig_zones[r].live && is_lead_name(&self.rig_name(r)) {
                 plan.leads |= 1 << r;
+            }
+        }
+        // A named instrument keeps its role across sound changes. The rack
+        // editor stores renames by source node, independently of Show's
+        // sound choice label. Never infer the role from an inactive patch.
+        let mut protect = |r: u8| {
+            if self.rig_zones.get(r as usize).is_some_and(|z| z.live) {
+                plan.leads |= 1 << r;
+            }
+        };
+        for choice in self.setlist.current_sounds() {
+            if is_lead_name(&choice.instrument) {
+                protect(choice.selected);
+            }
+        }
+        for instrument in self
+            .setlist
+            .instruments()
+            .iter()
+            .filter(|i| is_lead_name(&i.name))
+        {
+            for unit in &self.units {
+                if instrument.sources.contains(&unit.node_id) {
+                    protect(unit.rig);
+                }
             }
         }
         plan
@@ -90,7 +115,7 @@ impl DemoApp {
         }
         let resp = ui.interact(rect, ui.scope_id().with("auto_balance"), egui::Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Auto Balance · temporary group and backing trims. Click to switch between automatic and manual levels for this song.");
+            .on_hover_text("Use Lead or Solo as a word in a rack or instrument name to keep its level. Auto Balance trims other inputs by up to 2 dB and backing by up to 1.5 dB. Click to switch modes for this song.");
         let (bg, fg) = if enabled {
             (theme::CHIP_ON, theme::DARK_PANEL)
         } else {
@@ -212,17 +237,19 @@ mod tests {
                     assert!(s.is_finite());
                     peak = peak.max(s.abs());
                 }
-                if block < 1500 {
-                    continue;
-                }
+                // Catch cuts from the first attack. Compare phrase power
+                // after the detector and plugin voices have settled.
                 for (i, rig) in [c, l, MAX_RIGS].into_iter().enumerate() {
-                    let (dry, wet) = r.engine.balance_energy(rig);
-                    let db = meters.trim_db(rig);
-                    min[i] = min[i].min(db);
-                    before[i] += dry;
-                    after[i] += wet;
+                    min[i] = min[i].min(meters.trim_db(rig));
+                    if block >= 1500 {
+                        let (dry, wet) = r.engine.balance_energy(rig);
+                        before[i] += dry;
+                        after[i] += wet;
+                    }
                 }
-                count += r.buf.len() / 2;
+                if block >= 1500 {
+                    count += r.buf.len() / 2;
+                }
             }
             let db = |e: f64| 10.0 * (e / count as f64).log10();
             eprintln!(
@@ -231,10 +258,21 @@ mod tests {
                 after.map(db)
             );
             assert!(before.iter().all(|e| *e > 1e-6) && peak <= 1.001);
-            assert!(min.iter().any(|d| *d < -0.1));
-            let gap = db(after[1]) - db(after[0]);
-            assert!((1.0..6.0).contains(&gap), "lead/comp gap {gap} dB");
-            assert!(db(after[0]) >= db(after[2]) - 1.0, "backing masks comping");
+            assert_eq!(min[1], 0.0, "lead trim");
+            assert!(
+                (db(after[1]) - db(before[1])).abs() < 0.01,
+                "lead output changed"
+            );
+            assert!(min[0] >= -2.0 && min[2] >= -1.5);
+            assert_eq!(min[2], 0.0, "the quieter backing needs no correction");
+            if db(before[0]) > db(before[1]) {
+                assert!(
+                    db(after[0]) < db(before[0]) - 0.5,
+                    "comping still masks the lead"
+                );
+            } else {
+                assert_eq!(min[0], 0.0, "the quieter keys need no correction");
+            }
         }
         Ok(())
     }

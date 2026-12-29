@@ -404,6 +404,34 @@ fn show_navigation_opens_stage_and_the_macro_bar_changes_the_selected_rack() {
 }
 
 #[test]
+fn auto_balance_protects_the_selected_lead_across_sound_changes() {
+    let mut app = duo(StageLayout::Musician);
+    let roles = |app: &DemoApp| match app.balance_plan().command() {
+        Command::SetAutoBalance { enabled: true, groups, leads } => {
+            assert_eq!(groups[0], groups[2]);
+            assert_ne!(groups[0], groups[1]);
+            leads
+        }
+        _ => panic!("expected active Auto Balance"),
+    };
+    assert_eq!(roles(&app), 0, "Amber Lead is inactive");
+    app.select_song_sound(0, "Stage Organ", 2).unwrap();
+    assert_eq!(roles(&app), 1 << 2);
+    app.setlist.songs[0].sound_variants[0].instrument = "Organ · SOLO".into();
+    app.select_song_sound(0, "Organ · SOLO", 0).unwrap();
+    assert_eq!(roles(&app), 1, "the role follows the keyboard");
+    app.setlist.songs[0].sound_variants[0].instrument = "Soloist".into();
+    assert_eq!(roles(&app), 0, "only whole words mark a lead");
+    let node = app.units.iter().find(|u| u.rig == 1 && app.is_instrument_unit(u)).unwrap().node_id;
+    app.setlist.instruments_mut().push(crate::setlist::InstrumentLayout {
+        sources: vec![node],
+        name: "Lead keys".into(),
+        ..Default::default()
+    });
+    assert_eq!(roles(&app), 1 << 1, "an instrument renamed in Rack");
+}
+
+#[test]
 fn auto_balance_defaults_on_and_remembers_click_and_midi_by_song() {
     let mut app = duo(StageLayout::Musician);
     let ctx = egui::Context::default();
@@ -459,10 +487,11 @@ fn auto_balance_stage_window() {
                 app.switches_sent=app.sound_switch_plan();
                 levels.switches.store(13,std::sync::atomic::Ordering::Relaxed);
                 app.set_show_mode(true);
+            } else {
+                app.select_song_sound(0, "Stage Organ", 2).unwrap();
+                levels.set_test_trim(1, -1.2);
+                levels.set_test_trim(crate::control::MAX_RIGS, -0.8);
             }
-            levels.set_test_trim(0, -1.2);
-            levels.set_test_trim(1, -4.5);
-            levels.set_test_trim(crate::control::MAX_RIGS, -2.0);
             app.edge_levels = Some(levels);
             Ok(Box::new(app))
         }),

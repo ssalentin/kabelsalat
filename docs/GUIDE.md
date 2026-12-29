@@ -987,13 +987,13 @@ The app rejects a stale file ID. `player.jumps_enabled` reports the lock.
 
 Open **Show** (F2). **Auto Balance** starts on, including for older songs. Click the button beside the clock to switch to **Manual**. Click again to resume. Each song remembers its own choice when saved. Without an active song the choice lasts for the current app instance. Leaving Show smoothly removes all automatic cuts.
 
-![Auto Balance in Show with separate keyboard and backing corrections](shots/auto-balance.png)
+![Amber Lead at its set level, Dream Keys trimmed by 1.2 dB and backing trimmed by 0.8 dB](shots/auto-balance.png)
 
 - **Read the mix.** A negative dB value next to a keyboard or rack meter is the current automatic cut. The music note on the button shows the backing cut. No number means approximately 0 dB. The volume and macro controls still show your settings.
 - **Assign a pedal.** In **Settings → Show**, choose **Learn** beside **Auto Balance**. Use a momentary CC, note or program change. A CC triggers on crossing 64 upwards. Release it before the next press.
-- **Identify the lead.** Include the standalone word `Lead` or `Solo` in the active rack name for about 4 dB of priority over comping. Other racks have equal priority. Racks sharing one identifiable hardware input share a trim, preserving their layer ratios. Sounds already mixed inside a single rack stay together. For independent trims, use separate racks and inputs.
-- **Set the musical levels first.** Auto Balance hears the post-fader mix. It can reduce a loud instrument by up to 7 dB and the backing by up to 6 dB. It cannot raise an inaudible source or fix clipping inside a plugin. Pre-fader sends stay independent. The master limiter remains in place.
-- **Play a phrase.** The detector compares sustained activity, including the playing backing. There is no need to run a calibration passage. Without playback it compares the live groups alone. A solo or rack focus returns to manual levels. The detector ignores released notes and very quiet audio. During gaps it holds the correction briefly and then eases back.
+- **Protect the lead.** Include the word `Lead` or `Solo` in the active rack name, such as `Amber Lead`. To keep the role across sound changes, use **Rack → ⋯ → Rename instrument…** and name the keyboard `Lead keys`. The instrument label in **Sound choices** also counts. The whole input keeps its level, including any layers. An unselected sound called `Lead` has no effect.
+- **Set the mix first.** Auto Balance measures after the faders. It can turn down competing inputs by at most **2 dB** and the backing by at most **1.5 dB**. A quiet backing track never pulls down the keyboards. Racks sharing one identifiable hardware input share a correction. Auto Balance never boosts a source or changes stored levels. Pre-fader sends stay independent and the master limiter stays active.
+- **Play a phrase.** While a marked lead plays, only sounds close to its level or louder can receive a cut. A short breath holds the correction, then the mix returns smoothly to your settings. With no marked lead, Auto Balance only trims sources more than 3 dB above the typical live level. A solo button or rack focus returns the mix to manual levels.
 
 For the measurement procedure and limitations see [Auto Balance checks](AUTO-BALANCE.md).
 

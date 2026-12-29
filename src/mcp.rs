@@ -267,7 +267,10 @@ struct InspectArgs {
     /// `plugins`: `"all"` | `"favorites"` | `"recent"`.
     #[serde(default)]
     shelf: Option<String>,
-    /// `channels`: `"channels"` | `"plugins"` | `"all"`.
+    /// `songs`: exact song library group name. Omit for all songs.
+    #[serde(default)]
+    group: Option<String>,
+    /// `songs`: case-insensitive title substring. `channels`: `"channels"` | `"plugins"` | `"all"`.
     #[serde(default)]
     filter: Option<String>,
 }
@@ -628,8 +631,12 @@ impl RouteMidiArgs {
 /// Arguments for `manage_setlist`.
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ManageSetlistArgs {
-    /// Setlist action: `build_song` | `save_song` | `open_song` | `add_song` | `assign_rig` | `prepare_song` | `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
+    /// Setlist action: `edit_song_group` | `build_song` | `save_song` | `open_song` | `add_song` | `assign_rig` | `prepare_song` | `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
     action: String,
+    /// `edit_song_group`: create (name, songs), update (name, optional rename_to, add/remove song names),
+    /// or remove (name). Library metadata only. Use exact package names without extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<crate::song_file::groups::Edit>,
     /// `build_song`: assemble a finished song from named saved presets and audio without changing the live set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spec: Option<crate::song_file::SongSpec>,
@@ -6024,14 +6031,16 @@ impl McpServer {
                 let st = self.state.lock().unwrap();
                 if matches!(st.backend, Backend::Remote) {
                     drop(st);
-                    return Self::ui_bridge_tool("inspect", json!({"what": args.what.trim(), "query":args.query}));
+                    return Self::ui_bridge_tool("inspect", json!({
+                        "what":args.what.trim(), "query":args.query, "group":args.group, "filter":args.filter
+                    }));
                 }
                 if args.what.trim() == "song_checks" {
                     return tool_err("song_checks needs the running app (kabelsalat mcp --attach)");
                 }
                 let dir = st.songs_dir.clone();
                 drop(st);
-                match crate::song_file::inspect(&dir, args.query.as_deref()) {
+                match crate::song_file::inspect(&dir, args.query.as_deref(), args.group.as_deref(), args.filter.as_deref()) {
                     Ok(value) => ok_json(value),
                     Err(e) => tool_err(format!("{e:#}")),
                 }
@@ -6438,6 +6447,20 @@ impl McpServer {
 
     fn handle_manage_setlist(&self, args: ManageSetlistArgs) -> Result<CallToolResult, McpError> {
         match args.action.trim() {
+            "edit_song_group" => {
+                let st = self.state.lock().unwrap();
+                if matches!(st.backend, Backend::Remote) {
+                    drop(st);
+                    return Self::ui_bridge_tool("manage_setlist", json!(args));
+                }
+                let dir = st.songs_dir.clone();
+                drop(st);
+                let Some(edit) = args.group else { return tool_err("edit_song_group needs a group edit"); };
+                match edit.save(&dir) {
+                    Ok(catalog) => ok_json(catalog.listing(&dir, edit.target(), None)),
+                    Err(e) => tool_err(format!("{e:#}")),
+                }
+            }
             "build_song" => {
                 let st = self.state.lock().unwrap();
                 if matches!(st.backend, Backend::Remote) {
@@ -6497,7 +6520,7 @@ impl McpServer {
             }
             "set_show_control" => self.set_show_control(&args),
             other => tool_err(format!(
-                "unknown manage_setlist action '{other}' (use build_song|save_song|open_song|add_song|assign_rig|prepare_song|set_song|select_part|select_sound|seek_chord|set_jumps|add_song_from_session|set_show_mode|set_show_control)"
+                "unknown manage_setlist action '{other}' (use edit_song_group|build_song|save_song|open_song|add_song|assign_rig|prepare_song|set_song|select_part|select_sound|seek_chord|set_jumps|add_song_from_session|set_show_mode|set_show_control)"
             )),
         }
     }
@@ -6683,7 +6706,7 @@ impl McpServer {
 #[tool_router]
 impl McpServer {
     /// Read-only state and catalog inspection across the live rack, engine, plugins, mixer, MIDI, setlist, and config.
-    #[tool(name = "inspect", description = "Inspect kabelsalat state or plugin catalogs (read-only). Set `what` to: graph | status | engine_info | rigs | channels | plugins | midi_fx | plugin_details | params | sessions | songs | song_checks | instruments | rig_presets | fx_chains | sends | output_routes | strip_knobs | matrix | cc_maps | instrument_profiles | setlist | show_controls | keyboard | macros | audio_outputs | audio_devices | midi_clock | plugin_folders | config.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "inspect", description = "Inspect kabelsalat state or plugin catalogs (read-only). For songs, omit group for all titles, use group and filter to browse, or query for an exact name. Set `what` to: graph | status | engine_info | rigs | channels | plugins | midi_fx | plugin_details | params | sessions | songs | song_checks | instruments | rig_presets | fx_chains | sends | output_routes | strip_knobs | matrix | cc_maps | instrument_profiles | setlist | show_controls | keyboard | macros | audio_outputs | audio_devices | midi_clock | plugin_folders | config.", annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn inspect(&self, Parameters(args): Parameters<InspectArgs>) -> Result<CallToolResult, McpError> {
         self.handle_inspect(args)
     }
@@ -6719,7 +6742,7 @@ impl McpServer {
     }
 
     /// Manage live setlist songs/parts, Show mode, and pedal/MIDI show controls.
-    #[tool(name = "manage_setlist", description = "Build a finished song offline with build_song(spec), using named rack presets, per-part group_presets and absolute paths. Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: build_song | save_song | open_song | add_song | assign_rig | prepare_song | set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    #[tool(name = "manage_setlist", description = "Use edit_song_group with group.op=create|update|remove to organize library songs without changing the set. Build a finished song offline with build_song(spec), using named rack presets, per-part group_presets and absolute paths. Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: edit_song_group | build_song | save_song | open_song | add_song | assign_rig | prepare_song | set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     fn manage_setlist(&self, Parameters(args): Parameters<ManageSetlistArgs>) -> Result<CallToolResult, McpError> {
         self.handle_manage_setlist(args)
     }
@@ -6787,7 +6810,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 
 ## The 13 workflow tools
 - **`inspect`** (read-only): read `graph`, `status`, `engine_info`, `rigs`, `channels`, `plugins`, \
-`midi_fx`, `plugin_details`, `params`, `sessions`, `rig_presets`, `fx_chains`, `sends`, \
+`midi_fx`, `plugin_details`, `params`, `sessions`, `songs`, `song_checks`, `rig_presets`, `fx_chains`, `sends`, \
 `output_routes`, `strip_knobs`, `matrix`, `cc_maps`, `instrument_profiles`, `setlist`, \
 `show_controls`, `keyboard`, `macros`, `audio_outputs`, `audio_devices`, `midi_clock`, \
 `plugin_folders`, or `config`.
@@ -6802,7 +6825,8 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `collapse_strip`, `set_strip_knob`.
 - **`route_midi`**: `set_cell`, `set_rule`, `set_rig_source`, `set_rack_input`, `set_rig_device`, `set_cc_map`, \
 `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name`.
-- **`manage_setlist`**: `set_song`, `select_part`, `select_sound`, `seek_chord`, `set_jumps`, `add_song_from_session`, `set_show_mode`, \
+- **`manage_setlist`**: `edit_song_group`, `build_song`, `save_song`, `open_song`, `add_song`, `prepare_song`, `assign_rig`, \
+`set_song`, `select_part`, `select_sound`, `seek_chord`, `set_jumps`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
 `set_count_in`, `play_file`, `pause_file`, `resume_file`, `stop_file`, `restart_file`, `set_ab_loop`, `clear_ab_loop`, `set_player`.
@@ -6894,6 +6918,8 @@ Use `manage_setlist(action=\"build_song\", spec=..., check_only=true)` with a na
 Each part names its rigs by saved preset and can start at at_seconds or a one-based at_chord. Reuse a preset across parts. \
 After validation, omit check_only to write the package. Verify with `inspect(what=\"songs\", query=<exact name>)`. \
 Building, reading and checking a file leave the live set untouched. Only replace an existing file when requested. \
+Use `inspect(what=\"songs\", group=..., filter=...)` to search within a library group. Omit group to see all songs. \
+Use `manage_setlist(action=\"edit_song_group\", group={op, name, ...})` to create with songs, update with rename_to, add or remove, or remove the group. \
 In the attached app, open_song replaces the working set, add_song appends, prepare_song cues silently, and inspect(what=\"song_checks\") checks the set.
 - `inspect(what=\"setlist\")`, `manage_setlist(action=\"set_song\")`, and `manage_setlist(action=\"select_part\")` \
 switch songs and parts without cutting held notes or effect tails (supporting per-part key splits, transpose, \
@@ -8468,6 +8494,41 @@ mod tests {
         let info = tool_json(&server.inspect(Parameters(query)));
         assert_eq!(saved["song"],info["song"]);
         assert_eq!(info["song"]["backing"], "audio/song.flac");
+        assert!(server.state.lock().unwrap().setlist.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn headless_song_groups_search_assign_and_remove_without_changing_the_set() {
+        let (server, _engine) = local_server();
+        let dir = server.state.lock().unwrap().sessions_dir.join("songs");
+        std::fs::create_dir(&dir).unwrap();
+        server.state.lock().unwrap().songs_dir = dir.clone();
+        let edit = |v| server.manage_setlist(Parameters(serde_json::from_value(v).unwrap()));
+        let inspect = |v| server.inspect(Parameters(serde_json::from_value(v).unwrap()));
+        for name in ["Dawn", "Midnight", "Noon"] {
+            let spec = json!({"name":name, "notes":"Entry cue", "parts":[{"name":"Main"}]});
+            assert_eq!(tool_json(&edit(json!({"action":"build_song","spec":spec})))["written"], true);
+        }
+        let group = |v: Value| edit(json!({"action":"edit_song_group","group":v}));
+        let created = tool_json(&group(json!({"op":"create","name":"Winds","songs":["Dawn","Noon"]})));
+        assert_eq!(created["songs"], json!(["Dawn","Noon"]));
+        let updated = tool_json(&group(json!({
+            "op":"update","name":"Winds","rename_to":"Duo","add":["Midnight"],"remove":["Dawn"]
+        })));
+        assert_eq!(updated["groups"], json!(["Duo"]));
+        assert_eq!(updated["songs"], json!(["Midnight","Noon"]));
+        let list = tool_json(&inspect(json!({"what":"songs","group":"Duo","filter":" MID "})));
+        assert_eq!(list["songs"], json!(["Midnight"]));
+        let info = tool_json(&inspect(json!({"what":"songs","query":"Midnight","group":"Duo"})));
+        assert_eq!(info["groups"], json!(["Duo"]));
+        assert_eq!(info["song"]["notes"], "Entry cue");
+        assert_eq!(inspect(json!({"what":"songs","query":"Dawn","group":"Duo"})).unwrap().is_error, Some(true));
+        assert_eq!(inspect(json!({"what":"songs","group":"Missing"})).unwrap().is_error, Some(true));
+        assert_eq!(group(json!({"op":"update","name":"Duo","add":["../Dawn"]})).unwrap().is_error, Some(true));
+        let all = tool_json(&group(json!({"op":"remove","name":"Duo"})));
+        assert_eq!(all["groups"], json!([]));
+        assert_eq!(all["songs"], json!(["Dawn","Midnight","Noon"]));
         assert!(server.state.lock().unwrap().setlist.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

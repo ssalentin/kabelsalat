@@ -153,6 +153,12 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   across parts, maps chord occurrences to file
   seconds and decodes the recording before committing the package. Attached
   builds run on a worker and never mutate the current set or the undo stack.
+- `song_file/groups.rs` stores library group memberships by exact top-level
+  song name. Until the first edit, direct relative shortcuts under
+  `Groups/<name>/` supply the initial groups. The UI and headless MCP
+  re-read this data under a nonblocking library lock and atomically replace
+  `.kabelsalat-song-groups.json` on edit. Browsing is read-only. Dropped
+  shortcuts resolve to the original package before preview or import.
 - `ui/songs.rs` and `ui/songs/` own the library, running order, checks and
   read-only views. The reader shares the Show chart renderer and keeps its
   own scroll position. Selecting a file or part leaves the live gates alone.

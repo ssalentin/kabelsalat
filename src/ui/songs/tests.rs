@@ -3,6 +3,8 @@ use crate::control::{merge_rigs, Rig};
 use crate::setlist::{ChartTimingInput, SoundGroup, StageLayout};
 use crate::transport::TimeSig;
 
+mod library_groups;
+
 struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
@@ -302,6 +304,7 @@ fn filtering_never_opens_a_hidden_file_and_builds_preserve_the_preview() {
 
 #[test]
 fn drop_a_finished_song_for_review_but_only_edit_audio_in_setup() {
+    use std::os::unix::fs::symlink;
     #[derive(Debug)]
     struct DropPath(PathBuf);
     impl egui::DroppedFile for DropPath {
@@ -318,6 +321,7 @@ fn drop_a_finished_song_for_review_but_only_edit_audio_in_setup() {
     package::extract(concert(), 0, "One").unwrap().save(&package).unwrap();
     let track = dir.track("Another.wav", 0.3);
     let mut app = DemoApp::new_with_sink(None);
+    app.songs.dir = dir.0.clone();
     app.apply_session(&concert()).unwrap();
     let before = app.setlist.clone();
     let ctx = egui::Context::default();
@@ -330,7 +334,17 @@ fn drop_a_finished_song_for_review_but_only_edit_audio_in_setup() {
     app.stage_view = StageView::Setlist;
     drop_file(&mut app, track.clone().into());
     assert_eq!(app.setlist, before);
-    for path in [package.clone(), package.join(crate::session::SESSION_FILE)] {
+    // The file manager may reach the same library through a symlink.
+    let alias = dir.0.join("library-link");
+    symlink(&dir.0, &alias).unwrap();
+    let folder = dir.0.join("Groups/Winds");
+    std::fs::create_dir_all(&folder).unwrap();
+    let shortcut = folder.join("One.ksalat-song");
+    symlink("../../One.ksalat-song", &shortcut).unwrap();
+    for path in [package.clone(), shortcut, alias.join("Groups/Winds/One.ksalat-song"), alias.join("One.ksalat-song")]
+        .into_iter().flat_map(|p| [p.join(crate::session::SESSION_FILE), p])
+    {
+        app.songs.refresh();
         drop_file(&mut app, path);
         assert!(app.stage_view == StageView::Songs);
         assert_eq!(app.songs.selected.as_ref(), Some(&package));
@@ -339,6 +353,11 @@ fn drop_a_finished_song_for_review_but_only_edit_audio_in_setup() {
         assert_eq!(app.setlist, before);
         assert!(app.undo_past.is_empty());
     }
+    // A link with the right filename but the wrong destination is never opened.
+    symlink(&package, folder.join("Other.ksalat-song")).unwrap();
+    app.songs.refresh();
+    drop_file(&mut app, alias.join("Groups/Winds/Other.ksalat-song"));
+    assert!(app.songs.selected.is_none() && !app.songs.previewing());
     app.stage_view = StageView::Setlist;
     app.songs.setup = true;
     app.set_rack_locked(true);

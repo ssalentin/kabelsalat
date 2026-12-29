@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod groups;
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SongSpec {
@@ -249,14 +251,25 @@ pub(crate) fn describe(s: &Session) -> Value {
     json!({"name":s.name, "song":s.setlist.songs[0], "rigs":rigs})
 }
 
-pub(crate) fn inspect(dir: &Path, query: Option<&str>) -> Result<Value> {
+pub(crate) fn inspect(dir: &Path, query: Option<&str>, group: Option<&str>, filter: Option<&str>) -> Result<Value> {
+    let catalog = groups::Catalog::read(dir);
+    if let Some(group) = group {
+        ensure!(catalog.groups.contains_key(group), "Unknown song group '{group}'.");
+    }
     if let Some(name) = query {
+        let name = name.trim();
+        ensure!(
+            catalog.visible(group, filter.unwrap_or_default()).any(|s| s == name),
+            "No matching library song '{name}'."
+        );
         let path = Session::song_path(dir, name)?;
         let mut info = Session::preview_song(&path, describe)?;
         info["path"] = json!(path);
+        info["groups"] = json!(catalog.groups.iter()
+            .filter(|(_, songs)| songs.contains(name)).map(|(g, _)| g).collect::<Vec<_>>());
         Ok(info)
     } else {
-        Ok(json!({"songs": crate::session::list_songs(dir), "dir":dir}))
+        Ok(catalog.listing(dir, group, filter))
     }
 }
 

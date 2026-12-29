@@ -70,6 +70,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 </p>
 
 **Play a prepared song**
+- [Organize songs in groups](docs/GUIDE.md#organize-songs-in-groups) with **Ctrl+F12**. Search one group or **All songs** and preview a chart while the current song keeps playing.
 - [Open a song with its racks](docs/GUIDE.md#open-a-prepared-song), press **Space** to start the backing and play along. Review the song's section timeline (length, bars, live playhead) and rack overview cards below before you play. An agent prepares the files with saved sounds, timed changes and lossless FLAC audio. Read ahead, switch by pedal or follow the recording, and add songs to a setlist.
 
 **Play & build racks**

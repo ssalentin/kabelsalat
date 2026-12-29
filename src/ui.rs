@@ -3251,7 +3251,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
         "manage_session" => matches!(act, "save" | "set_rack_locked"),
         "route_midi" => matches!(act, "set_device_instrument" | "set_input_name"),
         "manage_setlist" => match act {
-            "set_show_mode" | "seek_chord" | "set_jumps" | "save_song" | "build_song" => true,
+            "set_show_mode" | "seek_chord" | "set_jumps" | "save_song" | "build_song" | "edit_song_group" => true,
             "set_show_control" => {
                 args.get("scope")
                     .and_then(|v| v.as_str())
@@ -9693,7 +9693,7 @@ impl DemoApp {
             "manage_setlist" => {
                 let act = action_of()?;
                 match act {
-                    "build_song" | "save_song" | "open_song" | "add_song" | "assign_rig" | "prepare_song" =>
+                    "edit_song_group" | "build_song" | "save_song" | "open_song" | "add_song" | "assign_rig" | "prepare_song" =>
                         Ok(("library_song", Cow::Borrowed(args))),
                     "set_song" => Ok(("set_setlist_song", Cow::Borrowed(args))),
                     "select_sound" => Ok(("select_sound", Cow::Borrowed(args))),
@@ -11186,7 +11186,9 @@ impl DemoApp {
                     Err(e) => format!("error: {e}"),
                 }
             }
-            "list_songs" => match crate::song_file::inspect(&self.songs.dir, args["query"].as_str()) {
+            "list_songs" => match crate::song_file::inspect(
+                &self.songs.dir, args["query"].as_str(), args["group"].as_str(), args["filter"].as_str(),
+            ) {
                 Ok(data) => data.to_string(),
                 Err(e) => format!("error: {e:#}"),
             },
@@ -17112,7 +17114,9 @@ impl DemoApp {
             let package = if name == crate::session::SESSION_FILE { path.parent().unwrap_or(path) } else { path };
             if package.extension().is_some_and(|ext| ext == crate::session::SONG_EXT) {
                 self.stage_view = StageView::Songs;
-                self.songs.review_file(package.to_path_buf());
+                if let Err(e) = self.songs.review_drop(package) {
+                    self.notify_patch(&format!("Cannot review song · {e:#}"));
+                }
                 continue;
             }
             let editing = self.stage_view == StageView::Setlist && self.songs.setup && !self.rack_locked;
@@ -25166,7 +25170,8 @@ impl DemoApp {
     fn handle_input(&mut self, ctx: &egui::Context, rect: Rect) {
         // The "Delete rig?" / preset / rename modals own all input (Esc/Del
         // must reach them, not the rack's cable shortcuts).
-        if self.workspace_ui.dialog.is_some()
+        if self.songs.editor.is_some()
+            || self.workspace_ui.dialog.is_some()
             || self.confirm_delete_rig.is_some()
             || self.save_rig_dialog.is_some()
             || self.save_chain_dialog.is_some()
@@ -33241,7 +33246,7 @@ impl DemoApp {
             self.replay_agent_rack_animations();
         }
         // Letter shortcuts yield to a focused text field (rule 12).
-        if !typing(&ctx) {
+        if !typing(&ctx) && self.songs.editor.is_none() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
                 self.toggle_dock(DockView::Keyboard);
             }
@@ -33286,7 +33291,7 @@ impl DemoApp {
         // Laptop keys (disabled while any text field has focus). Losing
         // keyboard focus drains held keys so note-offs can't orphan (vibez
         // lesson, docs/vibez-notes.md).
-        if typing(&ctx) || !ctx.input(|i| i.focused) {
+        if typing(&ctx) || self.songs.editor.is_some() || !ctx.input(|i| i.focused) {
             // A final key press can arrive in the same frame as focus loss.
             self.release_laptop_keys();
         } else {
@@ -33378,6 +33383,7 @@ impl DemoApp {
             StageView::Plugins => self.plugins_stage(ui),
             StageView::Settings => self.settings_stage(ui),
         }
+        self.songs.group_dialog(&ctx);
         self.workspace_dialog(&ctx);
         self.knob_menu_ui(&ctx);
         self.scale_menu_ui(&ctx);
@@ -33581,9 +33587,9 @@ impl DemoApp {
 
 impl eframe::App for DemoApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        // Tab belongs to the rack flip normally, except while the quick-add
-        // picker is open and uses Tab / Shift+Tab to cycle its filter chips.
-        if self.quick_add.is_some() {
+        // The group editor needs normal keyboard traversal. Quick-add uses
+        // Tab / Shift+Tab to cycle its filter chips.
+        if self.quick_add.is_some() || self.songs.editor.is_some() {
             return;
         }
         let mut flip = false;

@@ -5432,10 +5432,42 @@ mod tests {
 
     #[test]
     fn scan_cache_hits_and_invalidates_on_bundle_change() {
-        let dir = std::env::temp_dir().join(format!("kabelsalat-lv2-cache-{}", std::process::id()));
+        // The cache key includes the process-wide extra bundle list. Other
+        // tests register and remove fixtures between these three scans, so
+        // give this test a private registry and an empty LV2 search path.
+        const CHILD_DIR: &str = "KABELSALAT_TEST_LV2_CACHE_DIR";
+        let Some(dir) = std::env::var_os(CHILD_DIR) else {
+            let dir =
+                std::env::temp_dir().join(format!("kabelsalat-lv2-cache-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let empty = dir.join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD_DIR, &dir)
+                .env("HOME", &dir)
+                .env("LV2_PATH", &empty)
+                .output()
+                .unwrap();
+            // An unmatched --exact filter also exits successfully.
+            let scanned = dir.join("lv2-scan.json").is_file();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                child.status.success() && scanned,
+                "isolated LV2 cache test did not complete ({})\n{}\n{}",
+                child.status,
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
         let bundle = dir.join("cached.lv2");
         let cache_file = dir.join("lv2-scan.json");
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&bundle).unwrap();
         std::os::unix::fs::symlink(std::env::current_exe().unwrap(), bundle.join("cached.so")).unwrap();
 
@@ -5473,7 +5505,6 @@ mod tests {
         assert_eq!(miss.iter().find(|p| p.uri == uri).unwrap().name, "Updated Name");
 
         remove_bundle(&bundle);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

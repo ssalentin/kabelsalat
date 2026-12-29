@@ -317,10 +317,7 @@ impl DemoApp {
         }
         if on {
             self.release_kb_drag_note();
-            self.current_source = SourceId::Keys;
-            for (_, semi) in std::mem::take(&mut self.held_keys) {
-                self.fire_keys(semi, 0.0);
-            }
+            self.release_laptop_keys();
             self.drag = Drag::None;
             for c in &mut self.cables {
                 (c.over_a, c.over_b) = (None, None);
@@ -1284,6 +1281,49 @@ pub(super) mod tests {
         assert_eq!(app.stage_beat(), Some(2));
         app.audio_backend_err = Some("device not found".into());
         assert!(app.board().indicators.iter().any(|(text, _)| *text == "NO AUDIO OUT"));
+    }
+
+    #[test]
+    fn live_input_pedal_steps_once_per_press_in_rack_and_show() {
+        use crate::setlist::SetlistPos;
+        for show in [false, true] {
+            for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+                let mut app = gig();
+                let ctx = egui::Context::default();
+                app.set_show_mode(show);
+                settle(&mut app, &ctx, WIDE);
+                let down = key(Key::PageDown, true, modifiers);
+                frame(&mut app, &ctx, WIDE, vec![egui::Event::ModifiersChanged(modifiers), down]);
+                let first = if modifiers.shift { SetlistPos { song: 1, part: 0 } } else { SetlistPos { song: 0, part: 1 } };
+                assert_eq!(app.setlist.active, Some(first));
+                // Releasing Shift before lifting the pedal must not step a part.
+                for _ in 0..3 {
+                    frame(&mut app, &ctx, WIDE, vec![egui::Event::ModifiersChanged(Modifiers::NONE),
+                        key(Key::PageDown, true, Modifiers::NONE)]);
+                    assert_eq!(app.setlist.active, Some(first), "show={show}, {modifiers:?}");
+                }
+                frame(&mut app, &ctx, WIDE, vec![key(Key::PageDown, false, Modifiers::NONE)]);
+                tap(&mut app, &ctx, Key::PageDown, modifiers);
+                assert_eq!(app.setlist.active, Some(SetlistPos { song: first.song + 1, part: 0 }));
+            }
+        }
+    }
+
+    #[test]
+    fn live_input_show_entry_releases_a_laptop_note_and_allows_replay() {
+        let mut app = gig();
+        let ctx = egui::Context::default();
+        settle(&mut app, &ctx, WIDE);
+        frame(&mut app, &ctx, WIDE, vec![key(Key::A, true, Modifiers::NONE)]);
+        let pitch = app.held_keys[0].1;
+        tap(&mut app, &ctx, Key::F2, Modifiers::NONE);
+        assert!(app.show_mode.is_some());
+        assert!(app.held_keys.is_empty());
+        assert_eq!(app.notes_down[pitch], 0);
+        frame(&mut app, &ctx, WIDE, vec![key(Key::A, false, Modifiers::NONE)]);
+        app.set_show_mode(false);
+        frame(&mut app, &ctx, WIDE, vec![key(Key::A, true, Modifiers::NONE)]);
+        assert_eq!(app.held_keys, vec![(Key::A, pitch)]);
     }
 
     #[test]

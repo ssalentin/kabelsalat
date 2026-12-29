@@ -25,8 +25,7 @@ impl DemoApp {
                     self.confirm_session = None;
                 }
                 Library::Songs => {
-                    self.songs.dir = path;
-                    self.songs.refresh();
+                    self.songs.change_dir(path);
                 }
                 Library::Racks => {
                     self.rig_presets_dir = path;

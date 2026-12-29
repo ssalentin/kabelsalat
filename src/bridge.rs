@@ -569,6 +569,9 @@ fn handle_line_full(
             let tool = req.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
             let args = req.get("args").cloned().unwrap_or(json!({}));
             let building = tool == "manage_setlist" && args["action"] == "build_song";
+            let song_library = building
+                || (tool == "manage_setlist" && args["action"] == "edit_song_group")
+                || (tool == "inspect" && args["what"] == "songs");
             let wait = if building {
                 SONG_BUILD_WAIT
             } else if tool == "audio_doctor" {
@@ -577,7 +580,7 @@ fn handle_line_full(
                 Duration::from_secs(5)
             };
             match ui_call_within(tool, args, wait) {
-                Ok(text) if building && text.starts_with("error:") => err_reply(text),
+                Ok(text) if song_library && text.starts_with("error:") => err_reply(text),
                 Ok(text) => json!({"ok": true, "data": text}),
                 Err(e) => err_reply(e),
             }

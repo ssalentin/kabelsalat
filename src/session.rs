@@ -785,6 +785,9 @@ impl Session {
         if package.extension().is_none_or(|ext| ext != SONG_EXT) {
             bail!("Choose a .ksalat-song folder.");
         }
+        if !fs::symlink_metadata(package)?.is_dir() || !fs::symlink_metadata(package.join(SESSION_FILE))?.is_file() {
+            bail!("Choose the original song folder with a regular {SESSION_FILE}.");
+        }
         let session = Self::load_from_dir(package, SESSION_FILE, FORMAT_VERSION, "song", read)?;
         let [song] = session.setlist.songs.as_slice() else {
             bail!("A saved song must contain exactly one song.");
@@ -1192,14 +1195,14 @@ pub(crate) fn unique_suffix() -> String {
 
 /// Write `bytes` to `path` via a unique temp file + fsync + rename, so readers
 /// never see a partial file. Cleans up the temp file on failure.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .context("atomic write target has no file name")?;
     let tmp = path.with_file_name(format!(".{name}.tmp-{}", unique_suffix()));
-    let write = || -> Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+    let mut f = fs::File::create_new(&tmp)?;
+    let mut write = || -> Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
@@ -1666,6 +1669,14 @@ fn list_packages(dir: &Path, ext: &str) -> Vec<String> {
                 .filter_map(|e| {
                     let p = e.path();
                     if p.extension().is_some_and(|x| x == ext) {
+                        // Only real, directly addressable song packages belong to
+                        // the library. A shortcut must never become another title.
+                        if ext == SONG_EXT {
+                            let name = p.file_stem()?.to_str()?;
+                            if !e.file_type().ok()?.is_dir() || Session::song_path(dir, name).ok()? != p {
+                                return None;
+                            }
+                        }
                         p.file_stem().map(|s| s.to_string_lossy().into_owned())
                     } else {
                         None

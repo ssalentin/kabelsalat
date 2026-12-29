@@ -41,6 +41,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Ableton Link](#ableton-link)
 - [Play live](#play-live)
   - [Open a prepared song](#open-a-prepared-song)
+  - [Organize songs in groups](#organize-songs-in-groups)
   - [Play a setlist without a gap](#play-a-setlist-without-a-gap)
   - [Choose sounds for each keyboard](#choose-sounds-for-each-keyboard)
   - [Go on stage with Show mode](#go-on-stage-with-show-mode)
@@ -605,6 +606,44 @@ rack assignments, MIDI connections and installed plugins. It also checks
 decoding and marker bounds for the loaded recording. New songs wait for Play
 by default. Older setlists keep their auto-start behavior.
 
+#### Organize songs in groups
+
+Open **Songs** (**Ctrl+F12**). The selector above **Search songs** starts
+on **All songs**. Pick a group to search just its titles. Switch back to
+**All songs** to use the same search across the library. **Refresh**
+keeps your search and the selected group if it still exists.
+
+<p align="center"><img src="shots/song-groups.png" width="95%" alt="Songs filtered to three titles with a file preview, Open and + Setlist"/></p>
+
+1. Choose **New group**, enter a name, check the songs and choose
+   **Create group**. From a named group, **New group…** is in the selector.
+2. Select a group and choose [**Edit group**](shots/song-group-editor.png).
+   Rename it or check and uncheck titles, then choose **Save changes**.
+   The editor searches the full library and remembers checked songs while
+   you search. Each song can belong to several groups.
+3. To retire a group, choose **Edit group → Remove group…** and confirm.
+   Every song stays available once in **All songs**, with its original
+   chart, recording and racks.
+
+In the browser, **Ctrl+G** cycles through the groups and **All songs**,
+**Ctrl+F** focuses search and **Ctrl+E** opens the group editor. In the
+editor use **Tab** to move between controls, **Space** to toggle a checkbox
+and **Esc** to cancel.
+
+Groups organize library titles independently of instrument groups and
+the setlist. Browsing and reading a **Chart** leave playback, rack choices
+and running order alone. **Open** loads a working copy. **+ Setlist**
+appends the song to your set.
+
+Keep the original `.ksalat-song` folders at the top level of the Songs
+library. Kabelsalat also recognizes existing shortcuts like
+`Groups/Studio/Daylight.ksalat-song` pointing to
+`../../Daylight.ksalat-song`. The first group edit saves all recognized
+groups in `.kabelsalat-song-groups.json` in that library. After that, edit
+groups in Songs. Changes to shortcut folders no longer update the groups.
+The shortcuts stay in place, and you can still drop one or its
+`session.json` onto the app to review the original.
+
 #### How the agent delivers a song
 
 The agent builds a `.ksalat-song` folder in `~/kabelsalat-songs` by default.
@@ -653,6 +692,12 @@ group name in another part reuses the loaded sounds.
   local library. Use `replace=true` to update it. This leaves the running
   show untouched. List files with `inspect(what="songs")` and read one
   with `inspect(what="songs", query="Northern Lights")`.
+- Both modes list groups with `inspect(what="songs")` and search with
+  `inspect(what="songs", group="Studio", filter="light")`. Create a group with
+  `manage_setlist(action="edit_song_group", group={"op":"create","name":"Studio","songs":["Daylight"]})`.
+  Use `"op":"update"` with the current `name` and any of `rename_to`,
+  `add` or `remove` (arrays of exact titles for membership changes).
+  Use `{"op":"remove","name":"Studio"}` to remove only the group.
 - The description accepts inline `notes` and `chart_timing` or the two
   files above. Timing accepts [TSV or JSON](#follow-the-backing-track-on-a-chord-chart).
   Each part can specify `at_seconds` or a one-based `at_chord` excluding
@@ -1240,7 +1285,7 @@ and **6 starter prompts**:
   - `manage_session` — `save`, `load`, `load_template`, `undo`, `redo`, `set_rack_locked`
   - `mix` — `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, `collapse_strip`, `set_strip_knob`
   - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rack_input`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name` (accepts renamed port names for `source` and `device` when attached)
-  - `manage_setlist` — `save_song`, `open_song`, `add_song`, `prepare_song`, `assign_rig`, `set_song`, `select_part`, `select_sound`, `set_jumps`, `seek_chord`, `add_song_from_session`, `set_show_mode`, `set_show_control`
+  - `manage_setlist` — `edit_song_group`, `build_song`, `save_song`, `open_song`, `add_song`, `prepare_song`, `assign_rig`, `set_song`, `select_part`, `select_sound`, `set_jumps`, `seek_chord`, `add_song_from_session`, `set_show_mode`, `set_show_control`
   - `transport` — `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, `set_count_in`, `play_file`, `stop_file`, `set_player`
   - `play_notes` — `play_note` (single `note` or `notes` chord array 1..=12, optional `listen_secs` to capture Master Out from the attack), `note_on`, `note_off`, `panic`, `set_octave`, `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`
   - `macros` — `set`, `delete`, `set_morph`

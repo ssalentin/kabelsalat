@@ -4,6 +4,7 @@ use super::*;
 use crate::config::libraries;
 use crate::session::Session;
 use crate::setlist::{Part, PartRig, Setlist, SetlistPos, Song};
+use crate::song_file::groups::{self, Catalog};
 use std::path::PathBuf;
 
 pub(super) mod package;
@@ -17,6 +18,7 @@ enum EditBy {
     Agent,
 }
 mod check;
+mod group_editor;
 mod review;
 pub(super) mod structure;
 
@@ -59,7 +61,9 @@ impl OpenContext {
 
 pub(super) struct Library {
     pub(super) dir: PathBuf,
-    names: Option<Vec<String>>,
+    catalog: Option<Catalog>,
+    group: Option<String>,
+    pub(super) editor: Option<group_editor::Editor>,
     refresh_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     query: String,
     selected: Option<PathBuf>,
@@ -76,7 +80,9 @@ impl Default for Library {
         let dir = if cfg!(test) { libraries::Library::Songs.default_dir() } else { libraries::Library::Songs.load() };
         Self {
             dir,
-            names: None,
+            catalog: None,
+            group: None,
+            editor: None,
             refresh_pending: Default::default(),
             query: String::new(),
             selected: None,
@@ -99,12 +105,49 @@ impl Library {
     }
 
     pub(super) fn refresh(&mut self) {
-        self.names = None;
+        self.catalog = None;
+        self.editor = None;
         self.selected = None;
         self.preview = None;
         self.current = None;
         self.checks = None;
         self.awaiting_plugins = false;
+    }
+
+    pub(super) fn change_dir(&mut self, path: PathBuf) {
+        self.dir = path;
+        self.group = None;
+        self.query.clear();
+        self.refresh();
+    }
+
+    fn save_group(&mut self, edit: &groups::Edit, by: EditBy) -> anyhow::Result<&Catalog> {
+        let catalog = edit.save(&self.dir)?;
+        // An agent can organize other groups during a show. Keep the musician's
+        // filter, following its name across a rename or returning to All on removal.
+        let editing_current = match edit {
+            groups::Edit::Create { .. } => false,
+            groups::Edit::Update { name, .. } | groups::Edit::Remove { name } =>
+                self.group.as_ref() == Some(name),
+        };
+        if by == EditBy::User || editing_current {
+            self.group = edit.target().map(str::to_owned);
+        }
+        if by == EditBy::User && matches!(edit, groups::Edit::Create { .. }) {
+            self.query.clear();
+        }
+        Ok(self.catalog.insert(catalog))
+    }
+
+    pub(super) fn review_drop(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        let path = groups::dropped_package(&self.dir, path)?;
+        self.group = None;
+        self.catalog = None;
+        if path.parent() != Some(&self.dir) {
+            self.query.clear();
+        }
+        self.review_file(path);
+        Ok(())
     }
 }
 
@@ -121,7 +164,7 @@ impl DemoApp {
         // Keep audio backing other copies in this setlist and undo history
         // intact when overwriting a library entry with a newer recording.
         song.save_with_history(&path, true, self.setlist.songs.iter().chain(self.undo_songs()))?;
-        self.songs.names = None;
+        self.songs.catalog = None;
         Ok(path)
     }
 
@@ -330,10 +373,16 @@ impl DemoApp {
                 .map_or(Ok(default), |v| v.as_bool().ok_or_else(|| anyhow::anyhow!("{key} must be a boolean.")))
         };
         match args["action"].as_str().unwrap_or_default() {
+            "edit_song_group" => {
+                let edit: groups::Edit = serde_json::from_value(args["group"].clone())?;
+                let dir = self.songs.dir.clone();
+                let catalog = self.songs.save_group(&edit, EditBy::Agent)?;
+                Ok(catalog.listing(&dir, edit.target(), None))
+            }
             "build_song" => {
                 let info = self.song_build_job(args.clone())()?;
                 if info["written"] == true {
-                    self.songs.names = None;
+                    self.songs.catalog = None;
                 }
                 Ok(info)
             }

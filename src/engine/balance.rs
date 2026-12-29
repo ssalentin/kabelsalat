@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub(super) const BACKING: usize = MAX_RIGS;
 const N: usize = MAX_RIGS + 1;
 const FLOOR: f32 = -48.0;
+const REFERENCE_FLOOR: f32 = -40.0;
+const WARMUP: f32 = 0.55;
+const MAX_LIVE_CUT: f32 = 2.0;
+const MAX_BACKING_CUT: f32 = 1.5;
 
 #[derive(Clone, Copy, Default)]
 struct Detector {
@@ -41,6 +45,7 @@ struct Reference {
     level: f32,
     age: f32,
     quiet: f32,
+    gap: f32,
     target: f32,
 }
 
@@ -66,7 +71,7 @@ impl Reference {
         let tau = if db > self.level { 0.8 } else { 9.0 };
         self.level += (db - self.level) * (dt / tau).min(1.0);
         self.age += dt;
-        self.age >= 0.55
+        self.age >= WARMUP
     }
 }
 
@@ -77,7 +82,7 @@ pub(super) struct Balance {
     after: [Detector; N],
     enabled: bool,
     groups: [u8; MAX_RIGS],
-    leads: u32,
+    lead_groups: [bool; N],
     detectors: [Detector; N],
     refs: [Reference; N],
     db: [f32; N],
@@ -98,7 +103,7 @@ impl Balance {
             after: [Detector::default(); N],
             enabled: false,
             groups: std::array::from_fn(|r| r as u8),
-            leads: 0,
+            lead_groups: [false; N],
             detectors: [Detector::default(); N],
             refs: [Reference::default(); N],
             db: [0.0; N],
@@ -113,7 +118,14 @@ impl Balance {
     pub fn configure(&mut self, enabled: bool, groups: [u8; MAX_RIGS], leads: u32) {
         self.groups = groups.map(|g| g.min((MAX_RIGS - 1) as u8));
         self.enabled = enabled;
-        self.leads = leads;
+        // Protect the whole input, even when the named layer isn't the
+        // first rack on that keyboard.
+        self.lead_groups.fill(false);
+        for (r, &group) in self.groups.iter().enumerate() {
+            if leads & (1 << r) != 0 {
+                self.lead_groups[group as usize] = true;
+            }
+        }
         self.reset();
     }
     pub fn reset(&mut self) {
@@ -157,22 +169,25 @@ impl Balance {
         }
     }
 
-    pub fn ramp(&self, r: usize, frames: usize) -> (f32, f32) {
+    /// Gain at a zero-based frame within this block. Interpolate from the
+    /// same start each time so repeated float additions can't overshoot unity.
+    pub fn ramp(&self, r: usize, frames: usize) -> impl Fn(usize) -> f32 {
         let start = self.gain[r];
         let end = if self.db[r] == 0.0 {
             1.0
         } else {
             10f32.powf(self.db[r] / 20.0)
         };
-        (start, (end - start) / frames.max(1) as f32)
+        let step = (end - start) / frames.max(1) as f32;
+        move |i| start + step * (i + 1) as f32
     }
     pub fn apply(&self, r: usize, pcm: &mut [f32], frames: usize) {
         if self.gain[r] == 1.0 && self.db[r] == 0.0 {
             return;
         }
-        let (mut gain, step) = self.ramp(r, frames);
-        for pair in pcm.chunks_exact_mut(2) {
-            gain += step;
+        let gain_at = self.ramp(r, frames);
+        for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+            let gain = gain_at(i);
             pair[0] *= gain;
             pair[1] *= gain;
         }
@@ -188,17 +203,20 @@ impl Balance {
             }
         }
         for r in 0..N {
-            let target = self.refs[self.group(r)].target;
+            let reference = &self.refs[self.group(r)];
+            let target = reference.target;
             if self.db[r] == 0.0 && target == 0.0 && self.gain[r] == 1.0 {
                 continue;
             }
             self.gain[r] = 10f32.powf(self.db[r] / 20.0);
-            let slew = if !active {
+            // A new song or lead assignment must shed the previous trim
+            // during warmup, just like switching to manual or solo.
+            let slew = if !active || reference.age < WARMUP {
                 12.0
             } else if target < self.db[r] {
-                2.0
-            } else {
                 1.0
+            } else {
+                2.0
             };
             let max = slew * frames as f32 / self.rate;
             self.db[r] += (target - self.db[r]).clamp(-max, max);
@@ -206,39 +224,53 @@ impl Balance {
         }
     }
     fn update(&mut self, dt: f32) {
-        let mut role = [0.0; N];
-        for r in 0..MAX_RIGS {
-            if self.leads & (1 << r) != 0 {
-                role[self.group(r)] = 4.0;
-            }
-        }
-        // Leave space for comping above the recorded arrangement. A quiet
-        // backing must not spend all the trim budget needed for lead clarity.
-        role[BACKING] = -1.5;
-        let mut loudest_live = f32::NEG_INFINITY;
-        let mut floor = f32::INFINITY;
+        let has_lead = self.lead_groups.contains(&true);
+        let mut live = [0.0; MAX_RIGS];
         let mut count = 0;
         let mut ready = [false; N];
         for (i, m) in self.refs.iter_mut().enumerate() {
             ready[i] = m.observe(self.frames, dt);
-            if ready[i] {
-                floor = floor.min(m.level - role[i]);
-                if i != BACKING {
-                    loudest_live = loudest_live.max(m.level - role[i]);
-                }
+            // Playback can receive a trim but never sets anyone's level.
+            // Don't use a barely audible phrase as a mix reference.
+            if ready[i]
+                && i != BACKING
+                && m.level >= REFERENCE_FLOOR
+                && (!has_lead || self.lead_groups[i])
+            {
+                live[count] = m.level;
                 count += 1;
             }
         }
-        // Preserve the live role offset even when the backing or one
-        // deliberately soft part is far below the rest of the ensemble.
-        let floor = floor.max(loudest_live - 8.5);
+        let live = &mut live[..count];
+        let threshold = if live.is_empty() {
+            None
+        } else if has_lead {
+            // Leave up to 2 dB of space around the strongest playing lead.
+            Some(live.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 2.0)
+        } else {
+            // With no named lead, only tame clear outliers. The upper median
+            // keeps a quiet part from setting the mix, even in a duo.
+            live.sort_unstable_by(f32::total_cmp);
+            Some(live[count / 2] + 3.0)
+        };
         for (i, m) in self.refs.iter_mut().enumerate() {
-            if ready[i] && count >= 2 {
-                let limit = if i == BACKING { 6.0 } else { 7.0 };
-                m.target = -((m.level - role[i] - floor - 0.7) * 0.9).clamp(0.0, limit);
-            } else if ready[i] && !self.bypass {
-                // Hold through short gaps before returning to solo level.
-                m.target = (m.target + dt * 0.5).min(0.0);
+            if let Some(db) = threshold.filter(|_| ready[i] && !self.lead_groups[i]) {
+                let limit = if i == BACKING {
+                    MAX_BACKING_CUT
+                } else {
+                    MAX_LIVE_CUT
+                };
+                m.target = -((m.level - db) * 0.5).clamp(0.0, limit);
+                m.gap = 0.0;
+            } else {
+                // Bridge a short breath at the *current* gain. Never keep
+                // deepening an unfinished cut once the overlap has ended.
+                m.gap += dt;
+                m.target = if m.gap <= 0.25 {
+                    m.target.max(self.db[i])
+                } else {
+                    0.0
+                };
             }
         }
     }
@@ -250,12 +282,14 @@ mod tests {
     const FRAMES: usize = 480;
     fn run(b: &mut Balance, blocks: usize, levels: [f32; 4], held: bool) {
         let meters = std::array::from_fn(|_| AtomicU32::new(0));
+        let tone: [f32; FRAMES] =
+            std::array::from_fn(|i| (std::f32::consts::TAU * i as f32 / 48.0).sin());
         for _ in 0..blocks {
             let prev = b.db;
             for (r, level) in [0, 1, 2, BACKING].into_iter().zip(levels) {
                 let mut pcm = [0.0; FRAMES * 2];
                 for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
-                    pair.fill(level * (std::f32::consts::TAU * i as f32 / 48.0).sin());
+                    pair.fill(level * tone[i]);
                 }
                 b.measure(r, &pcm, held || r == BACKING, 1.0);
                 b.apply(r, &mut pcm, FRAMES);
@@ -265,10 +299,138 @@ mod tests {
             }
             b.finish(FRAMES, &meters);
             for (r, old) in prev.iter().enumerate() {
-                assert!((-7.0..=0.0).contains(&b.db[r]));
+                let limit = if r == BACKING { 1.5 } else { 2.0 };
+                assert!(
+                    (-limit..=0.0).contains(&b.db[r]),
+                    "source {r}: {} dB",
+                    b.db[r]
+                );
                 assert!((b.db[r] - old).abs() <= 0.121);
             }
         }
+    }
+
+    #[test]
+    fn balance_full_rack_and_backing_allocate_nothing() {
+        use crate::dsp::tests::rt_alloc;
+        let mut b = Balance::new(48000.0);
+        let meters = std::array::from_fn(|_| AtomicU32::new(0));
+        let tone: [f32; FRAMES * 2] =
+            std::array::from_fn(|i| if (i / 2) % 48 < 24 { 0.1 } else { -0.1 });
+        let before = rt_alloc::count();
+        for leads in [0, 1 << (MAX_RIGS - 1)] {
+            b.configure(true, std::array::from_fn(|r| r as u8), leads);
+            for _ in 0..100 {
+                b.begin(false);
+                for r in 0..N {
+                    let mut pcm = tone;
+                    b.measure(
+                        r,
+                        &pcm,
+                        true,
+                        if r == 0 || r == BACKING { 2.0 } else { 1.0 },
+                    );
+                    b.apply(r, &mut pcm, FRAMES);
+                }
+                b.finish(FRAMES, &meters);
+            }
+            assert!(b.db[0] < 0.0 && b.db[BACKING] < 0.0);
+            assert_eq!(b.db[MAX_RIGS - 1], 0.0);
+        }
+        assert_eq!(rt_alloc::count(), before);
+    }
+
+    #[test]
+    fn balance_ramps_reach_the_exact_gain_on_the_last_frame() {
+        let mut b = Balance::new(96000.0);
+        for (r, db) in [(0, -2.0), (BACKING, -1.5)] {
+            for frames in [64, 257, 1024, 2048] {
+                for (start, end) in [(db, 0.0), (0.0, db)] {
+                    b.gain[r] = 10f32.powf(start / 20.0);
+                    b.db[r] = end;
+                    let mut pcm = vec![1.0; frames * 2];
+                    b.apply(r, &mut pcm, frames);
+                    assert_eq!(pcm[frames * 2 - 1], 10f32.powf(end / 20.0));
+                    let range = 10f32.powf(db / 20.0)..=1.0;
+                    assert!(pcm.iter().all(|s| range.contains(s)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn balance_quiet_backing_and_comp_never_reduce_a_lead_or_its_layers() {
+        let mut b = Balance::new(48000.0);
+        let mut groups = std::array::from_fn(|r| r as u8);
+        groups[2] = 0;
+        // The lead is the second layer, not the group index.
+        b.configure(true, groups, 1 << 2);
+        run(&mut b, 800, [0.09, 0.06, 0.18, 0.025], true);
+        assert_eq!(b.db, [0.0; N]);
+        assert_eq!(b.gain, [1.0; N]);
+    }
+
+    #[test]
+    fn balance_only_a_competing_source_moves() {
+        let mut b = Balance::new(48000.0);
+        b.configure(true, std::array::from_fn(|r| r as u8), 1 << 1);
+        run(&mut b, 400, [0.10, 0.10, 0.015, 0.03], true);
+        assert!((b.db[0] + 1.0).abs() < 0.01);
+        assert_eq!(b.db[1..], [0.0; N - 1]);
+        // Even a second marked lead played softly cannot pull down the mix.
+        b.configure(true, std::array::from_fn(|r| r as u8), (1 << 1) | (1 << 2));
+        run(&mut b, 400, [0.07, 0.15, 0.025, 0.06], true);
+        assert_eq!(b.db, [0.0; N]);
+    }
+
+    #[test]
+    fn balance_unmarked_inputs_ignore_a_quiet_outlier_but_tame_a_loud_one() {
+        let mut b = Balance::new(48000.0);
+        let groups = std::array::from_fn(|r| r as u8);
+        b.configure(true, groups, 0);
+        run(&mut b, 400, [0.20, 0.03, 0., 0.02], true);
+        assert_eq!(b.db, [0.0; N]);
+        b.configure(true, groups, 0);
+        run(&mut b, 400, [0.12, 0.10, 0.02, 0.03], true);
+        assert_eq!(b.db, [0.0; N]);
+        b.configure(true, groups, 0);
+        run(&mut b, 400, [0.22, 0.08, 0.09, 0.28], true);
+        assert!(b.db[0] < -1.0 && b.db[BACKING] < -1.0);
+        assert_eq!([b.db[1], b.db[2]], [0.0; 2]);
+    }
+
+    #[test]
+    fn balance_lead_pause_stops_new_cuts_and_restores_the_band() {
+        let mut b = Balance::new(48000.0);
+        b.configure(true, std::array::from_fn(|r| r as u8), 1 << 1);
+        run(&mut b, 120, [0.15, 0.07, 0., 0.25], true);
+        assert!(b.db[0] < -0.3 && b.db[BACKING] < -0.3);
+        let gap = [0.15, 0., 0., 0.25];
+        run(&mut b, 10, gap, true);
+        let held = b.db;
+        run(&mut b, 10, gap, true);
+        assert_eq!(b.db, held);
+        run(&mut b, 130, gap, true);
+        assert_eq!(b.db, [0.0; N]);
+    }
+
+    #[test]
+    fn balance_ignores_a_faint_lead_and_releases_a_promoted_input_during_warmup() {
+        let mut b = Balance::new(48000.0);
+        let groups = std::array::from_fn(|r| r as u8);
+        b.configure(true, groups, 1 << 1);
+        run(&mut b, 300, [0.18, 0.008, 0., 0.22], true);
+        assert_eq!(b.db, [0.0; N]);
+        let levels = [0.18, 0.07, 0., 0.22];
+        run(&mut b, 400, levels, true);
+        assert_eq!(b.db[0], -2.0);
+        b.configure(true, groups, 1 << 0);
+        run(&mut b, 1, levels, true);
+        assert!(b.db[0] < -1.8, "no jump on a sound change");
+        run(&mut b, 20, levels, true);
+        assert_eq!(b.gain[0], 1.0);
+        run(&mut b, 400, levels, true);
+        assert_eq!(b.db[0], 0.0);
     }
 
     #[test]
@@ -280,16 +442,16 @@ mod tests {
         let levels = [0.12, 0.06, 0.08, 0.28];
         run(&mut b, 500, levels, true);
         assert_eq!(b.db[0], b.db[2]);
-        assert!(b.db[0] < -5.0 && b.db[1] == 0.0 && b.db[BACKING] == -6.0);
+        assert_eq!([b.db[0], b.db[1], b.db[BACKING]], [-2.0, 0.0, -1.5]);
         b.begin(true);
         run(&mut b, 1, levels, true);
-        assert!(b.db[0] < -4.0);
-        run(&mut b, 70, levels, true);
+        assert!(b.db[0] < -1.8);
+        run(&mut b, 20, levels, true);
         assert_eq!(b.db, [0.0; N]);
         b.begin(false);
         run(&mut b, 500, levels, true);
         b.configure(false, groups, 2);
-        run(&mut b, 70, levels, true);
+        run(&mut b, 20, levels, true);
         assert_eq!(b.db, [0.0; N]);
     }
 
@@ -300,12 +462,11 @@ mod tests {
         run(&mut b, 200, [0.15, 0., 0., 0.], true);
         assert_eq!(b.db, [0.0; N]);
         run(&mut b, 550, [0.15, 0.09, 0.14, 0.], true);
-        assert!(b.db[0] < -3.0 && b.db[2] < -3.0 && b.db[1] == 0.0);
+        assert_eq!([b.db[0], b.db[1], b.db[2]], [-2.0, 0.0, -2.0]);
         let prev = b.db;
         run(&mut b, 30, [0.025, 0.01, 0.02, 0.], true);
         assert!((b.db[0] - prev[0]).abs() < 0.35);
-        // Allow the 1.6 s tail hold plus up to 7 dB at 1 dB/s.
-        run(&mut b, 900, [0.05, 0.01, 0.04, 0.], false);
+        run(&mut b, 150, [0.05, 0.01, 0.04, 0.], false);
         assert_eq!(b.db, [0.0; N]);
         run(&mut b, 300, [0.0001, 0., 0., 0.2], true);
         assert_eq!(b.db, [0.0; N]);

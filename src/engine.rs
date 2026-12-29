@@ -8331,20 +8331,19 @@ impl GraphEngine {
             }
             if ply {
                 self.balance.measure(balance::BACKING, &self.player_buf[..n2], true, self.player_gain_ramp.now().0);
-                let (mut trim, step) = self.balance.ramp(balance::BACKING, frames);
+                let trim_at = self.balance.ramp(balance::BACKING, frames);
                 let dest = match self.route_slot(OutSource::Player) {
                     Some(k) => &mut outs_v[k * BUS_SPAN..k * BUS_SPAN + n2],
                     None => &mut acc[..],
                 };
                 #[cfg(test)]
                 let measured = self.balance.measured[balance::BACKING].0 != 0.0;
-                for (_i, (d, s)) in dest.chunks_exact_mut(2).zip(self.player_buf[..n2].chunks_exact(2)).enumerate() {
-                    trim += step;
-                    let g = self.player_gain_ramp.tick().0 * trim;
+                for (i, (d, s)) in dest.chunks_exact_mut(2).zip(self.player_buf[..n2].chunks_exact(2)).enumerate() {
+                    let g = self.player_gain_ramp.tick().0 * trim_at(i);
                     #[cfg(test)]
                     if measured {
-                        rig_v[_i * 2] = s[0] * g;
-                        rig_v[_i * 2 + 1] = s[1] * g;
+                        rig_v[i * 2] = s[0] * g;
+                        rig_v[i * 2 + 1] = s[1] * g;
                     }
                     d[0] += s[0] * g;
                     d[1] += s[1] * g;

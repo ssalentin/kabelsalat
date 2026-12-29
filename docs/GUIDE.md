@@ -569,8 +569,11 @@ hardware and external apps.
 ### Open a prepared song
 
 Open **Songs** (**Ctrl+F12**) and click a title to review the finished file.
-You can also drop a `.ksalat-song` folder or its `session.json` onto the
-app. **Overview** shows a proportional **Structure** timeline with total length,
+On X11 you can also drop a `.ksalat-song` folder or its `session.json`
+onto the app. Native Wayland windows currently do not receive file drops.
+Use **Songs** to select a group and review a title there.
+
+**Overview** shows a proportional **Structure** timeline with total length,
 bars, section durations, orchestration markers and a live playhead. On dense
 songs, **All N sections** expands a full clickable index. Click any section or
 step with **‹ / ›** to inspect its **Racks** cards below — showing each MIDI
@@ -641,8 +644,9 @@ library. Kabelsalat also recognizes existing shortcuts like
 `../../Daylight.ksalat-song`. The first group edit saves all recognized
 groups in `.kabelsalat-song-groups.json` in that library. After that, edit
 groups in Songs. Changes to shortcut folders no longer update the groups.
-The shortcuts stay in place, and you can still drop one or its
-`session.json` onto the app to review the original.
+The shortcuts stay in place. On X11, dropping a recognized shortcut or
+its `session.json` opens a preview of the original, even if the library
+folder itself is a symbolic link.
 
 #### How the agent delivers a song
 

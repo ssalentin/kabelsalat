@@ -40555,7 +40555,7 @@ mod ui_polish_agent_tests {
         let attached: Value = serde_json::from_str(&app.exec_tool("inspect", &args)).unwrap();
         assert_eq!(attached["matches"], json!([{
             "format": "clap", "plugin_id": "org.test.midi", "name": "Transpose", "vendor": "Example",
-            "features": ["note-effect", "utility"], "is_instrument": false, "is_effect": false,
+            "features": ["note-effect", "utility"], "is_instrument": false, "is_effect": false, "is_midi_fx": true,
         }]));
         let mut headless = Vec::new();
         crate::mcp::append_headless_plugin_details(

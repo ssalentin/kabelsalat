@@ -2188,6 +2188,7 @@ pub(crate) fn append_clap_plugin_details(
             "format": "clap", "plugin_id": p.id, "name": p.name, "vendor": p.vendor,
             "features": p.features, "is_instrument": crate::plugins::clap_is_instrument(p),
             "is_effect": crate::plugins::clap_is_audio_insert(p),
+            "is_midi_fx": crate::host::is_note_effect(p),
         });
         add_live_details(&p.id, &mut entry);
         matches.push(entry);

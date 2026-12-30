@@ -4926,6 +4926,12 @@ impl DemoApp {
             if let Some(u) = self.units.iter_mut().find(|u| u.node_id == p.node) {
                 if let Some(k) = u.knobs.iter_mut().find(|k| k.param == Some(p.param)) {
                     k.set_immediate(p.value as f32);
+                    // Legacy DSP switches such as Delay's ping-pong were
+                    // continuous session parameters. Show the snapped state
+                    // but preserve their exact value through unrelated edits.
+                    if matches!(u.node_kind, UnitKind::Dsp(_)) && k.is_switch() {
+                        k.value = (p.value as f32).clamp(0.0, 1.0);
+                    }
                     k.default = p.value as f32;
                 }
             }
@@ -50360,6 +50366,26 @@ mod switch_button_tests {
             vec![egui::Event::PointerMoved(to)],
             vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
         ]
+    }
+
+    #[test]
+    fn legacy_ping_values_round_trip_until_the_switch_is_edited() {
+        let mut app = DemoApp::new_with_sink(None);
+        let graph = app.base_graph.clone();
+        let (_, _, node) = ping(&app);
+        for (original, on) in [(0.49_f32, false), (0.50, true), (0.76, true)] {
+            app.build_rack(&graph, &[crate::session::ParamValue {
+                node, param: PINGPONG, value: original as f64,
+            }]);
+            let (du, ki, _) = ping(&app);
+            assert_eq!(app.units[du].knobs[ki].display_value, if on { 1.0 } else { 0.0 });
+            assert_eq!(app.knob_value_text(du, ki), if on { "On" } else { "Off" });
+            let saved = app.capture_session("Before").unwrap();
+            assert_eq!(saved.param(node, PINGPONG), Some(original as f64));
+            app.toggle_unit_switch(du, ki);
+            let saved = app.capture_session("After").unwrap();
+            assert_eq!(saved.param(node, PINGPONG), Some(if on { 0.0 } else { 1.0 }));
+        }
     }
 
     #[test]

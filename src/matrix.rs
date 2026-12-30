@@ -584,6 +584,32 @@ pub struct CcMapping {
     pub scale: CcScale,
 }
 
+/// UI-side mirror of one matrix rule's editable fields (Command::MatrixRule + MatrixCcMap).
+/// The engine owns the truth; this drives the editor + cell indicators.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RuleEdit {
+    pub(crate) channel: Option<u8>,
+    pub(crate) transpose: i8,
+    pub(crate) key_lo: u8,
+    pub(crate) key_hi: u8,
+    pub(crate) vel_lo: u8,
+    pub(crate) vel_hi: u8,
+    pub(crate) enabled: bool,
+    pub(crate) cc_map: Vec<crate::matrix::CcMapping>,
+    /// The engine rule exists only for CC bindings (no notes routed).
+    #[serde(default)]
+    pub(crate) cc_only: bool,
+}
+
+/// One shaped matrix route as a session stores it (`Session::matrix`).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedRule {
+    pub(crate) source: SourceId,
+    pub(crate) dest: u32,
+    #[serde(flatten)]
+    pub(crate) edit: RuleEdit,
+}
+
 /// One routing rule: source → destination plus per-rule transforms.
 /// Build with [`Rule::new`] and the chainable setters, then hand it to
 /// [`Matrix::add_rule`] (which assigns the id).

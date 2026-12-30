@@ -64,6 +64,8 @@ jobs:
             echo "::error::the nightly build of main fails; fix it first (release.yml builds the same packages)"
             exit 1
           fi
+      - name: Every prior 0.x release has a session compatibility fixture
+        run: python3 scripts/compat/save-0x.py --check
       - name: Bump version, CHANGELOG and metainfo
         id: bump
         run: |

@@ -6,9 +6,10 @@ use std::collections::BTreeSet;
 
 impl DemoApp {
     pub(in crate::ui) fn song_checks(&mut self) -> Vec<String> {
-        let mut issues = Vec::new();
+        let mut issues = self.session_warnings[..self.session_repairs].to_vec();
         if self.setlist.songs.is_empty() {
-            return vec!["The setlist is empty.".into()];
+            issues.push("The setlist is empty.".into());
+            return issues;
         }
         if let Err(e) = self.setlist.validate(&self.base_graph) {
             issues.push(e.to_string());

@@ -42,7 +42,7 @@ use crate::host::{
 };
 use clack_host::prelude::ClapId;
 use crate::lv2::Lv2PluginInfo;
-use crate::matrix::{CcTarget, MixControl, SourceId};
+use crate::matrix::{CcTarget, MixControl, RuleEdit, SavedRule, SourceId};
 use crate::plugins::{
     clap_hostable, clap_id_is_effect, clap_is_audio_insert, clap_is_instrument, clap_subtitle,
     classify_clap, classify_dsp, classify_lv2, classify_vst3, format_list_plugins, lv2_class_label,
@@ -1089,32 +1089,6 @@ impl MatrixRow {
     }
 }
 
-/// UI-side mirror of one matrix rule's editable fields (Command::MatrixRule + MatrixCcMap).
-/// The engine owns the truth; this drives the editor + cell indicators.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct RuleEdit {
-    channel: Option<u8>,
-    transpose: i8,
-    key_lo: u8,
-    key_hi: u8,
-    vel_lo: u8,
-    vel_hi: u8,
-    enabled: bool,
-    cc_map: Vec<crate::matrix::CcMapping>,
-    /// The engine rule exists only for CC bindings (no notes routed).
-    #[serde(default)]
-    cc_only: bool,
-}
-
-/// One shaped matrix route as a session stores it (`Session::matrix`).
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SavedRule {
-    source: SourceId,
-    dest: u32,
-    #[serde(flatten)]
-    edit: RuleEdit,
-}
-
 impl SavedRule {
     fn hw(&self) -> Option<u32> {
         match self.source { SourceId::Hardware(d) => Some(d), _ => None }
@@ -1157,6 +1131,7 @@ fn remap_session(
     remap: impl Fn(u32) -> Option<u32>,
 ) -> crate::session::Session {
     let mut ns = crate::session::Session::new(s.name.clone(), graph);
+    ns.load_warnings.clone_from(&s.load_warnings);
     ns.rig_names = s.rig_names.clone(); // names follow their rig (#33)
     ns.master_mute = s.master_mute;
     ns.rack_locked = s.rack_locked;
@@ -4352,6 +4327,9 @@ struct DemoApp {
     /// Preserve opaque patches across a save on a machine that cannot load
     /// the instrument. A default patch must not overwrite the saved sound.
     unrestored_patches: Vec<crate::session::PluginState>,
+    session_warnings: Vec<String>,
+    /// The remaining warnings describe files and plugins, checked live.
+    session_repairs: usize,
     lv2_editor_request: Option<(u32, String, String)>,
     /// Open native LV2 plugin GUI windows hosted in-process (`KABELSALAT_SANDBOX=0`).
     lv2_guis: Vec<(u32, crate::lv2::ui::Lv2UiHandle)>,
@@ -4828,6 +4806,8 @@ impl DemoApp {
             lv2_loaded: Vec::new(),
             lv2_states: HashMap::new(),
             unrestored_patches: Vec::new(),
+            session_warnings: Vec::new(),
+            session_repairs: 0,
             lv2_editor_request: None,
             lv2_guis: Vec::new(),
             lv2_sandbox_guis: Vec::new(),
@@ -8428,12 +8408,9 @@ impl DemoApp {
     }
 
     /// Re-apply a session's shaped matrix routes after its graph is loaded.
-    fn restore_session_rules(&mut self, s: &crate::session::Session) {
-        let rules: Vec<SavedRule> = s.matrix()
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+    fn restore_session_rules(&mut self, rules: Vec<SavedRule>) {
         self.rule_edits.clear();
-        for r in rules.into_iter().filter(|r| s.graph.node(r.dest).is_some()) {
+        for r in rules {
             if let Some(bus) = &self.bus {
                 let mut b = bus.lock().unwrap();
                 if !r.edit.cc_only {
@@ -8590,10 +8567,23 @@ impl DemoApp {
     /// state, and rewire the engine. Works for any topology (templates, saved
     /// sessions, the demo patch).
     fn apply_session(&mut self, s: &crate::session::Session) -> anyhow::Result<()> {
+        s.saved_rules()?;
         let mut canonical = canonical_rig_session(s);
         let map = self.hw_index_map(canonical.hw_ports());
         map_session_hw(&mut canonical, &map);
         let s = &canonical;
+        let rules = s.saved_rules()?;
+        self.session_warnings.clone_from(&s.load_warnings);
+        self.session_repairs = self.session_warnings.len();
+        for song in &s.setlist.songs {
+            match song.backing_file() {
+                Ok(Some(file)) if !file.is_file() => {
+                    self.session_warnings.push(format!("{} · Missing audio · {}", song.name, file.display()));
+                }
+                Err(e) => self.session_warnings.push(format!("{} · {e}", song.name)),
+                _ => {}
+            }
+        }
         self.session_rig_names = s.rig_names.clone();
         self.session_rig_devices = s.rig_devices.clone();
         self.build_rack(&s.graph, s.params());
@@ -8616,7 +8606,10 @@ impl DemoApp {
                 let restored = self.clap_pool_idx(rig)
                     .and_then(|i| self._surge_main.get_mut(i))
                     .is_some_and(|m| m.load_state(&st.data).is_ok());
-                if !restored { self.unrestored_patches.push(st.clone()); }
+                if !restored {
+                    self.session_warnings.push(format!("Could not restore the saved patch · {} · unit {node}", st.plugin_id));
+                    self.unrestored_patches.push(st.clone());
+                }
             }
         }
         // Rewire the engine, then publish every knob value.
@@ -8676,10 +8669,11 @@ impl DemoApp {
                 // Kept anyway: the next save or rig edit restores it.
                 self.lv2_states.insert(node, state);
                 self.session_msg = format!("plugin state of node {node} not restored: {e}");
+                self.session_warnings.push(self.session_msg.clone());
             }
         }
         self.publish_macros();
-        self.restore_session_rules(s);
+        self.restore_session_rules(rules);
         // Mixer strips (#72–77) follow their nodes through the remap: rows
         // only the UI touches (colour, collapse) and the engine's strip
         // state, re-sent because the load dropped the engine's table.
@@ -8709,6 +8703,9 @@ impl DemoApp {
         self.rig_zones = self.setlist.active_zones();
         if self.setlist.has_gates() {
             self.send_rig_zones();
+        }
+        if let Some(first) = self.session_warnings.first().cloned() {
+            self.notify_patch(&first);
         }
         Ok(())
     }
@@ -9841,6 +9838,7 @@ impl DemoApp {
                 "count_in_bars": self.count_in_bars,
                 "time_signature": self.time_sig.to_json(),
                 "bpm": self.bpm,
+                "session_warnings": self.session_warnings,
                 "player": (crate::engine::PlayerPub {
                     jumps_enabled: self.show_mode.as_ref().is_some_and(|s| s.jumps_enabled), ..self.player
                 }),
@@ -10139,7 +10137,8 @@ impl DemoApp {
             "load_session" => {
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled");
                 match self.open_saved_session(&self.effective_sessions_dir(), name) {
-                    Ok(()) => format!("loaded session '{}' — knobs + plugin state restored", name),
+                    Ok(()) if self.session_warnings.is_empty() => format!("loaded session '{}' — knobs + plugin state restored", name),
+                    Ok(()) => format!("loaded session '{name}' with warnings · {}", self.session_warnings.join(" · ")),
                     Err(e) => e.to_lowercase(),
                 }
             }
@@ -35592,6 +35591,27 @@ mod rig_switch_tests {
             && r.cc_map.iter().any(|m| m.cc == 11 && m.param == P_WARM)),
             "the engine keeps the binding after the rack add: {rules:?}");
         assert!(bound(&app), "and the app still shows it");
+    }
+
+    #[test]
+    fn incomplete_session_loads_warn_and_a_bad_binding_preserves_the_live_rack() {
+        let mut app = DemoApp::new_with_sink(None);
+        let mut s = crate::session::Session::new("Practice", Graph::demo_patch());
+        s.set_matrix(Some(serde_json::json!([{"invalid":true}])));
+        let before = app.base_graph.clone();
+        assert!(app.apply_session(&s).unwrap_err().to_string().contains("MIDI"));
+        assert_eq!(serde_json::to_value(before).unwrap(), serde_json::to_value(&app.base_graph).unwrap());
+        s.set_matrix(None);
+        s.load_warnings.push("Invalid time signature adjusted.".into());
+        let mut song = crate::setlist::Song::new("First song", vec![crate::setlist::Part::new("Part", vec![])]);
+        song.backing = Some("/no-such-show/missing.flac".into());
+        s.setlist.songs.push(song);
+        app.apply_session(&s).unwrap();
+        let status = app.exec_tool("get_status", &serde_json::json!({}));
+        assert!(status.contains("missing.flac") && status.contains("time signature"), "{status}");
+        assert!(app.song_checks().iter().any(|s| s.contains("time signature")));
+        app.apply_session(&crate::session::Session::new("New", Graph::default())).unwrap();
+        assert!(app.session_warnings.is_empty());
     }
 
     #[test]

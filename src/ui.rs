@@ -17217,13 +17217,19 @@ impl DemoApp {
         }
     }
 
-    /// Answer bridge/MCP requests for UI-owned tools with the SAME exec_tool
-    /// the in-app agent uses (rule 6 parity).
-    fn serve_ui_inbox(&mut self) {
-        if self.bus.is_none() { return; }
-        crate::bridge::UI_ATTACHED.store(true, std::sync::atomic::Ordering::Relaxed);
-        let incoming = crate::bridge::UI_INBOX.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
-        self.serve_ui_requests(incoming);
+    /// Take the batch *before* reading the publication, then apply edits.
+    /// A client may have just read a new file_id from get_status. Using
+    /// last frame's player would refuse a valid immediate loop or practice
+    /// request. Later arrivals wait for the next snapshot, even if occluded.
+    fn sync_engine_and_serve_inbox(&mut self) {
+        let incoming = self.bus.is_some().then(|| {
+            crate::bridge::UI_ATTACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::bridge::UI_INBOX.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+        });
+        self.sync_from_engine();
+        if let Some(batch) = incoming {
+            self.serve_ui_requests(batch);
+        }
     }
 
     fn serve_ui_requests(&mut self, incoming: Vec<crate::bridge::UiRequest>) {
@@ -33756,9 +33762,8 @@ impl DemoApp {
         self.follow_show();
         self.follow_show_presses();
         self.send_show_feedback();
-        self.serve_ui_inbox();
+        self.sync_engine_and_serve_inbox();
         self.poll_audio_doctor();
-        self.sync_from_engine();
         for main in &mut self._surge_main {
             if let Some(msg) = main.poll_recovery() {
                 self.plugin_msg = msg;
@@ -36672,6 +36677,43 @@ mod rig_switch_tests {
             .any(|r| r.keys.iter().any(|g| g.text() == "F10") && r.desc.text().contains("mixer"))
     }
 
+    #[test]
+    fn immediate_loop_after_status_sees_the_published_file_and_refuses_a_stale_one() {
+        let (mut app, _ctx) = two_rigs();
+        let (bus, mut drain) = crate::control::command_bus();
+        app.bus = Some(Arc::new(Mutex::new(bus)));
+        let snapshot = Arc::new(Mutex::new(crate::engine::GraphPub::default()));
+        app.graph_pub = Some(snapshot.clone());
+        app.player_request = Some((19, "active.flac".into()));
+        let ask = |app: &mut DemoApp| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let args = serde_json::json!({"action":"set_ab_loop","file_id":19,"start_seconds":0.2,"end_seconds":1.2});
+            app.pending_ui_requests.push((("transport".into(), args, tx),
+                std::time::Instant::now() + std::time::Duration::from_secs(4)));
+            app.sync_engine_and_serve_inbox();
+            rx.try_recv().unwrap()
+        };
+        {
+            let mut g = snapshot.lock().unwrap();
+            g.player = crate::engine::PlayerPub {
+                file: 19, loaded: true, duration: 3.0, source_sample_rate: 48000, ..Default::default()
+            };
+            g.player_rev = 1;
+        }
+        assert!(!app.player.loaded);
+        let answer = ask(&mut app);
+        assert!(answer.contains("set_ab_loop") && !answer.starts_with("error"), "{answer}");
+        {
+            let mut g = snapshot.lock().unwrap();
+            g.player.file = 20;
+            g.player_rev += 1;
+        }
+        assert!(ask(&mut app).starts_with("error"));
+        let mut files = vec![];
+        drain.drain(|c| if let Command::PlayerTransport { file, .. } = c { files.push(file); });
+        assert_eq!(files, vec![19]);
+    }
+
     /// #22: attached agents can start and stop backing tracks.
     #[test]
     fn play_file_and_stop_file_are_served_over_the_bridge() {
@@ -36681,7 +36723,7 @@ mod rig_switch_tests {
         let ask = |app: &mut DemoApp, tool: &str, args: serde_json::Value| {
             let (tx, rx) = std::sync::mpsc::channel();
             crate::bridge::UI_INBOX.lock().unwrap().push((tool.into(), args, tx));
-            app.serve_ui_inbox();
+            app.sync_engine_and_serve_inbox();
             rx.recv().unwrap()
         };
         let missing = ask(&mut app, "transport", serde_json::json!({"action": "play_file", "path": "/nonexistent/take.wav"}));
@@ -38530,7 +38572,7 @@ mod split_bpm_tests {
         app.bus = Some(Arc::new(Mutex::new(bus)));
         let (tx, rx) = std::sync::mpsc::channel();
         crate::bridge::UI_INBOX.lock().unwrap().push((crate::bridge::BEFORE_REMOTE_EDIT.into(), serde_json::json!({}), tx));
-        app.serve_ui_inbox();
+        app.sync_engine_and_serve_inbox();
         assert_eq!(rx.recv().unwrap(), "ok");
         assert_eq!(app.undo_past.len(), 1, "the pre-edit rack is on the undo stack");
         assert!(Command::Connect { id: 1, from: PortRef { node: 0, port: 0 }, to: PortRef { node: 1, port: 0 }, kind: CPortKind::Midi }.is_rack_edit());

@@ -333,6 +333,8 @@ removing the strip releases the notes that travelled through it. Save the rack
 to keep the plugin selection and settings. The destination machine needs the
 same plugin installed.
 
+![A CLAP MIDI strip between Keys and two pianos, with CC 80 on Delay A’s ping-pong switch](shots/clap-midi-strip.png)
+
 For MCP, inspect `midi_fx` and pass the chosen `plugin_id` (CLAP) or `uri`
 (LV2) to `patch` with `action="add_node"` and `kind="midi_fx"`. Use the
 parameter IDs returned by `inspect` once the worker has loaded.

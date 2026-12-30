@@ -19,6 +19,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::audio_out::OutputDevice;
 
 mod clock;
+mod fallback;
+mod scheduling;
 
 /// User-selectable audio backend preference (persisted in `config.json` as
 /// `audio_backend` and overridable via `KABELSALAT_AUDIO_BACKEND`).
@@ -151,6 +153,7 @@ pub enum OutputStream {
 /// Result of opening a live output stream.
 pub struct OpenedStream {
     pub stream: OutputStream,
+    render_thread: scheduling::Thread,
     pub backend: ActiveBackend,
     pub sample_rate: f64,
     pub buffer_frames: u32,
@@ -228,84 +231,11 @@ fn open_stream_inner(
         AudioBackendChoice::Alsa => {
             open_alsa(target_device, expected_rate, buffer_frames, render, on_error)
         }
-        AudioBackendChoice::Auto => {
-            // Wrap callbacks so we can retry across backends without moving them on error.
-            let render = Arc::new(Mutex::new(render));
-            let on_error = Arc::new(Mutex::new(on_error));
-            let mut errs = Vec::new();
-
-            let pw_render = render.clone();
-            let pw_err = on_error.clone();
-            match open_pipewire(
-                target_device,
-                expected_rate,
-                buffer_frames,
-                Box::new(move |buf, ch, lat| {
-                    if let Ok(mut f) = pw_render.try_lock() {
-                        f(buf, ch, lat);
-                    } else {
-                        buf.fill(0.0);
-                    }
-                }),
-                Box::new(move |msg| {
-                    if let Ok(mut f) = pw_err.try_lock() {
-                        f(msg);
-                    }
-                }),
-            ) {
-                Ok(opened) => return Ok(opened),
-                Err(e) => errs.push(format!("PipeWire: {e}")),
-            }
-
-            let jack_render = render.clone();
-            let jack_err = on_error.clone();
-            match open_jack(
-                target_device,
-                expected_rate,
-                buffer_frames,
-                Box::new(move |buf, ch, lat| {
-                    if let Ok(mut f) = jack_render.try_lock() {
-                        f(buf, ch, lat);
-                    } else {
-                        buf.fill(0.0);
-                    }
-                }),
-                Box::new(move |msg| {
-                    if let Ok(mut f) = jack_err.try_lock() {
-                        f(msg);
-                    }
-                }),
-            ) {
-                Ok(opened) => return Ok(opened),
-                Err(e) => errs.push(format!("JACK: {e}")),
-            }
-
-            let alsa_render = render;
-            let alsa_err = on_error;
-            match open_alsa(
-                target_device,
-                expected_rate,
-                buffer_frames,
-                Box::new(move |buf, ch, lat| {
-                    if let Ok(mut f) = alsa_render.try_lock() {
-                        f(buf, ch, lat);
-                    } else {
-                        buf.fill(0.0);
-                    }
-                }),
-                Box::new(move |msg| {
-                    if let Ok(mut f) = alsa_err.try_lock() {
-                        f(msg);
-                    }
-                }),
-            ) {
-                Ok(opened) => Ok(opened),
-                Err(e) => {
-                    errs.push(format!("ALSA: {e}"));
-                    anyhow::bail!("no audio backend available ({})", errs.join("; "))
-                }
-            }
-        }
+        AudioBackendChoice::Auto => fallback::open(render, on_error, |backend, render, error| match backend {
+            ActiveBackend::PipeWire => open_pipewire(target_device, expected_rate, buffer_frames, render, error),
+            ActiveBackend::Jack => open_jack(target_device, expected_rate, buffer_frames, render, error),
+            ActiveBackend::Alsa => open_alsa(target_device, expected_rate, buffer_frames, render, error),
+        }),
     }
 }
 
@@ -546,7 +476,7 @@ struct PwState {
     sample_rate: f64,
     state: Arc<AtomicI32>,
     last_err: Arc<Mutex<Option<String>>>,
-    pinned: bool,
+    setup: scheduling::Setup,
     clock: clock::Clock,
     /// Channels of the stream's format (#399).
     channels: usize,
@@ -608,11 +538,7 @@ extern "C" fn pw_process_cb(data: *mut c_void) {
     if st.stream.is_null() {
         return;
     }
-    if !st.pinned {
-        st.pinned = true;
-        pin_current_thread_to_p_cores();
-        crate::bridge::record_current_thread_rt();
-    }
+    st.setup.on_callback();
     unsafe {
         let pw_buf = (st.api.pw_stream_dequeue_buffer)(st.stream);
         if pw_buf.is_null() {
@@ -788,6 +714,7 @@ fn open_pipewire_inner(
         let last_err = Arc::new(Mutex::new(None));
         let graph_clock = clock::Clock::default();
         let clock = graph_clock.counts.clone();
+        let (setup, render_thread) = scheduling::prepare(rate_u32);
         let state_ptr = Box::into_raw(Box::new(PwState {
             clock: graph_clock,
             api,
@@ -798,7 +725,7 @@ fn open_pipewire_inner(
             sample_rate,
             state: state_flag.clone(),
             last_err: last_err.clone(),
-            pinned: false,
+            setup,
             channels,
         }));
 
@@ -886,6 +813,7 @@ fn open_pipewire_inner(
         );
 
         Ok(OpenedStream {
+            render_thread,
             stream: OutputStream::PipeWire(pw_stream),
             backend: ActiveBackend::PipeWire,
             sample_rate,
@@ -1003,7 +931,7 @@ struct JackState {
     render: RenderCb,
     on_error: ErrorCb,
     shutdown: AtomicBool,
-    pinned: bool,
+    setup: scheduling::Setup,
 }
 
 unsafe impl Send for JackState {}
@@ -1016,11 +944,7 @@ extern "C" fn jack_process_cb(nframes: u32, arg: *mut c_void) -> c_int {
     if st.shutdown.load(Ordering::Relaxed) {
         return 0;
     }
-    if !st.pinned {
-        st.pinned = true;
-        pin_current_thread_to_p_cores();
-        crate::bridge::record_current_thread_rt();
-    }
+    st.setup.on_callback();
     let n = nframes as usize;
     if n == 0 {
         return 0;
@@ -1166,6 +1090,7 @@ fn open_jack(
         }
 
         let scratch_frames = (buf as usize).max(8192);
+        let (setup, render_thread) = scheduling::prepare(sr as u32);
         let state_ptr = Box::into_raw(Box::new(JackState {
             api,
             out_l,
@@ -1175,7 +1100,7 @@ fn open_jack(
             render,
             on_error,
             shutdown: AtomicBool::new(false),
-            pinned: false,
+            setup,
         }));
 
         (api.set_process_callback)(client, jack_process_cb, state_ptr as *mut c_void);
@@ -1222,6 +1147,7 @@ fn open_jack(
         );
 
         Ok(OpenedStream {
+            render_thread,
             stream: OutputStream::Jack(JackStream {
                 api,
                 client,
@@ -1379,34 +1305,14 @@ fn open_alsa(
         buffer_frames,
         buffer_frames as f64 / sample_rate * 1000.0,
     );
-    let mut rt_tried = false;
-    let mut _rt_handle: Option<audio_thread_priority::RtPriorityHandle> = None;
+    let (mut setup, render_thread) = scheduling::prepare(sample_rate as u32);
     let stream = device.build_output_stream(
         config,
         move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
             let d = ts.playback.duration_since(ts.callback);
             let lat_ns = (!d.is_zero()).then_some(d.as_nanos() as u64);
-            // One-time realtime promotion via rtkit (first callback only, rule 29).
-            if !rt_tried {
-                rt_tried = true;
-                pin_current_thread_to_p_cores();
-                if std::env::var_os("KABELSALAT_NO_RT").is_none() {
-                    match audio_thread_priority::promote_current_thread_to_real_time(
-                        sample_rate as u32,
-                        sample_rate as u32,
-                    ) {
-                        Ok(h) => {
-                            _rt_handle = Some(h);
-                            eprintln!("audio: render thread promoted to realtime (rtkit)");
-                        }
-                        Err(e) => {
-                            eprintln!("audio: realtime promotion unavailable ({e}); running at normal priority");
-                        }
-                    }
-                }
-                crate::bridge::record_current_thread_rt();
-            }
+            setup.on_callback();
             render(data, ch, lat_ns);
         },
         move |e: cpal::Error| {
@@ -1416,6 +1322,7 @@ fn open_alsa(
     )?;
     stream.play()?;
     Ok(OpenedStream {
+        render_thread,
         stream: OutputStream::Alsa(stream),
         backend: ActiveBackend::Alsa,
         sample_rate,
@@ -1435,48 +1342,6 @@ pub(crate) fn alsa_fault(kind: cpal::ErrorKind, msg: String) -> StreamFault {
     }
 }
 
-/// Pin the current (audio render) thread to the fastest CPU cores on
-/// heterogeneous systems (e.g. Apple M1 Firestorm P-cores vs Icestorm E-cores).
-pub(crate) fn pin_current_thread_to_p_cores() {
-    #[cfg(target_os = "linux")]
-    {
-        let mut freqs: Vec<(usize, u64)> = Vec::new();
-        for cpu in 0..libc::CPU_SETSIZE as usize {
-            let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
-            let Ok(s) = std::fs::read_to_string(&p) else { continue };
-            if let Ok(f) = s.trim().parse::<u64>() {
-                freqs.push((cpu, f));
-            }
-        }
-        let Some(max_f) = freqs.iter().map(|&(_, f)| f).max() else { return };
-        let Some(min_f) = freqs.iter().map(|&(_, f)| f).min() else { return };
-        if max_f <= min_f {
-            return;
-        }
-        let p_cores: Vec<usize> = freqs
-            .iter()
-            .filter(|&&(_, f)| f == max_f)
-            .map(|&(c, _)| c)
-            .collect();
-        if p_cores.is_empty() {
-            return;
-        }
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut set);
-            for &c in &p_cores {
-                libc::CPU_SET(c, &mut set);
-            }
-            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
-                eprintln!(
-                    "audio: pinned render thread to P-cores {p_cores:?} ({} MHz)",
-                    max_f / 1000
-                );
-            }
-        }
-    }
-}
-
 /// CLI self-test (`kabelsalat audio-backend-test`): verifies that native
 /// PipeWire creates a real `kabelsalat` audio node in PipeWire and runs audio
 /// callbacks cleanly, and verifies ALSA playback + JACK availability.
@@ -1488,21 +1353,14 @@ pub fn run_test() -> anyhow::Result<()> {
     let pw_errs = Arc::new(AtomicU64::new(0));
     let cbs = pw_cbs.clone();
     let errs = pw_errs.clone();
-    let mut phase = 0.0f64;
     let opened = open_stream(
         AudioBackendChoice::PipeWire,
         None,
         Some(48000.0),
         256,
-        Box::new(move |buf, ch, _| {
+        Box::new(move |buf, _, _| {
             cbs.fetch_add(1, Ordering::Relaxed);
-            for frame in buf.chunks_mut(ch) {
-                phase = (phase + 440.0 / 48000.0).fract();
-                let s = (phase * std::f64::consts::TAU).sin() as f32 * 0.01;
-                for x in frame {
-                    *x = s;
-                }
-            }
+            buf.fill(0.0);
         }),
         Box::new(move |e| {
             errs.fetch_add(1, Ordering::Relaxed);
@@ -1526,6 +1384,7 @@ pub fn run_test() -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(300));
     let n_cb = pw_cbs.load(Ordering::Relaxed);
     let n_err = pw_errs.load(Ordering::Relaxed);
+    println!("PipeWire: render realtime={:?}", opened.render_realtime());
     drop(opened);
     println!("PipeWire: node_seen={node_seen}, callbacks={n_cb}, errors={n_err}");
     anyhow::ensure!(node_seen, "PipeWire did not list a 'kabelsalat' node");
@@ -1551,6 +1410,7 @@ pub fn run_test() -> anyhow::Result<()> {
     assert_eq!(opened.backend, ActiveBackend::Alsa);
     std::thread::sleep(Duration::from_millis(250));
     let n_alsa = alsa_cbs.load(Ordering::Relaxed);
+    println!("ALSA: render realtime={:?}", opened.render_realtime());
     drop(opened);
     println!("ALSA: callbacks={n_alsa}");
     anyhow::ensure!(n_alsa > 0, "ALSA stream ran 0 callbacks");

@@ -15,9 +15,10 @@ anyhow = "1.0.104"
 clack-extensions = { version = "0.2.0", features = ["all-extensions", "clack-host"] }
 clack-host = "0.2.0"
 cpal = "0.18.2"
-# rtkit (D-Bus) realtime promotion of the audio callback thread: cpal skips
-# RT for pipewire-alsa (IOPLUG) devices, so the app promotes it itself.
+# Worker realtime priority and RTKit CPU limits. Use the same D-Bus library
+# to request priority for a driver thread by kernel ID from outside process().
 audio_thread_priority = { version = "0.35.1", features = ["with_dbus"] }
+dbus = "0.6.5"
 # AccessKit exposes standard widgets and the custom rack controls to AT-SPI.
 eframe = { version = "0.37.0", default-features = false, features = [
     "accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "wgpu", "x11",

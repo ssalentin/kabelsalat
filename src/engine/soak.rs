@@ -575,6 +575,10 @@ fn exercise(o: &Options, meta: &mut serde_json::Value, stats: &mut Stats) -> Res
                 std::thread::sleep(Duration::from_millis(4));
             }
             check.finish(n, stats)?;
+            if let Some(device) = &stream.device {
+                meta["host_policy"] = json!(device.render_policy());
+                meta["host_realtime"] = json!(device.render_realtime());
+            }
             stats.sample(start, &workers, &faults, &stream);
             write_report(&o.dir, meta, stats, "running", None)?;
             println!(

@@ -275,8 +275,13 @@ all-dark Hurricane editorial theme (`docs/design-reference-analysis.md`,
 
 ### Threading & realtime safety
 
-- **Audio callback thread:** promoted to realtime via `audio_thread_priority`
-  (`rtkit`/D-Bus). Each sandbox worker requests realtime priority for
+- **Audio callback thread.** The driver publishes its rendering thread ID on
+  the first callback. A helper checks the scheduler, requests realtime
+  priority through RTKit for a normal thread and finds the fastest cores
+  within the existing affinity. `KABELSALAT_NO_RT` disables the request.
+  Automatic backend selection transfers the callbacks between attempts.
+  Only the active driver owns them while rendering. Each sandbox worker
+  requests realtime priority for
   its own audio thread. RTKit can refuse individual requests. The render
   path uses bounded waits and counts missed plugin deadlines separately
   from device xruns. The [live input probe](STAGE-BENCH.md#captured-ewi-input)

@@ -386,6 +386,7 @@ fn run_pass(o: &Options, s: &Session, events: &[Event], required: &[NodeId]) -> 
         "device":stream.device_label,"quantum":clock.map_or(stream.buffer_frames as u64, |c| c.quantum),"sample_rate":stream.sample_rate,
         "requested_frames":o.buffer,"render_max_us":stats.render_max_ns.load(Relaxed) as f64 / 1000.,
         "budget_overruns":over_budget,"workers":workers,"nodes_not_timed":untimed,
+        "host_policy":stream.render_policy(),"host_realtime":stream.render_realtime(),
         "pipewire_clock_samples":samples,"recoveries":recoveries,
         "plugin_late_blocks":late,"xruns":xruns,"events":next,"voices":voices,"worker_failed":failed_worker,
         "source_device_id":o.input,"engine_port":port,"disconnected":stats.lost.load(Relaxed)});

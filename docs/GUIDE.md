@@ -1390,7 +1390,11 @@ A plugin can miss its deadline while the device reports zero xruns. If
 one sound cuts out, check the per-unit times and the late plugin count.
 Realtime priority for the main audio thread does not guarantee it for
 every plugin worker. The [automated input check](STAGE-BENCH.md#captured-ewi-input)
-records the worker policies and render times after loading the saved sounds.
+records the host and worker policies and render times after loading the saved sounds.
+If the driver leaves its audio thread at normal priority, the app requests
+realtime scheduling from RTKit at startup. When RTKit is unavailable, the
+stream continues at its existing priority. Set `KABELSALAT_NO_RT=1` to skip
+the app’s priority requests. The driver can still apply its own policy.
 
 <p align="center"><img src="shots/audio-doctor.png" width="85%" alt="Settings → Audio → Audio Doctor showing PipeWire, realtime priority, CPU governor, USB autosuspend, buffer and xrun checks"/></p>
 

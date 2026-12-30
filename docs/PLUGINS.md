@@ -57,7 +57,15 @@ also checks memory growth, timing and worker survival.
   before any editor opened. With a controlled channel 8 input at 256 frames,
   the mapped 12 seconds had two late blocks and three xruns. The unmapped
   run had one xrun. Three of eight workers lacked realtime priority. The
-  timing check failed. The physical EWI input still needs verification.
+  timing check failed.
+- **Wind-controller startup on the M1.** With
+  [36eac3e](https://github.com/ssalentin/kabelsalat/commit/36eac3e1407b30fa2cc0d700ae8c48d026c193c0)
+  loading saved patches on the first attempt, all eight workers stayed
+  at realtime priority in all four passes. The two 512-frame passes had
+  zero xruns, late blocks or render overruns. At 256 frames, the mapped
+  pass was clean. The unmapped pass had one xrun and two render overruns.
+  Both settings used the same controlled events. The physical EWI input
+  still needs verification on [#264](https://github.com/ssalentin/kabelsalat/issues/264).
 - **x86_64 inventory.** The Dell OptiPlex had Realtek audio and a Wayland
   desktop. The ThinkPad T480 had HDA and USB audio. Neither had hardware
   MIDI or a bench declaration. The full audio, MIDI, setlist and editor

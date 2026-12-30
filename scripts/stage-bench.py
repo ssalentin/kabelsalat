@@ -392,6 +392,8 @@ def live_result(name, output, policies):
         require(run["events"] > 0 and run["frames"] >= 60 * run["sample_rate"] * 0.99 and run["quantum"] > 0,
                 "missing MIDI or audio callbacks")
     if name == "dexed":
+        require(value.get("host_realtime") is True and value.get("host_policy") in (os.SCHED_RR, os.SCHED_FIFO),
+                "render thread not observed at RT priority during Dexed playback")
         active = [v for v in value["voices"] if v["plugin_id"] == "com.digital-suburban.dexed" and v["peak"] > 1e-5]
         require(active, "no active Dexed voice")
         for v in active:

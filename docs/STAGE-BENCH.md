@@ -39,7 +39,7 @@ still run when a device is missing. Each ticket lists its blocked checks.
 | [#486](https://github.com/ssalentin/kabelsalat/issues/486) | Both directions of the same MOTU M2. Verify input batches from `pw-record` and playback callbacks. The isolated monitor loop must return at least 16 passes with a median under 40 ms. The report records quantum, rate, attempt and ring counters. |
 | [#488](https://github.com/ssalentin/kabelsalat/issues/488) | At least two hardware ALSA MIDI outputs. Run the seven-event short-write regression and observe Start, Stop and Continue with zero dropped events on the clock probe. |
 | [#525](https://github.com/ssalentin/kabelsalat/issues/525) | Both preceding checks on the same setup. |
-| [#498](https://github.com/ssalentin/kabelsalat/issues/498) | Physical PipeWire output, RealtimeKit and Dexed. Require realtime host and worker, zero late blocks out of 1,500 in the sandbox load test and 60 seconds of active Dexed with zero late blocks and xruns. The runner matches `ps` to the live probe's worker PID and parent PID and checks its audio thread for RR or FF. |
+| [#498](https://github.com/ssalentin/kabelsalat/issues/498) | Physical PipeWire output, RealtimeKit and Dexed. Require realtime host and worker, zero late blocks out of 1,500 in the sandbox load test and 60 seconds of active Dexed with zero late blocks and xruns. The runner matches `ps` to the live probe's worker PID and parent PID and checks its audio thread for RR or FF. The actual Dexed render thread must also run at realtime priority. |
 | [#511](https://github.com/ssalentin/kabelsalat/issues/511) | Wayland on Sway, Niri or Hyprland with `wtype` and `grim -T`. Run the rack layout regressions, save two presets by keyboard and open Saved racks. The script checks focus before each action and records both window buffers for vision review. |
 | [#218](https://github.com/ssalentin/kabelsalat/issues/218) | Verify opt-in feedback, exact CC messages, echo handling and target changes. A private ALSA port disconnects and reconnects twice. It receives the latest value once per reconnect. No commands go to a physical controller. |
 | [#264](https://github.com/ssalentin/kabelsalat/issues/264) | Saved Starbreath session, original MIDI capture, connected EWI input and physical PipeWire output. Compare the same input with and without its breath mapping before opening an editor. |
@@ -139,6 +139,9 @@ stage setting, use a fresh output directory and add `--ewi-buffer 512`.
 The equivalent direct probe accepts `live-input-test --buffer 512`.
 Each report distinguishes the request from the negotiated quantum. The
 render deadline follows the actual number of frames in each callback.
+`host_policy` and `host_realtime` describe the driver thread that rendered
+the audio. The live input probe and the four-hour set read its scheduler
+directly. A missing measurement is shown as `null`.
 A late block, a render overrun, an xrun or a worker restart fails the run.
 
 For each sandbox worker the private report pairs the node number with its

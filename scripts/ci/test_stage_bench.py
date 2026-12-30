@@ -46,7 +46,7 @@ sample rate: 48000 Hz, quantum: 512 frames
 input frames: 288000, output frames: 288000, seconds: 6.000
 ring: 0 dropped (full), 0 starved (empty), 6 drift corrections, fill 1554
 audio-in-test: OK"""
-LIVE = dict(seconds=60, plugin_late_blocks=0, xruns=0, passed=True, frames=2_880_000, events=22, quantum=256,
+LIVE = dict(host_realtime=True, host_policy=os.SCHED_RR, seconds=60, plugin_late_blocks=0, xruns=0, passed=True, frames=2_880_000, events=22, quantum=256,
             pipewire_clock_samples=11250, blocks=11250, device=MOTU["name"], budget_overruns=0, render_max_us=1263,
             backend="pipewire", worker_failed=False, disconnected=False, sample_rate=48_000)
 CAPTURE = [{"ms": 0, "bytes": [0xb7, 2, 91]}, {"ms": 2, "bytes": [0x97, 64, 80]},
@@ -432,6 +432,10 @@ class BenchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.evaluate("dexed", json.dumps(result), 0, policy)
         bench.evaluate("dexed", json.dumps(result), 0, {143: {"class": "RR"}})
+        for rt, policy in [(False, os.SCHED_OTHER), (None, None), (True, os.SCHED_OTHER)]:
+            data = dict(result, host_realtime=rt, host_policy=policy)
+            with self.assertRaisesRegex(ValueError, "render thread"):
+                bench.evaluate("dexed", json.dumps(data), 0, {143: {"class": "RR"}})
         for samples in (None, 0, 1, 200):
             with self.assertRaisesRegex(ValueError, "clock"):
                 bench.evaluate("dexed", json.dumps(dict(result, pipewire_clock_samples=samples)), 0, {143: {"class": "RR"}})

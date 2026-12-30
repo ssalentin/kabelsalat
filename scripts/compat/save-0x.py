@@ -72,9 +72,14 @@ def generate(tag):
         assert MAIN in main.read_text()
         main.write_text(main.read_text().replace(MAIN, MAIN + DISPATCH, 1))
         first = tag == "v0.1.0"
+        later = "" if first else LATER
+        # The old UI always stored the master target, even when off. Constructing
+        # Session directly leaves it absent and misses the real player format.
+        if "pub master_target:" in (src / "src/session.rs").read_text():
+            later += "    session.master_target = Some(crate::meter::MasterTarget::OFF);\n"
         with (src / "src/ui.rs").open("a") as ui:
             ui.write(WRITER.replace("SCALE", "" if first else "scale: Default::default(),")
-                     .replace("LATER", "" if first else LATER))
+                     .replace("LATER", later))
         env = dict(os.environ, CARGO_TARGET_DIR=str(WORK / "build"),
                    CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_OPT_LEVEL="0",
                    CARGO_PROFILE_DEV_INCREMENTAL="false")

@@ -431,6 +431,14 @@
       "collapsed": false
     }
   ],
+  "master_target": {
+    "lufs": null,
+    "gain_db": 0.0,
+    "before_lufs": null,
+    "guard_db": 0.0,
+    "last_point": null,
+    "limited": false
+  },
   "setlist": {
     "songs": [
       {

@@ -1306,6 +1306,12 @@ A CLAP MIDI strip or a toggle mapping needs session format 5. If a session
 comes from a newer format, update the app before opening it. Check any
 reported missing audio, plugin state or repaired routing before playing a show.
 
+Sessions from 0.2 through 0.4 can include older mixer settings. The app
+reports any active loudness target or trim it can no longer apply. A bus
+that used a separate sound card opens muted so it stays out of the main
+mix. Assign its channel and level in **Stage outputs**. Opening the session
+leaves the original files unchanged.
+
 Ordinary saves keep external tracks at their original absolute paths.
 To make a portable copy, open the session menu, enter a fresh name and click
 [**Save with audio**](shots/session-audio.png). Use the open name to collect

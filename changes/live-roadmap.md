@@ -19,4 +19,5 @@
 - Preserve the MIDI channel and breath data through mapped wind-controller input and release held notes on strip overflow.
 - Measure monitoring latency through the intended PipeWire sink and count missed graph cycles. Brief scheduling stalls no longer force a healthy plugin to reload.
 - Find CLAP note effects and LV2 controls through MCP when running headless or connected to the app.
+- Open sessions saved with the old loudness settings. Buses that used separate audio devices stay muted until reassigned.
 - Redraw stationary rack dials and sockets faster while keeping their controls and meters live.

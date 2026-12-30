@@ -21,7 +21,10 @@ The original serializer, graph and data types compiled unchanged.
 The fixture uses the six-unit demo graph, eight cables, two Surge XT
 instruments, delay mix 0.375 and a CC 74 binding on hardware input 2,
 channel 6. Starting in 0.2 it also includes the Stage left rack, pan −0.25
-and two parts of First song. The test checks the restored values and a
+and two parts of First song. In 0.2 through 0.4, saving from the app also
+wrote the master loudness settings even when disabled. The fixtures include
+that field. A session constructed with only the graph would miss it.
+The test checks the restored values and a
 save/load round trip. A second test exercises every intermediate format,
 even if it shipped only in development builds.
 
@@ -29,6 +32,7 @@ even if it shipped only in development builds.
 python3 scripts/compat/save-0x.py --check
 cargo test --locked --bin kabelsalat released_sessions
 cargo test --locked --bin kabelsalat all_intermediate_formats
+cargo test --locked --bin kabelsalat session::legacy::
 ```
 
 After each new 0.x tag, run `python3 scripts/compat/save-0x.py v0.X.Y`

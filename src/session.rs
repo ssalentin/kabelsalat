@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod backings;
+mod legacy;
 
 use crate::control::{
     name_bytes, AudioInChannel, DspKind, EdgeId, Graph, NodeId, NodeKind,
@@ -881,6 +882,8 @@ impl Session {
             strip_order: self.strip_order.clone(),
             strip_knobs: self.strip_knobs.clone(),
             sends: self.sends.clone(),
+            bus_outs: Vec::new(),
+            master_target: None,
             out_routes: self.out_routes.clone(),
             master_mute: self.master_mute,
             rack_locked: self.rack_locked,
@@ -937,8 +940,9 @@ impl Session {
         // v1: byte-array plugin ids and the old keyboard pin are migrated
         // by ClapId and rig_types_of. Formats 2–5 are additive. Defaults
         // on the typed fields supply the semantics of each earlier format.
-        let manifest: SessionFile = serde_json::from_str(&text)
+        let mut manifest: SessionFile = serde_json::from_str(&text)
             .map_err(|e| anyhow::anyhow!("Cannot read {kind} format {format} in {}: {e}", manifest_path.display()))?;
+        let legacy_warnings = manifest.migrate_outputs()?;
         let states = read_state_files(package, &manifest.states, kind, read)?;
         let rig_types = rig_types_of(&manifest);
         let mut setlist = manifest.setlist;
@@ -955,6 +959,7 @@ impl Session {
             if saved_setlist.active != setlist.active { load_warnings.push("Invalid setlist position adjusted.".into()); }
             if load_warnings.is_empty() { load_warnings.push("Duplicate or unsupported Show controls adjusted.".into()); }
         }
+        load_warnings.extend(legacy_warnings);
         let has_node: Vec<NodeId> = manifest.graph.nodes.iter().map(|n| n.id).collect();
         let time_sig = manifest.time_signature.map(|s| crate::transport::TimeSig::normalized(s.num, s.den));
         if time_sig != manifest.time_signature { load_warnings.push("Invalid time signature adjusted.".into()); }
@@ -1148,6 +1153,12 @@ struct SessionFile {
     /// Sends into aux buses (issue #5); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sends: Vec<crate::control::AuxSend>,
+    // The 0.2–0.4 UI serialized the master target even while disabled.
+    // Read the two retired fields explicitly so unrelated keys still fail.
+    #[serde(default, skip_serializing)]
+    master_target: Option<legacy::MasterTarget>,
+    #[serde(default, skip_serializing)]
+    bus_outs: Vec<legacy::BusOut>,
     /// The stage output matrix (#399); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     out_routes: Vec<crate::control::OutRoute>,
@@ -2154,7 +2165,7 @@ mod tests {
 
     /// Test packages live under the cargo target dir (never /tmp — small
     /// tmpfs on this machine); fall back to the repo target dir.
-    fn test_dir(tag: &str) -> PathBuf {
+    pub(super) fn test_dir(tag: &str) -> PathBuf {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));

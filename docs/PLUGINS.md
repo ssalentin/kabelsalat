@@ -11,9 +11,10 @@ Use **Check setlist** in the app to compare the live set with the plugins it fou
   Six Sines and Surge XT. It passed 74 LV2 editors before failing on
   Carla's direct-access UI ([#487](https://github.com/ssalentin/kabelsalat/issues/487)).
 - `editor-test` and `lv2-ui-test` now open LV2 editors requiring instance
-  or data access in the same sandbox worker as the DSP. A headless fixture
-  rejects invalid access and exercises the worker. A desktop run with
-  Carla is still needed to verify that particular editor.
+  or data access in the same sandbox worker as the DSP. On aarch64 under
+  Xvfb, `editor-test` opened all nine Carla 2.5.10 LV2 editors, including
+  Big Meter and MIDI Pattern. This verifies the editor lifecycle only.
+  Input-only meters still cannot be used as audio inserts.
 - CLAP note effects are discoverable. Hosting them is tracked in
   [#115](https://github.com/ssalentin/kabelsalat/issues/115).
 - Full x86_64 stage hardware verification is tracked in

@@ -26416,8 +26416,7 @@ impl DemoApp {
         let first_shape = rp.add(Shape::Noop);
         rp.set_opacity(self.load_fade);
         self.rack_meshes.get_mut().begin(&rp, self.xf, !self.flipping && ui.is_enabled());
-        rp.rect_filled(rack, self.rack_chrome.radius, theme::RACK_BAY);
-        rp.rect_stroke(rack, self.rack_chrome.radius, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside);
+        self.rack_meshes.get_mut().panel(&rp, rack, self.rack_chrome.radius, theme::RACK_BAY, Stroke::new(1.0, theme::RAIL_EDGE));
 
         if self.xf.sy > 0.04 {
             self.draw_rails(&rp);
@@ -28573,7 +28572,7 @@ impl DemoApp {
             // Drag/selected = 2px accent inset keyline; Agent = teal keyline.
             let ht = self.unit_hover.get(ui).copied().unwrap_or(0.0);
             let face_col = if bypassed { theme::PAPER_SINK } else { mix(theme::UNIT_FACE, theme::UNIT_FACE_HOVER, ht) };
-            painter.rect_filled(sr, 2.0, face_col);
+            self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, face_col, Stroke::NONE);
             if !bypassed {
                 let top_a = self.xf.p(r.left_top().to_vec2() + Vec2::new(2.0, 1.0));
                 let top_b = self.xf.p(r.right_top().to_vec2() + Vec2::new(-2.0, 1.0));
@@ -28660,7 +28659,8 @@ impl DemoApp {
                 // interactive state without shadows — DeepSeek review fix).
                 let rule = mix(BORDER, theme::ACCENT, ht);
                 let base_a = if bypassed { 0.22 } else { 0.3 };
-                painter.rect_stroke(sr, 2.0, Stroke::new(1.0, alpha(rule, base_a + (1.0 - base_a) * ht)), egui::StrokeKind::Inside);
+                let stroke = Stroke::new(1.0, alpha(rule, base_a + (1.0 - base_a) * ht));
+                self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, Color32::TRANSPARENT, stroke);
             }
 
             if let Some(badge) = self.bypass_badge_rect(ui) {
@@ -31377,7 +31377,8 @@ impl DemoApp {
             let agent_t = self.agent_activity.node_alpha(u.node_id, self.ui_time);
             let pulse = self.agent_activity.node_pulse(u.node_id, self.ui_time, self.reduce_motion);
             let ht = self.unit_hover.get(ui).copied().unwrap_or(0.0);
-            painter.rect_filled(sr, 2.0, if bypassed { theme::PAPER_SINK } else { mix(theme::UNIT_FACE, theme::UNIT_FACE_HOVER, ht) });
+            let face_col = if bypassed { theme::PAPER_SINK } else { mix(theme::UNIT_FACE, theme::UNIT_FACE_HOVER, ht) };
+            self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, face_col, Stroke::NONE);
             if !bypassed {
                 let top_a = self.xf.p(r.left_top().to_vec2() + Vec2::new(2.0, 1.0));
                 let top_b = self.xf.p(r.right_top().to_vec2() + Vec2::new(-2.0, 1.0));
@@ -31394,7 +31395,8 @@ impl DemoApp {
                 // interactive state without shadows — DeepSeek review fix).
                 let rule = mix(BORDER, theme::ACCENT, ht);
                 let base_a = if bypassed { 0.22 } else { 0.3 };
-                painter.rect_stroke(sr, 2.0, Stroke::new(1.0, alpha(rule, base_a + (1.0 - base_a) * ht)), egui::StrokeKind::Inside);
+                let stroke = Stroke::new(1.0, alpha(rule, base_a + (1.0 - base_a) * ht));
+                self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, Color32::TRANSPARENT, stroke);
             }
             let active = dragging || unit_selected;
             let base_col = unit_category_color(u);
@@ -31463,7 +31465,7 @@ impl DemoApp {
                 // never through its glyphs ("L" read as "WARM" in review).
                 if jw > 0.0 && self.text_alpha > 0.01 {
                     let plate = Rect::from_min_size((c + Vec2::new(-jw / 2.0 - 3.0, 16.0)).to_pos2(), Vec2::new(jw + 6.0, jh + 2.0));
-                    painter.rect_filled(self.xf.rect(plate), 2.0, alpha(plate_bg, self.text_alpha));
+                    self.rack_meshes.borrow_mut().panel(painter, self.xf.rect(plate), 2.0, alpha(plate_bg, self.text_alpha), Stroke::NONE);
                 }
                 self.text_tracked(painter, c + Vec2::new(-jw / 2.0, 17.0), &j.label_g, if bypassed { alpha(SUBTEXT, 0.55) } else { SUBTEXT });
             }
@@ -31673,15 +31675,16 @@ impl DemoApp {
             // Sample the existing arc table so marks follow a moving cord.
             if c.kind == PortKind::Midi && c.total_len > 0.0 {
                 let bands = ((c.total_len * xf.sx.abs() / 36.0).round() as usize).clamp(1, 64);
+                let band_stroke = Stroke::new(2.2, alpha(theme::PAPER_SINK, a));
                 for i in 0..bands {
                     let t = (i as f32 + 0.5) / bands as f32;
                     if t >= draw_t { break; }
-                    let (j, _) = c.arc_seg(t);
-                    let dir = xf.p(c.pts[j + 1].to_vec2()) - xf.p(c.pts[j].to_vec2());
+                    let (j, f) = c.arc_seg(t);
+                    let (start, end) = (c.pts[j], c.pts[j + 1]);
+                    let dir = xf.p(end.to_vec2()) - xf.p(start.to_vec2());
                     let normal = dir.normalized().rot90() * (width * 0.5);
-                    let center = xf.p(c.point_at_arc(t).to_vec2());
-                    painter.line_segment([center-normal, center+normal],
-                        Stroke::new(2.2, alpha(theme::PAPER_SINK, a)));
+                    let center = xf.p((start + (end - start) * f).to_vec2());
+                    painter.line_segment([center - normal, center + normal], band_stroke);
                 }
             }
         }
@@ -31742,17 +31745,19 @@ impl DemoApp {
                     self.ell(painter, c, 16.0, alpha(kind.color(), disc_a), Stroke::NONE);
                 }
                 if covered { continue; }
-                self.ell(painter, c, 7.2, theme::PAPER_SINK,
-                    Stroke::new(1.6, if hovered { mix(theme::KNOB_RIM, WHITE, 0.35) } else { theme::KNOB_RIM }));
                 // Center terminal: audio round, MIDI square (§3 separability).
-                let ta = alpha(kind.color(), if compat || hovered || traced_end { 1.0 } else { 0.8 });
-                match kind {
-                    PortKind::Audio => self.ell(painter, c, 2.5, ta, Stroke::NONE),
-                    PortKind::Midi => {
-                        painter.rect_filled(
-                            xf.rect(Rect::from_center_size(c.to_pos2(), Vec2::splat(4.5))), 0.5, ta);
+                let rim = Stroke::new(1.6, if hovered { mix(theme::KNOB_RIM, WHITE, 0.35) } else { theme::KNOB_RIM });
+                let tint = alpha(kind.color(), if compat || hovered || traced_end { 1.0 } else { 0.8 });
+                let terminal = rack_meshes::Detail::Terminal { center: c, kind, rim, tint };
+                self.rack_meshes.borrow_mut().paint(painter, terminal, || {
+                    self.ell(painter, c, 7.2, theme::PAPER_SINK, rim);
+                    match kind {
+                        PortKind::Audio => self.ell(painter, c, 2.5, tint, Stroke::NONE),
+                        PortKind::Midi => {
+                            painter.rect_filled(xf.rect(Rect::from_center_size(c.to_pos2(), Vec2::splat(4.5))), 0.5, tint);
+                        }
                     }
-                }
+                });
                 // Jack labels are painted last, in draw_back (§4.4).
             }
         }

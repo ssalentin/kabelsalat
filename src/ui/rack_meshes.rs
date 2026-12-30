@@ -1,15 +1,17 @@
 //! Reuse egui's own triangles for stationary controls. A slot follows draw
 //! order, so deleted units and long automation sweeps never grow a value cache.
 //! Labels, LEDs, meters, cables and interaction are still updated every frame.
-use super::Xform;
+use super::{PortKind, Xform};
 use egui::epaint::{Primitive, TessellationOptions};
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Detail {
+    Panel { rect: Rect, radius: f32, fill: Color32, stroke: Stroke },
     Dial { center: Vec2, value: f32, accent: Color32 },
     Socket { rect: Rect, stroke: Stroke },
+    Terminal { center: Vec2, kind: PortKind, rim: Stroke, tint: Color32 },
     Plug { body: Rect, radius: f32, fill: Color32, stroke: Stroke, band: Rect, color: Color32 },
 }
 
@@ -38,6 +40,19 @@ pub(super) struct RackMeshes {
 }
 
 impl RackMeshes {
+    /// Keep a filled plate and its inside hairline in the same order as
+    /// separate egui draws. A combined rect has different edge blending.
+    pub fn panel(&mut self, painter: &Painter, rect: Rect, radius: f32, fill: Color32, stroke: Stroke) {
+        self.paint(painter, Detail::Panel { rect, radius, fill, stroke }, || {
+            if fill != Color32::TRANSPARENT {
+                painter.rect_filled(rect, radius, fill);
+            }
+            if stroke != Stroke::NONE {
+                painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+            }
+        });
+    }
+
     pub fn begin(&mut self, painter: &Painter, xf: Xform, stable: bool) {
         let surface = (stable && xf.zoom == 1.0 && painter.opacity() == 1.0).then(|| Surface {
             center: xf.center,
@@ -94,8 +109,54 @@ impl RackMeshes {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{theme, DemoApp, Side, StageView};
     use super::*;
     use egui::{Pos2, RawInput, StrokeKind};
+
+    #[test]
+    fn both_rack_faces_keep_every_triangle_on_cache_hits() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = DemoApp::new_with_sink(None);
+        app.stage_view = StageView::Rack;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 1000.));
+        let input = || RawInput { screen_rect: Some(screen), ..Default::default() };
+        for side in [Side::Front, Side::Back] {
+            app.side = side;
+            app.flip_to = side;
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(input(), |ui| app.frame_ui(ui));
+                out.textures_delta.clear();
+            }
+            // Hold the model still, including cable samples, between the
+            // original draw, cache population, and the cached draw.
+            let draw = |app: &mut DemoApp| {
+                let mut out = ctx.run_ui(input(), |ui| {
+                    let p = ui.painter();
+                    app.rack_meshes.get_mut().begin(p, app.xf, true);
+                    match side {
+                        Side::Front => app.draw_front(p),
+                        Side::Back => app.draw_back(p),
+                    }
+                });
+                out.textures_delta.clear();
+                ctx.tessellate(out.shapes, out.pixels_per_point)
+                    .into_iter()
+                    .map(|p| {
+                        let Primitive::Mesh(m) = p.primitive else { panic!("unexpected callback") };
+                        (p.clip_rect, m)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            app.rack_meshes.get_mut().slots.clear();
+            let reference = draw(&mut app);
+            draw(&mut app);
+            let cached = draw(&mut app);
+            let slots = &app.rack_meshes.get_mut().slots;
+            assert!(slots.iter().any(|s| matches!(s.detail, Detail::Panel { .. }) && s.mesh.is_some()));
+            assert!(reference == cached, "cached face changed mesh vertices, indices or clips");
+        }
+    }
 
     #[test]
     fn stable_geometry_matches_every_vertex_and_reacts_to_edits_and_scale() {

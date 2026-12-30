@@ -2155,6 +2155,78 @@ fn parse_source(s: Option<&str>) -> Result<SourceId, String> {
     }
 }
 
+/// Only ask for catalogs allowed by this filter. Tests supply in-memory
+/// catalogs so no installed plugins are scanned on the test thread.
+pub(crate) fn append_headless_plugin_details(
+    matches: &mut Vec<Value>,
+    format: &str,
+    words: &[&str],
+    list_clap: impl FnOnce() -> Vec<crate::host::ClapPluginInfo>,
+    list_lv2: impl FnOnce() -> Vec<crate::lv2::Lv2PluginInfo>,
+) {
+    if matches!(format, "all" | "clap") {
+        append_clap_plugin_details(matches, &list_clap(), words, |_, _| {});
+    }
+    if matches!(format, "all" | "lv2") {
+        append_lv2_plugin_details(matches, &list_lv2(), words, |uri| Some(crate::lv2::control_infos_blocking(uri)));
+    }
+}
+
+/// Searching the scanned descriptor never opens the plugin. The UI can add
+/// module counts from an existing voice.
+pub(crate) fn append_clap_plugin_details(
+    matches: &mut Vec<Value>,
+    plugins: &[crate::host::ClapPluginInfo],
+    words: &[&str],
+    mut add_live_details: impl FnMut(&str, &mut Value),
+) {
+    for p in plugins {
+        if matches.len() >= 12 { break; }
+        let hay = format!("{} {} {} {}", p.id, p.name, p.vendor, p.features.join(" ")).to_lowercase();
+        if !words.iter().all(|w| hay.contains(w)) { continue; }
+        let mut entry = json!({
+            "format": "clap", "plugin_id": p.id, "name": p.name, "vendor": p.vendor,
+            "features": p.features, "is_instrument": crate::plugins::clap_is_instrument(p),
+            "is_effect": crate::plugins::clap_is_audio_insert(p),
+        });
+        add_live_details(&p.id, &mut entry);
+        matches.push(entry);
+    }
+}
+
+/// Installed LV2 matches for inspect(plugin_details). A pending UI lookup still
+/// returns the catalog entry. Only the headless caller can wait for controls.
+pub(crate) fn append_lv2_plugin_details(
+    matches: &mut Vec<Value>,
+    plugins: &[crate::lv2::Lv2PluginInfo],
+    words: &[&str],
+    controls: impl Fn(&str) -> Option<Vec<crate::lv2::Lv2ControlInfo>>,
+) {
+    for p in plugins {
+        if matches.len() >= 16 { break; }
+        let hay = format!("{} {} {} {}", p.uri, p.name, p.author, p.lv2_class).to_lowercase();
+        if !words.iter().all(|w| hay.contains(w)) { continue; }
+        let mut entry = json!({
+            "format": "lv2", "uri": p.uri, "name": p.name, "author": p.author,
+            "lv2_class": p.lv2_class, "is_instrument": p.is_instrument,
+            "is_midi_fx": p.is_midi_fx, "num_ports": p.num_ports,
+        });
+        if let Some(infos) = controls(&p.uri) {
+            entry["param_count"] = json!(infos.len());
+            entry["params"] = Value::Array(infos.iter().take(40).map(|i| json!({
+                "id": i.index as u32, "symbol": i.symbol, "name": i.name,
+                "min": i.min, "max": i.max, "default": i.default,
+                "unit": i.unit, "toggled": i.toggled, "integer": i.integer,
+                "logarithmic": i.logarithmic,
+                "options": i.scale_points.iter().map(|sp| json!({
+                    "value": sp.value, "label": sp.label,
+                })).collect::<Vec<_>>(),
+            })).collect());
+        }
+        matches.push(entry);
+    }
+}
+
 /// Agent-friendly view of the graph (names as strings, kinds as tags).
 fn graph_json(g: &Graph) -> Value {
     let nodes: Vec<Value> = g
@@ -3991,6 +4063,9 @@ impl McpServer {
                 }
             }
         }
+        append_headless_plugin_details(
+            &mut matches, &format, &words, crate::host::list_clap_plugins, crate::lv2::discover,
+        );
         if matches!(format.as_str(), "all" | "vst3" | "vst") {
             for p in crate::vst3::list_vst3_plugins() {
                 let hay = format!("{} {} {} {}", p.cid, p.name, p.vendor, p.sub_categories.join(" ")).to_lowercase();

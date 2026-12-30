@@ -13808,80 +13808,35 @@ impl DemoApp {
             }
         }
 
-        // 3. Installed CLAP plugins
+        // 3. Enrich installed CLAP descriptors only with voices already hosted here.
         if matches!(format.as_str(), "all" | "clap") {
-            for p in &self.plugins_clap {
-                let hay = format!("{} {} {} {}", p.id, p.name, p.vendor, p.features.join(" ")).to_lowercase();
-                if words.iter().all(|w| hay.contains(w)) {
-                    let mut entry = serde_json::json!({
-                        "format": "clap",
-                        "plugin_id": p.id,
-                        "name": p.name,
-                        "vendor": p.vendor,
-                        "features": p.features,
-                        "is_instrument": p.features.iter().any(|f| f == "instrument"),
-                        "is_effect": clap_is_audio_insert(p),
-                    });
-                    // If a voice of this plugin is hosted right now, include its module architecture!
-                    if let Some(pool_idx) = self.clap_plugin_ids.iter().position(|id| id == &p.id) {
-                        if let Some(main) = self._surge_main.get_mut(pool_idx) {
-                            let list: Vec<ParamDesc> = main
-                                .param_list()
-                                .into_iter()
-                                .filter(|x| x.automatable && !x.hidden && !x.readonly)
-                                .collect();
-                            let mut mods: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-                            for item in &list {
-                                let k = if item.module.is_empty() { "(Global)".to_string() } else { item.module.clone() };
-                                *mods.entry(k).or_insert(0) += 1;
-                            }
-                            entry["param_count"] = serde_json::json!(list.len());
-                            entry["modules"] = serde_json::Value::Array(
-                                mods.into_iter().map(|(m, n)| serde_json::json!({"module": m, "count": n})).collect(),
-                            );
+            crate::mcp::append_clap_plugin_details(&mut matches, &self.plugins_clap, &words, |plugin_id, entry| {
+                if let Some(pool_idx) = self.clap_plugin_ids.iter().position(|id| id == plugin_id) {
+                    if let Some(main) = self._surge_main.get_mut(pool_idx) {
+                        let list: Vec<ParamDesc> = main
+                            .param_list()
+                            .into_iter()
+                            .filter(|x| x.automatable && !x.hidden && !x.readonly)
+                            .collect();
+                        let mut mods: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                        for item in &list {
+                            let k = if item.module.is_empty() { "(Global)".to_string() } else { item.module.clone() };
+                            *mods.entry(k).or_insert(0) += 1;
                         }
-                    }
-                    matches.push(entry);
-                    if matches.len() >= 12 { break; }
-                }
-            }
-        }
-
-        // 4. Installed LV2 plugins
-        if matches!(format.as_str(), "all" | "lv2") {
-            for p in &self.plugins_lv2 {
-                let hay = format!("{} {} {} {}", p.uri, p.name, p.author, p.lv2_class).to_lowercase();
-                if words.iter().all(|w| hay.contains(w)) {
-                    let mut entry = serde_json::json!({
-                        "format": "lv2",
-                        "uri": p.uri,
-                        "name": p.name,
-                        "author": p.author,
-                        "lv2_class": p.lv2_class,
-                        "is_instrument": p.is_instrument,
-                        "is_midi_fx": p.is_midi_fx,
-                        "num_ports": p.num_ports,
-                    });
-                    if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {                    } else if let Some(infos) = crate::lv2::control_infos_cached(&p.uri) {
-                        entry["param_count"] = serde_json::json!(infos.len());
-                        entry["params"] = serde_json::Value::Array(
-                            infos
-                                .iter()
-                                .take(40)
-                                .map(|i| serde_json::json!({
-                                    "id": i.index as u32, "symbol": i.symbol, "name": i.name,
-                                    "min": i.min, "max": i.max, "default": i.default,
-                                    "unit": i.unit, "toggled": i.toggled, "integer": i.integer,
-                                    "logarithmic": i.logarithmic,
-                                    "options": i.scale_points.iter().map(|sp| serde_json::json!({"value": sp.value, "label": sp.label})).collect::<Vec<_>>(),
-                                }))
-                                .collect(),
+                        entry["param_count"] = serde_json::json!(list.len());
+                        entry["modules"] = serde_json::Value::Array(
+                            mods.into_iter().map(|(m, n)| serde_json::json!({"module": m, "count": n})).collect(),
                         );
                     }
-                    matches.push(entry);
-                    if matches.len() >= 16 { break; }
                 }
-            }
+            });
+        }
+
+        // 4. Installed LV2 plugins. The UI never waits for port discovery.
+        if matches!(format.as_str(), "all" | "lv2") {
+            crate::mcp::append_lv2_plugin_details(
+                &mut matches, &self.plugins_lv2, &words, crate::lv2::control_infos_cached,
+            );
         }
 
         // 5. Installed VST3 plugins
@@ -40578,6 +40533,80 @@ mod ui_polish_agent_tests {
         let rig_a_after = g.nodes.iter().filter(|n| n.rig == 0).count();
         assert_eq!(rig_a_after, rig_a_before + 2, "rack A keeps its units and gains the organ and the master FX");
         assert_eq!(live.app.rig_count(), 2);
+    }
+
+    #[test]
+    fn clap_plugin_details_find_a_note_effect_by_feature_and_vendor_in_both_modes() {
+        use serde_json::{json, Value};
+
+        let mut app = DemoApp::new_with_sink(None);
+        app.plugins_loaded = true;
+        app.plugins_clap = vec![
+            ClapPluginInfo {
+                id: "org.test.audio".into(), name: "Delay".into(), vendor: "Example".into(),
+                features: vec!["audio-effect".into()],
+            },
+            ClapPluginInfo {
+                id: "org.test.midi".into(), name: "Transpose".into(), vendor: "Example".into(),
+                features: vec!["note-effect".into(), "utility".into()],
+            },
+        ];
+        let args = json!({"what": "plugin_details", "format": "clap", "query": "NOTE-effect example"});
+        let attached: Value = serde_json::from_str(&app.exec_tool("inspect", &args)).unwrap();
+        assert_eq!(attached["matches"], json!([{
+            "format": "clap", "plugin_id": "org.test.midi", "name": "Transpose", "vendor": "Example",
+            "features": ["note-effect", "utility"], "is_instrument": false, "is_effect": false,
+        }]));
+        let mut headless = Vec::new();
+        crate::mcp::append_headless_plugin_details(
+            &mut headless, "clap", &["note-effect", "example"],
+            || app.plugins_clap.clone(), || panic!("CLAP search must not scan LV2"),
+        );
+        assert_eq!(attached["matches"], Value::Array(headless));
+    }
+
+    #[test]
+    fn lv2_plugin_details_return_cached_controls_in_both_modes() {
+        use crate::lv2::{Lv2ControlInfo, Lv2PluginInfo, Lv2ScalePoint};
+        use serde_json::{json, Value};
+
+        const URI: &str = "urn:kabelsalat:test:plugin-details";
+        let mut app = DemoApp::new_with_sink(None);
+        app.plugins_loaded = true;
+        app.plugins_lv2 = vec![Lv2PluginInfo {
+            uri: URI.into(), name: "Rotary".into(), author: "Spindle".into(),
+            lv2_class: "ModulatorPlugin".into(), num_ports: 43, ..Default::default()
+        }];
+        let args = json!({"what": "plugin_details", "format": "lv2", "query": "SPINDLE rotary"});
+        let pending: Value = serde_json::from_str(&app.exec_tool("inspect", &args)).unwrap();
+        assert_eq!(pending["matches"][0]["uri"], URI);
+        assert!(pending["matches"][0].get("params").is_none());
+
+        crate::lv2::set_control_infos_for_test(URI, (0..41).map(|index| Lv2ControlInfo {
+            index, port_index: index + 2, symbol: format!("rate_{index}"), name: format!("Rate {index}"),
+            min: 1.0, max: 2.0, default: 1.0, unit: "Hz".into(),
+            toggled: false, integer: true, logarithmic: false, enumeration: true,
+            scale_points: vec![Lv2ScalePoint { value: 1.0, label: "Slow".into() },
+                               Lv2ScalePoint { value: 2.0, label: "Fast".into() }],
+        }).collect());
+        let attached: Value = serde_json::from_str(&app.exec_tool("inspect", &args)).unwrap();
+        let entry = &attached["matches"][0];
+        assert_eq!(entry["param_count"], 41);
+        assert_eq!(entry["params"].as_array().unwrap().len(), 40);
+        assert_eq!(entry["params"][0], json!({
+            "id": 0, "symbol": "rate_0", "name": "Rate 0",
+            "min": 1.0, "max": 2.0, "default": 1.0, "unit": "Hz",
+            "toggled": false, "integer": true, "logarithmic": false,
+            "options": [{"value": 1.0, "label": "Slow"}, {"value": 2.0, "label": "Fast"}],
+        }));
+
+        // Supply the same catalog to the headless lookup without scanning installed plugins.
+        let mut headless = Vec::new();
+        crate::mcp::append_headless_plugin_details(
+            &mut headless, "lv2", &["spindle", "rotary"],
+            || panic!("LV2 search must not scan CLAP"), || app.plugins_lv2.clone(),
+        );
+        assert_eq!(attached["matches"], Value::Array(headless));
     }
 
     #[test]

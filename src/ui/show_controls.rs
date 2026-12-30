@@ -1437,6 +1437,55 @@ mod tests {
     }
 
     #[test]
+    fn prepared_three_song_set_advances_once_per_pedal_press_after_copying() {
+        use crate::session::{unique_suffix, Session};
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("ksalat-pedal-{}", unique_suffix()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut stage = Stage::new();
+        stage.app.songs.dir = dir.clone();
+        let audio = dir.join("backing.flac");
+        std::fs::write(&audio, include_bytes!("../../assets/factory/drums/claves.flac")).unwrap();
+        for (index, title) in ["One", "Two", "Three"].into_iter().enumerate() {
+            let song = &mut stage.app.setlist.songs[index];
+            song.manual_start = true;
+            song.backing = Some(audio.to_str().unwrap().into());
+            stage.app.save_library_song(index, title, false).unwrap();
+        }
+        std::fs::remove_file(audio).unwrap();
+        for (action, name) in [("open_song", "One"), ("add_song", "Two"), ("add_song", "Three")] {
+            stage.app.library_song_tool(&json!({"action":action,"name":name})).unwrap();
+        }
+        stage.app.prepare_song(0).unwrap();
+        let package = dir.join("Friday.ksalat");
+        stage.app.capture_session("Friday").unwrap().save_with_backings(&package, true).unwrap();
+        let moved = dir.join("Stage.ksalat");
+        std::fs::rename(package, &moved).unwrap();
+        crate::song_file::check::run(&[moved.clone().into_os_string(), "--portable".into()]).unwrap();
+        let saved = Session::load(&moved).unwrap();
+        assert_eq!(saved.setlist.songs.len(), 3);
+        stage.app.apply_session(&saved).unwrap();
+        stage.tick();
+        let pedal = [0xB0, 82, 127];
+        stage.app.show_learn = Some(ShowAction::NextSong);
+        stage.tap(&pedal);
+        stage.app.set_show_mode(true);
+        stage.tick();
+        assert_eq!(stage.app.setlist.current().unwrap().0.name, "One");
+        for expected in ["Two", "Three", "Three"] {
+            stage.midi(&pedal);
+            stage.midi(&pedal);
+            stage.midi(&[0xB0, 82, 0]);
+            let (song, _, pos) = stage.app.setlist.current().unwrap();
+            assert_eq!(song.name, expected);
+            assert_eq!(pos.part, 0);
+            assert!(!stage.app.playing);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_action_is_learned_from_raw_midi_bytes_and_triggered_by_them() {
         let mut s = Stage::new();
         for (i, action) in ShowAction::LEARNED.into_iter().enumerate() {

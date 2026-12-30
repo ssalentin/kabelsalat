@@ -198,13 +198,8 @@ mod tests {
         }
         let tx = Seq::open(None, None, true).unwrap();
         tx.set_client_name(c"kabelsalat isolated test").unwrap();
-        let port = tx
-            .create_simple_port(
-                c"Fixture",
-                PortCap::READ | PortCap::SUBS_READ,
-                PortType::APPLICATION,
-            )
-            .unwrap();
+        let port =
+            tx.create_simple_port(c"Fixture", PortCap::READ | PortCap::SUBS_READ, PortType::APPLICATION).unwrap();
         let source = Addr { client: tx.client_id().unwrap(), port };
         let rx = Seq::open(None, None, true).unwrap();
         let dest = subscribe(&rx, source).unwrap();

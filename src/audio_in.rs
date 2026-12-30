@@ -28,6 +28,8 @@ use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+mod probe;
+
 /// One input device, as the device-selection UI/MCP surface it. `raw` is the
 /// PipeWire source node name (stable, used to open it); `name` is the
 /// readable label from PipeWire's description ("MOTU M2", "MacBook
@@ -139,7 +141,7 @@ pub struct InputCapture {
 
 /// Decode at most one pipe read. Neither a concurrent reader nor an
 /// overflowing ring can split a stereo pair and swap channels on recovery.
-fn feed_stereo(bytes: &[u8], engine: &mut rtrb::Producer<f32>, tuner: &mut rtrb::Producer<f32>) {
+fn feed_stereo(bytes: &[u8], engine: &mut rtrb::Producer<f32>, tuner: &mut rtrb::Producer<f32>) -> usize {
     let mut stereo = [0.0; 1024];
     let mut mono = [0.0; 512];
     let frames = bytes.len() / 8;
@@ -153,6 +155,7 @@ fn feed_stereo(bytes: &[u8], engine: &mut rtrb::Producer<f32>, tuner: &mut rtrb:
     let count = frames.min(engine.slots() / 2);
     let _ = engine.push_entire_slice(&stereo[..2 * count]);
     let _ = tuner.push_partial_slice(&mono[..frames]);
+    frames - count
 }
 
 /// PulseAudio calls the monitor "sink.monitor". Native PipeWire expects
@@ -174,6 +177,10 @@ fn capture_target(device: Option<&str>) -> (Option<&str>, &'static str) {
 /// an interface used for input and output shares one graph clock. A named
 /// device that is missing returns None — never silently another input.
 pub fn open_capture(device: Option<&str>, rate: u32, buffer: u32) -> Option<InputCapture> {
+    open_observed(device, rate, buffer, None)
+}
+
+fn open_observed(device: Option<&str>, rate: u32, buffer: u32, stats: Option<Arc<probe::Counters>>) -> Option<InputCapture> {
     use std::io::Read;
     let rate = rate.max(1);
     // Known from the background scan (no I/O here: this runs on the UI
@@ -239,7 +246,10 @@ pub fn open_capture(device: Option<&str>, rate: u32, buffer: u32) -> Option<Inpu
                     Err(_) => break,
                 };
                 let whole = n / 8 * 8;
-                feed_stereo(&bytes[..whole], &mut engine_p, &mut tuner_p);
+                let dropped = feed_stereo(&bytes[..whole], &mut engine_p, &mut tuner_p);
+                if let Some(probe) = &stats {
+                    probe.input(whole / 8, dropped);
+                }
                 bytes.copy_within(whole..n, 0);
                 carry = n - whole;
             }
@@ -708,7 +718,7 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
         Box::new(move |data, ch, _| {
             stats_cb[2].store((data.len() / ch) as u64, Ordering::Relaxed);
             engine.render(data, ch);
-            if let Some((d, s)) = engine.audio_in_status(ain) {
+            if let Some((d, s, _, _)) = engine.audio_in_status(ain) {
                 stats_cb[0].store(d, Ordering::Relaxed);
                 stats_cb[1].store(s, Ordering::Relaxed);
             }
@@ -823,7 +833,11 @@ pub fn run_monitor_latency_test() -> anyhow::Result<()> {
 /// `monitor-latency-test`, which measures the audio itself by recirculation.
 /// Skips cleanly when there is no input device (not an error — a headless
 /// machine).
-pub fn run_test() -> anyhow::Result<()> {
+pub fn run_test(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let mut args = args.peekable();
+    if args.peek().is_some() {
+        return probe::run(args);
+    }
     let host = crate::ui::preferred_host();
     println!("audio host: {}", host.id().name());
 
@@ -1076,11 +1090,11 @@ mod tests {
         let (mut engine, mut rx) = rtrb::RingBuffer::new(3);
         let (mut tuner, mut mono) = rtrb::RingBuffer::new(4);
         let bytes: Vec<_> = [0.25f32, -0.5, 0.5, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
-        feed_stereo(&bytes, &mut engine, &mut tuner);
+        assert_eq!(feed_stereo(&bytes, &mut engine, &mut tuner), 1);
         assert_eq!(rx.slots(), 2);
         assert_eq!((rx.pop().unwrap(), rx.pop().unwrap()), (0.25, -0.5));
         assert_eq!((mono.pop().unwrap(), mono.pop().unwrap()), (-0.125, 0.75));
-        feed_stereo(&bytes[8..], &mut engine, &mut tuner);
+        assert_eq!(feed_stereo(&bytes[8..], &mut engine, &mut tuner), 0);
         assert_eq!((rx.pop().unwrap(), rx.pop().unwrap()), (0.5, 1.0));
     }
 

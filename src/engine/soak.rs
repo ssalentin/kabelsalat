@@ -168,10 +168,10 @@ struct Stream {
 impl Stream {
     fn open(o: &Options, mut render: RenderCb, faults: Arc<Faults>) -> Result<Self> {
         if let Some(backend) = o.backend {
-            let stream = audio_backend::open_stream(
+            let stream = audio_backend::open_probe(
                 backend,
                 o.device.as_deref(),
-                Some(SR),
+                SR,
                 QUANTUM as u32,
                 Box::new(move |buf, channels, latency| {
                     render(buf, channels, latency);

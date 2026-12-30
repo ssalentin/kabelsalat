@@ -692,6 +692,38 @@ pub(crate) fn open_pipewire(
     render: RenderCb,
     on_error: ErrorCb,
 ) -> anyhow::Result<OpenedStream> {
+    let strict = target_device.is_some_and(|s| s.starts_with("ksalat-lat-"));
+    open_pipewire_inner(target_device, expected_rate, buffer_frames, render, on_error, strict)
+}
+
+/// An unattended measurement must fail when the specified endpoint goes
+/// away. Keep hotplug and default-device following in the interactive app.
+pub(crate) fn open_probe(
+    backend: AudioBackendChoice,
+    device: Option<&str>,
+    rate: f64,
+    frames: u32,
+    render: RenderCb,
+    on_error: ErrorCb,
+) -> anyhow::Result<OpenedStream> {
+    if backend == AudioBackendChoice::PipeWire {
+        anyhow::ensure!(
+            device.is_none_or(|name| !name.trim().is_empty() && !looks_like_alsa_pcm(name)),
+            "Choose a PipeWire output node name"
+        );
+        return open_pipewire_inner(device, Some(rate), frames, render, on_error, device.is_some());
+    }
+    open_stream(backend, device, Some(rate), frames, render, on_error)
+}
+
+fn open_pipewire_inner(
+    target_device: Option<&str>,
+    expected_rate: Option<f64>,
+    buffer_frames: u32,
+    render: RenderCb,
+    on_error: ErrorCb,
+    strict: bool,
+) -> anyhow::Result<OpenedStream> {
     let api = pw_api().map_err(|e| anyhow::anyhow!(e))?;
     let sample_rate = expected_rate.unwrap_or(48000.0).max(8000.0);
     let rate_u32 = sample_rate.round() as u32;
@@ -726,8 +758,7 @@ pub(crate) fn open_pipewire(
         set_prop(c"node.latency", &format!("{buf_frames}/{rate_u32}"));
         if let Some(sink) = pw_target {
             set_prop(c"target.object", sink);
-            // The private monitoring probe must never move to the stage.
-            if sink.starts_with("ksalat-lat-") {
+            if strict {
                 set_prop(c"node.dont-fallback", "true");
                 set_prop(c"node.dont-reconnect", "true");
             }

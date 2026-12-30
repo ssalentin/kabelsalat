@@ -750,6 +750,7 @@ pub struct AudioInSlot {
     /// Counters for the UI status readout (test observability too).
     dropped: u64,
     starved: u64,
+    stretched: u64,
 }
 
 impl AudioInSlot {
@@ -767,6 +768,7 @@ impl AudioInSlot {
             refilling: false,
             dropped: 0,
             starved: 0,
+            stretched: 0,
         }
     }
 }
@@ -3290,10 +3292,11 @@ impl GraphEngine {
         self.audio_in_levels.clone()
     }
 
-    /// Live input state for the status readout: (dropped, starved) counters.
-    #[allow(dead_code)] // query API; the UI reads `audio_in_levels`/get_status instead
-    pub fn audio_in_status(&self, node: NodeId) -> Option<(u64, u64)> {
-        self.audio_in.iter().find(|s| s.node == node).map(|s| (s.dropped, s.starved))
+    /// Dropped frames, starved samples, stretched frames and fill in frames.
+    pub fn audio_in_status(&self, node: NodeId) -> Option<(u64, u64, u64, usize)> {
+        let s = self.audio_in.iter().find(|s| s.node == node)?;
+        let fill = s.consumer.as_ref().map_or(0, |c| c.slots() / 2);
+        Some((s.dropped, s.starved, s.stretched, fill))
     }
 
     /// Attach the file-player channels: `rx` delivers decoded files from the
@@ -7933,6 +7936,7 @@ impl GraphEngine {
             consumer.pop_entire_slice(&mut s.raw[..k]).expect("k <= slots");
             if stretch {
                 s.raw.copy_within(k - 2..k, k);
+                s.stretched += 1;
             } else if k < n2 {
                 // A disconnected input must not hold its last DC sample
                 // indefinitely. Fade the partial block to silence.
@@ -10738,6 +10742,7 @@ mod tests {
         engine.fill_audio_in(8);
         assert_eq!(&engine.audio_in[0].raw[..16], &pair.repeat(8), "one missing frame is held");
         assert_eq!(engine.audio_in[0].starved, 10);
+        assert_eq!(engine.audio_in_status(node), Some((0, 10, 1, 0)));
     }
 
     #[test]

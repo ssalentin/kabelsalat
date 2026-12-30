@@ -223,10 +223,10 @@ fn run_pass(o: &Options, s: &Session, events: &[Event], required: &[NodeId]) -> 
     let stats = Arc::new(StreamStats::default());
     let measurements = stats.clone();
     let faults = stats.clone();
-    let stream = audio_backend::open_stream(
+    let stream = audio_backend::open_probe(
         o.backend,
         o.device.as_deref(),
-        Some(SR),
+        SR,
         FRAMES,
         Box::new(move |buf, ch, _| {
             engine.render(buf, ch);
@@ -346,9 +346,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let mut comparison = o.compare.then(|| session.clone());
     let targets =
         comparison.as_mut().map(|copy| remove_breath(copy, o.input, channels)).transpose()?.unwrap_or_default();
+    eprintln!("live-input-test: pass 1");
     let mut report = run_pass(&o, &session, &events, &targets)?;
     report["channel_mask"] = json!(channels);
     if let Some(copy) = comparison {
+        eprintln!("live-input-test: pass 2");
         let unmapped = run_pass(&o, &copy, &events, &targets)?;
         report["passed"] = json!(report["passed"] == true && unmapped["passed"] == true);
         report["unmapped_voices"] = unmapped["voices"].clone();

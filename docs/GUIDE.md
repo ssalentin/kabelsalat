@@ -13,6 +13,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Audio inputs and the tuner](#audio-inputs-and-the-tuner)
 - [Build racks](#build-racks)
   - [One rack for the song](#one-rack-for-the-song)
+  - [Watch the instrument model](#watch-the-instrument-model)
   - [Patch with real cables](#patch-with-real-cables)
   - [Zoom the rack](#zoom-the-rack)
   - [Arrange a rack in stacks](#arrange-a-rack-in-stacks)
@@ -197,6 +198,25 @@ three bands. Drag on the filter curve to sweep the cutoff, or on the
 saturation curve to change the drive.
 
 <p align="center"><img src="shots/rack-curves.png" width="85%" alt="Playing an E minor chord through a low shelf boost, high shelf cut and a resonant low-pass filter"/></p>
+
+### Watch the instrument model
+
+On the front of a compatible CLAP instrument, choose **Model** to watch the
+instrument respond to each note. For example, the piano shows the hammer
+strike and the strings moving. The model stays visible at rest. Choose
+**Frequency** to return to the usual signal history. On short displays,
+the controls can move to the left and **Frequency** can shorten to **Freq**.
+
+For keyboard control, press **Ctrl+K**, then **Tab** to the view you want
+and press **Enter** or **Space**. Each instrument has its own choice, even
+when the rack is locked. Switching views leaves the sound and saved rack
+unchanged. A newly loaded instrument starts in **Frequency**.
+
+The switch appears when the sandboxed instrument supplies a rack model.
+Other plugins keep their usual displays. You can leave the plugin editor
+closed.
+
+<p align="center"><img src="shots/rack-model.png" width="90%" alt="Breath soloists showing signal history alongside live piano and vibraphone models in the same rack"/></p>
 
 ### Patch with real cables
 

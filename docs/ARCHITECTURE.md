@@ -128,6 +128,13 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   queued events or scheduled edits. The worker processes each block
   separately. This halves the wakeups for a 512-frame buffer while
   preserving the combined wait budget and plugin processing size.
+- `host/sandbox/model.rs` queries the optional `org.kabelsalat.model-display/1`
+  extension on the worker main thread. A size probe distinguishes the
+  6,588-byte and 6,912-byte layouts. Visible models request frames at about
+  30 Hz over a separate nonblocking Unix datagram pair. The UI checks the
+  generation, packet length, segment count, ink and line widths. Hiding
+  the model ends the subscription. A 250 ms timeout covers an occluded
+  Wayland window. Audio shared memory and processing stay independent.
 - `host/note_fx.rs` and `host/sandbox/notes.rs` handle CLAP note events and
   MIDI 1.0 in a sandbox worker. The handshake returns main controls with
   their original 32-bit parameter IDs. Note and control queues are bounded.

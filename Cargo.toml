@@ -14,6 +14,8 @@ publish = false
 anyhow = "1.0.104"
 clack-extensions = { version = "0.2.0", features = ["all-extensions", "clack-host"] }
 clack-host = "0.2.0"
+# Custom CLAP model-display extension and the test plugin in src/host/probe.rs.
+clap-sys = "0.5.0"
 cpal = "0.18.2"
 # Worker realtime priority and RTKit CPU limits. Use the same D-Bus library
 # to request priority for a driver thread by kernel ID from outside process().
@@ -49,10 +51,6 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 ] }
 sha2 = "0.10.9"
 ssstretch = "0.1.0"
-
-[dev-dependencies]
-# The C ABI, for the test plugin in src/host/probe.rs (clack-host already builds it).
-clap-sys = "0.5.0"
 
 [profile.release]
 lto = "fat"

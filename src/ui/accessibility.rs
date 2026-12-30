@@ -597,6 +597,16 @@ impl DemoApp {
 
     fn accessible_face(&mut self, ui: &egui::Ui, unit: usize, id: Id, name: &str) -> bool {
         let node = self.units[unit].node_id;
+        if let Some((tabs, model)) = self.model_tabs(unit) {
+            for (i, label) in ["Frequency", "Model"].into_iter().enumerate() {
+                let r = self.rack_control(ui, unit, tabs[i], id.with(("display", i)));
+                r.widget_info(|| WidgetInfo::selected(Role::RadioButton, r.enabled(), model == (i == 1), format!("{name}, {label}")));
+                if invoke(&r) {
+                    self.select_model_tab(unit, tabs[i].center());
+                    return true;
+                }
+            }
+        }
         let split = self.split_rects(unit);
         let metro = self.metro_action_rects(unit);
         let buttons = [

@@ -2,6 +2,8 @@
 //! No audio processing or plugin calls on the paint path.
 use super::*;
 
+mod model;
+
 const BINS: usize = 64;
 const STEP: f32 = 1.0 / 24.0;
 
@@ -304,7 +306,9 @@ impl DemoApp {
                 readout(&s, color);
             }
             _ => {
-                self.history(p, r, &u.signal, ink);
+                if !self.model_panel(p, i, panel, ink) {
+                    self.history(p, r, &u.signal, ink);
+                }
                 if full.is_none() {
                     return true;
                 }

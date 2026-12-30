@@ -513,3 +513,49 @@ fn keyboard_tab_stops_remain_visible_through_long_lists_and_menus_at_double_scal
     }
     assert!(hidden.is_empty(), "Hidden Tab stops at 200%\n{}", hidden.join("\n"));
 }
+
+#[test]
+fn rack_model_switch_uses_keyboard_and_accesskit_even_when_locked() {
+    use crate::host::sandbox::{model, spawn_sandboxed_clap, SANDBOX_TEST_PLUGIN_ID};
+    let mut k = Keyboard::new(1.0);
+    k.tap(Key::K, Modifiers::COMMAND);
+    k.tap(Key::Num9, Modifiers::COMMAND);
+    let u = k.app.units.iter().position(|u| matches!(u.node_kind, UnitKind::Clap)).unwrap();
+    let node = k.app.units[u].node_id;
+    let (voice, mut worker) = spawn_sandboxed_clap(48000.0, SANDBOX_TEST_PLUGIN_ID, None).unwrap();
+    assert!(worker.model.is_none(), "regular workers keep the original display");
+    let (client, _peer) = model::fixture();
+    worker.model = Some(client);
+    k.app._surge_main = vec![HostedClapMain::Sandbox(worker)];
+    k.app.clap_slot_map = vec![Some(0)];
+    k.app.clap_voice_ids = vec![voice.voice_id()];
+    k.app.surge_controllers = vec![voice.controller()];
+    k.app.clap_plugin_ids = vec![k.app.base_graph.node(node).unwrap().kind.voice_plugin_key().unwrap()];
+    k.app.rack_locked = true;
+    k.frame(vec![]);
+    let radio = |i: usize| rack_id(node).with(("display", i));
+    let tabs = k.app.model_tabs(u).unwrap().0;
+    for tab in tabs {
+        let s = k.app.xf.screen(tab.center().to_vec2());
+        assert!(matches!(k.app.hit_test(s), Hit::Unit(i) if i == u));
+    }
+    k.tab_to(radio(1));
+    k.assert_ring();
+    k.tap(Key::Space, Modifiers::NONE);
+    assert!(k.app.model_tabs(u).unwrap().1);
+    let tree = k.frame(vec![]).platform_output.accesskit_update.unwrap();
+    let mode = tree.nodes.iter().find(|(id, _)| *id == radio(1).accesskit_id()).unwrap();
+    assert_eq!(mode.1.role(), Role::RadioButton);
+    assert!(mode.1.supports_action(Action::Click));
+    assert!(mode.1.label().unwrap().ends_with("Model"));
+    k.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        target_node: radio(0).accesskit_id(),
+        target_tree: TreeId::ROOT,
+        action: Action::Click,
+        data: None,
+    })]);
+    assert!(!k.app.model_tabs(u).unwrap().1);
+    assert!(k.app.rack_locked && !k.app.editor_open);
+    k.app.clap_plugin_ids[0] = "org.kabelsalat.stale".into();
+    assert!(k.app.model_tabs(u).is_none());
+}

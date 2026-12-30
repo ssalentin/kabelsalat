@@ -6,7 +6,8 @@ name: Prepare release
 # tag-release.yml tags it and release.yml publishes every package.
 # Refuses while bench issues are open: merged changes nobody has tested on
 # real hardware yet (AGENTS.md, "Bench tests"). `-f skip_bench=true`
-# releases anyway. Also refuses while the nightly build of main fails (an
+# releases 0.x anyway. From 1.0, hardware evidence and all issue gates are
+# mandatory. Also refuses while the nightly build of main fails (an
 # open `nightly-failed` issue, release.yml's nightly-alert job).
 #
 # With the bot GitHub App configured (repository variable BOT_APP_ID, secret
@@ -22,7 +23,7 @@ on:
         default: minor
         type: string
       skip_bench:
-        description: Release although bench issues are open
+        description: Release 0.x although bench issues are open
         default: false
         type: boolean
 
@@ -77,6 +78,11 @@ jobs:
           scripts/ci/release-notes.sh "$version" > "$RUNNER_TEMP/notes.md"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           git diff --stat
+      - name: Verify the four-hour stage report and release blockers
+        if: ${{ !startsWith(steps.bump.outputs.version, '0.') }}
+        run: |
+          git fetch --no-tags --unshallow origin main
+          python3 scripts/ci/stage_gate.py check --notes "$RUNNER_TEMP/stage.md"
       - name: Open the release PR and queue it
         env:
           VERSION: ${{ steps.bump.outputs.version }}
@@ -97,6 +103,9 @@ jobs:
             fi
             echo "Merging tags it and publishes every package (\`tag-release.yml\` → \`release.yml\`)."
             echo
+            if [[ "$VERSION" != 0.* ]]; then
+              cat "$RUNNER_TEMP/stage.md"
+            fi
             echo "## Notes"
             echo
             cat "$RUNNER_TEMP/notes.md"

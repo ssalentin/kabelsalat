@@ -49,6 +49,7 @@ Your laptop keyboard works as a piano (**A S D F G H J K L** white keys, **W E T
 |---|---|
 | **Enter** | Find a plugin or saved FX chain and choose where it goes |
 | **Tab** | Flip the rack between front controls and back patch cables |
+| **Ctrl+K** | Switch to [keyboard navigation](docs/ACCESSIBILITY.md). Tab moves focus, Ctrl+Tab flips the rack |
 | **F4 / F8** | Load the multi-rack demo (`F4`) or two-stack demo patch (`F8`) |
 | **V** | Toggle the docked on-screen keyboard |
 | **M / F10** | Open the mixer |
@@ -98,6 +99,8 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **[Sound switches](docs/GUIDE.md#sound-switches).** Learn two wind-controller buttons per song to bring in a layer or lift an effect.
 - **[Control a live rack](docs/GUIDE.md#control-a-live-rack).** Open Show from the main bar, switch sounds with pads and pick up rack macros with physical faders.
 - **Choose a sound for each keyboard.** Switch between preloaded racks in Show mode. The backing track keeps playing and each song remembers your choices across part changes. → [Sound choices](docs/GUIDE.md#choose-sounds-for-each-keyboard)
+- [Rehearse at your own speed and key](docs/GUIDE.md#change-speed-and-key-in-show). Press **R** in Show to slow a passage or move it into a singer’s range. The chart and loop stay with the backing.
+- [Toggle a rack switch with a pedal](docs/GUIDE.md#control-knobs-and-the-mixer-from-your-controller), undo a live adjustment without reloading the sound, or [put a CLAP or LV2 MIDI strip before an instrument](docs/GUIDE.md#put-midi-effects-in-front-of-an-instrument).
 - **Practise from a ChordPro chart.** Import TSV or JSON timing to highlight each change as the backing plays. Enable **Jumps** for the current song or choose two chords or bars for an A/B loop. → [Timed chord charts](docs/GUIDE.md#follow-the-backing-track-on-a-chord-chart)
 - **Read the rhythm of a chord chart.** See where each chord starts, how long to hold it and which beat is playing. → [Reading a bar](docs/GUIDE.md#read-the-beats-in-a-bar)
 - **Read ahead in Show mode.** Play the highlighted block on the left while the next chords and lyrics wait on the right. A song timeline tracks your place through repeated sections. → [Reading ahead on stage](docs/GUIDE.md#read-ahead-on-stage)
@@ -105,6 +108,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **Gapless setlist & Show mode (`F12` / `F2`).** Songs and parts switch at block boundaries without cutting held notes or tails and share matching plugin instances across songs. Use **J** to preview a song before jumping, save a preferred stage layout per song, or switch between **P**erformance, Musician (**N**) and **C**ontrols while playing. → [Play a setlist without a gap](docs/GUIDE.md#play-a-setlist-without-a-gap), [Show mode](docs/GUIDE.md#go-on-stage-with-show-mode)
 
 **Engine & MCP**
+- [Look up a tool, argument or resource](docs/MCP.md) and see which operations require a running app. Export the versioned schema with `kabelsalat mcp --reference`.
 - **Per-unit CPU overlay (`F3`) & Audio Doctor:** inspect render times per unit and diagnose PipeWire quantum, realtime priority, CPU governor, and USB autosuspend under **Settings → Audio** or `kabelsalat audio-doctor`. → [Audio Doctor](docs/GUIDE.md#diagnose-latency-and-xruns-with-audio-doctor)
 - **First-class MCP server:** control the running app (`kabelsalat mcp --attach`) or a headless engine (`kabelsalat mcp`) through 13 workflow tools — including live Master Out and desktop/system output audio monitoring (`listen_master`) — 6 live JSON resources, and 6 starter prompts, with **Settings → MCP** setup snippets, live rack highlights, top-bar pause, and single-step **Ctrl+Z** undo. → [Control kabelsalat from your AI agent (MCP)](docs/GUIDE.md#control-kabelsalat-from-your-ai-agent-mcp)
 
@@ -119,7 +123,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 
 **Requirements:** Linux with PipeWire (recommended), JACK, or ALSA. **Plugins:** kabelsalat discovers CLAP, VST3, and LV2 plugins installed on your system (e.g. `surge-xt`, `dexed`, `lv2-plugins`). Nightly builds of `main` are on the [releases page](https://github.com/ssalentin/kabelsalat/releases/tag/nightly).
 
-**From source** (Rust via rustup, `alsa-lib`, `lilv`):
+**From source** requires Rust via rustup, a C++14 compiler for Signalsmith Stretch, `pkg-config` and the development files for `alsa-lib`, `lilv` and D-Bus.
 
 ```sh
 git clone https://github.com/ssalentin/kabelsalat.git

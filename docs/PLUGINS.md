@@ -15,8 +15,13 @@ Use **Check setlist** in the app to compare the live set with the plugins it fou
   Xvfb, `editor-test` opened all nine Carla 2.5.10 LV2 editors, including
   Big Meter and MIDI Pattern. This verifies the editor lifecycle only.
   Input-only meters still cannot be used as audio inserts.
-- CLAP note effects are discoverable. Hosting them is tracked in
-  [#115](https://github.com/ssalentin/kabelsalat/issues/115).
+- On Linux aarch64, `midifx-test --clap` hosted the real
+  [MIDI Transposer](https://github.com/stfufane/midi_transpose_rs/tree/58361202e60b55656fae4b2ebf78340338596180)
+  (`com.stfefane.midi-transposer`). Its octave control uses ID 1985924970.
+  `midifx-test --lv2` exercised Carla 2.5.10 MIDI Transpose. Both changed
+  notes, produced a measurable piano signal, released notes and survived
+  bypass and removal. The CLAP test uses the plugin’s published numeric
+  range, which is offset from the octaves shown in its own UI.
 - Full x86_64 stage hardware verification is tracked in
   [#297](https://github.com/ssalentin/kabelsalat/issues/297).
 

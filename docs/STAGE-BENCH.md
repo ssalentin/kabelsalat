@@ -1,0 +1,121 @@
+# Automated stage checks
+
+Run the [bench session](../.agents/skills/bench-session/SKILL.md) on the
+machine that has the equipment. Use a clean, detached worktree at the
+revision under test. The runner reads the local `bench:` capabilities,
+checks connected devices and merge ancestry, and builds one debug binary
+for the selected tickets. A machine without a declaration runs no tests.
+
+```sh
+# Inspect eligibility without building, starting the app or changing devices.
+python3 scripts/stage-bench.py
+
+# Run just the monitoring and clock checks. Shared checks execute once.
+python3 scripts/stage-bench.py --run --issues 486 488 525 --out target/monitor-clock
+
+# Exercise an x86_64 stage desktop with the installed plugins.
+python3 scripts/stage-bench.py --run --issues 297 498 --out target/desktop-stage
+```
+
+The runner requires Python 3.11 or newer. Use a new output directory
+for each run. Omit `--issues` for the whole
+supported set, including regression checks for closed tickets. Set
+`CLAP_PATH`, `LV2_PATH` or `VST3_PATH` for installations outside the standard
+plugin folders. The app runs with a temporary home, sandboxed plugins and
+Show output disabled. Its control socket is private. Run on an idle test
+machine. The audio checks exercise the default devices, the sandbox test
+loads all CPUs and the editor checks open windows.
+
+## What counts as evidence
+
+| Ticket | Required setup and checks |
+| --- | --- |
+| [#486](https://github.com/ssalentin/kabelsalat/issues/486) | MOTU M2 as the PipeWire default source and sink. Both streams must execute callbacks. The isolated monitor loop must return at least 16 passes with a median under 40 ms. The report records quantum, rate, attempt and ring counters. |
+| [#488](https://github.com/ssalentin/kabelsalat/issues/488) | At least two hardware ALSA MIDI outputs. Run the seven-event short-write regression and observe Start, Stop and Continue with zero dropped events on the clock probe. |
+| [#525](https://github.com/ssalentin/kabelsalat/issues/525) | Both preceding checks on the same setup. |
+| [#498](https://github.com/ssalentin/kabelsalat/issues/498) | Physical PipeWire output, RealtimeKit and Dexed. Require realtime host and worker, zero late blocks out of 1,500 in the sandbox load test and 60 seconds of active Dexed with zero late blocks and xruns. The runner matches `ps` to the live probe's worker PID and parent PID and checks its audio thread for RR or FF. |
+| [#511](https://github.com/ssalentin/kabelsalat/issues/511) | Wayland on Sway, Niri or Hyprland with `wtype` and `grim -T`. Run the rack layout regressions, save two presets by keyboard and open Saved racks. The script checks focus before each action and records both window buffers for vision review. |
+| [#218](https://github.com/ssalentin/kabelsalat/issues/218) | Protocol regressions for opt-in feedback, exact CC messages, echo handling, target changes and reconnects. No commands are sent to a physical controller. |
+| [#264](https://github.com/ssalentin/kabelsalat/issues/264) | Saved Starbreath session, original MIDI capture, connected EWI input and physical PipeWire output. Compare the same input with and without its breath mapping before opening an editor. |
+| [#297](https://github.com/ssalentin/kabelsalat/issues/297) | x86_64, physical audio input and output, enumerated hardware MIDI input, Wayland and XWayland. Exercises audio, monitor latency, MIDI, every installed plugin editor, backing playback, transport and setlist switching with Surge XT. |
+
+The audio monitoring probe recirculates through a private PipeWire null
+sink. The MIDI and clock probes check software loopbacks alongside the
+hardware inventory. These checks do not measure analog cable latency or
+prove delivery to a keyboard's physical DIN jack. The output timing probe
+sets `KSALAT_FREQ=0` for silence. The 45-second playback test runs a recorded
+20-song set on PipeWire with sandboxed Surge XT Effects. Its report is in
+`playback/report.json`. The four-hour release test remains separate.
+
+A fixture-only editor run, a missing required plugin or a skipped check
+cannot certify the setup.
+
+## Four-hour release check
+
+For [#298](https://github.com/ssalentin/kabelsalat/issues/298), use a clean
+detached worktree of the release candidate on a declared Linux audio bench
+with Surge XT Effects, `pactl`, `pw-dump` and a physical default ALSA output
+on PipeWire. The app meters playback, then silences the device buffers.
+
+```sh
+python3 scripts/ci/stage_gate.py record target/release-soak
+```
+
+The recorder builds the tested commit, checks the active audio route every
+minute and keeps logs and checkpoints on failure. A pass requires 24 cycles
+of the 20-song set, both sandbox workers, pedal, layer and chart changes,
+and clock readings for at least 99% of render blocks. Xruns, late blocks,
+budget overruns, lost observations, crashes and stuck notes must all be
+zero. The host and workers together may grow by at most 16 MiB after the
+first full set to allow for allocator churn.
+
+Only a pass produces `target/release-soak/stage-soak.json`. Submit that
+file as `docs/stage-soak.json` in an evidence PR. It includes the hostname,
+CPU, interface, source commit and binary digest. Keep raw logs local.
+Release preparation and `bench-check` verify ancestry and reject changed
+build inputs except for the version bump. From 1.0, `skip_bench` cannot
+bypass open `bug`, `bench`, `bench-failed` or `nightly-failed` issues.
+The release PR links the report, compatibility corpus, blockers and CI.
+Both x86_64 and aarch64 must pass the session tests and performance budgets
+before merge.
+
+## Captured EWI input
+
+`--session` is the original saved package. Use the hardware index stored
+in that session for `--device-id` and the complete current input string
+from the inventory for `--ewi-port`. The two can differ after a reconnect.
+`--midi` is a JSON array of captured events, each with a millisecond
+timestamp `ms` and a list of raw MIDI bytes `bytes`. Input must contain
+positive breath CC 2 on every played channel and matching key releases.
+The comparison uses in-memory copies. The original session stays intact.
+
+```sh
+python3 scripts/stage-bench.py --run --issues 264 --out target/ewi-probe \
+  --session "$SESSION" --midi "$CAPTURE" --device-id "$SAVED_INPUT_INDEX" \
+  --ewi-port "$CONNECTED_INPUT"
+```
+
+## Recording results
+
+`report.json` is updated atomically after each check. It includes the commit,
+binary digest, machine, interfaces, ports, checks, durations and links to
+local logs. Exit 0 means every requested check passed, 1 indicates a failure,
+and 2 leaves a skip or pending visual review. The inventory-only command
+exits 0 even when a machine is ineligible.
+
+For #511 the vision review must find **Save rack…** and **Load rack…**,
+no user-facing “rig”, the current rack selected for replacement, the option
+to add a rack and both saved cards fully visible. The script never certifies
+screenshots by itself.
+
+Use only the relevant measurements and reviewed images in the ticket and
+[plugin matrix](PLUGINS.md). Local logs can contain filesystem paths. The
+runner does not modify GitHub. Follow the bench session workflow for passes,
+failures and blocked tests, then run `python3 scripts/ci/bench.py gate`.
+
+The harness tests need no hardware or Rust build.
+
+```sh
+python3 scripts/ci/test_stage_bench.py
+python3 scripts/ci/test_stage_gate.py
+```

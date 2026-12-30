@@ -1,0 +1,4823 @@
+{
+  "compatibilityVersion": "1.0.0",
+  "resultExamples": {
+    "error": {
+      "content": [
+        {
+          "text": "node 99 does not exist",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete"
+    },
+    "success": {
+      "content": [
+        {
+          "text": "{\"edges\":[],\"nodes\":[]}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "resultType": "complete"
+    }
+  },
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Run system audio/MIDI health diagnostics: checks PipeWire quantum & lock status, RT scheduling limits, CPU frequency governor, power profile, ALSA playback xruns, USB autosuspend, and engine late blocks. Read-only.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object"
+      },
+      "name": "audio_doctor"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Adjust audio device/backend/buffer size, MIDI clock sync, engine peak counters, plugin scan directories, and persistent app preferences. `action`: set_output | set_backend | set_buffer_size | set_midi_clock | reset_peaks | add_plugin_folder | remove_plugin_folder | set_config.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Action: `set_output` | `set_backend` | `set_buffer_size` | `set_midi_clock` |\n`reset_peaks` | `add_plugin_folder` | `remove_plugin_folder` | `set_config`.",
+            "enum": [
+              "set_output",
+              "set_backend",
+              "set_buffer_size",
+              "set_midi_clock",
+              "reset_peaks",
+              "add_plugin_folder",
+              "remove_plugin_folder",
+              "set_config"
+            ],
+            "type": "string"
+          },
+          "autosave": {
+            "description": "`set_config`: autosave open session.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "backend": {
+            "description": "`set_backend`: `\"auto\"` | `\"pipewire\"` | `\"jack\"` | `\"alsa\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cable_opacity": {
+            "description": "`set_config`: patch cable opacity (0.3..=1.0).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cable_tension": {
+            "description": "`set_config`: patch cable tension (0.0..=1.0).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cpu_overlay": {
+            "description": "`set_config`: live CPU badges on rack units.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "`set_midi_clock`: enable MIDI beat clock + Start/Stop.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "follow": {
+            "description": "`set_midi_clock`: follow external MIDI clock.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "format": {
+            "description": "`add_plugin_folder` / `remove_plugin_folder`: `\"clap\"` | `\"vst3\"` | `\"lv2\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "frames": {
+            "description": "`set_buffer_size`: 64 | 128 | 256 | 512 | 1024 | 2048.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fx_chains_dir": {
+            "description": "Existing absolute FX chain folder. Null restores the default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input": {
+            "description": "`set_midi_clock`: MIDI in port to follow (`\"\"` clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latency_mode": {
+            "description": "`set_midi_clock`: `\"none\"` | `\"output\"` | `\"input\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "midi_input_names": {
+            "description": "`set_config`: object mapping individual MIDI port keys to custom names (or null/empty to clear)."
+          },
+          "midi_through": {
+            "description": "`set_config`: expose ALSA Midi Through port.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "offset_ms": {
+            "description": "`set_midi_clock`: sync offset in ms.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "output": {
+            "description": "`set_output`: audio output device name (null/empty = system default); `set_midi_clock`: MIDI out port filter.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output_enabled": {
+            "description": "`set_midi_clock`: enable or unplug `output` port.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "`add_plugin_folder` / `remove_plugin_folder`: directory path (full or `~`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plugin_sandbox": {
+            "description": "`set_config`: out-of-process plugin sandboxing.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "reduce_motion": {
+            "description": "`set_config`: reduce UI animations.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "reopen_last_rig": {
+            "description": "`set_config`: reopen last rack on startup.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "reopen_last_session": {
+            "description": "Reopen last session on startup.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "rig_presets_dir": {
+            "description": "Existing absolute rack preset folder. Null restores the default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sessions_dir": {
+            "description": "Existing absolute sessions folder. Null restores the default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_clock_24h": {
+            "description": "`set_config`: 24h stage clock.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "show_leave_hold_secs": {
+            "description": "`set_config`: seconds Esc must be held to leave Show mode (0.25..=5.0).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "show_mode": {
+            "description": "`set_config`: nested show mode object (`leave_hold_secs`, `clock_24h`, `show_notes`, `show_rig_meters`, `start_in_show_mode`)."
+          },
+          "show_notes": {
+            "description": "`set_config`: show song notes / ChordPro in Show mode.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "show_rig_meters": {
+            "description": "`set_config`: show per-rig meters in Show mode.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "song_position": {
+            "description": "`set_midi_clock`: send Song Position Pointer + Continue.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "songs_dir": {
+            "description": "Song library. Pass null to use the default directory.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start_in_show_mode": {
+            "description": "`set_config`: launch straight into Show mode.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "system_ime": {
+            "description": "`set_config`: desktop IME support.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ui_scale": {
+            "description": "`set_config`: UI scale (1.0..=3.0) or null for Auto."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "audio_settings"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Inspect kabelsalat state or plugin catalogs (read-only). For songs, omit group for all titles, use group and filter to browse, or query for an exact name. Set `what` to: graph | status | engine_info | rigs | channels | plugins | midi_fx | plugin_details | params | sessions | songs | song_checks | instruments | rig_presets | fx_chains | sends | output_routes | strip_knobs | matrix | cc_maps | instrument_profiles | setlist | show_controls | keyboard | macros | audio_outputs | audio_devices | midi_clock | plugin_folders | config.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "category": {
+            "default": null,
+            "description": "`plugins`: subcategory filter (e.g. `\"synth\"`, `\"organ\"`, `\"delay_reverb\"`, `\"eq_filter\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filter": {
+            "default": null,
+            "description": "`songs`: case-insensitive title substring. `channels`: `\"channels\"` | `\"plugins\"` | `\"all\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "default": null,
+            "description": "`plugins` / `plugin_details`: `\"all\"` | `\"builtin\"` | `\"clap\"` | `\"vst3\"` | `\"lv2\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group": {
+            "default": null,
+            "description": "`songs`: exact song library group name. Omit for all songs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_options": {
+            "default": null,
+            "description": "`params`: include discrete option labels for stepped/enum parameters.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "description": "Max results (`plugins`: default 60, max 300; `params`: default 50, max 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "module": {
+            "default": null,
+            "description": "Optional CLAP module filter for `params` (e.g. `\"Filter\"`, `\"Osc\"`, `\"AEG\"`, `\"FX\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "default": null,
+            "description": "Target node id (for `params`, `plugin_details`, `strip_knobs`, `cc_maps`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "only_modified": {
+            "default": null,
+            "description": "`params`: return only parameters differing from their default.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "query": {
+            "default": null,
+            "description": "Search/filter query for plugins and params. For `songs`, supply an exact library name to read one file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shelf": {
+            "default": null,
+            "description": "`plugins`: `\"all\"` | `\"favorites\"` | `\"recent\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "default": null,
+            "description": "Optional source filter (`\"keys\"`, `\"hw:<device index>\"`, or a renamed MIDI input port name) for `cc_maps`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "default": null,
+            "description": "`plugins`: filter by type (`\"all\"`, `\"instrument\"`, `\"effect\"`, `\"midi_fx\"`, `\"utility\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "what": {
+            "description": "Target state/catalog to inspect:\n`graph` | `status` | `engine_info` | `rigs` | `channels` | `plugins` | `midi_fx` |\n`plugin_details` | `params` | `songs` | `song_checks` | `instruments` | `sessions` | `rig_presets` | `fx_chains` | `sends` |\n`output_routes` | `strip_knobs` | `matrix` | `cc_maps` | `instrument_profiles` |\n`setlist` | `show_controls` | `keyboard` | `macros` | `audio_outputs` |\n`audio_devices` | `midi_clock` | `plugin_folders` | `config`.",
+            "enum": [
+              "graph",
+              "status",
+              "engine_info",
+              "rigs",
+              "channels",
+              "plugins",
+              "midi_fx",
+              "plugin_details",
+              "params",
+              "sessions",
+              "songs",
+              "song_checks",
+              "instruments",
+              "rig_presets",
+              "fx_chains",
+              "sends",
+              "output_routes",
+              "strip_knobs",
+              "matrix",
+              "cc_maps",
+              "instrument_profiles",
+              "setlist",
+              "show_controls",
+              "keyboard",
+              "macros",
+              "audio_outputs",
+              "audio_devices",
+              "midi_clock",
+              "plugin_folders",
+              "config"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "what"
+        ],
+        "type": "object"
+      },
+      "name": "inspect"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Capture live audio from Master Out (`source: \"master\"`, default: post-inserts, post-limiter, post-volume) or unfiltered desktop/system output (`source: \"system\"` via PipeWire/PulseAudio `<sink>.monitor`, optional `device`) and return native `audio/wav` AudioContent plus objective level, stereo, pitch, and 4-band spectral measurements. Read-only. Supports immediate capture (`seconds`) or waiting for playing to start (`wait_for_signal: true` with 150 ms pre-roll).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "channels": {
+            "description": "Returned WAV channel layout: `\"stereo\"` (default) or `\"mono\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "description": "Optional PipeWire/PulseAudio sink or `.monitor` source name when `source` is `\"system\"` (defaults to the system default sink).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_audio": {
+            "description": "Include base64 `audio/wav` AudioContent block (default true; false returns measurements only).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sample_rate": {
+            "description": "Returned WAV sample rate in Hz (default 24000, min 8000; clamped to engine rate).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "save_wav": {
+            "description": "Save the captured WAV to a rolling temp file (max 5 kept) and return `wav_path` in metadata.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "seconds": {
+            "description": "Capture duration in seconds (default 4.0, range 0.25..=15.0).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Capture source: `\"master\"` (default: kabelsalat's Master Out) or `\"system\"` (PipeWire/PulseAudio `<sink>.monitor`, all desktop audio).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threshold_db": {
+            "description": "Trigger threshold in dBFS when `wait_for_signal` is true (default -55.0, range -90.0..=-6.0).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "wait_for_signal": {
+            "description": "Wait until Master Out exceeds `threshold_db` before recording (keeps a 150 ms pre-roll so attacks are not clipped).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "wait_secs": {
+            "description": "Maximum seconds to wait when `wait_for_signal` is true (default 8.0, range 0.5..=15.0).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "listen_master"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Manage multi-target performance macros and rig A/B morphs in the running GUI app (needs `kabelsalat mcp --attach`). `action`: set | delete | set_morph.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Macro action: `set` | `delete` | `set_morph`.",
+            "enum": [
+              "set",
+              "delete",
+              "set_morph"
+            ],
+            "type": "string"
+          },
+          "curve": {
+            "description": "Mapping curve (`\"linear\"` | `\"slow\"` | `\"fast\"` | `\"smooth\"` | `\"switch\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invert": {
+            "description": "Invert target direction (`set`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "knob": {
+            "description": "Target rack knob label (`set`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "macro": {
+            "description": "Macro id or name (`set` to update, `delete` required)."
+          },
+          "max": {
+            "description": "Target range max 0..1 (`set`).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "min": {
+            "description": "Target range min 0..1 (`set`).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mix": {
+            "description": "Target mixer control (`set`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Display name for the macro (`set`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "Home unit node id for a new macro, or target node when `target_node` is omitted.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "param": {
+            "description": "Target parameter id (`set`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "remove_target": {
+            "description": "Remove the specified target from this macro (`set`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "rig": {
+            "description": "`set_morph`: 0-based rig index.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "store": {
+            "description": "`set_morph`: snapshot state `\"a\"` or `\"b\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "Target space (`\"plugin\"` | `\"knob\"` | `\"mix\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_node": {
+            "description": "Target node id when different from `node` (`set`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "value": {
+            "description": "Macro or morph knob value 0..1 (`set`, `set_morph`).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "macros"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Add, clone, rename, delete (requires `confirm: true`), select/focus (`only`), save/load single-rack presets, or bulk-load rigs. `action`: add | clone | rename | delete | select | save_preset | load_preset | load_rigs. With --attach, inspect instruments first. Use source with set_groups (name, folded, ordered groups), set_variants (alternatives, selected rig), select_sound (rig), save_group (name, optional subgroup, confirm to replace), or load_group (name) into the current song part or free play.",
+      "inputSchema": {
+        "$defs": {
+          "RigArg": {
+            "description": "One rig for `manage_racks(action=\"load_rigs\")`: a full rack graph bound to a MIDI device.",
+            "properties": {
+              "graph": {
+                "description": "The rig's patch: {\"nodes\":[{\"id\",\"kind\",\"name\"?}],\"edges\":[{\"id\",\n\"from\":{\"node\",\"port\"},\"to\":{\"node\",\"port\"},\"kind\":\"midi\"|\"audio\"}]}.\nKinds: \"Keys\", \"MasterOut\", \"SystemAudio\", {\"Clap\":{\"plugin_id\"}},\n{\"Dsp\":\"delay\"|...}, {\"Lv2\":{\"uri\"}}. Names/plugin ids accept plain\nstrings; id counters are filled in automatically. Each rig needs its\nown MasterOut."
+              },
+              "midi_device": {
+                "description": "Hardware MIDI device id feeding this rig; null/omitted = any source\n(the computer keyboard, every hardware device).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name": {
+                "description": "Rig display name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "graph"
+            ],
+            "type": "object"
+          },
+          "Subgroup": {
+            "properties": {
+              "folded": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "nodes": {
+                "default": [],
+                "description": "Order is the display order. Moving a unit never rewires the signal.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Rack action, including attached instrument groups (see inspect(what=\"instruments\")).",
+            "enum": [
+              "add",
+              "clone",
+              "rename",
+              "delete",
+              "select",
+              "save_preset",
+              "load_preset",
+              "load_rigs",
+              "set_groups",
+              "set_variants",
+              "select_sound",
+              "save_group",
+              "load_group"
+            ],
+            "type": "string"
+          },
+          "active": {
+            "default": null,
+            "description": "`load_rigs`: active rig index (default 0).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "alternatives": {
+            "default": null,
+            "description": "set_variants: exclusive choices on this input (0-based rigs), [] for layers.",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "cid": {
+            "default": null,
+            "description": "`add`: optional 32-char VST3 CID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirm": {
+            "default": null,
+            "description": "`delete`: must be true to delete a rack and its state.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "folded": {
+            "default": null,
+            "description": "set_groups: fold the instrument header while keeping the sound visible.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "groups": {
+            "default": null,
+            "description": "set_groups: ordered subgroups and their member node ids. Omit to keep them.",
+            "items": {
+              "$ref": "#/$defs/Subgroup"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "description": "Rack display name (`add`, `clone`, `rename`) or preset name (`save_preset`, `load_preset`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "only": {
+            "default": null,
+            "description": "`select`: true = focus mode (only shown rig plays), false = all rigs play.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "plugin_id": {
+            "default": null,
+            "description": "`add`: optional CLAP plugin id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rig": {
+            "default": null,
+            "description": "0-based rig index (`clone`, `rename`, `delete`, `select`, `save_preset`, `load_preset`).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rigs": {
+            "description": "`load_rigs`: array of rigs (each a full rack graph with MasterOut).",
+            "items": {
+              "$ref": "#/$defs/RigArg"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "source": {
+            "default": null,
+            "description": "One source node of the instrument being edited, from inspect(what=\"instruments\").",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subgroup": {
+            "default": null,
+            "description": "save_group: 0-based subgroup, or omit to save the complete instrument.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "manage_racks"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Save or load named session packages, load starter templates, undo/redo agent/app edits, or lock/unlock rack editing. `action`: save | load | load_template | undo | redo | set_rack_locked.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Session action: `save` | `load` | `load_template` | `undo` | `redo` | `set_rack_locked`.",
+            "enum": [
+              "save",
+              "load",
+              "load_template",
+              "undo",
+              "redo",
+              "set_rack_locked"
+            ],
+            "type": "string"
+          },
+          "collect_backings": {
+            "default": false,
+            "description": "Save a portable session by copying the original backing audio into its package.",
+            "type": "boolean"
+          },
+          "locked": {
+            "default": null,
+            "description": "`set_rack_locked`: true locks editing, false unlocks.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "description": "Session package name (`save`/`load`) or template name (`load_template`: `factory_piano` | `factory_epiano` | `ambient_pad` | `synth_lead` | `audio_input` | `demo` | `multi_rig`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "manage_session"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Use edit_song_group with group.op=create|update|remove to organize library songs without changing the set. Build a finished song offline with build_song(spec), using named rack presets, per-part group_presets and absolute paths. Edit songs/parts (splits, transpose, rig mix, backing track, notes, chart_timing, captured knobs), switch parts/songs or one instrument’s preloaded sound, seek a timed chord, import sessions as shared-instance songs, toggle Show mode or bind hardware show controls (`show_action`). `action`: edit_song_group | build_song | save_song | open_song | add_song | assign_rig | prepare_song | set_song | select_part | select_sound | seek_chord | set_jumps | add_song_from_session | set_show_mode | set_show_control.",
+      "inputSchema": {
+        "$defs": {
+          "ChartCue": {
+            "properties": {
+              "bar": {
+                "description": "Written bar number (zero is a pickup).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "beat": {
+                "description": "Written beat of this change, starting at one.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "chord": {
+                "description": "Exact text inside the corresponding [tag], without brackets.\nEmpty only for an unprinted rest imported from the time track.",
+                "type": "string"
+              },
+              "seconds": {
+                "description": "Start in the backing track, in strictly increasing, non-negative seconds.",
+                "format": "double",
+                "type": "number"
+              },
+              "section": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "seconds",
+              "chord"
+            ],
+            "type": "object"
+          },
+          "ChartTimingInput": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/ChartCue"
+                },
+                "type": "array"
+              },
+              {
+                "$ref": "#/$defs/TimingFile"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The session always stores the resolved array. Editors may also supply\nopen TSV text or a versioned JSON object with 1-based chord occurrences."
+          },
+          "Edit": {
+            "description": "A single edit can assign several songs and rename the group together.\nUpdating the difference keeps unrelated assignments from another editor.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "const": "create",
+                    "type": "string"
+                  },
+                  "songs": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "op",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "add": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "const": "update",
+                    "type": "string"
+                  },
+                  "remove": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "rename_to": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "op",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Forget the group, keeping all songs and their media.",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "op": {
+                    "const": "remove",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "name"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Event": {
+            "additionalProperties": false,
+            "properties": {
+              "bar": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "beat": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "chord": {
+                "description": "1-based occurrence in the unchanged ChordPro score, including repeats.",
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "ms": {
+                "description": "Milliseconds from the start of the decoded audio.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rest": {
+                "description": "A rest with no printed chord. Does not consume a tag.",
+                "type": "boolean"
+              },
+              "section": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "ms"
+            ],
+            "type": "object"
+          },
+          "Meter": {
+            "additionalProperties": false,
+            "properties": {
+              "denominator": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "numerator": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "numerator",
+              "denominator"
+            ],
+            "type": "object"
+          },
+          "PartSpec": {
+            "additionalProperties": false,
+            "properties": {
+              "at_chord": {
+                "description": "One-based printed chord occurrence, excluding unprinted rests.",
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "at_seconds": {
+                "description": "Start in the original recording. Use either seconds or at_chord.",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "group_presets": {
+                "description": "Saved instrument groups. Reuse a name in multiple parts to preload it once.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "rigs": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/RackSpec"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "RackSpec": {
+            "additionalProperties": false,
+            "properties": {
+              "key_hi": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "key_lo": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "level": {
+                "description": "0..1, defaults to the saved level.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "pan": {
+                "description": "-1..1, defaults to the saved pan.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "preset": {
+                "description": "Exact saved rack preset name. Repeating a name reuses its snapshot.",
+                "type": "string"
+              },
+              "transpose": {
+                "format": "int8",
+                "maximum": 127,
+                "minimum": -128,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "preset"
+            ],
+            "type": "object"
+          },
+          "SetlistPartArg": {
+            "description": "One part inside `manage_setlist(action=\"set_song\")`.",
+            "properties": {
+              "at_seconds": {
+                "description": "Start in the backing file in seconds for follow_parts. Omit for a manual part.",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "capture_knobs": {
+                "description": "Snapshot the current knob values of those rigs into this part.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "name": {
+                "description": "Part name (e.g. \"Verse\", \"Chorus\", \"Solo\").",
+                "type": "string"
+              },
+              "rigs": {
+                "description": "Live rigs in this part.",
+                "items": {
+                  "$ref": "#/$defs/SetlistPartRigArg"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "SetlistPartRigArg": {
+            "description": "One rig entry inside a `manage_setlist(action=\"set_song\")` part.",
+            "properties": {
+              "key_hi": {
+                "description": "Highest played MIDI note (0..=127, default 127).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "key_lo": {
+                "description": "Lowest played MIDI note (0..=127, default 0).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "level": {
+                "description": "Rig mixer level (0.0..=1.0, default 1.0).",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "pan": {
+                "description": "Optional rig mixer pan (-1.0 L ..= 1.0 R) recalled on switch.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "rig": {
+                "description": "0-based rig index.",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "transpose": {
+                "description": "Semitone transpose (-48..=48, default 0).",
+                "format": "int8",
+                "maximum": 127,
+                "minimum": -128,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "rig"
+            ],
+            "type": "object"
+          },
+          "SongSpec": {
+            "additionalProperties": false,
+            "properties": {
+              "backing": {
+                "description": "Original audio file. Paths are absolute over MCP and may be\nrelative to the description file in the song-build CLI.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "backing_gain": {
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "bpm": {
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "chart_file": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "chart_timing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ChartTimingInput"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Inline timing data. Mutually exclusive with timing_file."
+              },
+              "follow_parts": {
+                "description": "Default on when any part has a time or chord cue.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "manual_start": {
+                "description": "Wait for Play on setlist changes (default true).",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "name": {
+                "description": "Title and library name. One folder called <name>.ksalat-song.",
+                "type": "string"
+              },
+              "notes": {
+                "description": "Inline ChordPro or plain text. Mutually exclusive with chart_file.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "parts": {
+                "description": "In pedal order. Use an empty rigs list for a playback-only section.",
+                "items": {
+                  "$ref": "#/$defs/PartSpec"
+                },
+                "type": "array"
+              },
+              "stage_layout": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StageLayout"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "time_signature": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Meter"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "timing_file": {
+                "description": "TSV or JSON chord timing, checked against the chart and recording.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "parts"
+            ],
+            "type": "object"
+          },
+          "SoundGroup": {
+            "properties": {
+              "instrument": {
+                "description": "Display name of the keyboard or other hardware input.",
+                "type": "string"
+              },
+              "rigs": {
+                "description": "Two or more distinct, preloaded rack indices in display order.",
+                "items": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "selected": {
+                "description": "Absolute zero-based rack index, one of `rigs`.",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "instrument",
+              "rigs",
+              "selected"
+            ],
+            "type": "object"
+          },
+          "StageLayout": {
+            "description": "Initial on-stage view. Live overrides never edit the saved song.",
+            "enum": [
+              "split",
+              "performance",
+              "musician",
+              "controls"
+            ],
+            "type": "string"
+          },
+          "TimingFile": {
+            "additionalProperties": false,
+            "properties": {
+              "events": {
+                "items": {
+                  "$ref": "#/$defs/Event"
+                },
+                "type": "array"
+              },
+              "version": {
+                "description": "File format version, currently 1.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "version",
+              "events"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Setlist action: `edit_song_group` | `build_song` | `save_song` | `open_song` | `add_song` | `assign_rig` | `prepare_song` | `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.",
+            "enum": [
+              "edit_song_group",
+              "build_song",
+              "save_song",
+              "open_song",
+              "add_song",
+              "assign_rig",
+              "prepare_song",
+              "set_song",
+              "select_part",
+              "select_sound",
+              "seek_chord",
+              "set_jumps",
+              "add_song_from_session",
+              "set_show_mode",
+              "set_show_control"
+            ],
+            "type": "string"
+          },
+          "backing": {
+            "description": "`set_song`: Backing track path (null clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "backing_gain": {
+            "description": "`set_song`: playback gain in 0..=1. Null removes this override.",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "bpm": {
+            "description": "`set_song`: optional song tempo (20..=300; null clears).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cc": {
+            "description": "`set_show_control`: CC 0..=127 (triggers >= 64).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "channel": {
+            "description": "`set_show_control`: optional MIDI channel 0..=15.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "chart_timing": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ChartTimingInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`set_song`: one {seconds, chord, bar?, beat?, section?} per ChordPro tag\nin order, TSV text, or {version:1, events:[{ms, chord?, rest?, bar?, beat?, section?}]}.\nJSON chord numbers start at 1. Null or [] clears."
+          },
+          "check_only": {
+            "description": "`build_song`: validate and report the resolved song without writing a package.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "chord_index": {
+            "description": "`seek_chord`: 0-based index into the active song's chart_timing.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "clear": {
+            "description": "`set_show_control`: true removes binding.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "device": {
+            "description": "`set_show_control`: hardware device index.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device_port": {
+            "description": "`set_show_control`: stable hardware MIDI port name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_id": {
+            "description": "`seek_chord` / `set_jumps`: player.file_id from inspect(what=\"status\").",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "follow_parts": {
+            "description": "`set_song`: switch racks at part at_seconds markers using the file position.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "group": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Edit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`edit_song_group`: create (name, songs), update (name, optional rename_to, add/remove song names),\nor remove (name). Library metadata only. Use exact package names without extensions."
+          },
+          "instrument": {
+            "description": "`select_sound`: instrument name from this song's sound_variants.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "manual_start": {
+            "description": "`set_song`: wait for Play when switching to this song (default true for new songs).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "move_to": {
+            "description": "`set_song`: target 0-based index for moving `song`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Song title, library song name (save_song, open_song, add_song), or preset name (assign_rig).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "`set_show_control`: MIDI note (0..=127 or `\"C2\"`)."
+          },
+          "notes": {
+            "description": "`set_song`: song notes / ChordPro chart (null clears).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "description": "`set_show_mode` opens Show. `set_jumps` arms chart jumps for this song and file. `set_show_control(show_action=\"song_of_program\")`: enable/disable.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "part": {
+            "description": "0-based part index (`select_part`, `assign_rig`).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parts": {
+            "description": "`set_song`: ordered list of song parts.",
+            "items": {
+              "$ref": "#/$defs/SetlistPartArg"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "program": {
+            "description": "`set_show_control`: Program Change 0..=127.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "remove": {
+            "description": "`set_song`: true removes `song`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "replace": {
+            "description": "`save_song`, `build_song`: explicitly replace an existing library song of the same name.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "rig": {
+            "description": "`select_sound`: absolute 0-based rack index in that instrument's group.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "`set_show_control`: `\"global\"` (default) or `\"session\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "description": "`add_song_from_session`: saved session name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "share": {
+            "description": "`add_song`, `add_song_from_session`: share matching instrument instances (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "show_action": {
+            "description": "`set_show_control`: `next_song` | `prev_song` | `next_part` | `prev_part` | `panic` |\n`tap_tempo` | `tuner` | `master_mute` | `backing_track` | `show_mode` | `auto_balance` | `song_of_program`,\n`sound_1` through `sound_4`, or `group_1_a` through `group_2_b` (absolute CC).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "song": {
+            "description": "0-based song index (`set_song`, `save_song`, `assign_rig`, `prepare_song`, `select_part`, `select_sound`, `seek_chord`).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sound_variants": {
+            "description": "`set_song`: mutually exclusive preloaded sounds per hardware input. [] clears.",
+            "items": {
+              "$ref": "#/$defs/SoundGroup"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "spec": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SongSpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`build_song`: assemble a finished song from named saved presets and audio without changing the live set."
+          },
+          "stage_layout": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StageLayout"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Initial Show mode layout for this song (split, performance, musician or controls)."
+          },
+          "step": {
+            "description": "`select_part` step navigation: `\"next_part\"` | `\"prev_part\"` | `\"next_song\"` | `\"prev_song\"` | `\"clear\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "time_signature": {
+            "description": "`set_song`: optional `{numerator, denominator}` (null clears)."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "manage_setlist"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Mix rigs and source strips, manage aux reverb/delay buses and sends, configure multi-channel stage output routes, set system-audio capture or master mute, and customize strip layout/knobs. `action`: set_rig_mix | set_strip_mix | add_bus | remove_bus | set_send | set_output_route | set_system_audio | set_master_mute | set_strip_color | move_strip | collapse_strip | set_strip_knob.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Mixer action: `set_rig_mix` | `set_strip_mix` | `add_bus` | `remove_bus` | `set_send` |\n`set_output_route` | `set_system_audio` | `set_master_mute` | `set_strip_color` |\n`move_strip` | `collapse_strip` | `set_strip_knob`.",
+            "enum": [
+              "set_rig_mix",
+              "set_strip_mix",
+              "add_bus",
+              "remove_bus",
+              "set_send",
+              "set_output_route",
+              "set_system_audio",
+              "set_master_mute",
+              "set_strip_color",
+              "move_strip",
+              "collapse_strip",
+              "set_strip_knob"
+            ],
+            "type": "string"
+          },
+          "bus": {
+            "default": null,
+            "description": "Aux bus node id (`remove_bus`, `set_send`, `set_output_route`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "collapsed": {
+            "default": null,
+            "description": "`collapse_strip`: true = collapse (default), false = expand.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "color": {
+            "default": null,
+            "description": "`set_strip_color`: `0xRRGGBB`, palette name (`teal`, `amber`, `rose`, `sand`, `violet`, `cyan`), or `\"none\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gain": {
+            "default": null,
+            "description": "`set_system_audio`: capture gain 0..1 (0 mutes).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "knob": {
+            "default": null,
+            "description": "`set_strip_knob`: knob label or parameter name/id (empty resets to default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "default": null,
+            "description": "`set_send`: linear gain 0..1.",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "level_db": {
+            "default": null,
+            "description": "`set_output_route`: level in dB (<= 6).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mono": {
+            "default": null,
+            "description": "`set_output_route`: single mono channel instead of stereo pair.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mute": {
+            "default": null,
+            "description": "Mute (`set_rig_mix`, `set_strip_mix`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "muted": {
+            "default": null,
+            "description": "`set_master_mute`: mute (true) or unmute (false) master output.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "description": "`add_bus`: optional bus name (up to 24 chars).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "default": null,
+            "description": "Source/unit node id (`set_strip_mix`, `set_send`, `set_strip_color`, `move_strip`, `collapse_strip`, `set_strip_knob`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output": {
+            "default": null,
+            "description": "`set_output_route`: 1-based first output channel (e.g. 3 for 3-4), or null to clear.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pan": {
+            "default": null,
+            "description": "Pan -1 (L) .. 1 (R) (`set_rig_mix`, `set_strip_mix`, `set_output_route`).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pre": {
+            "default": null,
+            "description": "`set_send`: true = pre-fader, false = post-fader.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "rig": {
+            "default": null,
+            "description": "0-based rig index (`set_rig_mix`, `add_bus`, `set_send`, `set_output_route`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "solo": {
+            "default": null,
+            "description": "Solo (`set_rig_mix`, `set_strip_mix`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "source": {
+            "default": null,
+            "description": "`set_output_route`: `\"master\"`, `\"click\"`, or `\"player\"` (omit when giving `rig` or `bus`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "default": null,
+            "description": "`move_strip`: 1-based target slot within its rig.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vol": {
+            "default": null,
+            "description": "`set_rig_mix`: volume 0..1.",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "mix"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Modify the rack patch graph, insert chains, parameters, or Audio In settings. `action`: add_node | remove_node | duplicate_node | rename_node | set_bypass | connect | disconnect | add_insert | remove_insert | save_fx_chain | insert_fx_chain | set_param | reset_params | randomize_params | set_audio_in | set_plugin_favorite | flip_rack.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Edit action:\n`add_node` | `remove_node` | `duplicate_node` | `rename_node` | `set_bypass` |\n`connect` | `disconnect` | `add_insert` | `remove_insert` | `save_fx_chain` |\n`insert_fx_chain` | `set_param` | `reset_params` | `randomize_params` |\n`set_audio_in` | `set_plugin_favorite` | `flip_rack`.",
+            "enum": [
+              "add_node",
+              "remove_node",
+              "duplicate_node",
+              "rename_node",
+              "rename_strip",
+              "set_bypass",
+              "connect",
+              "disconnect",
+              "add_insert",
+              "remove_insert",
+              "save_fx_chain",
+              "insert_fx_chain",
+              "set_param",
+              "reset_params",
+              "randomize_params",
+              "set_audio_in",
+              "set_plugin_favorite",
+              "flip_rack"
+            ],
+            "type": "string"
+          },
+          "amount": {
+            "default": null,
+            "description": "`randomize_params`: strength in 0..=1 (default 1.0).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "bypass": {
+            "default": null,
+            "description": "`set_bypass`: true bypasses (default), false enables.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "channels": {
+            "default": null,
+            "description": "AudioIn channel selection (`\"in_1\"` | `\"in_2\"` | `\"stereo\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cid": {
+            "default": null,
+            "description": "32-char VST3 TUID CID (`add_node`, `add_insert`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "default": null,
+            "description": "AudioIn PipeWire source name (`add_node`, `set_audio_in`; null/empty = default input).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dsp": {
+            "default": null,
+            "description": "Built-in DSP kind (`gain`, `pan`, `eq3`, `filter`, `limiter`, `saturation`, `delay`, `reverb`, `metronome`, `crossfade`, `split`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge": {
+            "default": null,
+            "description": "`disconnect`: cable edge id.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "favorite": {
+            "default": null,
+            "description": "`set_plugin_favorite`: true stars, false unstars.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "from_node": {
+            "default": null,
+            "description": "`connect`: source node id.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from_port": {
+            "default": null,
+            "description": "`connect`: source port (default 0).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fx": {
+            "default": null,
+            "description": "`remove_insert`: effect node id to remove.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gain": {
+            "default": null,
+            "description": "`set_audio_in`: input gain 0..1 (engine maps x4 -> 0..=4 linear).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "kind": {
+            "default": null,
+            "description": "Kind (`add_node`: keys|clap|vst3|dsp|lv2|arp|midi_fx|audio_in|system_audio|master_out;\n`add_insert`: dsp|lv2|clap|vst3; `connect`: midi|audio).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "module": {
+            "default": null,
+            "description": "Optional CLAP module filter (`set_param`, `reset_params`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monitor": {
+            "default": null,
+            "description": "`set_audio_in`: low-latency input monitoring on/off.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "description": "Unit/chain display name, or parameter/knob name for `set_param`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "default": null,
+            "description": "Target node id (`remove_node`, `duplicate_node`, `rename_node`, `set_bypass`,\n`set_param`, `reset_params`, `randomize_params`, `set_audio_in`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "normalized": {
+            "default": null,
+            "description": "`set_param`: normalized 0..1 value.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "param": {
+            "default": null,
+            "description": "`set_param`: parameter id.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "plugin": {
+            "default": null,
+            "description": "`set_plugin_favorite`: plugin id, cid, uri, or exact name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plugin_id": {
+            "default": null,
+            "description": "CLAP plugin id (`add_node`, `add_insert`). For `kind=\"midi_fx\"`, use a note effect from\n`inspect(what=\"midi_fx\")`, an LV2 `uri`, or omit both for the built-in transposer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "default": null,
+            "description": "`reset_params`: optional parameter name filter words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rig": {
+            "default": null,
+            "description": "0-based rig index (`add_node`, `duplicate_node`, `save_fx_chain`, `insert_fx_chain`).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "seed": {
+            "default": null,
+            "description": "`randomize_params`: optional deterministic RNG seed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "semis": {
+            "default": null,
+            "description": "Built-in transposer semitones (-24..=24) for `add_node(kind=\"midi_fx\")`.",
+            "format": "int8",
+            "maximum": 127,
+            "minimum": -128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "default": null,
+            "description": "Strip source node id (`add_insert`/`remove_insert`: omit for Master; `save_fx_chain`/`insert_fx_chain`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "default": null,
+            "description": "`\"plugin\"` (default) or `\"knob\"` (`set_param`; `reset_params` `\"knob\"` resets rack face knobs).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "default": null,
+            "description": "`set_param`: musical text value (e.g. `\"300 ms\"`, `\"1.2 kHz\"`, `\"+4 dB\"`, `\"Ping-Pong\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to_node": {
+            "default": null,
+            "description": "`connect`: destination node id.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "to_port": {
+            "default": null,
+            "description": "`connect`: destination port (default 0).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "uri": {
+            "default": null,
+            "description": "LV2 plugin URI (`add_node`, `add_insert`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "default": null,
+            "description": "`set_param`: native value.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "patch"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Trigger timed or held MIDI notes (`play_note`/`note_on` sound immediately — only play when asked; `play_note` accepts single `note` or `notes` chord array 1..=12, plus optional `listen_secs` to capture Master Out `audio/wav` + measurements from the attack), silence all notes (`panic`), set keyboard octave/mode, split a Keys node, snap notes to a scale, or configure an Arp node. `action`: play_note | note_on | note_off | panic | set_octave | set_keyboard_mode | set_split | set_scale | set_arp.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Action: `play_note` | `note_on` | `note_off` | `panic` | `set_octave` |\n`set_keyboard_mode` | `set_split` | `set_scale` | `set_arp`.",
+            "enum": [
+              "play_note",
+              "note_on",
+              "note_off",
+              "panic",
+              "set_octave",
+              "set_keyboard_mode",
+              "set_split",
+              "set_scale",
+              "set_arp"
+            ],
+            "type": "string"
+          },
+          "channels": {
+            "default": null,
+            "description": "`play_note` with `listen_secs`: `\"stereo\"` (default) or `\"mono\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chord": {
+            "default": null,
+            "description": "`set_arp`: chord shape (`maj`, `min`, `sus2`, `sus4`, `7`, `maj7`, `min7`, `power`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate": {
+            "default": null,
+            "description": "`set_arp`: gate (0.05..=1).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "high_octave": {
+            "default": null,
+            "description": "`set_split`: HIGH zone octave shift (-3..=3).",
+            "format": "int8",
+            "maximum": 127,
+            "minimum": -128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "key": {
+            "default": null,
+            "description": "`set_scale`: root note (`\"C\"`, `\"F#\"`, or 0..=11).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "listen_secs": {
+            "default": null,
+            "description": "`play_note`: optionally capture Master Out for this many seconds (0.25..=15.0)\nstarting just before the note/chord fires and return audio/wav + measurements.",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "low_octave": {
+            "default": null,
+            "description": "`set_split`: LOW zone octave shift (-3..=3).",
+            "format": "int8",
+            "maximum": 127,
+            "minimum": -128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "default": null,
+            "description": "`set_keyboard_mode`: `\"auto\"` | `\"keys\"` | `\"pads\"` (or an instrument\ntype such as `\"piano\"`, `\"synth\"`, `\"drums\"`).\n`set_arp`: `\"up\"` | `\"down\"` | `\"up-down\"` | `\"chord\"` | `\"random\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ms": {
+            "default": null,
+            "description": "`play_note`: duration in ms (default 500, clamped 20..=8000).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "node": {
+            "default": null,
+            "description": "Keys or Arp node id (`set_split`, `set_scale`, `set_arp`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "note": {
+            "default": null,
+            "description": "MIDI note number 0..=127 (`play_note`, `note_on`, `note_off`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "notes": {
+            "default": null,
+            "description": "`play_note`: MIDI note numbers for playing a chord (1..=12 notes, each 0..=127).",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "octave": {
+            "default": null,
+            "description": "`set_octave`: computer-keyboard base octave (1..=7).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "octaves": {
+            "default": null,
+            "description": "`set_arp`: octave span (1..=4).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "off": {
+            "default": null,
+            "description": "`set_scale`: true turns scale snapping off.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "open": {
+            "default": null,
+            "description": "`set_keyboard_mode`: show (true) or hide (false) the keyboard dock.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "point": {
+            "default": null,
+            "description": "`set_split`: MIDI split note 0..=127 (omit/null unsplits when no octaves given).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rate": {
+            "default": null,
+            "description": "`set_arp`: rate (`\"1/4\"`, `\"1/8\"`, `\"1/8T\"`, `\"1/16\"`, `\"1/16T\"`, `\"1/32\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rig": {
+            "default": null,
+            "description": "`set_keyboard_mode`: 0-based rig index (default active).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sample_rate": {
+            "default": null,
+            "description": "`play_note` with `listen_secs`: output sample rate in Hz (default 24000, min 8000).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "save_wav": {
+            "default": null,
+            "description": "`play_note` with `listen_secs`: save a rolling temp WAV file and include `wav_path`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "scale": {
+            "default": null,
+            "description": "`set_scale`: `\"major\"` | `\"minor\"` | `\"dorian\"` | `\"mixolydian\"` | `\"harmonic minor\"` | `\"maj penta\"` | `\"min penta\"` | `\"blues\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scale_fold": {
+            "default": null,
+            "description": "`set_keyboard_mode`: scale fold on the Keys surface.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "source": {
+            "default": null,
+            "description": "Source (`\"keys\"` default, `\"hw:<d>\"`, `\"hardware:<port>\"`, `\"virtual:<port>\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "swing": {
+            "default": null,
+            "description": "`set_arp`: swing (0..=1).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "synth_drag": {
+            "default": null,
+            "description": "`set_keyboard_mode`: `\"gliss\"` or `\"slide\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "velocity": {
+            "default": null,
+            "description": "`play_note` / `note_on`: velocity 0..=1 (default 0.8).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "play_notes"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Configure MIDI matrix cells and shaping rules (channel/transpose/key/velocity/mute), per-rig source/device filters, CC mappings, MIDI learn, hardware instrument profiles, and persistent per-port custom input names. `source` and `device` accept renamed port names when attached. `action`: set_cell | set_rule | set_rig_source | set_rack_input (rig + device, --attach) | set_rig_device (voice filter) | set_cc_map | clear_cc_map | learn_cc | set_device_instrument | set_input_name.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "MIDI routing action: `set_cell` | `set_rule` | `set_rig_source` | `set_rack_input` | `set_rig_device` |\n`set_cc_map` | `clear_cc_map` | `learn_cc` | `set_device_instrument` | `set_input_name`.",
+            "enum": [
+              "set_cell",
+              "set_rule",
+              "set_rig_source",
+              "set_rack_input",
+              "set_rig_device",
+              "set_cc_map",
+              "clear_cc_map",
+              "learn_cc",
+              "set_device_instrument",
+              "set_input_name"
+            ],
+            "type": "string"
+          },
+          "cancel": {
+            "default": null,
+            "description": "`learn_cc`: true cancels armed MIDI-learn.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "cc": {
+            "default": null,
+            "description": "MIDI CC number 0..=127 (`set_cc_map`, `clear_cc_map`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "channel": {
+            "default": null,
+            "description": "`set_rule`: MIDI channel filter 0..=15 (omit for omni).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device": {
+            "default": null,
+            "description": "Hardware device index or renamed MIDI input port name (`set_rig_device`: null = any; `set_device_instrument` / `set_input_name`)."
+          },
+          "enabled": {
+            "default": null,
+            "description": "`set_rule`: enable/mute this route.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "hardware": {
+            "default": null,
+            "description": "`set_rig_source`: accept hardware MIDI notes (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "in_max": {
+            "default": null,
+            "description": "`set_cc_map`: input CC range high (0..=127, default 127).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "in_min": {
+            "default": null,
+            "description": "`set_cc_map`: input CC range low (0..=127, default 0).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "key_hi": {
+            "default": null,
+            "description": "`set_rule`: inclusive high note 0..=127.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "key_lo": {
+            "default": null,
+            "description": "`set_rule`: inclusive low note 0..=127.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "keyboard": {
+            "default": null,
+            "description": "`set_rig_source`: accept computer keyboard notes (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "knob": {
+            "default": null,
+            "description": "Rack knob label (`set_cc_map`, `clear_cc_map`, `learn_cc`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max": {
+            "default": null,
+            "description": "`set_cc_map`: parameter range high (0..1, default 1).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "min": {
+            "default": null,
+            "description": "`set_cc_map`: parameter range low (0..1, default 0).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mix": {
+            "default": null,
+            "description": "Mixer control (`\"vol\"` | `\"pan\"` | `\"mute\"` | `\"solo\"` | `\"send1\"`..`\"send8\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "description": "Persistent custom name for an individual MIDI input port (`set_input_name`; empty/null resets to hardware name).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "default": null,
+            "description": "Target node id. set_rig_device changes only this voice's filter.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "on": {
+            "default": null,
+            "description": "`set_cell`: route (true) or unroute (false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "param": {
+            "default": null,
+            "description": "Parameter id (`set_cc_map`, `learn_cc`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "port": {
+            "default": null,
+            "description": "Stable MIDI port key (`set_input_name`; works even when the port is currently offline).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "default": null,
+            "description": "`set_device_instrument`: profile id/name or `\"none\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rig": {
+            "default": null,
+            "description": "Zero-based rack for set_rack_input (attached app, requires device).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "default": null,
+            "description": "Source row (`\"keys\"`, `\"hw_all\"`, `\"hw:<device index>\"`, or a renamed MIDI input port name like `\"Nordklavier\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "default": null,
+            "description": "Target space (`\"plugin\"` | `\"knob\"` | `\"mix\"` | `\"macro\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "toggle": {
+            "default": null,
+            "description": "`set_cc_map`: a momentary button flips a binary rack switch on each press.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "transpose": {
+            "default": null,
+            "description": "`set_rule`: semitone transpose (-24..=24).",
+            "format": "int8",
+            "maximum": 127,
+            "minimum": -128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vel_hi": {
+            "default": null,
+            "description": "`set_rule`: inclusive high velocity 0..=127.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vel_lo": {
+            "default": null,
+            "description": "`set_rule`: inclusive low velocity 0..=127.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "route_midi"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | pause_file | resume_file | stop_file | restart_file | set_ab_loop | clear_ab_loop | set_practice | set_player.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "action": {
+            "description": "Transport action: `play` | `stop` | `set_node_playing` | `set_bpm` |\n`set_time_signature` | `set_count_in` | `play_file` | `pause_file` | `resume_file` | `stop_file` | `restart_file` | `set_ab_loop` | `clear_ab_loop` | `set_practice` | `set_player`.",
+            "enum": [
+              "play",
+              "stop",
+              "set_node_playing",
+              "set_bpm",
+              "set_time_signature",
+              "set_count_in",
+              "play_file",
+              "pause_file",
+              "resume_file",
+              "stop_file",
+              "restart_file",
+              "set_ab_loop",
+              "clear_ab_loop",
+              "set_practice",
+              "set_player"
+            ],
+            "type": "string"
+          },
+          "bars": {
+            "default": null,
+            "description": "`set_count_in`: bars (1..=4, 0 disables).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "beats": {
+            "default": null,
+            "description": "`play_file`/`set_player`: loop length in beats.",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "bpm": {
+            "default": null,
+            "description": "Tempo in BPM (`set_bpm`: 20..=300; `play_file`/`set_player`: original file BPM).",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "denominator": {
+            "default": null,
+            "description": "`set_time_signature`: beat unit (2, 4, 8, or 16).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "enabled": {
+            "default": null,
+            "description": "`set_count_in`: enable/disable count-in.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "end_seconds": {
+            "default": null,
+            "description": "set_ab_loop: first excluded position in the original file.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "file_id": {
+            "default": null,
+            "description": "Current player.file_id from inspect status. Required for pause_file,\nresume_file, restart_file, set_ab_loop, clear_ab_loop and set_practice.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gain": {
+            "default": null,
+            "description": "`play_file`/`set_player`: mix level 0..1.",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "loop": {
+            "default": null,
+            "description": "`play_file`/`set_player`: loop restart cleanly.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "node": {
+            "default": null,
+            "description": "`set_node_playing`: metronome node id.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "numerator": {
+            "default": null,
+            "description": "`set_time_signature`: beats per bar (1..=12).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "default": null,
+            "description": "`play_file`/`set_player`: start offset in beats.",
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "path": {
+            "default": null,
+            "description": "`play_file`: absolute path to a WAV, MP3, FLAC, Ogg Vorbis, M4A, AAC or AIFF file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "playing": {
+            "default": null,
+            "description": "`set_node_playing`: start/stop state.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "semitones": {
+            "default": null,
+            "description": "set_practice: pitch change in semitones (-12..12, original 0).",
+            "format": "int8",
+            "maximum": 127,
+            "minimum": -128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "speed_percent": {
+            "default": null,
+            "description": "set_practice: backing tempo as a whole percentage (50..150, original 100).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "start_seconds": {
+            "default": null,
+            "description": "set_ab_loop: first included position in the original file.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "sync": {
+            "default": null,
+            "description": "`play_file`/`set_player`: varispeed tempo sync.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "transport"
+    }
+  ],
+  "workflows": {
+    "audio_doctor": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "System health `summary`, `checks`, `facts` and elapsed `took_ms`.",
+          "value": null
+        }
+      ],
+      "selector": null
+    },
+    "audio_settings": {
+      "operations": [
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "output"
+          ],
+          "required": [],
+          "result": "Selected playback device or system default.",
+          "value": "set_output"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "backend"
+          ],
+          "result": "Requested audio backend.",
+          "value": "set_backend"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "frames"
+          ],
+          "result": "Requested buffer size in frames.",
+          "value": "set_buffer_size"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "enabled",
+            "offset_ms",
+            "latency_mode",
+            "song_position",
+            "output",
+            "output_enabled",
+            "follow",
+            "input"
+          ],
+          "required": [],
+          "result": "Updated clock settings and port selection.",
+          "value": "set_midi_clock"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Confirmation that engine timing and xrun counters were reset.",
+          "value": "reset_peaks"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "format",
+            "path"
+          ],
+          "result": "Scan folder edit and folder list.",
+          "value": "add_plugin_folder"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "format",
+            "path"
+          ],
+          "result": "Scan folder edit and remaining folders.",
+          "value": "remove_plugin_folder"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "show_mode",
+            "show_leave_hold_secs",
+            "show_clock_24h",
+            "show_notes",
+            "show_rig_meters",
+            "start_in_show_mode",
+            "autosave",
+            "sessions_dir",
+            "rig_presets_dir",
+            "songs_dir",
+            "fx_chains_dir",
+            "reopen_last_session",
+            "reopen_last_rig",
+            "reduce_motion",
+            "ui_scale",
+            "cable_opacity",
+            "cable_tension",
+            "cpu_overlay",
+            "system_ime",
+            "plugin_sandbox",
+            "midi_through",
+            "midi_input_names"
+          ],
+          "required": [],
+          "result": "Updated preferences and library locations.",
+          "value": "set_config"
+        }
+      ],
+      "selector": "action"
+    },
+    "inspect": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Patch `nodes` and `edges` with IDs, ports and cable kinds.",
+          "value": "graph"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Engine and transport snapshot with `sample_rate`, `audio_live`, `bpm` and `player`. Read `player.file_id` before controlling a loaded track.",
+          "value": "status"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Render timings, `dsp_percent`, per-node `nodes`, `late_blocks`, `xruns` and `midi_input_latency_ms`.",
+          "value": "engine_info"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Racks in `rigs` with the `active` index and MIDI device bindings.",
+          "value": "rigs"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "filter"
+          ],
+          "required": [],
+          "result": "Mixer `rows`, `filter` and `active_rig` with strip names, colours and plugins.",
+          "value": "channels"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "type",
+            "category",
+            "format",
+            "query",
+            "limit",
+            "shelf"
+          ],
+          "required": [],
+          "result": "Filtered `builtin`, `clap`, `vst3` and `lv2` entries with `counts` and `effect_categories`.",
+          "value": "plugins"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Available `builtin`, `clap` and `lv2` MIDI effects with identifiers for adding a strip.",
+          "value": "midi_fx"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "query",
+            "format",
+            "node"
+          ],
+          "required": [],
+          "result": "Catalog matches or details for a node. Live plugin parameters need the app.",
+          "value": "plugin_details"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "query",
+            "module",
+            "only_modified",
+            "include_options",
+            "limit"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Node, `params`, `total` and `main_controls`. Use the app for CLAP/VST3 internals.",
+          "value": "params"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Library `folder` and saved `sessions`.",
+          "value": "sessions"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "query",
+            "group",
+            "filter"
+          ],
+          "required": [],
+          "result": "Library `songs` and `groups`, or the exact song named in `query`.",
+          "value": "songs"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Readiness report for the working set.",
+          "value": "song_checks"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Input groups and sounds in `instruments`, `shared` units, `presets` and `master` status.",
+          "value": "instruments"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Saved single-rack `presets`.",
+          "value": "rig_presets"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Saved `chains` with their unit lists.",
+          "value": "fx_chains"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Aux `buses`, `sends` and `max_buses`.",
+          "value": "sends"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Stage `sources`, `output_channels` and `max_assignments`.",
+          "value": "output_routes"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "node"
+          ],
+          "required": [],
+          "result": "Mixer `strips` with the knob, current value and available choices.",
+          "value": "strip_knobs"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "MIDI `sources`, `midi_inputs`, `midi_input_names`, `sinks` and routing rules.",
+          "value": "matrix"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "node",
+            "source"
+          ],
+          "required": [],
+          "result": "Matching controller bindings in `cc_maps`.",
+          "value": "cc_maps"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Hardware `profiles` and current `devices`.",
+          "value": "instrument_profiles"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Setlist `songs` with parts, `active` selection, `show_controls` and `instances`.",
+          "value": "setlist"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Action bindings in `actions` and program-change devices in `song_of_program`.",
+          "value": "show_controls"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Keyboard mode and rack instrument types.",
+          "value": "keyboard"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Performance macros and targets.",
+          "value": "macros"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Playback `outputs`, `current` device, `selected` preference and `active_backend`.",
+          "value": "audio_outputs"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Audio `devices` with names, channel counts and default flags.",
+          "value": "audio_devices"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "MIDI clock ports and synchronisation settings.",
+          "value": "midi_clock"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Folders by format with `custom`, `env` and `standard` paths.",
+          "value": "plugin_folders"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Current preferences, library locations and Show defaults.",
+          "value": "config"
+        }
+      ],
+      "selector": "what"
+    },
+    "listen_master": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "source",
+            "device",
+            "seconds",
+            "wait_for_signal",
+            "wait_secs",
+            "threshold_db",
+            "sample_rate",
+            "channels",
+            "include_audio",
+            "save_wav"
+          ],
+          "required": [],
+          "result": "Level, clipping, pitch, stereo and spectral measurements including `peak_dbfs` and `rms_dbfs`. Optional WAV block and saved `wav_path`.",
+          "value": null
+        }
+      ],
+      "selector": null
+    },
+    "macros": {
+      "operations": [
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "macro",
+            "node",
+            "name",
+            "value",
+            "target_node",
+            "param",
+            "knob",
+            "mix",
+            "target",
+            "min",
+            "max",
+            "curve",
+            "invert",
+            "remove_target"
+          ],
+          "required": [],
+          "result": "Updated macro and mapped targets. Identify an existing macro or supply a home node for a new one.",
+          "value": "set"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "macro"
+          ],
+          "result": "Deleted macro ID.",
+          "value": "delete"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "store",
+            "value"
+          ],
+          "required": [
+            "rig"
+          ],
+          "result": "Rack morph state after storing a snapshot or setting its value.",
+          "value": "set_morph"
+        }
+      ],
+      "selector": "action"
+    },
+    "manage_racks": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "name",
+            "plugin_id",
+            "cid"
+          ],
+          "required": [],
+          "result": "Updated rack list and active index. Creating with plugin_id or cid needs the app.",
+          "value": "add"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "rig",
+            "name"
+          ],
+          "required": [],
+          "result": "Racks and active copy index.",
+          "value": "clone"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "rig",
+            "name"
+          ],
+          "result": "Rack index and new name.",
+          "value": "rename"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "rig",
+            "confirm"
+          ],
+          "result": "Remaining racks and active index. Requires confirm=true.",
+          "value": "delete"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "only"
+          ],
+          "required": [
+            "rig"
+          ],
+          "result": "Selected rack and focus mode.",
+          "value": "select"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "rig"
+          ],
+          "required": [
+            "name"
+          ],
+          "result": "Saved preset name, rack and path.",
+          "value": "save_preset"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "rig"
+          ],
+          "required": [
+            "name"
+          ],
+          "result": "Loaded preset and destination rack.",
+          "value": "load_preset"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "active"
+          ],
+          "required": [
+            "rigs"
+          ],
+          "result": "Rack count in `loaded`, `active` index and graph counts in `nodes` and `edges`.",
+          "value": "load_rigs"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "name",
+            "folded",
+            "groups"
+          ],
+          "required": [
+            "source"
+          ],
+          "result": "Instrument layout with the updated subgroups.",
+          "value": "set_groups"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "rig"
+          ],
+          "required": [
+            "source",
+            "alternatives"
+          ],
+          "result": "Preloaded choices and selected rack.",
+          "value": "set_variants"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "source",
+            "rig"
+          ],
+          "result": "Instrument layout with the new sound selected.",
+          "value": "select_sound"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "subgroup",
+            "confirm"
+          ],
+          "required": [
+            "source",
+            "name"
+          ],
+          "result": "Instrument layout after saving. Use confirm=true to replace a preset.",
+          "value": "save_group"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "name"
+          ],
+          "result": "Instrument layout after loading the saved group.",
+          "value": "load_group"
+        }
+      ],
+      "selector": "action"
+    },
+    "manage_session": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "collect_backings"
+          ],
+          "required": [
+            "name"
+          ],
+          "result": "Saved session name and path.",
+          "value": "save"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "name"
+          ],
+          "result": "Loaded session and rack information.",
+          "value": "load"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "name"
+          ],
+          "result": "Loaded template and graph summary. Demo templates need the app.",
+          "value": "load_template"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Outcome of reverting the last edit or job.",
+          "value": "undo"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Outcome of reapplying the reverted edit or job.",
+          "value": "redo"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "locked"
+          ],
+          "result": "Updated rack edit lock state.",
+          "value": "set_rack_locked"
+        }
+      ],
+      "selector": "action"
+    },
+    "manage_setlist": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "group"
+          ],
+          "result": "Updated song group listing.",
+          "value": "edit_song_group"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "replace",
+            "check_only"
+          ],
+          "required": [
+            "spec"
+          ],
+          "result": "Resolved song and `written` flag. With `check_only=true` the package stays untouched.",
+          "value": "build_song"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "name",
+            "replace"
+          ],
+          "required": [
+            "song"
+          ],
+          "result": "Saved song `name` and `path`.",
+          "value": "save_song"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "name"
+          ],
+          "result": "New working set containing the opened song.",
+          "value": "open_song"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "share"
+          ],
+          "required": [
+            "name"
+          ],
+          "result": "New song index in `added`, `shared` sounds and updated `setlist`.",
+          "value": "add_song"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "song",
+            "part",
+            "name"
+          ],
+          "result": "Assigned `rig` index and updated `setlist`.",
+          "value": "assign_rig"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "song"
+          ],
+          "result": "Setlist with the song silently cued.",
+          "value": "prepare_song"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "song",
+            "name",
+            "remove",
+            "move_to",
+            "bpm",
+            "time_signature",
+            "backing",
+            "manual_start",
+            "backing_gain",
+            "follow_parts",
+            "notes",
+            "chart_timing",
+            "sound_variants",
+            "stage_layout",
+            "parts"
+          ],
+          "required": [],
+          "result": "Setlist after adding, editing, moving or removing a song.",
+          "value": "set_song"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "step",
+            "song",
+            "part"
+          ],
+          "required": [],
+          "result": "Setlist with the active selection. Pass step or song with an optional part.",
+          "value": "select_part"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "song",
+            "instrument",
+            "rig"
+          ],
+          "result": "Setlist with the requested instrument sound selected.",
+          "value": "select_sound"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "song",
+            "file_id",
+            "chord_index"
+          ],
+          "result": "Current `file_id`, `chord_index` and `position_seconds`.",
+          "value": "seek_chord"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "song",
+            "file_id",
+            "on"
+          ],
+          "result": "Current `song`, `file_id` and `jumps_enabled` flag.",
+          "value": "set_jumps"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "name",
+            "share"
+          ],
+          "required": [
+            "session"
+          ],
+          "result": "Imported song and sharing information.",
+          "value": "add_song_from_session"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "on"
+          ],
+          "result": "Current Show mode settings.",
+          "value": "set_show_mode"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "cc",
+            "note",
+            "program",
+            "channel",
+            "device",
+            "device_port",
+            "scope",
+            "clear",
+            "on"
+          ],
+          "required": [
+            "show_action"
+          ],
+          "result": "Updated Show controls and changed binding.",
+          "value": "set_show_control"
+        }
+      ],
+      "selector": "action"
+    },
+    "mix": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "vol",
+            "pan",
+            "mute",
+            "solo"
+          ],
+          "required": [
+            "rig"
+          ],
+          "result": "Rack index and mix settings.",
+          "value": "set_rig_mix"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "pan",
+            "mute",
+            "solo"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Strip node and mix settings.",
+          "value": "set_strip_mix"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "name",
+            "rig"
+          ],
+          "required": [],
+          "result": "Created `bus`, `name`, `rig` and `cables`.",
+          "value": "add_bus"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "bus"
+          ],
+          "result": "Removed bus ID.",
+          "value": "remove_bus"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "rig",
+            "node",
+            "level",
+            "pre"
+          ],
+          "required": [
+            "bus"
+          ],
+          "result": "Bus, source, send level and pre-fader flag. Supply exactly one of rig and node.",
+          "value": "set_send"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "source",
+            "rig",
+            "bus",
+            "output",
+            "mono",
+            "level_db",
+            "pan"
+          ],
+          "required": [],
+          "result": "Stage route and plays_on destination. Identify one source by source, rig or bus.",
+          "value": "set_output_route"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "gain"
+          ],
+          "result": "System capture gain.",
+          "value": "set_system_audio"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "muted"
+          ],
+          "result": "Master mute state in `master_mute`.",
+          "value": "set_master_mute"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "node",
+            "color"
+          ],
+          "result": "Updated strip colour.",
+          "value": "set_strip_color"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "node",
+            "to"
+          ],
+          "result": "Reordered strip position.",
+          "value": "move_strip"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "collapsed"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Strip collapse state.",
+          "value": "collapse_strip"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "node",
+            "knob"
+          ],
+          "result": "Quick knob assignment for the strip.",
+          "value": "set_strip_knob"
+        }
+      ],
+      "selector": "action"
+    },
+    "patch": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "dsp",
+            "plugin_id",
+            "cid",
+            "uri",
+            "device",
+            "channels",
+            "rig",
+            "semis",
+            "name"
+          ],
+          "required": [
+            "kind"
+          ],
+          "result": "New node `id`, `name` and automatic `cables`. Supply the identifier for the selected kind.",
+          "value": "add_node"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "node"
+          ],
+          "result": "Removed node ID in `removed`.",
+          "value": "remove_node"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "rig",
+            "name"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Copy `node`, original `source`, `rig` index and new `cables`.",
+          "value": "duplicate_node"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "node",
+            "name"
+          ],
+          "result": "Node and updated name, as confirmation text in the app.",
+          "value": "rename_node"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "node",
+            "name"
+          ],
+          "result": "Alias for rename_node. Returns the same node and name.",
+          "value": "rename_strip"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "bypass"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Node and bypass state.",
+          "value": "set_bypass"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "from_port",
+            "to_port",
+            "kind"
+          ],
+          "required": [
+            "from_node",
+            "to_node"
+          ],
+          "result": "Edge `id` and endpoint ports `from` and `to`.",
+          "value": "connect"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "edge"
+          ],
+          "result": "Removed edge ID in `disconnected`.",
+          "value": "disconnect"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "source",
+            "dsp",
+            "uri",
+            "plugin_id",
+            "cid",
+            "name"
+          ],
+          "required": [
+            "kind"
+          ],
+          "result": "Confirmation text with the inserted effect and strip routing. Omit source for Master.",
+          "value": "add_insert"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "source"
+          ],
+          "required": [
+            "fx"
+          ],
+          "result": "Removal confirmation for the selected insert.",
+          "value": "remove_insert"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "rig",
+            "source"
+          ],
+          "required": [
+            "name"
+          ],
+          "result": "Saved insert chain details.",
+          "value": "save_fx_chain"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "rig",
+            "source"
+          ],
+          "required": [
+            "name"
+          ],
+          "result": "Loaded chain and inserted units.",
+          "value": "insert_fx_chain"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "param",
+            "name",
+            "module",
+            "value",
+            "normalized",
+            "text",
+            "target"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Resolved parameter and applied value. Choose param or name, then value, normalized or text. CLAP/VST3 internals need the app.",
+          "value": "set_param"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "module",
+            "query",
+            "target"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Reset count and affected parameters. CLAP/VST3 internals need the app.",
+          "value": "reset_params"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "amount",
+            "seed"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Changed parameter count and values.",
+          "value": "randomize_params"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "device",
+            "channels",
+            "gain",
+            "monitor"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Updated audio input and monitoring settings.",
+          "value": "set_audio_in"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "plugin",
+            "favorite"
+          ],
+          "result": "Plugin identifier, name and favourite flag.",
+          "value": "set_plugin_favorite"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Confirmation text after switching the rack face.",
+          "value": "flip_rack"
+        }
+      ],
+      "selector": "action"
+    },
+    "play_notes": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "note",
+            "notes",
+            "ms",
+            "velocity",
+            "source",
+            "listen_secs",
+            "sample_rate",
+            "channels",
+            "save_wav"
+          ],
+          "required": [],
+          "result": "Note or chord and duration. Supply note or notes. With listen_secs the result includes capture measurements and WAV audio.",
+          "value": "play_note"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "velocity",
+            "source"
+          ],
+          "required": [
+            "note"
+          ],
+          "result": "Held note, velocity and source. Pair with note_off.",
+          "value": "note_on"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "source"
+          ],
+          "required": [
+            "note"
+          ],
+          "result": "Released note and source.",
+          "value": "note_off"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "All-notes-off confirmation.",
+          "value": "panic"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "octave"
+          ],
+          "result": "Computer keyboard base octave.",
+          "value": "set_octave"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "mode",
+            "rig",
+            "open",
+            "scale_fold",
+            "synth_drag"
+          ],
+          "required": [],
+          "result": "Updated keyboard mode and settings.",
+          "value": "set_keyboard_mode"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "node",
+            "point",
+            "low_octave",
+            "high_octave"
+          ],
+          "required": [],
+          "result": "Keys node, split point and octave offsets.",
+          "value": "set_split"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "node",
+            "key",
+            "scale",
+            "off"
+          ],
+          "required": [],
+          "result": "Keys node and selected scale or null.",
+          "value": "set_scale"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "mode",
+            "rate",
+            "octaves",
+            "gate",
+            "swing",
+            "chord"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Arpeggiator node and changed parameters.",
+          "value": "set_arp"
+        }
+      ],
+      "selector": "action"
+    },
+    "route_midi": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "node",
+            "source",
+            "on"
+          ],
+          "result": "Source, destination node and routing state.",
+          "value": "set_cell"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "channel",
+            "transpose",
+            "key_lo",
+            "key_hi",
+            "vel_lo",
+            "vel_hi",
+            "enabled"
+          ],
+          "required": [
+            "node",
+            "source"
+          ],
+          "result": "Edited matrix destination and source.",
+          "value": "set_rule"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "keyboard",
+            "hardware"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Keyboard and hardware source flags.",
+          "value": "set_rig_source"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "rig",
+            "device"
+          ],
+          "result": "New MIDI input for the rack and its active routes.",
+          "value": "set_rack_input"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "device"
+          ],
+          "required": [
+            "node"
+          ],
+          "result": "Voice node and device filter. Named live ports need the app.",
+          "value": "set_rig_device"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "param",
+            "target",
+            "knob",
+            "mix",
+            "min",
+            "max",
+            "in_min",
+            "in_max",
+            "toggle"
+          ],
+          "required": [
+            "node",
+            "source",
+            "cc"
+          ],
+          "result": "Resolved target and updated CC map. Macro and live plugin targets need the app.",
+          "value": "set_cc_map"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "cc",
+            "target",
+            "knob",
+            "mix"
+          ],
+          "required": [
+            "node",
+            "source"
+          ],
+          "result": "Remaining CC mappings.",
+          "value": "clear_cc_map"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "node",
+            "source",
+            "param",
+            "target",
+            "knob",
+            "mix",
+            "cancel"
+          ],
+          "required": [],
+          "result": "MIDI learn state for the requested control or cancellation.",
+          "value": "learn_cc"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "device",
+            "profile"
+          ],
+          "result": "Device profile and bound controls. Use a numeric device index headlessly.",
+          "value": "set_device_instrument"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "port",
+            "device",
+            "name"
+          ],
+          "required": [],
+          "result": "Stable `port_key`, `custom_name` and effective display `name`. Supply port or, in the app, device.",
+          "value": "set_input_name"
+        }
+      ],
+      "selector": "action"
+    },
+    "transport": {
+      "operations": [
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Playing and count-in state.",
+          "value": "play"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [],
+          "result": "Stopped transport and count-in state.",
+          "value": "stop"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "node",
+            "playing"
+          ],
+          "result": "Metronome node and playing flag.",
+          "value": "set_node_playing"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "bpm"
+          ],
+          "result": "Applied tempo in `bpm`.",
+          "value": "set_bpm"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [],
+          "required": [
+            "numerator",
+            "denominator"
+          ],
+          "result": "Applied time signature.",
+          "value": "set_time_signature"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "enabled",
+            "bars"
+          ],
+          "required": [],
+          "result": "Count-in flag and number of bars.",
+          "value": "set_count_in"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "gain",
+            "loop",
+            "sync",
+            "beats",
+            "offset",
+            "bpm"
+          ],
+          "required": [
+            "path"
+          ],
+          "result": "Load confirmation text. Read `player.file_id` from status once loaded.",
+          "value": "play_file"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "file_id"
+          ],
+          "result": "Confirmed `file_id` and `action`.",
+          "value": "pause_file"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "file_id"
+          ],
+          "result": "Confirmed `file_id` and `action`.",
+          "value": "resume_file"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "file_id"
+          ],
+          "required": [],
+          "result": "Stop confirmation text in the app. With `file_id` this needs the app. Headless calls mute the player and return `stopped`.",
+          "value": "stop_file"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "file_id"
+          ],
+          "result": "Confirmed `file_id` and `action`.",
+          "value": "restart_file"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "file_id",
+            "start_seconds",
+            "end_seconds"
+          ],
+          "result": "Confirmed `file_id` and `action`. Use original track seconds.",
+          "value": "set_ab_loop"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [],
+          "required": [
+            "file_id"
+          ],
+          "result": "Confirmed `file_id` and `action`.",
+          "value": "clear_ab_loop"
+        },
+        {
+          "attachedOnly": true,
+          "optionalOrConditional": [
+            "speed_percent",
+            "semitones"
+          ],
+          "required": [
+            "file_id"
+          ],
+          "result": "Current `file_id`, `speed_percent`, `semitones` and `requested_revision`. Supply at least one adjustment.",
+          "value": "set_practice"
+        },
+        {
+          "attachedOnly": false,
+          "optionalOrConditional": [
+            "gain",
+            "loop",
+            "sync",
+            "beats",
+            "offset",
+            "bpm"
+          ],
+          "required": [],
+          "result": "Updated player settings.",
+          "value": "set_player"
+        }
+      ],
+      "selector": "action"
+    }
+  }
+}

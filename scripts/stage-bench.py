@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Run the automated stage bench queue. See docs/STAGE-BENCH.md.
+
+With no --run, inspect prerequisites only. Never change tickets or route
+feedback to an external MIDI port. A missing measurement is not a pass.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+# The two halves of #525 are also the retests for #486 and #488.
+PATCH = "2a8f2f1a638ee11e8aae646821d968a760c6068a"
+ANCESTOR = {
+    486: PATCH, 488: PATCH, 525: PATCH,
+    498: "878dfde3a7cda615b3c2b958633ef436e6733e95",
+    511: "0e9ad37c36a9bc57855ddd7e335336d2bd5019b0",
+}
+CHECKS = {
+    486: ("audio-in-test", "monitor-latency-test"),
+    488: ("short-writes", "clock-test"),
+    498: ("sandbox-test", "dexed"),
+    511: ("rack-layout", "gallery"),
+    218: ("show-feedback",),
+    264: ("breath",),
+    297: ("audio-test", "audio-in-test", "monitor-latency-test", "midi-test", "editor-test",
+          "stage-soak", "transport-test", "setlist-test", "setlist-switch-test"),
+}
+CHECKS[525] = CHECKS[486] + CHECKS[488]
+FILTERS = {
+    "short-writes": (["alsaseq::"], ["short_writes_resume_at_the_first_unsent_event"]),
+    "show-feedback": (["show_feedback::", "show_pad_cycles_only_one_keyboard"],
+                      ["replug_resends_latest_values_and_drops_only_one_exact_echo",
+                       "only_a_unique_named_port_is_eligible_even_after_renumbering",
+                       "show_pad_cycles_only_one_keyboard_and_absolute_cc_picks_up_the_active_macro"]),
+    "rack-layout": (["rack_file_tests::"], ["the_rack_view_saves_the_rack_in_view_and_loads_a_saved_rack_over_it",
+                                           "the_gallery_lists_saved_racks_newest_first_with_their_units"]),
+}
+DEVICES = {
+    "audio-test": ("sink",), "audio-in-test": ("sink", "source"),
+    "monitor-latency-test": ("pipewire", "sink", "source"),
+    "clock-test": ("outputs",), "midi-test": ("inputs",),
+    "dexed": ("sink", "rtkit"), "sandbox-test": ("sink", "rtkit"),
+    "breath": ("inputs", "sink"), "gallery": ("wayland",),
+    "editor-test": ("wayland", "x11"), "stage-soak": ("pipewire", "sink"),
+}
+MOTU = re.compile(r"\bMOTU[\s_-]+M2\b", re.I)
+
+
+def probe(*cmd):
+    """Read-only probes. Never include a bus status, environment or local config in a report."""
+    try:
+        p = sp.run(cmd, text=True, capture_output=True, timeout=8, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, sp.TimeoutExpired):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def capabilities(path):
+    if not path.is_file():
+        return []
+    match = re.search(r"^\s*[-*]?\s*bench:[ \t]*([^\n]*)", path.read_text(), re.M | re.I)
+    return sorted(set(re.findall(r"\b(audio|midi|display)\b", match[1].lower().split("#")[0]))) if match else []
+
+
+def ports(listing):
+    """aconnect -i enumerates MIDI sources, -o enumerates destinations."""
+    current, result = None, {}
+    for line in listing.splitlines():
+        if line.startswith("client "):
+            m = re.match(r"client (\d+): '(.*)' \[type=kernel,card=(\d+)\b", line)
+            current = m if m and not re.search(r"virtual|virmidi|through|loopback", m[2], re.I) else None
+        elif current and (port := re.match(r"\s+(\d+)\s+'(.+)'", line)):
+            addr = f"{current[1]}:{port[1]}"
+            result[addr] = f"{current[2].strip()}:{port[2].strip()} {addr}"
+    return list(result.values())
+
+
+def sound_device(devices, name):
+    """A default with an ALSA card, not a null sink, monitor, or loopback."""
+    for d in devices:
+        if not name or d.get("name") != name or name.endswith(".monitor"):
+            continue
+        props = d.get("properties", {})
+        label = f"{name} {d.get('description', '')} {props.get('alsa.card_name', '')}"
+        if re.search("virtual|loopback|snd_aloop|dummy|null_sink", label, re.I):
+            continue
+        card = str(props.get("alsa.card", props.get("api.alsa.pcm.card", "")))
+        if not card.isdigit():
+            continue
+        active = d.get("active_port")
+        if any(p.get("name") == active and p.get("availability") in ("not available", "unavailable", "no")
+               for p in d.get("ports", [])):
+            continue
+        return dict(name=name, description=d.get("description"), port=active, card=card)
+    return None
+
+
+def inventory():
+    needs = capabilities(Path.home() / ".config/kabelsalat/agents.local.md")
+    found = dict(bench=needs, arch=platform.machine(), host=platform.node(), kernel=platform.release())
+    if "audio" in needs:
+        found["pipewire"] = "pipewire" in probe("pactl", "info").lower()
+        found["rtkit"] = bool(probe("busctl", "--no-pager", "status", "org.freedesktop.RealtimeKit1"))
+        for kind in ("sink", "source"):
+            raw = probe("pactl", "-f", "json", "list", kind + "s")
+            try:
+                found[kind] = sound_device(json.loads(raw or "[]"), probe("pactl", "get-default-" + kind))
+            except (ValueError, TypeError, AttributeError):
+                # Old pactl builds may lack JSON output. Other checks remain eligible.
+                found[kind] = None
+    if "midi" in needs:
+        found["inputs"] = ports(probe("aconnect", "-i"))
+        found["outputs"] = ports(probe("aconnect", "-o"))
+    if "display" in needs:
+        display = os.environ.get("WAYLAND_DISPLAY")
+        found["wayland"] = bool(display and (Path(os.environ.get("XDG_RUNTIME_DIR", "")) / display).is_socket())
+        found["x11"] = bool(os.environ.get("DISPLAY"))
+    return found
+
+
+def hardware_changed(name, planned):
+    if fields := DEVICES.get(name):
+        now = inventory()
+        return any(planned.get(k) != now.get(k) for k in fields)
+    return False
+
+
+def port_key(port):
+    """Match the app's normalisation of ALSA's transient client numbers."""
+    return re.sub(r" \d+:\d+$", "", port)
+
+
+def prerequisites(issue, hw, args):
+    if not hw["bench"]:
+        return ["no bench declaration"]
+    if issue in ANCESTOR:
+        if sp.run(["git", "merge-base", "--is-ancestor", ANCESTOR[issue], "HEAD"],
+                  cwd=ROOT, capture_output=True).returncode:
+            return [f"cannot verify ancestor {ANCESTOR[issue]}"]
+    needed = []
+    if issue in (486, 525, 297, 498, 264):
+        if not hw.get("pipewire") or not hw.get("sink"):
+            needed.append("PipeWire with a physical default ALSA output")
+        if issue in (486, 525, 297) and not hw.get("source"):
+            needed.append("physical default ALSA input")
+    if issue in (486, 525):
+        for kind in ("source", "sink"):
+            device = hw.get(kind) or {}
+            if not MOTU.search(" ".join(str(s).replace("_", " ") for s in device.values())):
+                needed.append("MOTU M2 default " + kind)
+        if hw.get("source") and hw.get("sink") and hw["source"].get("card") != hw["sink"].get("card"):
+            needed.append("input and output on the same M2")
+    if issue in (488, 525) and len(hw.get("outputs", [])) < 2:
+        needed.append("multiple hardware ALSA MIDI outputs")
+    if issue == 498 and not hw.get("rtkit"):
+        needed.append("running RealtimeKit")
+    if issue in (297, 511) and not hw.get("wayland"):
+        needed.append("Wayland desktop")
+    if issue == 511:
+        if not any(os.environ.get(k) for k in ("SWAYSOCK", "NIRI_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE")):
+            needed.append("compositor with a supported focus guard")
+        for tool in ("wtype", "grim"):
+            if not shutil.which(tool):
+                needed.append(tool)
+    if issue == 297:
+        if hw["arch"] != "x86_64":
+            needed.append("x86_64 machine")
+        if not hw.get("inputs"):
+            needed.append("hardware MIDI input")
+        if not hw.get("x11"):
+            needed.append("XWayland for plugin editors")
+    if issue == 264:
+        if not args.session or not (args.session / "session.json").is_file() or not args.midi or not args.midi.is_file():
+            needed.append("saved Starbreath session and captured breath MIDI")
+        if args.device_id is None or args.device_id < 0:
+            needed.append("index of the saved EWI input")
+        if not args.ewi_port or args.ewi_port not in hw.get("inputs", []):
+            needed.append("exact connected EWI input from inventory")
+        if not needed:
+            try:
+                manifest = json.loads((args.session / "session.json").read_text())
+                saved = manifest.get("hw_ports", {}).get(str(args.device_id))
+                if saved and port_key(saved) != port_key(args.ewi_port):
+                    needed.append("EWI port matching the saved input")
+            except (OSError, ValueError, TypeError, AttributeError):
+                needed.append("readable session manifest and port mapping")
+            if sum(port_key(s) == port_key(args.ewi_port) for s in hw["inputs"]) > 1:
+                needed.append("unambiguous EWI port name")
+    return needed
+
+
+def isolated_env(home, app=False):
+    """Give apps fresh preferences, caches and sessions. Keep device access."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KABELSALAT_", "KSALAT_"))}
+    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
+               XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
+               KABELSALAT_SANDBOX="1", KABELSALAT_WATCHDOG="0")
+    # Standard home plugin directories would otherwise disappear with HOME.
+    for key, sub in (("CLAP_PATH", ".clap"), ("VST3_PATH", ".vst3"), ("LV2_PATH", ".lv2")):
+        path = Path.home() / sub
+        if path.is_dir():
+            default = "/usr/lib/lv2:/usr/local/lib/lv2" if key == "LV2_PATH" else ""
+            env[key] = os.pathsep.join(filter(None, (env.get(key, default), str(path))))
+    if (auth := Path.home() / ".Xauthority").is_file():
+        env.setdefault("XAUTHORITY", str(auth))
+    if app:
+        # The app owns its own socket and cannot replace a running player's.
+        runtime = Path(env["XDG_RUNTIME_DIR"])
+        private = home / "runtime"
+        private.mkdir(mode=0o700)
+        env.update(XDG_RUNTIME_DIR=str(private), WAYLAND_DISPLAY=str(runtime / env["WAYLAND_DISPLAY"]))
+        env.setdefault("PIPEWIRE_RUNTIME_DIR", str(runtime))
+        env.setdefault("PULSE_SERVER", "unix:" + str(runtime / "pulse/native"))
+    return env
+
+
+class Missing(Exception):
+    """The check has no eligible measurement."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def live_report(output):
+    return json.loads(next((line for line in reversed(output.splitlines()) if line.startswith("{")), "{}"))
+
+
+def require_clock(run):
+    samples = run.get("pipewire_clock_samples")
+    require(type(samples) is int and samples >= max(2, run.get("blocks", 0) * 99 // 100),
+            "incomplete PipeWire clock measurements")
+
+
+def live_result(name, output, policies):
+    value = live_report(output)
+    passes = [value] if name == "dexed" else [value, value["unmapped"]]
+    for run in passes:
+        require(run.get("passed") is True and run.get("seconds", 0) >= 60, "incomplete live-input run")
+        require_clock(run)
+        require(run.get("plugin_late_blocks") == 0 and run.get("xruns") == 0, "late blocks or xruns")
+        require(run["backend"] == "pipewire" and not run["worker_failed"] and not run["disconnected"],
+                "unexpected backend or failed worker")
+        require(run["events"] > 0 and run["frames"] >= 60 * run["sample_rate"] * 0.99 and run["quantum"] > 0,
+                "missing MIDI or audio callbacks")
+    if name == "dexed":
+        active = [v for v in value["voices"] if v["plugin_id"] == "com.digital-suburban.dexed" and v["peak"] > 1e-5]
+        require(active, "no active Dexed voice")
+        for v in active:
+            pid = v["worker_pid"]
+            require(pid in policies and policies[pid]["class"] in ("RR", "FF"), "Dexed worker not observed at RT priority")
+    else:
+        active = set(value["breath_targets"])
+        for run in passes:
+            active &= {v["node"] for v in run["voices"] if "starbreath" in v["plugin_id"].lower() and v["peak"] > 1e-5}
+        require(active and value["channel_mask"] and value["events"] == value["unmapped"]["events"],
+                "missing mapped or unmapped Starbreath comparison")
+    return value
+
+
+def editors(text):
+    rows = {}
+    for plugin, result in re.findall(r"^(?:editor-test|lv2-ui-test) (.+?): (PASS .*|FAIL .*|SKIP .*|no X11 editor)$", text, re.M):
+        if not plugin.startswith("urn:kabelsalat:fixture:"):
+            rows[plugin] = result
+    return rows
+
+
+def evaluate(name, text, rc, policies=None):
+    if rc:
+        raise ValueError(f"exit {rc}")
+    if re.search(r"\bSKIP(?:PED)?\b|: no X11 editor", text):
+        raise Missing("CLI skipped at least one check")
+    if name in FILTERS:
+        for case in FILTERS[name][1]:
+            require(f"{case} ... ok" in text, f"missing passing test {case}")
+        require("test result: ok." in text, "missing test result")
+    elif name == "monitor-latency-test":
+        m = re.search(r"round trip ([\d.]+) ms \(median of (\d+) passes, (\d+) Hz, (\d+)-frame buffer, attempt (\d+)\)", text)
+        # A previous attempt can also print its ring state while retrying.
+        ring = m and re.search(r"ring: (\d+) dropped, (\d+) starved", text[m.end():])
+        require(m and ring and "monitor-latency-test: OK" in text, "missing latency or ring measurements")
+        require(0 < float(m[1]) < 40 and int(m[2]) >= 16 and int(m[3]) > 0 and int(m[4]) > 0,
+                "monitoring return or timing budget")
+        return dict(median_ms=float(m[1]), returns=int(m[2]), rate_hz=int(m[3]), quantum=int(m[4]),
+                    attempt=int(m[5]), dropped=int(ring[1]), starved=int(ring[2]))
+    elif name == "audio-in-test":
+        streams = {}
+        for side in ("input", "output"):
+            m = re.search(rf"{side} stream latency .*: +([\d.]+) ms \(([1-9]\d*) callbacks\)", text)
+            require(m, f"no {side} callback timings")
+            streams[side] = dict(latency_ms=float(m[1]), callbacks=int(m[2]))
+        ring = re.search(r"ring: (\d+) dropped \(full\), (\d+) starved \(empty\), (\d+) drift corrections, fill (\d+)", text)
+        require("audio-in-test: OK" in text and ring, "missing stream evidence")
+        streams["ring"] = dict(dropped=int(ring[1]), starved=int(ring[2]), drift=int(ring[3]), fill=int(ring[4]))
+        return streams
+    elif name == "audio-test":
+        require("P0 audio path: OK (0 errors, 0 xruns)" in text, "audio stream errors")
+    elif name == "stage-soak":
+        require("stage-soak: PASS" in text, "missing backing playback check")
+    elif name == "clock-test":
+        transport = re.search(r"Continue=true SPP=(\d+) \(want (\d+)\)", text)
+        jitter = re.search(r"p95 ([\d.]+) ms, worst ([\d.]+) ms \(Start \+ Stop seen\)", text)
+        summary = re.search(r"clock-test: OK .*ticks ([1-9]\d*) starts ([1-9]\d*) dropped 0 alsa ok$", text, re.M)
+        require(transport and transport[1] == transport[2] and jitter and summary, "clock transport or delivery failure")
+        return dict(ticks=int(summary[1]), starts=int(summary[2]), spp=int(transport[1]), dropped=0,
+                    jitter_p95_ms=float(jitter[1]), jitter_max_ms=float(jitter[2]))
+    elif name == "sandbox-test":
+        require(re.search(r"\b0 of 1500 plugin blocks late .*host thread realtime: true, worker audio thread policy: .*\(realtime: true\)", text)
+                and "sandbox-test: PASS" in text, "realtime priority or deadline failure")
+        return dict(host_realtime=True, worker_realtime=True, blocks=1500, late=0)
+    elif name == "midi-test":
+        m = re.search(r"received: ([1-9]\d*) events .* 0 dropped", text)
+        require("midi-test: PASS" in text and m, "MIDI loopback failure")
+        return dict(events=int(m[1]), dropped=0)
+    elif name == "editor-test":
+        rows = editors(text)
+        if not rows:
+            raise Missing("no installed plugin editor verified")
+        require("=== editor-test PASS ===" in text and all(s.startswith("PASS") for s in rows.values()), "editor failure")
+    elif name in ("dexed", "breath"):
+        return live_result(name, text, policies or {})
+    else:
+        require(f"{name}: OK" in text, "missing success marker")
+    return {}
+
+
+def playback(report):
+    """The short backing run is separate from the four-hour release gate."""
+    hw, stats = report["machine"], report["measurements"]
+    require(report["state"] == "passed" and hw["backend"] == "pipewire", "playback requires a live PipeWire run")
+    require_clock(stats)
+    require(hw["arch"] == "x86_64" and stats["elapsed_seconds"] >= 45, "incomplete x86_64 playback test")
+    require(stats["songs_checked"] >= 20 and stats["pedal_changes"] >= 19, "not all songs played")
+    require(stats["xruns"] == stats["stuck_notes"] == stats["worker_crashes"] == stats["plugin_late_blocks"] == 0,
+            "backing worker, audio or note delivery failure")
+    return dict(effect=report["effect"], device=hw["device"], quantum=stats["last_quantum"], songs=stats["songs_checked"],
+                pipewire_clock_samples=stats["pipewire_clock_samples"],
+                pedal_changes=stats["pedal_changes"], xruns=stats["xruns"], plugin_late_blocks=stats["plugin_late_blocks"])
+
+
+def stop_group(p):
+    """Only stop a process group created for this invocation."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(p.pid, sig)
+            p.wait(timeout=3)
+            return
+        except ProcessLookupError:
+            p.wait()
+            return
+        except sp.TimeoutExpired:
+            continue
+
+
+def worker_policy(pid, app_pid):
+    table = probe("ps", "-L", "-o", "pid=,ppid=,cls=,rtprio=,comm=", "-p", str(pid))
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) == 5 and fields[:2] == [str(pid), str(app_pid)] and fields[-1] == "kabelsalat-work":
+            return {"class": fields[2], "rtprio": fields[3], "thread": fields[4]}
+
+
+def execute(cmd, env, timeout, policies=None):
+    """Keep ps tied to the children of this probe, never the running stage app."""
+    with sp.Popen(cmd, cwd=ROOT, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT,
+                  start_new_session=True, env=env) as p:
+        end = time.monotonic() + timeout
+        try:
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise ValueError(f"timeout after {timeout} seconds")
+                try:
+                    output = p.communicate(timeout=left if policies is None else min(left, 1))[0]
+                    return p.returncode, output.decode(errors="replace")
+                except sp.TimeoutExpired as e:
+                    if policies is not None:
+                        for worker in re.findall(rb"live-input-test: worker (\d+)", e.output or b""):
+                            pid = int(worker)
+                            if pid not in policies and (policy := worker_policy(pid, p.pid)):
+                                policies[pid] = policy
+        finally:
+            if p.poll() is None:
+                stop_group(p)
+                # A timed-out process cannot run the Rust null sink destructor.
+                if cmd[-1] == "monitor-latency-test":
+                    for line in probe("pactl", "list", "short", "modules").splitlines():
+                        fields = line.split()
+                        if fields[1:3] == ["module-null-sink", f"sink_name=ksalat-lat-{p.pid}"]:
+                            probe("pactl", "unload-module", fields[0])
+
+
+def has_focus(pid):
+    if os.environ.get("NIRI_SOCKET"):
+        wins = json.loads(probe("niri", "msg", "-j", "windows") or "[]")
+        return any(w["pid"] == pid and w["is_focused"] and w["app_id"] == "kabelsalat" for w in wins)
+    if os.environ.get("SWAYSOCK"):
+        tree = json.loads(probe("swaymsg", "-r", "-t", "get_tree") or "{}")
+
+        def visit(w):
+            if w.get("focused") and w.get("pid") == pid and w.get("app_id") == "kabelsalat":
+                return True
+            return any(visit(c) for c in w.get("nodes", []) + w.get("floating_nodes", []))
+        return visit(tree)
+    win = json.loads(probe("hyprctl", "activewindow", "-j") or "{}")
+    return win.get("pid") == pid and win.get("class") == "kabelsalat"
+
+
+def gallery(binary, home, out, record):
+    """Collect both real window buffers. A vision review decides the layout assertions."""
+    with sp.Popen([binary, "app"], cwd=ROOT, env=isolated_env(home, app=True), stdin=sp.DEVNULL,
+                  stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True) as app:
+        def interact(*cmd):
+            if app.poll() is not None:
+                raise ValueError("bench app exited")
+            if not has_focus(app.pid):
+                raise Missing("bench app lost focus, no input sent")
+            record["actions"].append(list(cmd))
+            sp.run(cmd, check=True, timeout=10, cwd=ROOT, capture_output=True)
+            time.sleep(0.35)
+
+        def chord(key, shift=False):
+            modifiers = ["ctrl", "shift"] if shift else ["ctrl"]
+            interact("wtype", *[s for m in modifiers for s in ("-M", m)], "-k", key,
+                     *[s for m in reversed(modifiers) for s in ("-m", m)])
+
+        record.update(actions=[], screenshots=[])
+        try:
+            end = time.monotonic() + 40
+            while app.poll() is None and not has_focus(app.pid) and time.monotonic() < end:
+                time.sleep(0.25)
+            time.sleep(1)
+            chord("k")
+            chord("9")
+            chord("k")
+            for name in ("Layer one", "Layer two"):
+                chord("s", shift=True)
+                chord("a")
+                interact("wtype", name)
+                interact("wtype", "-k", "Return")
+                manifest = home / "kabelsalat-rig-presets" / f"{name}.ksalat-rig/rig.json"
+                deadline = time.monotonic() + 5
+                while not manifest.is_file() and app.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                require(manifest.is_file(), f"Save rack did not create {name}")
+            for stem in ("rack-buttons", "saved-racks"):
+                if stem == "saved-racks":
+                    chord("o", shift=True)
+                time.sleep(0.6)
+                path = out / (stem + ".png")
+                interact("scripts/shot.sh", str(path), str(app.pid))
+                image = path.read_bytes()
+                require(image.startswith(b"\x89PNG\r\n\x1a\n"), "capture was not a PNG")
+                record["screenshots"].append({"path": str(path), "sha256": hashlib.sha256(image).hexdigest()})
+            record.update(state="review", reason="vision review required for labels, selection, cards and clipping")
+        finally:
+            stop_group(app)
+
+
+def command(name, binary, args):
+    if name in FILTERS:
+        first, *extra = FILTERS[name][0]
+        return ["cargo", "test", "--locked", "--bin", "kabelsalat", first, "--", *extra, "--test-threads=1"]
+    if name in ("dexed", "breath"):
+        mode = ["--dexed"] if name == "dexed" else [
+            "--compare-breath", "--session", str(args.session.resolve()),
+            "--midi", str(args.midi.resolve()), "--device-id", str(args.device_id)]
+        return [binary, "live-input-test", *mode, "--seconds", "60", "--backend", "pipewire"]
+    return [binary, "app" if name == "gallery" else name]
+
+
+def run_check(name, binary, args, home, out, hw):
+    cmd = command(name, binary, args)
+    if name == "stage-soak":
+        cmd.extend([str(out / "playback"), "--seconds", "45", "--backend", "pipewire"])
+    start = time.monotonic()
+    record = dict(command=cmd, state="failed")
+    try:
+        if name == "breath":
+            record["input"] = args.ewi_port
+            record["capture_sha256"] = file_digest(args.midi)
+            record["session_json_sha256"] = file_digest(args.session / "session.json")
+        if name == "gallery":
+            gallery(binary, home, out, record)
+        else:
+            policies = {} if name == "dexed" else None
+            env = dict(os.environ) if name in FILTERS else isolated_env(home)
+            env.pop("KABELSALAT_SHOW_OUTPUT", None)
+            if name == "audio-test":
+                # This test measures callback timing. Keep its output silent.
+                env["KSALAT_FREQ"] = "0"
+                record["env"] = {"KSALAT_FREQ": "0"}
+            timeout = 1800 if name in FILTERS or name == "editor-test" else 360
+            rc, output = execute(cmd, env, timeout, policies)
+            if policies is not None:
+                record["worker_ps"] = policies
+            record["exit"] = rc
+            # Keep full plugin and failure evidence locally, separate from the issue summary.
+            (out / f"{name}.log").write_text(output)
+            record["log"] = f"{name}.log"
+            if name in ("dexed", "breath") and rc:
+                record["measurements"] = live_report(output)
+            if name == "editor-test":
+                record["editors"] = editors(output)
+            if name == "midi-test" and not rc:
+                inputs = output.partition("ALSA-seq output ports:")[0]
+                record["inputs"] = [s for s in hw["inputs"] if s in inputs]
+                if not record["inputs"]:
+                    raise Missing("midir did not enumerate any of the physical ALSA inputs")
+            record["measurements"] = evaluate(name, output, rc, policies)
+            if name == "stage-soak":
+                record["measurements"] = playback(json.loads((out / "playback/report.json").read_text()))
+            record["state"] = "passed"
+    except Missing as e:
+        record.update(state="skipped", reason=str(e))
+    except (OSError, ValueError, TypeError, KeyError, sp.SubprocessError) as e:
+        record["reason"] = str(e)
+    record["elapsed_seconds"] = round(time.monotonic() - start, 3)
+    return record
+
+
+def outcome(states):
+    for state in ("failed", "skipped", "review", "pending"):
+        if state in states:
+            return state
+    return "passed" if states and all(s == "passed" for s in states) else "pending"
+
+
+def publish(out, report):
+    for i, ticket in report["tickets"].items():
+        if "reason" not in ticket:
+            ticket["state"] = outcome([report["checks"].get(n, {}).get("state", "pending") for n in CHECKS[i]])
+    report["state"] = outcome([t["state"] for t in report["tickets"].values()])
+    temp = out / "report.tmp"
+    temp.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    temp.replace(out / "report.json")
+
+
+def file_digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--issues", type=int, nargs="+", choices=list(CHECKS), default=list(CHECKS))
+    parser.add_argument("--run", action="store_true", help="build once and run eligible checks")
+    parser.add_argument("--out", type=Path, help="new directory for the evidence (required with --run)")
+    parser.add_argument("--session", type=Path, help="original .ksalat EWI session (#264)")
+    parser.add_argument("--midi", type=Path, help="captured raw MIDI JSON (#264)")
+    parser.add_argument("--device-id", type=int, help="saved input index (#264)")
+    parser.add_argument("--ewi-port", help="full connected ALSA input from the inventory (#264)")
+    args = parser.parse_args()
+    if args.run and not args.out:
+        parser.error("--run requires --out")
+    for key in ("out", "session", "midi"):
+        if path := getattr(args, key):
+            setattr(args, key, path.resolve())
+    os.chdir(ROOT)
+    hw = inventory()
+    commit = probe("git", "rev-parse", "HEAD")
+    report = dict(format=1, commit=commit, machine=hw, started=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  tickets={}, checks={})
+    todo = {}
+    for i in dict.fromkeys(args.issues):
+        if reasons := prerequisites(i, hw, args):
+            report["tickets"][i] = dict(state="skipped", reason=", ".join(reasons))
+        else:
+            report["tickets"][i] = dict(state="pending", checks=CHECKS[i])
+            todo.update(dict.fromkeys(CHECKS[i]))
+    if not args.run:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    if todo:
+        require(commit and not sp.check_output(["git", "status", "--porcelain"]), "use a clean bench worktree")
+        require(sp.check_output(["git", "branch", "--show-current"]).strip() != b"main", "use a detached bench worktree")
+    out = args.out
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    publish(out, report)
+    if todo:
+        build = ["cargo", "build", "--locked", "--bin", "kabelsalat"]
+        start = time.monotonic()
+        rc, output = execute(build, None, 3600)
+        (out / "build.log").write_text(output)
+        report["build"] = dict(command=build, exit=rc, elapsed_seconds=round(time.monotonic() - start, 3))
+        if rc:
+            for t in report["tickets"].values():
+                if t["state"] == "pending":
+                    t.update(state="failed", reason="build failed, see build.log")
+        publish(out, report)
+        require(not rc, f"build failed, see {out / 'build.log'}")
+        metadata = probe("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1")
+        binary = str(Path(json.loads(metadata)["target_directory"]) / "debug/kabelsalat")
+        report["build"]["sha256"] = file_digest(binary)
+        with tempfile.TemporaryDirectory(prefix="ksalat-bench-") as tmp:
+            for name in todo:
+                home = Path(tmp) / name
+                home.mkdir()
+                # A build can take minutes. Recheck before each device test
+                # and reject evidence if the setup changed during it.
+                if hardware_changed(name, hw):
+                    check = dict(state="skipped", reason="hardware changed before test")
+                else:
+                    check = run_check(name, binary, args, home, out, hw)
+                    if check["state"] == "passed" and hardware_changed(name, hw):
+                        check.update(state="skipped", reason="hardware changed during test")
+                report["checks"][name] = check
+                print(name, check["state"], check.get("reason", ""), flush=True)
+                publish(out, report)
+        if file_digest(binary) != report["build"]["sha256"] or probe("git", "rev-parse", "HEAD") != commit:
+            for ticket in report["tickets"].values():
+                if ticket["state"] != "skipped":
+                    ticket.update(state="failed", reason="binary or revision changed during bench run")
+            publish(out, report)
+    print(out / "report.json")
+    return 0 if report["state"] == "passed" else 1 if report["state"] == "failed" else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, sp.SubprocessError) as error:
+        sys.exit(f"stage-bench: {error}")

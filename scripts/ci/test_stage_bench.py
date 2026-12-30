@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Exercise the stage-bench gates without a desktop, devices or a Rust build."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+bench = SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().parents[1] / "stage-bench.py")))
+GLOBALS = bench.main.__globals__
+AUDIO = """audio-in-test: OK — input capture + loopback stable
+input stream latency (callback − capture):  10.87 ms (576 callbacks)
+output stream latency (playback − callback): 18.53 ms (565 callbacks)
+ring: 0 dropped (full), 0 starved (empty), 565 drift corrections, fill 5068"""
+MONITOR = """monitor-latency-test: attempt 1: only 1 arrival(s) (ring: 95 dropped, 2 starved) — retrying
+monitor-latency-test: input→output round trip 19.23 ms (median of 16 passes, 48000 Hz, 512-frame buffer, attempt 2)
+  passes min/median/max: 18.3 / 19.23 / 21.76 ms · ring: 2 dropped, 9 starved
+monitor-latency-test: OK — MON carries the input to the master at 19.23 ms round trip"""
+CLOCK = """clock-test: 57 ticks ... p95 0.50 ms, worst 2.00 ms (Start + Stop seen)
+clock-test: resume at beat 2.40 → Continue=true SPP=10 (want 10)
+clock-test: OK — stats: ticks 85 starts 2 dropped 0 alsa ok"""
+SANDBOX = """sandbox-test: under full CPU load: 0 of 1500 plugin blocks late (4 s, 256 frames); host thread realtime: true, worker audio thread policy: Some(2) (realtime: true)
+sandbox-test: PASS"""
+MIDI = """client 14: 'Midi Through' [type=kernel]
+  0 'Midi Through Port-0'
+client 28: 'ESI MIDIMATE eX' [type=kernel,card=3]
+    0 'ESI MIDIMATE eX MIDI 1'
+    1 'ESI MIDIMATE eX MIDI 2'
+client 30: 'Virtual Raw MIDI 1-0' [type=kernel,card=4]
+   0 'VirMIDI'
+client 128: 'PipeWire' [type=user,pid=123]
+    0 'extra'
+"""
+MOTU = dict(name="alsa_output.usb-MOTU_M2_1234.analog-stereo", properties={"alsa.card": "3"})
+LIVE = dict(seconds=60, plugin_late_blocks=0, xruns=0, passed=True, frames=2_880_000, events=22, quantum=256,
+            pipewire_clock_samples=11250,
+            backend="pipewire", worker_failed=False, disconnected=False, sample_rate=48_000)
+
+
+def machine():
+    return dict(bench=["audio", "midi", "display"], arch="x86_64", wayland=True, x11=True,
+                source=MOTU, sink=MOTU, pipewire=True, inputs=bench.ports(MIDI), outputs=bench.ports(MIDI), rtkit=True)
+
+
+class BenchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_no_declaration_no_devices_no_build(self):
+        with patch.object(Path, "home", return_value=self.root), patch.dict(GLOBALS, probe=lambda *args: ""):
+            self.assertEqual(bench.inventory()["bench"], [])
+        out = self.root / "no-machine"
+        with patch.dict(GLOBALS, inventory=lambda: {"bench": []}, execute=lambda *_: self.fail("build")):
+            with patch.object(sys, "argv", ["stage-bench.py", "--run", "--out", str(out), "--issues", "525"]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(bench.main(), 2)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["checks"], {})
+        self.assertEqual(report["tickets"]["525"]["state"], "skipped")
+
+    def test_only_declarations_and_hardware_count(self):
+        cfg = self.root / "agents.local.md"
+        cfg.write_text("test instructions\n- bench: midi, audio # display pending\nreview key redacted\n")
+        self.assertEqual(bench.capabilities(cfg), ["audio", "midi"])
+        self.assertEqual(bench.ports(MIDI), ["ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 28:0",
+                                            "ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 2 28:1"])
+        self.assertTrue(bench.sound_device([MOTU], MOTU["name"]))
+        for wrong in ("Monitor.monitor", "Dummy Output", "Loopback", "snd_aloop"):
+            self.assertIsNone(bench.sound_device([dict(MOTU, name=wrong)], wrong))
+        self.assertIsNone(bench.sound_device([dict(MOTU, properties={})], MOTU["name"]))
+
+    def test_eligibility_checks_ancestry_default_interface_and_both_halves(self):
+        with patch.object(bench.sp, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            self.assertFalse(bench.prerequisites(525, machine(), None))
+            self.assertIn(bench.PATCH, run.call_args.args[0])
+            self.assertTrue(bench.prerequisites(525, dict(machine(), outputs=["one"]), None))
+            self.assertTrue(bench.prerequisites(486, dict(machine(), sink={"name": "MOTU M20"}), None))
+            self.assertTrue(bench.prerequisites(486, dict(machine(), sink=dict(MOTU, card="4")), None))
+            self.assertFalse(bench.prerequisites(488, dict(machine(), sink=None), None))
+            self.assertTrue(bench.prerequisites(297, dict(machine(), arch="aarch64"), None))
+            self.assertTrue(bench.prerequisites(498, dict(machine(), rtkit=False), None))
+            run.return_value.returncode = 1
+            self.assertTrue(bench.prerequisites(498, machine(), None))
+
+    def test_ewi_port_matches_saved_identity_across_renumbering(self):
+        session = self.root / "wind.ksalat"
+        session.mkdir()
+        (session / "session.json").write_text(json.dumps({"hw_ports": {"3": "EWI:USB 12:0"}}))
+        midi = self.root / "raw.json"
+        midi.write_text("[]")
+        args = SimpleNamespace(session=session, midi=midi, device_id=3, ewi_port="EWI:USB 20:0")
+        hw = dict(machine(), inputs=[args.ewi_port])
+        self.assertFalse(bench.prerequisites(264, hw, args))
+        self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port, "EWI:USB 21:0"]), args))
+        args.ewi_port = "Other:USB 22:0"
+        self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port]), args))
+        self.assertIn("--compare-breath", bench.command("breath", "ks", args))
+        (session / "session.json").write_text("{")
+        self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port]), args))
+
+    def test_capture_requires_both_streams_and_real_monitor_returns(self):
+        bench.evaluate("audio-in-test", AUDIO, 0)
+        with self.assertRaises(ValueError):
+            bench.evaluate("audio-in-test", AUDIO.replace("576", "0"), 0)
+        info = bench.evaluate("monitor-latency-test", MONITOR, 0)
+        self.assertEqual(info, dict(median_ms=19.23, returns=16, rate_hz=48000, quantum=512,
+                                    attempt=2, dropped=2, starved=9))
+        for bad in (MONITOR.replace("19.23", "40.00"), MONITOR.replace("16 passes", "15 passes"),
+                    MONITOR.replace("ring:", "absent:"), MONITOR.replace("512-frame", "0-frame")):
+            with self.assertRaises(ValueError):
+                bench.evaluate("monitor-latency-test", bad, 0)
+
+    def test_clock_and_failed_short_write_regression(self):
+        info = bench.evaluate("clock-test", CLOCK, 0)
+        self.assertEqual((info["spp"], info["jitter_p95_ms"]), (10, 0.50))
+        for marker in ("Start + Stop seen", "Continue=true", "dropped 0", "ticks 85", "alsa ok", "want 10"):
+            with self.assertRaises(ValueError):
+                bench.evaluate("clock-test", CLOCK.replace(marker, "absent"), 0)
+        text = "test alsaseq::tests::short_writes_resume_at_the_first_unsent_event ... ok\ntest result: ok."
+        bench.evaluate("short-writes", text, 0)
+        with self.assertRaises(ValueError):
+            bench.evaluate("short-writes", "test result: ok. 0 passed", 0)
+
+    def test_realtime_is_a_measurement_and_must_match_the_active_worker(self):
+        bench.evaluate("sandbox-test", SANDBOX, 0)
+        for bad in (SANDBOX.replace("0 of", "10 of"), SANDBOX.replace("true", "false")):
+            with self.assertRaises(ValueError):
+                bench.evaluate("sandbox-test", bad, 0)
+        voice = dict(plugin_id="com.digital-suburban.dexed", node=4, peak=0.1, worker_pid=143)
+        result = dict(LIVE, voices=[voice])
+        for policy in ({143: {"class": "TS"}}, {142: {"class": "RR"}}):
+            with self.assertRaises(ValueError):
+                bench.evaluate("dexed", json.dumps(result), 0, policy)
+        bench.evaluate("dexed", json.dumps(result), 0, {143: {"class": "RR"}})
+        for samples in (None, 0, 1):
+            with self.assertRaisesRegex(ValueError, "clock"):
+                bench.evaluate("dexed", json.dumps(dict(result, pipewire_clock_samples=samples)), 0, {143: {"class": "RR"}})
+        with patch.dict(GLOBALS, probe=lambda *args: "143 141 RR 10 kabelsalat-work"):
+            self.assertIsNone(bench.worker_policy(143, 142))
+            self.assertEqual(bench.worker_policy(143, 141)["class"], "RR")
+
+    def test_breath_requires_both_paths_and_reports_overload(self):
+        voice = dict(plugin_id="starbreath", node=1, peak=0.3)
+        data = dict(LIVE, voices=[voice], unmapped=dict(LIVE, voices=[voice]), breath_targets=[1], channel_mask=2)
+        bench.evaluate("breath", json.dumps(data), 0)
+        for invalid in (dict(data, unmapped=dict(LIVE, voices=[])), dict(data, xruns=1), dict(data, seconds=4),
+                        dict(data, channel_mask=0), dict(data, breath_targets=[41]), dict(data, frames=10),
+                        dict(data, unmapped=dict(LIVE, voices=[voice], pipewire_clock_samples=None)),
+                        dict(data, unmapped=dict(LIVE, voices=[voice], plugin_late_blocks=1))):
+            with self.assertRaises(ValueError):
+                bench.evaluate("breath", json.dumps(invalid), 0)
+
+    def test_recorded_playback_runs_on_the_x86_device(self):
+        hw = dict(arch="x86_64", device="M2", quantum=512, backend="pipewire")
+        stats = dict(elapsed_seconds=45.01, songs_checked=20, pedal_changes=19, xruns=0,
+                     last_quantum=512, pipewire_clock_samples=4218, blocks=4218,
+                     stuck_notes=0, worker_crashes=0, plugin_late_blocks=0)
+        data = dict(state="passed", machine=hw, measurements=stats, effect="installed")
+        self.assertEqual(bench.playback(data)["songs"], 20)
+        for incomplete in (dict(data, machine=dict(hw, backend="offline")), dict(data, machine=dict(hw, arch="aarch64")),
+                           dict(data, measurements=dict(stats, pipewire_clock_samples=12)),
+                           dict(data, measurements=dict(stats, xruns=None)), dict(data, measurements=dict(stats, songs_checked=19))):
+            with self.assertRaises(ValueError):
+                bench.playback(incomplete)
+
+    def test_editor_summary_alone_or_fixture_only_is_not_a_pass(self):
+        summary = "=== editor-test PASS ==="
+        for text in (summary, "lv2-ui-test urn:kabelsalat:fixture:ui_gain: PASS (X11=false)\n" + summary,
+                     "editor-test x: SKIP (does not load)\n" + summary):
+            with self.assertRaises(bench.Missing):
+                bench.evaluate("editor-test", text, 0)
+        text = "editor-test dexed: PASS (1 child window, closes and reopens)\n" + summary
+        self.assertEqual(list(bench.editors(text)), ["dexed"])
+        bench.evaluate("editor-test", text, 0)
+        with self.assertRaises(ValueError):
+            bench.evaluate("editor-test", text, 101)
+
+    def test_closed_output_and_private_socket(self):
+        with patch.dict(os.environ, KABELSALAT_SHOW_OUTPUT="Do not send", KABELSALAT_SANDBOX="0",
+                        XDG_RUNTIME_DIR="/run/user/1000", WAYLAND_DISPLAY="wayland-7"):
+            env = bench.isolated_env(self.root, app=True)
+            self.assertNotIn("KABELSALAT_SHOW_OUTPUT", env)
+            self.assertEqual(env["KABELSALAT_SANDBOX"], "1")
+            self.assertEqual(env["WAYLAND_DISPLAY"], "/run/user/1000/wayland-7")
+            self.assertEqual(env["XDG_RUNTIME_DIR"], str(self.root / "runtime"))
+            self.assertEqual(env["HOME"], str(self.root))
+
+    def test_combined_run_builds_once_and_detects_changes(self):
+        binary = self.root / "debug/kabelsalat"
+        binary.parent.mkdir()
+        commands = []
+        hw = machine()
+
+        def run(cmd, *_):
+            commands.append(cmd[1])
+            if cmd[1] == "build":
+                binary.write_text("compiled")
+                return 0, "built"
+            if cmd[1] == "test":
+                return 0, "test alsaseq::tests::short_writes_resume_at_the_first_unsent_event ... ok\ntest result: ok."
+            if cmd[1] == "clock-test" and replace:
+                binary.write_text("different binary")
+            if cmd[1] == "monitor-latency-test" and unplug:
+                hw["source"] = None
+            return 0, {"clock-test": CLOCK, "audio-in-test": AUDIO, "monitor-latency-test": MONITOR}[cmd[1]]
+
+        def probe(*args):
+            return json.dumps({"target_directory": str(self.root)}) if args[0] == "cargo" else "known SHA"
+
+        for replace, unplug, result in [(False, False, 0), (False, True, 2), (True, False, 1)]:
+            hw = machine()
+            out = self.root / str(result)
+            argv = ["stage-bench.py", "--issues", "525", "486", "488", "--run", "--out", str(out)]
+            commands.clear()
+            with patch.object(sys, "argv", argv), patch.dict(GLOBALS, inventory=lambda: hw.copy(), execute=run, probe=probe):
+                with patch.object(bench.sp, "run", return_value=SimpleNamespace(returncode=0)), \
+                        patch.object(bench.sp, "check_output", return_value=b""), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(bench.main(), result)
+            report = json.loads((out / "report.json").read_text())
+            self.assertEqual(len(commands), 5)
+            self.assertEqual(len(set(commands)), 5)
+            self.assertEqual(report["tickets"]["525"]["state"], {0: "passed", 1: "failed", 2: "skipped"}[result])
+            if unplug:
+                self.assertEqual(report["tickets"]["488"]["state"], "passed")
+
+    def test_gallery_focus_guard_prevents_input_to_other_windows(self):
+        env = dict(XDG_RUNTIME_DIR="/run/user/1000", WAYLAND_DISPLAY="wayland-7")
+        app = SimpleNamespace(pid=876, poll=lambda: None)
+        with patch.dict(os.environ, env), patch.dict(GLOBALS, has_focus=lambda pid: False, stop_group=lambda p: None):
+            with patch.object(bench.sp, "Popen") as start, patch.object(bench.sp, "run") as action, \
+                    patch.object(bench.time, "monotonic", side_effect=[0, 100]), patch.object(bench.time, "sleep"):
+                start.return_value.__enter__.return_value = app
+                with self.assertRaises(bench.Missing):
+                    bench.gallery("kabelsalat", self.root, self.root, {})
+                action.assert_not_called()
+
+    def test_shared_results_and_partial_reports_never_certify_the_whole_ticket(self):
+        report = dict(tickets={i: {} for i in [525, 486, 488, 511]}, checks={})
+        for check in bench.CHECKS[486]:
+            report["checks"][check] = {"state": "passed"}
+        bench.publish(self.root, report)
+        self.assertEqual(report["tickets"][525]["state"], "pending")
+        self.assertEqual(report["state"], "pending")
+        self.assertEqual(report["tickets"][486]["state"], "passed")
+        report["checks"]["clock-test"] = {"state": "failed"}
+        report["checks"]["gallery"] = {"state": "review"}
+        bench.publish(self.root, report)
+        self.assertEqual(report["tickets"][525]["state"], "failed")
+        self.assertEqual(report["state"], "failed")
+        self.assertEqual(report["tickets"][488]["state"], "failed")
+        self.assertEqual(report["tickets"][511]["state"], "review")
+
+
+if __name__ == "__main__":
+    unittest.main()

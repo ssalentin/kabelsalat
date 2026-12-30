@@ -4,6 +4,7 @@ use crate::setlist::{ChartTimingInput, SoundGroup, StageLayout};
 use crate::transport::TimeSig;
 
 mod library_groups;
+mod saved_sets;
 
 struct Folder(PathBuf);
 impl Folder {

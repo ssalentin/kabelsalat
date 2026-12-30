@@ -43,6 +43,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Play a three-song set with one pedal](#play-a-three-song-set-with-one-pedal)
   - [Check a copied set](#check-a-copied-set)
   - [Open a prepared song](#open-a-prepared-song)
+  - [Open and save setlists in Songs](#open-and-save-setlists-in-songs)
   - [Organize songs in groups](#organize-songs-in-groups)
   - [Play a setlist without a gap](#play-a-setlist-without-a-gap)
   - [Choose sounds for each keyboard](#choose-sounds-for-each-keyboard)
@@ -617,12 +618,13 @@ recording. This leaves time to count in or speak between songs.
    (**Ctrl+F12**), select the opener and choose **Open**. For the second
    song and then the closer, choose **+ Setlist**. Opening another song
    replaces the working set. Adding one keeps the earlier songs.
-2. **Cue the opener.** Press **F12** and check the order. Select the first
-   title and choose **Prepare** if it isn't already active. During rehearsal,
-   prepare each song with a recording and look for **Manual start** in
+2. **Cue the opener.** Choose **Setlist** beside **Library** and check the
+   order. Select the first title and choose **Prepare** if it isn't already
+   active. During rehearsal, prepare each song with a recording and look
+   for **Manual start** in
    Playback. **Auto-start on song change** means the track will start
    as soon as you advance. Prepare the opener again before saving.
-3. **Take the set with you.** In the session menu, name the set and choose
+3. **Take the set with you.** In **Songs**, choose **Save…**, enter a name and use
    [**Save with audio**](#keep-audio-with-a-session). Copy the entire
    `.ksalat` folder. [Check the copy](#check-a-copied-set) on the stage
    computer and open it there.
@@ -703,15 +705,50 @@ can read ahead while the current song plays.
 
 **Build a set from finished files.** Use **+ Setlist** to append a song.
 Matching independent racks can share an instance. Hold **Shift** while
-adding to keep separate instances. **Setlist** (**F12**) shows the running
-order for a prepared set. Select any title to read ahead, then choose
-**Prepare** to cue that song silently. **Ctrl+S** saves the whole session.
-The original song files stay independent of the set.
+adding to keep separate instances. Choose **Setlist** beside **Library**
+to see the running order. The original song files stay independent of the set.
 
 Run **Check setlist** before the show. It checks audio paths, chart timing,
 rack assignments, MIDI connections and installed plugins. It also checks
 decoding and marker bounds for the loaded recording. New songs wait for Play
 by default. Older setlists keep their auto-start behavior.
+
+#### Open and save setlists in Songs
+
+Press **Ctrl+F12**. Above **Library** and **Setlist**, click **Open setlist…**
+or the current setlist name to see [saved sets and their song counts](shots/songs-setlist-picker.png).
+The selector stays available while you preview a song. It includes one-song
+sets. For rack-only sessions and **Autosave** recovery, open the full session
+menu with **Ctrl+O**.
+
+1. Pick a set to review its numbered order. **Cancel** keeps your current
+   set and preview. **Open setlist** replaces the working session, including
+   its racks, and leaves the recording stopped. Save any changes first.
+2. In **Setlist**, select a title to read ahead. The live song keeps
+   playing. A dot marks the active song. **Prepare** cues the selected song
+   at its first part. Press **Space** to start its recording.
+3. Switch to **Library** to find another song. Your search and group folds
+   are still there. **+ Setlist** appends the previewed song. **Open** asks
+   before replacing an existing set with that one song.
+4. Choose [**Save…**](shots/songs-setlist-save.png) to name the working
+   set. **Save** stores all its songs and racks in an ordinary `.ksalat`
+   session. A library preview stays out of the set until you add it.
+   Choose [**Save with audio**](#keep-audio-with-a-session) to copy the
+   backing tracks too. Confirm before replacing a saved set.
+
+**Ctrl+S** asks for a name the first time and saves directly once the set
+has a name. If you want to keep an existing set intact, save a copy under
+a fresh name **before** editing. Autosave follows the open session.
+
+<p align="center"><img src="shots/songs-setlist.png" width="95%" alt="Songs with a numbered setlist and a different song selected for review while the opener remains active"/></p>
+
+In a [long set on a small screen](shots/songs-setlist-compact.png), opening
+the set brings the active song into view. After appending a song, switch
+back to **Setlist** to find it already selected. Scroll through the order
+without changing the active song.
+
+**F12** still opens the [standalone Setlist view](#play-a-setlist-without-a-gap)
+with **Setup…** for editing the arrangement and show controls.
 
 #### Organize songs in groups
 
@@ -840,7 +877,8 @@ group name in another part reuses the loaded sounds.
 
 ### Play a setlist without a gap
 
-Press **F12** or click **Setlist** for the running order. **Song library**
+Use [**Setlist** in Songs](#open-and-save-setlists-in-songs) or press
+**F12** for the standalone running order. There, **Song library**
 opens your prepared files. **Setup…** opens the setlist editor for work on
 an existing arrangement or show controls. It organizes a gig into
 **songs** and **parts** (Intro, Verse, Chorus, Solo) over your loaded racks. Each part

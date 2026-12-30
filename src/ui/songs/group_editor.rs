@@ -17,7 +17,7 @@ pub(in crate::ui) struct Editor {
 impl Library {
     pub(super) fn group_shortcuts_enabled(&self, ui: &Ui) -> bool {
         ui.is_enabled()
-            && self.editor.is_none()
+            && !self.dialog_open()
             && !typing(ui.ctx())
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.ctx().memory(|m| m.top_modal_layer().is_none())

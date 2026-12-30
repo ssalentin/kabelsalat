@@ -141,8 +141,10 @@ impl DemoApp {
                             |ui| {
                                 egui::ScrollArea::vertical().id_salt("song_browser").show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    let reserve = if self.stage_view == StageView::Songs && self.setlist.is_empty() {
-                                        172.0
+                                    let reserve = if self.stage_view == StageView::Songs && self.songs.sets.order {
+                                        200.0
+                                    } else if self.stage_view == StageView::Songs && self.setlist.songs.is_empty() {
+                                        205.0
                                     } else if self.stage_view == StageView::Songs {
                                         263.0
                                     } else {
@@ -171,20 +173,32 @@ impl DemoApp {
         self.songs.leave_preview();
         let active = self.setlist.active.map(|p| p.song);
         let selected = self.setlist_edit_song.or(active).unwrap_or(0);
+        // Reveal the prepared or reviewed song on entry, then let the
+        // musician scroll away to read ahead without snapping back.
+        let reveal = self.stage_view == StageView::Songs && std::mem::take(&mut self.songs.sets.reveal_selection);
         theme::section_label(ui, "Running order");
-        if self.setlist.is_empty() {
+        if self.setlist.songs.is_empty() {
             label(ui, "No songs in this set yet.");
         }
         if let Some((song, part, _)) = self.setlist.current() {
-            ui.label(RichText::new(format!("Live   {}  ·  {}", song.name, part.name)).color(theme::CABLE_CYAN));
+            let live = format!("Live   {}  ·  {}", song.name, part.name);
+            ui.add(egui::Label::new(RichText::new(&live).color(theme::CABLE_CYAN)).truncate()).on_hover_text(live);
         }
-        egui::ScrollArea::vertical().id_salt("running_order").max_height(list_height).auto_shrink([false, true]).show(
-            ui,
-            |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("running_order")
+            .animated(!reveal)
+            .max_height(list_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
                 for (i, song) in self.setlist.songs.iter().enumerate() {
                     let text = format!("{:02}    {}", i + 1, song.name);
                     let r = row_button(ui, &text, (ui.available_width() - 9.0).max(64.0), i == selected)
-                        .on_hover_text("Review the song. Choose Prepare to cue its first part.");
+                        .on_hover_text(format!("{text}\nReview the song. Choose Prepare to cue its first part."));
+                    if reveal && i == selected {
+                        r.scroll_to_me(Some(Align::Center));
+                    } else if r.gained_focus() {
+                        r.scroll_to_me(None);
+                    }
                     if Some(i) == active {
                         ui.painter().circle_filled(
                             r.rect.left_center() + egui::vec2(8.0, 0.0),
@@ -196,35 +210,33 @@ impl DemoApp {
                         self.setlist_edit_song = Some(i);
                     }
                 }
-            },
-        );
+            });
         Self::stage_hairline(ui);
-        ui.horizontal_wrapped(|ui| {
-            if theme::wrapped_chip_button(ui, "Song library", false).clicked() {
-                self.toggle_stage(StageView::Songs);
-            }
-            if theme::wrapped_chip_button(ui, "Setup…", false)
-                .on_hover_text("Setlist setup and show controls")
-                .clicked()
-            {
-                self.songs.setup = true;
-            }
-        });
+        if self.stage_view == StageView::Setlist {
+            ui.horizontal_wrapped(|ui| {
+                if theme::wrapped_chip_button(ui, "Song library", false).clicked() {
+                    self.toggle_stage(StageView::Songs);
+                }
+                if theme::wrapped_chip_button(ui, "Setup…", false)
+                    .on_hover_text("Setlist setup and show controls")
+                    .clicked()
+                {
+                    self.songs.setup = true;
+                }
+            });
+        }
         self.song_check_ui(ui);
     }
 
     fn song_library_ui(&mut self, ui: &mut Ui, list_height: f32) {
-        if self.stage_view == StageView::Setlist {
+        if self.stage_view == StageView::Songs {
+            self.setlist_controls(ui);
+        }
+        if self.stage_view == StageView::Setlist || self.songs.sets.order {
             self.running_order_ui(ui, list_height);
             return;
         }
         let width = ui.available_width();
-        ui.horizontal_wrapped(|ui| {
-            theme::section_label(ui, "Song library").on_hover_text(self.songs.dir.display().to_string());
-            if theme::wrapped_chip_button(ui, "Refresh", false).clicked() {
-                self.songs.refresh();
-            }
-        });
         self.songs.group_controls(ui);
         self.songs.navigate_browser(ui);
         let search = Self::recessed_input_with(
@@ -240,7 +252,7 @@ impl DemoApp {
                 search.scroll_to_me(None);
             }
         }
-        let mut open = self.songs.browser_rows(ui, list_height, self.setlist.is_empty(), search.changed());
+        let mut open = self.songs.browser_rows(ui, list_height, self.setlist.songs.is_empty(), search.changed());
         let mut add = false;
         if let Some(path) = self.songs.selected.clone() {
             if path.parent() != Some(&self.songs.dir) {
@@ -261,9 +273,7 @@ impl DemoApp {
                 });
             });
             if open && can_load {
-                if let Err(e) = self.open_song_file(&path, EditBy::User) {
-                    self.notify_patch(&format!("Cannot open song · {e:#}"));
-                }
+                self.request_open_song(path);
             } else if add && can_load {
                 let share = !ui.input(|i| i.modifiers.shift);
                 match self.add_song_file(&path, share, EditBy::User) {
@@ -276,7 +286,7 @@ impl DemoApp {
         }
         ui.add_space(6.0);
         Self::stage_hairline(ui);
-        if !self.setlist.is_empty() {
+        if !self.setlist.songs.is_empty() {
             if self.songs.preview.is_some() {
                 if let Some((song, part, _)) = self.setlist.current() {
                     label(ui, format!("Active   {}  ·  {}", song.name, part.name));
@@ -284,9 +294,6 @@ impl DemoApp {
                 if theme::wrapped_chip_button(ui, "Back to current set", false).clicked() {
                     self.songs.leave_preview();
                 }
-            }
-            if theme::wrapped_chip_button(ui, "Setlist   F12", false).clicked() {
-                self.toggle_stage(StageView::Setlist);
             }
             self.song_check_ui(ui);
         }
@@ -325,6 +332,11 @@ impl DemoApp {
         }
         if count == 0 {
             ui.add_space(14.0);
+            if self.stage_view == StageView::Songs && self.songs.sets.order {
+                ui.label(RichText::new("Choose a setlist").font(theme::medium_font(26.0)).color(theme::INK));
+                label(ui, "Open a saved setlist or choose Library and use + Setlist to build one.");
+                return;
+            }
             ui.label(RichText::new("Open a song").font(theme::medium_font(26.0)).color(theme::INK));
             label(ui, "Choose a finished song in the library or drop a .ksalat-song folder here.");
             label(ui, "Opening loads the instruments and cues the audio. Press Space when you’re ready.");
@@ -335,7 +347,7 @@ impl DemoApp {
             .filter(|i| *i < count)
             .or_else(|| self.setlist.active.map(|p| p.song).filter(|i| *i < count))
             .unwrap_or(0);
-        if count > 1 && self.stage_view != StageView::Setlist {
+        if count > 1 && self.stage_view == StageView::Songs && !self.songs.sets.order {
             ui.horizontal_wrapped(|ui| {
                 theme::section_label(ui, "In this set");
                 let title = format!("{:02}   {}", index + 1, self.setlist.songs[index].name);

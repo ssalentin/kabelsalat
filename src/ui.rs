@@ -7226,7 +7226,7 @@ impl DemoApp {
         if self.stage_view == StageView::Plugins && !self.plugins_loaded {
             self.refresh_plugins();
         }
-        if self.stage_view == StageView::Songs { self.songs.refresh(); }
+        if self.stage_view == StageView::Songs { self.songs.show_library(); }
         if self.stage_view == StageView::Setlist { self.songs.setup = false; }
     }
 
@@ -18693,7 +18693,11 @@ impl DemoApp {
         let s = crate::session::Session::package_path(dir, name)
             .and_then(|p| crate::session::Session::load(&p))
             .map_err(|e| format!("Load failed: {e}"))?;
-        self.apply_session(&s).map_err(|e| format!("Apply failed: {e}"))?;
+        self.open_loaded_session(dir, name, &s)
+    }
+
+    fn open_loaded_session(&mut self, dir: &std::path::Path, name: &str, s: &crate::session::Session) -> Result<(), String> {
+        self.apply_session(s).map_err(|e| format!("Apply failed: {e}"))?;
         self.songs.refresh();
         self.songs.setup = false;
         if self.setlist.current().is_some_and(|(song, _, _)| song.manual_start || song.follow_parts || song.is_embedded()) {
@@ -19793,7 +19797,7 @@ impl DemoApp {
         }
         if running_order { self.songs.setup = false; }
         if open_songs {
-            self.songs.refresh();
+            self.songs.show_library();
             self.stage_view = StageView::Songs;
         }
         if enter_show {
@@ -25448,7 +25452,7 @@ impl DemoApp {
     // -- input ----------------------------------------------------------
 
     fn edit_dialog_open(&self) -> bool {
-        self.songs.editor.is_some()
+        self.songs.dialog_open()
             || self.workspace_ui.dialog.is_some()
             || self.confirm_delete_rig.is_some()
             || self.save_rig_dialog.is_some()
@@ -25702,7 +25706,11 @@ impl DemoApp {
             }
         });
         if quick_save {
-            if self.open_session.is_none() && self.session_name.trim().is_empty() {
+            if self.stage_view == StageView::Songs && !self.setlist.songs.is_empty()
+                && (self.rack_locked || self.open_session.as_deref().is_none_or(|n| n.eq_ignore_ascii_case(AUTOSAVE_NAME)))
+            {
+                self.save_setlist_dialog();
+            } else if self.open_session.is_none() && self.session_name.trim().is_empty() {
                 self.session_popover_open = true;
                 self.notify_patch("Name your session to save it");
             } else {
@@ -33578,7 +33586,7 @@ impl DemoApp {
             self.replay_agent_rack_animations();
         }
         // Letter shortcuts yield to a focused text field (rule 12).
-        if !typing(&ctx) && self.songs.editor.is_none() {
+        if !typing(&ctx) && !self.songs.dialog_open() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
                 self.toggle_dock(DockView::Keyboard);
             }
@@ -33624,7 +33632,7 @@ impl DemoApp {
         // Laptop keys (disabled while any text field has focus). Losing
         // keyboard focus drains held keys so note-offs can't orphan (vibez
         // lesson, docs/vibez-notes.md).
-        if typing(&ctx) || self.songs.editor.is_some() || !ctx.input(|i| i.focused) {
+        if typing(&ctx) || self.songs.dialog_open() || !ctx.input(|i| i.focused) {
             // A final key press can arrive in the same frame as focus loss.
             self.release_laptop_keys();
         } else {
@@ -33720,6 +33728,7 @@ impl DemoApp {
             self.rack_accessibility(ui);
         }
         self.songs.group_dialog(&ctx);
+        self.setlist_file_dialog(&ctx);
         self.workspace_dialog(&ctx);
         self.knob_menu_ui(&ctx);
         self.scale_menu_ui(&ctx);
@@ -33946,9 +33955,9 @@ impl DemoApp {
 impl eframe::App for DemoApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if accessibility::prepare(ctx, raw_input) { return; }
-        // The group editor needs normal keyboard traversal. Quick-add uses
+        // Songs dialogs need normal keyboard traversal. Quick-add uses
         // Tab / Shift+Tab to cycle its filter chips.
-        if self.quick_add.is_some() || self.songs.editor.is_some() {
+        if self.quick_add.is_some() || self.songs.dialog_open() {
             return;
         }
         let mut flip = false;

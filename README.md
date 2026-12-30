@@ -71,6 +71,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 </p>
 
 **Play a prepared song**
+- [Open and save setlists in Songs](docs/GUIDE.md#open-and-save-setlists-in-songs) with **Ctrl+F12**. Switch between your grouped library and the numbered running order, read ahead and prepare the next song.
 - [Build a three-song set and run it with a pedal](docs/GUIDE.md#play-a-three-song-set-with-one-pedal). Before leaving for the gig, use [`setlist-check`](docs/GUIDE.md#check-a-copied-set) to verify every backing track and cue in the saved copy.
 - [Browse songs by group](docs/GUIDE.md#organize-songs-in-groups) with **Ctrl+F12**. Fold groups in **All songs**, search across them and preview a chart while the current song keeps playing.
 - [Open a song with its racks](docs/GUIDE.md#open-a-prepared-song), press **Space** to start the backing and play along. Review the song's section timeline (length, bars, live playhead) and rack overview cards below before you play. An agent prepares the files with saved sounds, timed changes and lossless FLAC audio. Read ahead, switch by pedal or follow the recording, and add songs to a setlist.

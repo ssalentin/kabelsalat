@@ -1830,6 +1830,9 @@ impl Default for TransportPub {
 /// `player_rev`. Copied under `try_lock`, zero allocation.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct PlayerPub {
+    #[serde(flatten)]
+    pub(crate) practice: crate::player::Practice,
+    pub(crate) practice_revision: u64,
     /// A file is loaded.
     pub loaded: bool,
     /// The play-enable (AUM's circular toggle) is on.
@@ -1873,6 +1876,8 @@ pub struct PlayerPub {
 impl Default for PlayerPub {
     fn default() -> Self {
         Self {
+            practice: Default::default(),
+            practice_revision: 0,
             loaded: false,
             enabled: false,
             pending: false,
@@ -2053,7 +2058,12 @@ struct PlayerFile {
     /// (freed only through the retire ring).
     samples: Arc<[f32]>,
     frames: usize,
+    /// Buffer frames per original second, including any practice stretch.
     file_sr: f64,
+    /// Physical sample rate at which to read the rendered PCM.
+    sample_rate: u32,
+    practice: crate::player::Practice,
+    revision: u64,
     duration: f64,
     /// Play-enable (AUM's circular toggle).
     enabled: bool,
@@ -2073,6 +2083,11 @@ struct PlayerFile {
     seek_from: f64,
     seek_section: Option<Section>,
     seek_fade: gain_ramp::GainRamp,
+    // Preserve continuity when a new render replaces the entire buffer.
+    // The correction decays to zero over the normal declick interval.
+    swap_from: Option<[f32; 2]>,
+    last_frame: [f32; 2],
+    correction: gain_ramp::GainRamp,
     /// The song-clock mapping: file beats ↔ song beats while synced.
     anchor_song_beats: f64,
     anchor_file_beats: f64,
@@ -2447,6 +2462,7 @@ pub struct GraphEngine {
     /// Decode thread → audio: one decoded file per `play_file`.
     player_rx: Option<rtrb::Consumer<PlayerData>>,
     player_requests: Option<Arc<AtomicU64>>,
+    practice_requests: Option<Arc<AtomicU64>>,
     /// Audio → host: buffers to free off the audio thread.
     player_back: Option<rtrb::Producer<Arc<[f32]>>>,
     /// Retires waiting while the return ring is full (preallocated).
@@ -2662,6 +2678,7 @@ impl GraphEngine {
             player_buf: vec![0.0; 8192 * 2],
             player_rx: None,
             player_requests: None,
+            practice_requests: None,
             player_back: None,
             player_backlog: Vec::with_capacity(8),
             player_dirty: false,
@@ -3249,6 +3266,10 @@ impl GraphEngine {
         self.player_requests = Some(requests);
     }
 
+    pub(crate) fn set_practice_requests(&mut self, requests: Arc<AtomicU64>) {
+        self.practice_requests = Some(requests);
+    }
+
     fn obsolete_player(&self, id: u64) -> bool {
         self.player_requests.as_ref().is_some_and(|wanted| wanted.load(Ordering::Acquire) != id)
     }
@@ -3267,6 +3288,8 @@ impl GraphEngine {
         let p = self.player.as_ref();
         PlayerPub {
             loaded: p.is_some(),
+            practice: p.map_or_else(Default::default, |p| p.practice),
+            practice_revision: p.map_or(0, |p| p.revision),
             enabled: p.map_or(false, |p| p.enabled),
             pending: p.map_or(false, |p| p.pending),
             paused: p.is_some_and(|p| p.paused),
@@ -3280,7 +3303,7 @@ impl GraphEngine {
             bpm: cfg.bpm,
             eff_bpm: p.map_or(0.0, |p| cfg.ref_bpm(p.duration) as f32),
             duration: p.map_or(0.0, |p| p.duration),
-            source_sample_rate: p.map_or(0, |p| p.file_sr as u32),
+            source_sample_rate: p.map_or(0, |p| p.sample_rate),
             gain: self.player_gain,
             file: p.map_or(0, |p| p.id),
             pos: p.map_or(0.0, |p| (p.pos / p.file_sr).clamp(0.0, p.duration)),
@@ -3301,6 +3324,9 @@ impl GraphEngine {
         let mut p = PlayerFile {
             samples: d.samples,
             file_sr: d.sample_rate.max(1) as f64,
+            sample_rate: d.sample_rate.max(1),
+            practice: Default::default(),
+            revision: 0,
             duration: frames as f64 / d.sample_rate.max(1) as f64,
             frames,
             enabled: d.autoplay,
@@ -3314,6 +3340,9 @@ impl GraphEngine {
             seek_from: 0.0,
             seek_section: None,
             seek_fade: gain_ramp::GainRamp::UNITY,
+            swap_from: None,
+            last_frame: [0.0; 2],
+            correction: gain_ramp::GainRamp::at(0.0),
             anchor_song_beats: 0.0,
             anchor_file_beats: 0.0,
             finished: false,
@@ -3333,6 +3362,34 @@ impl GraphEngine {
         if let Some(old) = old {
             self.retire_player(old.samples);
         }
+    }
+
+    /// Keep the file identity, chart and A/B anchors when a decoder job
+    /// completes. No file load, analysis, allocation or destruction here.
+    fn apply_practice(&mut self, data: PlayerData) {
+        let stale = self.practice_requests.as_ref().is_some_and(|seq| seq.load(Ordering::Acquire) != data.revision);
+        let Some(p) = self.player.as_mut().filter(|p| !stale && p.id == data.id && data.revision > p.revision) else {
+            self.retire_player(data.samples);
+            return;
+        };
+        let seconds = p.pos / p.file_sr;
+        p.frames = data.frames();
+        p.file_sr = if data.practice == Default::default() { f64::from(p.sample_rate) } else { p.frames as f64 / p.duration };
+        p.pos = seconds * p.file_sr;
+        p.section = p.section.and_then(|s| Section::new(p, s.seconds.0, s.seconds.1));
+        p.seek_fade.settle();
+        p.seek_section = None;
+        p.swap_from = (p.enabled && !p.pending && !p.finished).then_some(p.last_frame);
+        p.practice = data.practice;
+        // A sync request racing the render may have landed between UI
+        // validation and this block. Only one time base can be in charge.
+        if p.practice != Default::default() {
+            self.player_cfg.sync = false;
+        }
+        p.revision = data.revision;
+        let old = std::mem::replace(&mut p.samples, data.samples);
+        self.retire_player(old);
+        self.player_dirty = true;
     }
 
     /// File-player play-enable (`Command::SetPlayerEnable`); no file, no change.
@@ -3460,6 +3517,8 @@ impl GraphEngine {
             let Ok(d) = rx.pop() else { break };
             if self.obsolete_player(d.id) {
                 self.retire_player(d.samples);
+            } else if d.revision != 0 {
+                self.apply_practice(d);
             } else {
                 self.load_player(d);
             }
@@ -3498,7 +3557,7 @@ impl GraphEngine {
         } else if cfg.sync {
             bpm / ref_bpm * p.file_sr / sr
         } else {
-            p.file_sr / sr
+            f64::from(p.sample_rate) / sr
         };
         let mut dirty = false;
         for i in 0..frames {
@@ -3576,6 +3635,20 @@ impl GraphEngine {
                     out[ch] = old[ch] + wet * (out[ch] - old[ch]);
                 }
             }
+            if let Some(from) = p.swap_from.take() {
+                p.correction = gain_ramp::GainRamp::at_stereo(from[0] - out[0], from[1] - out[1]);
+                p.correction.set((0.0, 0.0), (gain_ramp::RAMP_S * sr) as u32);
+            }
+            if p.correction.is_ramping() {
+                if pos.is_some() {
+                    let diff = p.correction.tick();
+                    out[0] += diff.0;
+                    out[1] += diff.1;
+                } else {
+                    p.correction.settle();
+                }
+            }
+            p.last_frame = out;
             self.player_buf[i * 2] = out[0];
             self.player_buf[i * 2 + 1] = out[1];
         }
@@ -7574,7 +7647,7 @@ impl GraphEngine {
                     self.player_cfg.loop_on = v;
                 }
                 if let Some(v) = sync {
-                    self.player_cfg.sync = v;
+                    self.player_cfg.sync = v && self.player.as_ref().is_none_or(|p| p.practice == Default::default());
                 }
                 if let Some(v) = beats {
                     self.player_cfg.beats = v.max(0.0);

@@ -11,6 +11,7 @@ mod strip;
 #[derive(Default)]
 pub(super) struct Timeline {
     notes: String,
+    shift: i8,
     cues: Vec<ChartCue>,
     meter: Option<crate::transport::TimeSig>,
     pub(super) score: score::Score,
@@ -73,12 +74,17 @@ pub(super) fn clock(seconds: f64) -> String {
 impl Timeline {
     /// Build the section index only when the score changes. Prefer the
     /// optional TSV labels, falling back to ChordPro section headings.
+    #[cfg(test)]
     pub fn update(&mut self, song: &Song, duration: f64) {
+        self.update_shifted(song, duration, 0);
+    }
+
+    pub fn update_shifted(&mut self, song: &Song, duration: f64, shift: i8) {
         let timed = song.parts.iter().any(|part| part.at_seconds.is_some());
         let markers = || structure::part_starts(song).zip(&song.parts).enumerate()
             .filter(move |(i, (time, part))| timed && *time < duration && (*i == 0 || part.at_seconds.is_some()))
             .map(|(_, (time, part))| (time, part.name.as_str()));
-        if self.notes == song.notes && self.cues == song.chart_timing && self.meter == song.time_sig
+        if self.shift == shift && self.notes == song.notes && self.cues == song.chart_timing && self.meter == song.time_sig
             && markers().eq(self.markers.iter().map(|(time, name)| (*time, name.as_str())))
         {
             return;
@@ -88,10 +94,23 @@ impl Timeline {
         self.cues.clone_from(&song.chart_timing);
         self.sections.clear();
         self.tag_events.clear();
-        let lines = parse_chart(&song.notes);
+        let mut lines = parse_chart(&song.notes);
         self.invalid = !self.cues.is_empty() && validate_chart_timing(&self.cues, &lines).is_err();
         if !self.invalid {
             self.tag_events.extend(self.cues.iter().enumerate().filter_map(|(i, c)| (!c.is_rest()).then_some(i)));
+        }
+        self.shift = shift;
+        if shift != 0 {
+            use crate::setlist::{ChartLine, ChartSegment};
+            for line in &mut lines {
+                if let ChartLine::Line(segments) = line {
+                    for segment in segments {
+                        if let ChartSegment::Chord(text) = segment {
+                            *text = practice::chord(text, shift);
+                        }
+                    }
+                }
+            }
         }
         self.meter = song.time_sig;
         self.score = score::Score::new(lines, self.meter, &self.cues, &self.tag_events);
@@ -233,7 +252,7 @@ impl Timeline {
             if ended || p.pending || p.paused || !p.playing { return String::new(); }
             // Only countdowns depend on the playback rate. Cue choice always
             // uses the actual file clock, including after a jump or loop.
-            let rate = if p.sync && p.eff_bpm > 0.0 && bpm > 0.0 { f64::from(bpm) / f64::from(p.eff_bpm) } else { 1.0 };
+            let rate = if p.sync && p.eff_bpm > 0.0 && bpm > 0.0 { f64::from(bpm) / f64::from(p.eff_bpm) } else { p.practice.rate() };
             let left = (t - pos).max(0.0) / rate;
             if left < 10.0 { format!("in {:.1} s", (left * 10.0).ceil() / 10.0) }
             else { format!("in {}", clock(left.ceil())) }
@@ -285,10 +304,10 @@ impl Timeline {
             written,
             section: section.map(|s| s.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(&song.name).to_owned(),
             location,
-            chord: cue.map_or("—", ChartCue::label).to_owned(),
+            chord: practice::chord(cue.map_or("—", ChartCue::label), self.shift),
             state: if ended { "End" } else if p.pending { "Waiting" } else if p.paused { "Paused" } else if !p.playing { "Stopped" } else { "Now" },
             progress,
-            next_chord: next_chord.map_or("—", ChartCue::label).to_owned(),
+            next_chord: practice::chord(next_chord.map_or("—", ChartCue::label), self.shift),
             chord_wait: next_chord.map_or_else(String::new, |c|
                 until(if next.is_some() { c.seconds } else { b + (c.seconds - a).max(0.0) })),
             next_section: upcoming.map(|s| if s.name.is_empty() { &song.name } else { &s.name }).cloned()

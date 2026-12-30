@@ -197,6 +197,8 @@ mod tests {
                 bpm: None,
                 id: 0,
                 autoplay: true,
+                practice: Default::default(),
+                revision: 0,
             })
             .ok()
             .unwrap();

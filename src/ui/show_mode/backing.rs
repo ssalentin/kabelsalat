@@ -156,6 +156,7 @@ impl DemoApp {
     }
 
     pub(super) fn backing_bar(&mut self, ui: &mut egui::Ui, hero: &mut Rect, timed: bool) {
+        let preparing = self.practice_pending();
         let song = self
             .setlist
             .current()
@@ -257,11 +258,11 @@ impl DemoApp {
         };
         let gap = if compact { 5.0 } else { 8.0 };
         let width = if narrow {
-            (inner.width() / 4.65).clamp(44.0, 72.0)
+            (inner.width() / 5.85).clamp(40.0, 72.0)
         } else if compact {
-            72.0
+            60.0
         } else {
-            101.0
+            83.0
         };
         let mut left = top.left();
         let mut take = |width: f32| {
@@ -312,6 +313,16 @@ impl DemoApp {
         ) {
             command = Some(PlayerAction::Restart);
         }
+        let edited = player.practice != Default::default();
+        let rehearsal = if preparing {
+            "Preparing…".to_string()
+        } else if edited {
+            format!("{}%  {:+}", player.practice.speed_percent, player.practice.semitones)
+        } else {
+            "Practice".to_string()
+        };
+        let open_practice = button(ui, take(width * 1.12), "practice", &rehearsal, State::toggle(edited),
+            "Practice at a different speed or key (R). The original recording stays unchanged.");
         let mut right = lower.right();
         let mut from_right = |width: f32| {
             let rect = lower.with_min_x(right - width).with_max_x(right);
@@ -375,9 +386,9 @@ impl DemoApp {
         let volume_width = if narrow {
             (right - lower.left()).clamp(0.0, 200.0)
         } else if compact {
-            102.0
+            92.0
         } else {
-            175.0
+            158.0
         };
         let vol = lower.with_min_x(right - volume_width).with_max_x(right);
         right -= volume_width + gap;
@@ -386,6 +397,7 @@ impl DemoApp {
         let clock = top.with_min_x(left + gap).with_max_x(clock_right - gap);
         paint_position(&p, clock, filename, player, compact);
 
+        if open_practice { self.open_practice(); }
         let result = if let Some(action) = command {
             self.player_action(player.file, action)
         } else if let Some((song, file, first)) = to_end {

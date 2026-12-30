@@ -758,12 +758,18 @@ struct ManageSetlistArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct TransportArgs {
     /// Transport action: `play` | `stop` | `set_node_playing` | `set_bpm` |
-    /// `set_time_signature` | `set_count_in` | `play_file` | `pause_file` | `resume_file` | `stop_file` | `restart_file` | `set_ab_loop` | `clear_ab_loop` | `set_player`.
+    /// `set_time_signature` | `set_count_in` | `play_file` | `pause_file` | `resume_file` | `stop_file` | `restart_file` | `set_ab_loop` | `clear_ab_loop` | `set_practice` | `set_player`.
     action: String,
     /// Current player.file_id from inspect status. Required for pause_file,
-    /// resume_file, restart_file, set_ab_loop and clear_ab_loop.
+    /// resume_file, restart_file, set_ab_loop, clear_ab_loop and set_practice.
     #[serde(default)]
     file_id: Option<u64>,
+    /// set_practice: backing tempo as a whole percentage (50..150, original 100).
+    #[serde(default)]
+    speed_percent: Option<u16>,
+    /// set_practice: pitch change in semitones (-12..12, original 0).
+    #[serde(default)]
+    semitones: Option<i8>,
     /// set_ab_loop: first included position in the original file.
     #[serde(default)]
     start_seconds: Option<f64>,
@@ -6574,7 +6580,7 @@ impl McpServer {
                 self.play_file(path, args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm)
             }
             "stop_file" if args.file_id.is_none() => self.stop_file(),
-            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "stop_file" => {
+            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "set_practice" | "stop_file" => {
                 if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
                     return tool_err(format!("{} needs the running app (kabelsalat mcp --attach)", args.action));
                 }
@@ -6583,12 +6589,13 @@ impl McpServer {
                 };
                 Self::ui_bridge_tool("transport", json!({
                     "action":args.action.trim(), "file_id":file,
+                    "speed_percent": args.speed_percent, "semitones": args.semitones,
                     "start_seconds":args.start_seconds, "end_seconds":args.end_seconds
                 }))
             }
             "set_player" => self.set_player(args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm),
             other => tool_err(format!(
-                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|pause_file|resume_file|stop_file|restart_file|set_ab_loop|clear_ab_loop|set_player)"
+                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|pause_file|resume_file|stop_file|restart_file|set_ab_loop|clear_ab_loop|set_practice|set_player)"
             )),
         }
     }
@@ -6767,7 +6774,7 @@ impl McpServer {
     }
 
     /// Control master transport, tempo, time signature, count-in, and backing-track player.
-    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | pause_file | resume_file | stop_file | restart_file | set_ab_loop | clear_ab_loop | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | pause_file | resume_file | stop_file | restart_file | set_ab_loop | clear_ab_loop | set_practice | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn transport(&self, Parameters(args): Parameters<TransportArgs>) -> Result<CallToolResult, McpError> {
         self.handle_transport(args)
     }
@@ -6848,7 +6855,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `set_song`, `select_part`, `select_sound`, `seek_chord`, `set_jumps`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
-`set_count_in`, `play_file`, `pause_file`, `resume_file`, `stop_file`, `restart_file`, `set_ab_loop`, `clear_ab_loop`, `set_player`.
+`set_count_in`, `play_file`, `pause_file`, `resume_file`, `stop_file`, `restart_file`, `set_ab_loop`, `clear_ab_loop`, `set_practice`, `set_player`.
 - **`play_notes`**: `play_note`, `note_on`, `note_off`, `panic`, `set_octave`, \
 `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`.
 - **`macros`**: `set`, `delete`, `set_morph` (`--attach` only).

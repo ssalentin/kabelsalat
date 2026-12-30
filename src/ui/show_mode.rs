@@ -16,6 +16,7 @@ use crate::setlist::StageLayout;
 mod controls;
 
 mod backing;
+mod practice;
 use backing::Pick;
 mod chart;
 mod jump;
@@ -55,6 +56,7 @@ pub(super) struct ShowMode {
     file_song: Option<(usize, u64)>,
     pick: Pick,
     pick_was_following: bool,
+    practice: Option<(u64, crate::player::Practice)>,
     chart: chart::Chart,
     timeline: timeline::Timeline,
     layout_override: Option<StageLayout>,
@@ -66,7 +68,7 @@ impl ShowMode {
     /// its own scrolling state and never arms live chart jumps.
     pub(super) fn read_chart(&mut self, ui: &mut egui::Ui, rect: Rect, song: &crate::setlist::Song,
         part: usize, player: Option<crate::engine::PlayerPub>, bpm: f32) {
-        self.timeline.update(song, player.map_or(0.0, |p| p.duration));
+        self.timeline.update_shifted(song, player.map_or(0.0, |p| p.duration), player.map_or(0, |p| p.practice.semitones));
         let position = if player.is_some() && !song.chart_timing.is_empty() {
             self.timeline.position(player, song, bpm).ok()
         } else { None };
@@ -377,11 +379,17 @@ impl DemoApp {
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 1.0 / 20.0);
         self.sync_main_knobs();
         self.sync_midi_knobs();
-        self.show_shortcuts(&ctx);
+        if self.show_mode.as_ref().is_some_and(|s| s.jump.is_none() && s.practice.is_none())
+            && ctx.input_mut(|i| i.modifiers == Modifiers::NONE && i.consume_key(Modifiers::NONE, Key::R))
+        {
+            self.open_practice();
+        }
+        let editing = self.show_mode.as_ref().is_some_and(|s| s.practice.is_some());
+        if !editing { self.show_shortcuts(&ctx); }
         // Shift variants are checked before NONE (rule 143), and plain/command
         // controls reject extra Alt/Shift modifiers so stray chords stay locked.
         let (step, toggle_play, tap_tempo, toggle_tuner, scroll_delta) = ctx.input_mut(|i| {
-            if i.modifiers.alt {
+            if editing || i.modifiers.alt {
                 return (None, false, false, false, 0.0);
             }
             let step = [
@@ -437,6 +445,11 @@ impl DemoApp {
         self.publish_pins();
         self.show_paint(ui);
         self.tuner_panel(&ctx);
+        if editing || self.show_mode.as_ref().is_some_and(|show| show.practice.is_some()) {
+            self.practice_dialog(&ctx);
+            self.frame_end(&ctx);
+            return;
+        }
         // Leaving waits for the release: an Esc still held, and its key
         // repeats, would otherwise reach the editing frame and close the
         // view Show mode was opened from. A short Esc press closes an open
@@ -671,7 +684,7 @@ impl DemoApp {
             if let Some((song, _, _)) = self.setlist.current().filter(|(s, _, _)| {
                 board.has_notes || !s.chart_timing.is_empty() || s.parts.iter().any(|part| part.at_seconds.is_some())
             }) {
-                show.timeline.update(song, player.map_or(0.0, |p| p.duration));
+                show.timeline.update_shifted(song, player.map_or(0.0, |p| p.duration), player.map_or(0, |p| p.practice.semitones));
                 playhead = player.and_then(|p| show.timeline.playhead(p));
                 if board.has_notes && !jumping && !controls && !song.chart_timing.is_empty() {
                     match show.timeline.position(player, song, self.bpm) {

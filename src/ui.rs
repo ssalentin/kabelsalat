@@ -3284,7 +3284,7 @@ fn tool_action_changes_only_system(name: &str, args: &serde_json::Value) -> bool
                 | "set_count_in"
                 | "play_file"
                 | "stop_file"
-                | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop"
+                | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "set_practice"
                 | "set_player"
                 | "tap_tempo"
         ),
@@ -3330,7 +3330,7 @@ fn tool_changes_only_system(name: &str) -> bool {
             | "set_count_in"
             | "play_file"
             | "stop_file"
-            | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop"
+            | "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "set_practice"
             | "set_player"
             | "tap_tempo"
     )
@@ -4008,6 +4008,7 @@ struct DemoApp {
     /// Latest decode request, including manual play_file. A matching path
     /// alone is unsafe while the old buffer is still reaching the speakers.
     player_request: Option<(u64, String)>,
+    practice_pending: Option<(u64, u64, crate::player::Practice)>,
     /// Per-node strip mirror (#72–77): a source's pan/mute/solo, an FX node's
     /// bypass, plus the UI-local strip colour and collapse flag. Keyed by
     /// node id like the session's strips (`remap_session` carries them).
@@ -4635,6 +4636,7 @@ impl DemoApp {
             midi_through_pref: crate::config::midi_through(),
             setlist_backing_song: None,
             player_request: None,
+            practice_pending: None,
             strips: Vec::new(),
             sends: Vec::new(),
             stage_out: Default::default(),
@@ -9762,6 +9764,7 @@ impl DemoApp {
                     "restart_file" => "restart_file",
                     "set_ab_loop" => "set_ab_loop",
                     "clear_ab_loop" => "clear_ab_loop",
+                    "set_practice" => "set_practice",
                     "play" => "transport_play",
                     "stop" => "transport_stop",
                     "set_node_playing" => "set_node_playing",
@@ -10270,6 +10273,32 @@ impl DemoApp {
                     "file player unavailable (no audio)".into()
                 }
             }
+            "set_practice" => {
+                let Some(file) = args["file_id"].as_u64().filter(|&f| f > 0) else {
+                    return "error: use the current player.file_id from inspect status".into();
+                };
+                let mut setting = self.practice_settings();
+                if args["speed_percent"].is_null() && args["semitones"].is_null() {
+                    return "error: set_practice needs speed_percent or semitones".into();
+                }
+                if !args["speed_percent"].is_null() {
+                    let Some(speed) = args["speed_percent"].as_u64().and_then(|v| u16::try_from(v).ok()) else {
+                        return "error: speed_percent must be an integer from 50 to 150".into();
+                    };
+                    setting.speed_percent = speed;
+                }
+                if !args["semitones"].is_null() {
+                    let Some(shift) = args["semitones"].as_i64().and_then(|v| i8::try_from(v).ok()) else {
+                        return "error: semitones must be an integer from -12 to 12".into();
+                    };
+                    setting.semitones = shift;
+                }
+                match self.set_practice(file, setting) {
+                    Ok(revision) => serde_json::json!({"file_id":file, "requested_revision":revision,
+                        "speed_percent":setting.speed_percent,"semitones":setting.semitones}).to_string(),
+                    Err(e) => format!("error: {e}"),
+                }
+            }
             "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "stop_file" => {
                 use crate::control::PlayerAction;
                 let file = match (name, args.get("file_id")) {
@@ -10307,6 +10336,9 @@ impl DemoApp {
                 }
             }
             "set_player" => {
+                if args["sync"] == true && (self.player.practice != Default::default() || self.practice_settings() != Default::default()) {
+                    return "error: reset Practice before enabling tempo sync".into();
+                }
                 let gain = args.get("gain").and_then(|v| v.as_f64()).map(|g| g.clamp(0.0, 1.0) as f32);
                 let cfg = player_cfg_command(args);
                 if gain.is_none() && cfg.is_none() {
@@ -34261,6 +34293,7 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     engine.set_player_channels(player_rx, player_back_tx);
     let player_ctrl = crate::player::start(player_tx);
     engine.set_player_requests(player_ctrl.requests());
+    engine.set_practice_requests(player_ctrl.practice_requests.clone());
     let (voice_tx, voice_rx) = rtrb::RingBuffer::<VoiceMsg>::new(VOICE_RING);
     let (voice_retire_tx, voice_retire_rx) = rtrb::RingBuffer::<VoiceBack>::new(VOICE_RING);
     engine.set_voice_channels(voice_rx, voice_retire_tx);

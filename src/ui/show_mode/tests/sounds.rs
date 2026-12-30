@@ -478,6 +478,13 @@ fn auto_balance_stage_window() {
             cc.egui_ctx.set_visuals(theme::visuals());
             theme::install_spacing(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
+            if std::env::var_os("KS_PRACTICE_SHOT").is_some() {
+                let mut app = super::timed::timed(StageLayout::Musician);
+                app.setlist.songs[0].backing = Some("Soundcheck.flac".into());
+                app.player_request = Some((19, "Soundcheck.flac".into()));
+                app.open_practice();
+                return Ok(Box::new(app));
+            }
             let mut app = duo(StageLayout::Musician);
             app.player.gain = 0.8;
             let levels = Arc::new(crate::engine::EdgeLevels::new());

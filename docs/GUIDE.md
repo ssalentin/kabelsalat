@@ -1386,6 +1386,12 @@ command when root privileges are required. Includes guided round-trip latency
 measurement and a 60-second cancellable live xrun stress check. Agents run the
 diagnostic via the `audio_doctor` MCP tool.
 
+A plugin can miss its deadline while the device reports zero xruns. If
+one sound cuts out, check the per-unit times and the late plugin count.
+Realtime priority for the main audio thread does not guarantee it for
+every plugin worker. The [automated input check](STAGE-BENCH.md#captured-ewi-input)
+records the worker policies and render times after loading the saved sounds.
+
 <p align="center"><img src="shots/audio-doctor.png" width="85%" alt="Settings → Audio → Audio Doctor showing PipeWire, realtime priority, CPU governor, USB autosuspend, buffer and xrun checks"/></p>
 
 ### Raspberry Pi and headless racks (ARM64)

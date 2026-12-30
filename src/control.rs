@@ -1230,6 +1230,25 @@ pub enum PlayerAction {
     SetJumps { enabled: bool },
 }
 
+/// Session loads must hand the graph and its saved LV2 patches to the
+/// loader together. These node IDs refer to the merged, canonical graph.
+#[derive(Clone, Debug)]
+pub enum SessionGraph {
+    Single(Graph),
+    Rigs { rigs: Vec<Rig>, active: usize },
+}
+
+impl SessionGraph {
+    pub fn into_command(self) -> Command {
+        match self {
+            Self::Single(graph) => Command::LoadGraph { graph },
+            Self::Rigs { rigs, active } => Command::LoadRigs { rigs, active },
+        }
+    }
+}
+
+pub type Lv2Patch = (NodeId, Lv2Uri, Vec<u8>);
+
 /// Everything a frontend can ask the engine to do. Fixed-size: no heap.
 /// Serde is for off-thread frontends only (bridge socket, sessions); the RT
 /// bus still moves plain fixed-size values — no allocation on the audio path.
@@ -1350,6 +1369,10 @@ pub enum Command {
     /// the existing CLAP voices onto the new Clap nodes, and rebuilds the MIDI
     /// matrix. Rare structural op: allocates (bends RT discipline by design).
     LoadGraph { graph: Graph },
+    /// A single internal session transaction. The public graph and state
+    /// commands retain their existing wire formats.
+    #[serde(skip)]
+    LoadSession { patch: SessionGraph, lv2: Vec<Lv2Patch> },
     /// Load several independent rigs at once: their graphs are merged
     /// ([`merge_rigs`]), DSP/LV2 rebuilt, the existing CLAP voices remapped to
     /// Clap nodes in node-id order, and each rig's instruments driven by that
@@ -1556,7 +1579,7 @@ impl Command {
         matches!(self,
             Command::AddNode { .. } | Command::RemoveNode { .. } | Command::Connect { .. }
             | Command::Disconnect { .. } | Command::SetParam { .. } | Command::SetRigSource { .. }
-            | Command::SetRigDevice { .. } | Command::SetRackInput { .. } | Command::RenameRig { .. } | Command::SetRigMix { .. } | Command::LoadGraph { .. }
+            | Command::SetRigDevice { .. } | Command::SetRackInput { .. } | Command::RenameRig { .. } | Command::SetRigMix { .. } | Command::LoadGraph { .. } | Command::LoadSession { .. }
             | Command::SetStripMix { .. } | Command::SetStripBypass { .. } | Command::SetOutRoute { .. } | Command::RenameNode { .. }
             | Command::SetAudioIn { .. } | Command::LoadRigs { .. } | Command::SetNodeSplit { .. } | Command::SetZoneOctave { .. } | Command::MatrixRule { .. }
             | Command::MatrixCcMap { .. } | Command::LoadLv2Preset { .. } | Command::LoadLv2State { .. } | Command::ProgramChange { .. }

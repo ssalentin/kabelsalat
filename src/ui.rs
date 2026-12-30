@@ -8681,7 +8681,17 @@ impl DemoApp {
         }
         // Rewire the engine, then publish every knob value.
         self.ui_transport_grace = self.ui_time + 0.6;
-        self.load_graph_into_engine(&s.graph);
+        // The loader starts each LV2 worker directly with its saved patch.
+        // A separate state command would first start an unused default worker.
+        let lv2: Vec<_> = s.graph.nodes.iter().filter_map(|n| {
+            let NodeKind::Lv2 { uri } = n.kind else { return None };
+            let st = s.plugin_state(n.id).filter(|st| st.plugin_id == uri.as_str())?;
+            Some((n.id, uri, st.data.clone()))
+        }).collect();
+        self.lv2_states = lv2.iter().map(|(node, _, data)| (*node, data.clone())).collect();
+        if !self.load_graph_with_states(&s.graph, lv2) {
+            anyhow::bail!("Cannot load this session because the engine command queue is full");
+        }
         self.voice_hold_rev = Some(self.last_graph_rev);
         // The editor and any LV2 native plugin GUI referenced the old graph; close them.
         for (_, mut handle) in self.lv2_guis.drain(..) {
@@ -8722,21 +8732,6 @@ impl DemoApp {
                 if !sent_pairs.contains(&(node, param)) && s.graph.node(node).is_some() {
                     let _ = b.send(Command::SetParam { node, param, value: value as f64 });
                 }
-            }
-        }
-        // After LoadGraph, so the loader builds each node's instance first and
-        // then the one with its state that replaces it.
-        self.lv2_states.clear();
-        let restored: Vec<(u32, Vec<u8>)> = s.graph.nodes.iter().filter_map(|n| match &n.kind {
-            NodeKind::Lv2 { uri } => s.plugin_state(n.id).filter(|st| st.plugin_id == uri.as_str()).map(|st| (n.id, st.data.clone())),
-            _ => None,
-        }).collect();
-        for (node, state) in restored {
-            if let Err(e) = self.restore_lv2_state(node, state.clone()) {
-                // Kept anyway: the next save or rig edit restores it.
-                self.lv2_states.insert(node, state);
-                self.session_msg = format!("plugin state of node {node} not restored: {e}");
-                self.session_warnings.push(self.session_msg.clone());
             }
         }
         self.publish_macros();
@@ -9437,6 +9432,11 @@ impl DemoApp {
 
     /// Send the engine a full graph replacement (voices remap, DSP rebuild).
     fn load_graph_into_engine(&mut self, graph: &Graph) {
+        self.load_graph_with_states(graph, Vec::new());
+    }
+
+    fn load_graph_with_states(&mut self, graph: &Graph, lv2: Vec<crate::control::Lv2Patch>) -> bool {
+        use crate::control::SessionGraph;
         // A rig add/delete (edit_rigs) loads the same merged graph as rigs;
         // so does any graph that carries several rig tags (a session saved
         // from a multi-rig rack) — LoadGraph would drop the engine's rig list.
@@ -9475,12 +9475,14 @@ impl DemoApp {
         }
         if let Some(bus) = &self.bus {
             self.switches_sent = Default::default();
-            let cmd = match rigs {
-                Some((rigs, active)) => Command::LoadRigs { rigs, active },
-                None => Command::LoadGraph { graph: graph.clone() },
+            let patch = match rigs {
+                Some((rigs, active)) => SessionGraph::Rigs { rigs, active },
+                None => SessionGraph::Single(graph.clone()),
             };
-            let _ = bus.lock().unwrap().send(cmd);
+            let cmd = if lv2.is_empty() { patch.into_command() } else { Command::LoadSession { patch, lv2 } };
+            return bus.lock().unwrap().send(cmd);
         }
+        true
     }
 
     /// Load a starter template (playable pre-wired rack + default knobs).

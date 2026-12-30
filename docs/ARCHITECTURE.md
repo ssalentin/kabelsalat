@@ -124,6 +124,10 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `kabelsalat plugin-worker <shm_fd> <ctrl_fd>` sandboxing over `memfd_create`
   shared memory, cross-process futexes, and Unix control sockets (with
   realtime worker priority and automatic `SIGSEGV`/hang recovery).
+  An insert can transfer two 256-frame blocks together when it has no
+  queued events or scheduled edits. The worker processes each block
+  separately. This halves the wakeups for a 512-frame buffer while
+  preserving the combined wait budget and plugin processing size.
 - `host/note_fx.rs` and `host/sandbox/notes.rs` handle CLAP note events and
   MIDI 1.0 in a sandbox worker. The handshake returns main controls with
   their original 32-bit parameter IDs. Note and control queues are bounded.
@@ -133,7 +137,10 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   routed through the same sandbox worker with monotonic `param_seq` sync.
 - `lv2.rs` & `lv2_ui.rs` — hand-written `lilv` FFI and background loader thread
   for LV2 instruments, effects, MIDI FX, and native `ui:X11UI` /
-  `ui:showInterface` GUIs.
+  `ui:showInterface` GUIs. A session load pairs the canonical graph with
+  saved LV2 patches. The loader starts each worker with its patch in one
+  request. A rejected patch raises a strip notice. An existing instance
+  stays live during an independent patch change.
 - `plugin_window.rs` — separate floating `_NET_WM_WINDOW_TYPE_DIALOG` XWayland
   window host for CLAP, VST3, and LV2 plugin GUIs, keeping the main app native
   Wayland (`EGL_PLATFORM=x11` asserted for editors).
@@ -269,9 +276,11 @@ all-dark Hurricane editorial theme (`docs/design-reference-analysis.md`,
 ### Threading & realtime safety
 
 - **Audio callback thread:** promoted to realtime via `audio_thread_priority`
-  (`rtkit`/D-Bus). Strictly lock-free and allocation-free; plugin worker audio
-  threads (`plugin-worker`) are also promoted to realtime so the callback never
-  waits on a non-RT worker.
+  (`rtkit`/D-Bus). Each sandbox worker requests realtime priority for
+  its own audio thread. RTKit can refuse individual requests. The render
+  path uses bounded waits and counts missed plugin deadlines separately
+  from device xruns. The [live input probe](STAGE-BENCH.md#captured-ewi-input)
+  records the scheduling policy of the workers after patch restoration.
 - **MIDI I/O & Clock threads:** `midir` / `alsaseq` threads handle hardware
   MIDI input, hot-plug detection, kernel-scheduled MIDI Clock Send, and phase
   tracking without waiting on UI frames.

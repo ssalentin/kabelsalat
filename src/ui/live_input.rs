@@ -216,11 +216,12 @@ fn prepare(s: &Session, input: u32, buffer: u32) -> Result<(DemoApp, GraphEngine
         app.unrestored_patches.is_empty() && s.load_warnings.is_empty(),
         "The session has missing state or load repairs"
     );
+    let expected = app.lv2_states.len() as u64;
     let mut buf = vec![0f32; buffer as usize * 2];
     let started = Instant::now();
     for i in 0.. {
         engine.render(&mut buf, 2);
-        if i >= 4 && !engine.has_lv2_in_flight() {
+        if i >= 4 && !engine.has_lv2_in_flight() && engine.lv2_states().0 >= expected {
             break;
         }
         ensure!(started.elapsed() < Duration::from_secs(60), "Timed out loading the session");
@@ -232,7 +233,7 @@ fn prepare(s: &Session, input: u32, buffer: u32) -> Result<(DemoApp, GraphEngine
         }
     }
     let (answers, restored) = engine.lv2_states();
-    ensure!(answers == restored, "An LV2 patch failed to restore");
+    ensure!(answers == expected && restored == expected, "An LV2 patch failed to restore");
     Ok((app, engine, port))
 }
 
@@ -421,6 +422,32 @@ mod tests {
     fn event(ms: u64, bytes: &[u8]) -> Event {
         Event { ms, bytes: bytes.to_vec() }
     }
+    #[test]
+    fn saved_lv2_patch_is_live_before_worker_measurement_begins() {
+        use crate::control::{name_bytes, Lv2Uri};
+        let (dir, uri) = crate::lv2::ui::build_fixture_bundle("session-state").unwrap();
+        let mut graph = Graph::default();
+        let node = graph.add_node(NodeKind::Lv2 { uri: Lv2Uri::new(&uri) }, name_bytes("Gain"));
+        let mut session = Session::new("Patched rack", graph);
+        session.rig_names.push("Stage left".into());
+        let bias = 0.375f32.to_le_bytes().to_vec();
+        session.set_plugin_state(node, uri, bias.clone());
+        let (app, mut engine, _) = prepare(&session, 0, 256).unwrap();
+        assert_eq!(app.lv2_states.get(&node), Some(&bias));
+        assert_eq!(engine.lv2_states(), (1, 1));
+        assert!(!engine.has_lv2_in_flight());
+        let worker = engine.lv2_worker_pid(node).unwrap();
+        assert_eq!(engine.lv2_saved_state(node, "urn:kabelsalat:fixture:state_bias").unwrap(), bias);
+        for _ in 0..8 {
+            engine.render(&mut [0.; 512], 2);
+        }
+        assert_eq!(engine.lv2_worker_pid(node), Some(worker));
+        drop(app);
+        drop(engine);
+        crate::lv2::remove_bundle(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn supported_buffers_use_the_negotiated_quantum_for_deadlines() {
         let parse = |extra: &[&str]| {

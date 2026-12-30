@@ -964,7 +964,7 @@ enum Lv2Request {
     Load { node: NodeId, uri: crate::control::Lv2Uri, gen: u64 },
     Preset { node: NodeId, uri: crate::control::Lv2Uri, preset_uri: String, gen: u64 },
     /// A fresh instance with this state restored, to replace the node's.
-    State { node: NodeId, uri: crate::control::Lv2Uri, gen: u64, state: Vec<u8> },
+    State { node: NodeId, uri: crate::control::Lv2Uri, gen: u64, state: Vec<u8>, initial: bool },
     Retire(Lv2Slot),
     RetirePreset(crate::lv2::Lv2Preset),
     SaveState {
@@ -981,8 +981,9 @@ enum Lv2Response {
     LoadFailed { node: NodeId, gen: u64 },
     Preset { node: NodeId, preset: crate::lv2::Lv2Preset },
     Restored { node: NodeId, gen: u64, slot: Lv2Slot },
-    /// The plugin could not take a state (`State`): the node keeps its own.
-    Refused { node: NodeId, gen: u64 },
+    /// An existing node keeps its old patch on refusal. Only a new
+    /// session needs a fallback instance, loaded off the audio thread.
+    Refused { node: NodeId, gen: u64, fallback: Option<Lv2Slot> },
     Notice { node: NodeId, notice: Lv2NoticePub, crash_msg: Lv2CrashMsgPub },
 }
 
@@ -1258,17 +1259,22 @@ fn lv2_loader_loop(
                     None
                 }
             }
-            Lv2Request::State { node, uri, gen, state } => Some(
-                match restored_lv2_slot_hosted(node, uri.as_str(), &state, sample_rate) {
-                    Some((slot, main)) => {
-                        if let Some(m) = main {
-                            mains.push((m.slot_id(), node, m));
-                        }
-                        Lv2Response::Restored { node, gen, slot }
+            Lv2Request::State { node, uri, gen, state, initial } => {
+                let restored = restored_lv2_slot_hosted(node, uri.as_str(), &state, sample_rate);
+                let ok = restored.is_some();
+                let slot = restored.or_else(|| {
+                    if initial { load_lv2_slot_hosted(node, uri.as_str(), sample_rate, None) } else { None }
+                }).map(|(slot, main)| {
+                    if let Some(m) = main {
+                        mains.push((m.slot_id(), node, m));
                     }
-                    None => Lv2Response::Refused { node, gen },
-                },
-            ),
+                    slot
+                });
+                Some(match slot {
+                    Some(slot) if ok => Lv2Response::Restored { node, gen, slot },
+                    fallback => Lv2Response::Refused { node, gen, fallback },
+                })
+            }
             Lv2Request::Retire(slot) => {
                 retire_lv2_slot_off_rt(slot, &mut mains);
                 crate::host::trim_heap();
@@ -2912,6 +2918,30 @@ impl GraphEngine {
         }
     }
 
+    fn request_lv2_state(&mut self, node: NodeId, uri: crate::control::Lv2Uri, state: Vec<u8>, initial: bool) {
+        let gen = self.lv2_gen;
+        if let Some(tx) = self.lv2_req.as_mut() {
+            if tx.push(Lv2Request::State { node, uri, gen, state, initial }).is_err() {
+                self.lv2_state_answers += 1;
+                self.set_lv2_notice(node, Lv2NoticePub::new(node, "STATE NOT RESTORED"));
+            } else if !self.lv2_in_flight.contains(&node) && self.lv2_in_flight.len() < self.lv2_in_flight.capacity() {
+                self.lv2_in_flight.push(node);
+                self.lv2_dirty = true;
+            }
+            return;
+        }
+        self.lv2_state_answers += 1;
+        if let Some((slot, main)) = restored_lv2_slot_hosted(node, uri.as_str(), &state, self.sample_rate) {
+            if let Some(m) = main {
+                self.initial_lv2_mains.push((m.slot_id(), node, m));
+            }
+            self.adopt_restored_lv2(node, gen, slot);
+        } else {
+            if initial { self.request_lv2(node, uri); }
+            self.set_lv2_notice(node, Lv2NoticePub::new(node, "STATE NOT RESTORED"));
+        }
+    }
+
     /// Put a loaded LV2 slot into the render list; an instrument gets the
     /// default MIDI routes (only its rig's device when the rig has one).
     fn attach_lv2(&mut self, slot: Lv2Slot) {
@@ -3065,10 +3095,21 @@ impl GraphEngine {
                     self.lv2_state_answers += 1;
                     self.adopt_restored_lv2(node, gen, slot);
                 }
-                Lv2Response::Refused { node, gen } => {
-                    if gen == self.lv2_gen {
+                Lv2Response::Refused { node, gen, fallback } => {
+                    let live = gen == self.lv2_gen
+                        && matches!(self.graph.node(node).map(|n| &n.kind), Some(NodeKind::Lv2 { .. }));
+                    if live {
                         self.lv2_in_flight.retain(|&n| n != node);
                         self.lv2_dirty = true;
+                        self.set_lv2_notice(node, Lv2NoticePub::new(node, "STATE NOT RESTORED"));
+                    }
+                    if let Some(slot) = fallback {
+                        if live && !self.is_lv2_attached(node) && self.lv2.len() < self.lv2.capacity() {
+                            self.attach_lv2(slot);
+                            self.publish_graph();
+                        } else {
+                            self.retire_lv2(slot);
+                        }
                     }
                     self.lv2_state_answers += 1;
                 }
@@ -6672,6 +6713,10 @@ impl GraphEngine {
     }
 
     fn apply(&mut self, cmd: Command) {
+        self.apply_with_patches(cmd, &mut []);
+    }
+
+    fn apply_with_patches(&mut self, cmd: Command, patches: &mut [crate::control::Lv2Patch]) {
         if matches!(cmd, Command::AddNode { .. } | Command::LoadGraph { .. } | Command::LoadRigs { .. }) {
             self.drain_voice_msgs();
         }
@@ -6888,24 +6933,7 @@ impl GraphEngine {
             Command::LoadLv2State { node, state } => {
                 let Some(NodeKind::Lv2 { uri }) = self.graph.node(node).map(|n| n.kind.clone()) else { return };
                 self.wake_node(node);
-                let gen = self.lv2_gen;
-                if let Some(tx) = self.lv2_req.as_mut() {
-                    if tx.push(Lv2Request::State { node, uri, gen, state }).is_err() {
-                        eprintln!("lv2 loader queue full: state for node {node} dropped");
-                    } else if !self.lv2_in_flight.contains(&node)
-                        && self.lv2_in_flight.len() < self.lv2_in_flight.capacity()
-                    {
-                        self.lv2_in_flight.push(node);
-                        self.lv2_dirty = true;
-                    }
-                    return;
-                }
-                if let Some((slot, main)) = restored_lv2_slot_hosted(node, uri.as_str(), &state, self.sample_rate) {
-                    if let Some(m) = main {
-                        self.initial_lv2_mains.push((m.slot_id(), node, m));
-                    }
-                    self.adopt_restored_lv2(node, gen, slot);
-                }
+                self.request_lv2_state(node, uri, state, false);
             }
             Command::ProgramChange { node, program } => {
                 let program = program.min(127);
@@ -6917,6 +6945,7 @@ impl GraphEngine {
                     self.wake_node(node);
                 }
             }
+            Command::LoadSession { patch, mut lv2 } => self.apply_with_patches(patch.into_command(), &mut lv2),
             Command::LoadGraph { graph } => {
                 self.switch_edges.clear();
                 self.arp_taken = [crate::control::EdgeId::MAX; 8];
@@ -7019,7 +7048,13 @@ impl GraphEngine {
                 for i in 0..self.graph.nodes.len() {
                     let id = self.graph.nodes[i].id;
                     match self.graph.nodes[i].kind {
-                        NodeKind::Lv2 { uri } => self.request_lv2(id, uri),
+                        NodeKind::Lv2 { uri } => {
+                            if let Some((_, _, data)) = patches.iter_mut().find(|(n, u, _)| *n == id && *u == uri) {
+                                self.request_lv2_state(id, uri, std::mem::take(data), true);
+                            } else {
+                                self.request_lv2(id, uri);
+                            }
+                        }
                         NodeKind::MidiFx { plugin: MidiFxPlugin::Lv2 { uri } } => self.request_lv2(id, uri),
                         NodeKind::MidiFx { plugin: MidiFxPlugin::Clap { plugin_id } } => self.request_clap_notes(id, plugin_id),
                         _ => {}
@@ -7055,7 +7090,7 @@ impl GraphEngine {
                 // node-id order, matrix), then bind each rig's
                 // instruments to its MIDI device. Allocates — off the hot path.
                 let merged = crate::control::merge_rigs(&rigs);
-                self.apply(Command::LoadGraph { graph: merged });
+                self.apply_with_patches(Command::LoadGraph { graph: merged }, patches);
                 for (i, rig) in rigs.iter().enumerate() {
                     let tag = i.min(u8::MAX as usize) as u8;
                     if let Some(dev) = rig.midi_device {
@@ -14417,6 +14452,65 @@ mod idle_sleep_tests {
             corr.lag_frames == 0 && corr.r > 0.98,
             "woken rig 1 dry PDC path must stay phase-aligned with latent wet path: {corr:?}"
         );
+    }
+
+    #[test]
+    fn saved_lv2_patch_queues_one_initial_request_and_keeps_later_changes_separate() {
+        use crate::control::{command_bus, name_bytes, Command, Graph, Lv2Uri, NodeKind, Rig, SessionGraph};
+        let uri = Lv2Uri::new("urn:distrho:vitalium");
+        for multi in [false, true] {
+            let mut g = Graph::default();
+            let id = g.add_node(NodeKind::Lv2 { uri }, name_bytes("Synth"));
+            let second = g.add_node(NodeKind::Lv2 { uri }, name_bytes("Unpatched"));
+            let patch = if multi {
+                SessionGraph::Rigs { rigs: vec![Rig::new("Saved", g, Some(2))], active: 0 }
+            } else {
+                SessionGraph::Single(g)
+            };
+            let (mut bus, drain) = command_bus();
+            let mut engine = super::GraphEngine::new(Graph::default(), drain, 48000.0, vec![]);
+            let (tx, mut requests) = rtrb::RingBuffer::new(8);
+            engine.lv2_req = Some(tx);
+            assert!(bus.send(Command::LoadSession { patch, lv2: vec![(id, uri, vec![1, 2, 3])] }));
+            let mut buffer = [0.; 512];
+            engine.render(&mut buffer, 2);
+            assert!(engine.has_lv2_in_flight());
+            assert!(matches!(requests.pop(), Ok(super::Lv2Request::State {
+                node, state, initial: true, ..
+            }) if node == id && state == [1, 2, 3]));
+            assert!(matches!(requests.pop(), Ok(super::Lv2Request::Load { node, .. }) if node == second));
+            assert!(requests.pop().is_err(), "never start a throwaway default instance before a saved patch");
+            assert!(bus.send(Command::LoadLv2State { node: id, state: vec![4] }));
+            engine.render(&mut buffer, 2);
+            assert!(matches!(requests.pop(), Ok(super::Lv2Request::State {
+                node, state, initial: false, ..
+            }) if node == id && state == [4]));
+        }
+    }
+
+    #[test]
+    fn refused_lv2_startup_reports_failure_and_retains_a_playable_instance() {
+        use crate::control::{command_bus, name_bytes, Command, Graph, Lv2Uri, NodeKind, SessionGraph};
+        let (dir, plugin) = crate::lv2::ui::build_fixture_bundle("refused-state").unwrap();
+        let uri = Lv2Uri::new(&plugin);
+        let mut g = Graph::default();
+        let id = g.add_node(NodeKind::Lv2 { uri }, name_bytes("Gain"));
+        let (mut bus, drain) = command_bus();
+        let mut engine = super::GraphEngine::new(Graph::default(), drain, 48000.0, vec![]);
+        engine.spawn_lv2_loader();
+        assert!(bus.send(Command::LoadSession { patch: SessionGraph::Single(g), lv2: vec![(id, uri, vec![5])] }));
+        let mut buffer = [0.; 512];
+        for _ in 0..400 {
+            engine.render(&mut buffer, 2);
+            if !engine.has_lv2_in_flight() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(engine.lv2_states(), (1, 0));
+        assert!(engine.lv2_worker_pid(id).is_some());
+        assert!(engine.lv2_notices.iter().any(|e| e.node == id && e.as_str() == "STATE NOT RESTORED"));
+        drop(engine);
+        crate::lv2::remove_bundle(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

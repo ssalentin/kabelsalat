@@ -2329,6 +2329,10 @@ const ATOM_CHUNK: &str = "http://lv2plug.in/ns/ext/atom#Chunk";
 /// The state format of an LV2 plugin whose whole state lives in a single chunk
 /// property (`urn:juce:stateBinary` for JUCE LV2 wrappers).
 pub fn state_format(uri: &str) -> Option<StateFormat> {
+    #[cfg(test)]
+    if uri.starts_with("urn:kabelsalat:fixture:ui_gain:session-state:") {
+        return Some(StateFormat { key: "urn:kabelsalat:fixture:state_bias", kind: ATOM_CHUNK });
+    }
     (uri == "urn:distrho:vitalium").then_some(StateFormat { key: "urn:juce:stateBinary", kind: ATOM_CHUNK })
 }
 

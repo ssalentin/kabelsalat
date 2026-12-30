@@ -261,9 +261,9 @@ def prerequisites(issue, hw, args, check=None):
             try:
                 manifest = json.loads((args.session / "session.json").read_text())
                 saved = manifest.get("hw_ports", {}).get(str(args.device_id))
-                if (capture and not saved) or (saved and port_key(saved) != port_key(args.ewi_port)):
+                if not saved or port_key(saved) != port_key(args.ewi_port):
                     needed.append("EWI port matching the saved input")
-                if capture and not breath_channels(manifest, args.device_id):
+                if not breath_channels(manifest, args.device_id):
                     needed.append("enabled breath mapping on the saved input")
             except (OSError, ValueError, TypeError, AttributeError):
                 needed.append("readable session manifest and port mapping")
@@ -368,7 +368,8 @@ def live_report(output):
 
 def require_clock(run):
     samples = run.get("pipewire_clock_samples")
-    require(type(samples) is int and samples >= max(2, run.get("blocks", 0) * 99 // 100),
+    blocks = run.get("blocks")
+    require(type(blocks) is int and blocks > 0 and type(samples) is int and samples >= max(2, blocks * 99 // 100),
             "incomplete PipeWire clock measurements")
 
 
@@ -664,7 +665,15 @@ def run_check(name, binary, args, home, out, hw):
             record["session_json_sha256"] = file_digest(args.session / "session.json")
             if args.capture_seconds is not None:
                 args.midi = capture_midi(binary, args, home, out, hw, record)
-            record["capture_sha256"] = file_digest(args.midi)
+                record["capture_sha256"] = file_digest(args.midi)
+            else:
+                manifest = json.loads((args.session / "session.json").read_text())
+                channels = breath_channels(manifest, args.device_id)
+                raw = args.midi.read_bytes()
+                events = json.loads(raw)
+                record["capture_channel_mask"] = validate_capture(events, 60, channels)
+                record["capture_events"] = len(events)
+                record["capture_sha256"] = hashlib.sha256(raw).hexdigest()
         cmd = command(name, binary, args, hw)
         if name == "stage-soak":
             cmd.extend([str(out / "playback"), "--seconds", "45", "--backend", "pipewire", "--device", hw["sink"]["name"]])
@@ -692,7 +701,7 @@ def run_check(name, binary, args, home, out, hw):
                 record["worker_ps"] = policies
             record["exit"] = rc
             # Keep full plugin and failure evidence locally, separate from the issue summary.
-            if "capture_command" not in record:
+            if name != "breath":
                 (out / f"{name}.log").write_text(output)
                 record["log"] = f"{name}.log"
             if name in ("dexed", "breath") and rc:
@@ -705,10 +714,11 @@ def run_check(name, binary, args, home, out, hw):
                 if not record["inputs"]:
                     raise Missing("midir did not enumerate any of the physical ALSA inputs")
             record["measurements"] = evaluate(name, output, rc, policies)
-            if "capture_command" in record:
+            if name == "breath":
                 result = record["measurements"]
                 require(result["channel_mask"] == record["capture_channel_mask"]
-                        and result["events"] == record["capture_events"] and result["source_device_id"] == args.device_id
+                        and all(p["events"] == record["capture_events"] and p["source_device_id"] == args.device_id
+                                for p in (result, result["unmapped"]))
                         and file_digest(args.midi) == record["capture_sha256"]
                         and file_digest(args.session / "session.json") == record["session_json_sha256"],
                         "EWI replay did not match the captured input and session")

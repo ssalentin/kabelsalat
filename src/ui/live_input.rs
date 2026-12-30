@@ -20,7 +20,7 @@ const DEXED: &str = "com.digital-suburban.dexed";
 const SR: f64 = 48_000.;
 const FRAMES: u32 = 256;
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Event {
     ms: u64,
@@ -114,10 +114,14 @@ fn validate(events: &[Event], seconds: u64, compare: bool) -> Result<u16> {
         let number = ev.bytes[1];
         match kind {
             0x90 if ev.bytes[2] > 0 => {
+                ensure!(notes[channel] & (1u128 << number) == 0, "Overlapping note-on without release");
                 notes[channel] |= 1u128 << number;
                 seen |= 1 << channel;
             }
-            0x80 | 0x90 => notes[channel] &= !(1u128 << number),
+            0x80 | 0x90 => {
+                ensure!(notes[channel] & (1u128 << number) != 0, "Note-off without matching note-on");
+                notes[channel] &= !(1u128 << number);
+            }
             0xb0 if number == 2 && ev.bytes[2] > 0 => breath |= 1 << channel,
             _ => {}
         }
@@ -321,8 +325,9 @@ fn run_pass(o: &Options, s: &Session, events: &[Event], required: &[NodeId]) -> 
         if required.is_empty() { list.iter().any(|(n, ..)| heard(*n)) } else { required.iter().all(|n| heard(*n)) };
     let failed_worker = !recoveries.is_empty()
         || app._surge_main.iter().any(|m| matches!(m,HostedClapMain::Sandbox(w) if w.crash_count()!=0));
+    let blocks = stats.callbacks.load(Relaxed);
     let passed = active
-        && samples.is_none_or(|n| n >= 2 && n >= stats.callbacks.load(Relaxed) * 99 / 100)
+        && samples.is_none_or(|n| n >= 2 && n >= blocks * 99 / 100)
         && !failed_worker
         && !stats.invalid.load(Relaxed)
         && !stats.lost.load(Relaxed)
@@ -330,7 +335,7 @@ fn run_pass(o: &Options, s: &Session, events: &[Event], required: &[NodeId]) -> 
         && late == 0
         && xruns == 0
         && frames >= (o.seconds as f64 * SR * 0.99) as u64;
-    let result = json!({"passed":passed,"seconds":seconds,"frames":frames,"backend":stream.backend.as_str(),
+    let result = json!({"passed":passed,"seconds":seconds,"frames":frames,"blocks":blocks,"backend":stream.backend.as_str(),
         "device":stream.device_label,"quantum":clock.map_or(stream.buffer_frames as u64, |c| c.quantum),"sample_rate":stream.sample_rate,
         "pipewire_clock_samples":samples,"recoveries":recoveries,
         "plugin_late_blocks":late,"xruns":xruns,"events":next,"voices":voices,"worker_failed":failed_worker,
@@ -372,6 +377,11 @@ mod tests {
     fn rejects_missing_or_wrong_channel_breath_unbalanced_notes_and_malformed_captures() {
         let mut events = vec![event(0, &[0xb7, 2, 100]), event(4, &[0x97, 64, 90]), event(9, &[0x97, 64, 0])];
         assert_eq!(validate(&events, 2, true).unwrap(), 1 << 7);
+        let extra_on = vec![events[0].clone(), events[1].clone(), events[1].clone(), events[2].clone()];
+        assert!(validate(&extra_on, 2, true).is_err());
+        events.push(event(18, &[0x87, 64, 0]));
+        assert!(validate(&events, 2, true).is_err());
+        events.pop();
         events[0].bytes[0] = 0xb0;
         assert!(validate(&events, 2, true).is_err());
         assert!(validate(&events[..2], 2, false).is_err());

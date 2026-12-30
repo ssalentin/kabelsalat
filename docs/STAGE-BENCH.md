@@ -103,8 +103,11 @@ in that session for `--device-id` and the complete current input string
 from the inventory for `--ewi-port`. The two can differ after a reconnect.
 `--midi` is a JSON array of captured events, each with a millisecond
 timestamp `ms` and a list of raw MIDI bytes `bytes`. Input must contain
-positive breath CC 2 on every played channel and matching key releases.
-The comparison uses in-memory copies. The original session stays intact.
+positive breath CC 2 and a complete key press and release on every captured
+channel. Both a supplied capture and a new recording must match the saved
+input and its enabled breath mapping. The runner compares the source index,
+channel mask and event counts and checks that the MIDI file and session
+manifest stayed unchanged. The comparison uses in-memory copies.
 
 ```sh
 python3 scripts/stage-bench.py --run --issues 264 --out target/ewi-probe \

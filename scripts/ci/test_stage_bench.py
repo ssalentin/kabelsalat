@@ -47,7 +47,7 @@ input frames: 288000, output frames: 288000, seconds: 6.000
 ring: 0 dropped (full), 0 starved (empty), 6 drift corrections, fill 1554
 audio-in-test: OK"""
 LIVE = dict(seconds=60, plugin_late_blocks=0, xruns=0, passed=True, frames=2_880_000, events=22, quantum=256,
-            pipewire_clock_samples=11250, device=MOTU["name"],
+            pipewire_clock_samples=11250, blocks=11250, device=MOTU["name"],
             backend="pipewire", worker_failed=False, disconnected=False, sample_rate=48_000)
 CAPTURE = [{"ms": 0, "bytes": [0xb7, 2, 91]}, {"ms": 2, "bytes": [0x97, 64, 80]},
            {"ms": 24, "bytes": [0xd7, 8]}, {"ms": 55, "bytes": [0x97, 64, 0]}]
@@ -240,7 +240,8 @@ class BenchTests(unittest.TestCase):
     def test_ewi_port_matches_saved_identity_across_renumbering(self):
         session = self.root / "wind.ksalat"
         session.mkdir()
-        (session / "session.json").write_text(json.dumps({"hw_ports": {"3": "EWI:USB 12:0"}}))
+        rule = dict(source={"Hardware": 3}, enabled=True, channel=7, cc_map=[{"cc": 2}])
+        (session / "session.json").write_text(json.dumps({"hw_ports": {"3": "EWI:USB 12:0"}, "matrix": [rule]}))
         midi = self.root / "raw.json"
         midi.write_text("[]")
         args = SimpleNamespace(session=session, midi=midi, device_id=3, ewi_port="EWI:USB 20:0", capture_seconds=None)
@@ -326,6 +327,35 @@ class BenchTests(unittest.TestCase):
         self.assertIn(str(path), check["command"])
         self.assertNotIn("bytes", json.dumps(check))
 
+    def test_existing_capture_is_checked_against_port_and_both_replays_before_reporting(self):
+        args, hw, manifest = self.ewi_setup()
+        args.capture_seconds = None
+        args.midi = self.root / "prior.json"
+        args.midi.write_text(json.dumps(CAPTURE))
+        self.assertFalse(bench.prerequisites(264, hw, args))
+        for bad in (dict(manifest, hw_ports={}), dict(manifest, matrix=[])):
+            (self.root / "session.json").write_text(json.dumps(bad))
+            self.assertTrue(bench.prerequisites(264, hw, args))
+        (self.root / "session.json").write_text(json.dumps(manifest))
+        settings = dict(LIVE, voices=[dict(plugin_id="starbreath", node=1, peak=0.3)],
+                        source_device_id=3, events=len(CAPTURE))
+        for claimed in (1, 3):
+            def replay(cmd, env, timeout, policies, routes):
+                routes["samples"] = {"1": 3, "2": 3}
+                result = dict(settings, unmapped=dict(settings, source_device_id=claimed),
+                              breath_targets=[1], channel_mask=1 << 7)
+                return 0, json.dumps(result)
+
+            with patch.dict(GLOBALS, execute=replay):
+                record = bench.run_check("breath", "ks", args, self.root, self.root, hw)
+            self.assertEqual(record["state"], "passed" if claimed == 3 else "failed")
+            self.assertFalse((self.root / "breath.log").exists())
+            self.assertNotIn("bytes", json.dumps(record))
+        args.midi.write_text(json.dumps(CAPTURE[:-1]))
+        with patch.dict(GLOBALS, execute=lambda *a: self.fail("unexpected replay")):
+            record = bench.run_check("breath", "ks", args, self.root, self.root, hw)
+        self.assertEqual(record["state"], "failed")
+
     def test_capture_loss_or_bad_output_never_saves_replays_or_logs_messages(self):
         args, hw, _ = self.ewi_setup()
         for rc, data, unplug in [(1, CAPTURE, False), (0, CAPTURE[:-1], False), (0, CAPTURE, True), (0, [], False)]:
@@ -373,7 +403,7 @@ class BenchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.evaluate("dexed", json.dumps(result), 0, policy)
         bench.evaluate("dexed", json.dumps(result), 0, {143: {"class": "RR"}})
-        for samples in (None, 0, 1):
+        for samples in (None, 0, 1, 200):
             with self.assertRaisesRegex(ValueError, "clock"):
                 bench.evaluate("dexed", json.dumps(dict(result, pipewire_clock_samples=samples)), 0, {143: {"class": "RR"}})
         with patch.dict(GLOBALS, probe=lambda *args: "143 141 RR 10 kabelsalat-work"):

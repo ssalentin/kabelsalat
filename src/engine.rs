@@ -5355,8 +5355,12 @@ impl GraphEngine {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn lv2_worker_pid_for_test(&self, node: NodeId) -> Option<u32> {
+    /// Latches any supervised LV2 or hosted note effect failure, even after a restart.
+    pub(crate) fn had_lv2_failure(&self) -> bool {
+        self.lv2_crash_msg.len != 0
+    }
+
+    pub(crate) fn lv2_worker_pid(&self, node: NodeId) -> Option<u32> {
         self.lv2
             .iter()
             .find(|s| s.node == node)
@@ -14444,10 +14448,11 @@ mod idle_sleep_tests {
 
         bus.send(Command::LoadGraph { graph: g });
         let mut buf = vec![0.0f32; 256 * 2];
+        assert!(!engine.had_lv2_failure());
         let mut pid1 = None;
         for _ in 0..200 {
             engine.render(&mut buf, 2);
-            if let Some(p) = engine.lv2_worker_pid_for_test(lv2) {
+            if let Some(p) = engine.lv2_worker_pid(lv2) {
                 pid1 = Some(p);
                 break;
             }
@@ -14487,7 +14492,7 @@ mod idle_sleep_tests {
                     badge = entry.as_str().to_string();
                 }
             }
-            if let Some(p) = engine.lv2_worker_pid_for_test(lv2) {
+            if let Some(p) = engine.lv2_worker_pid(lv2) {
                 if p != pid1 && !badge.is_empty() {
                     pid2 = Some(p);
                     break;
@@ -14497,6 +14502,7 @@ mod idle_sleep_tests {
         }
         let pid2 = pid2.expect("LV2 worker must restart with a new PID after SIGSEGV");
         assert_ne!(pid2, pid1);
+        assert!(engine.had_lv2_failure(), "a recovered crash must still invalidate a live-input run");
         assert_eq!(badge, "RESTARTED (SIGSEGV)");
 
         feed(&mut data_tx);

@@ -134,6 +134,20 @@ Keep this owner-only file under `target/` or outside the checkout. Never
 commit or attach it. The report records the digest and counts. Raw MIDI
 stays out of reports and logs.
 
+Both passes request the normal 256-frame buffer. To compare a different
+stage setting, use a fresh output directory and add `--ewi-buffer 512`.
+The equivalent direct probe accepts `live-input-test --buffer 512`.
+Each report distinguishes the request from the negotiated quantum. The
+render deadline follows the actual number of frames in each callback.
+A late block, a render overrun, an xrun or a worker restart fails the run.
+
+For each sandbox worker the private report pairs the node number with its
+scheduling policy and maximum and smoothed render times, including time
+spent waiting for the worker. A missing measurement is shown as `null`.
+The runner also samples the worker audio threads with `ps`. Compare the
+two runs at the same quantum and keep failed measurements when increasing
+the buffer. A larger buffer cannot certify the original setting.
+
 ## Recording results
 
 `report.json` is updated atomically after each check. It includes the commit,

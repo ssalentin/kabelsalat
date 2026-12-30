@@ -47,7 +47,7 @@ input frames: 288000, output frames: 288000, seconds: 6.000
 ring: 0 dropped (full), 0 starved (empty), 6 drift corrections, fill 1554
 audio-in-test: OK"""
 LIVE = dict(seconds=60, plugin_late_blocks=0, xruns=0, passed=True, frames=2_880_000, events=22, quantum=256,
-            pipewire_clock_samples=11250, blocks=11250, device=MOTU["name"],
+            pipewire_clock_samples=11250, blocks=11250, device=MOTU["name"], budget_overruns=0, render_max_us=1263,
             backend="pipewire", worker_failed=False, disconnected=False, sample_rate=48_000)
 CAPTURE = [{"ms": 0, "bytes": [0xb7, 2, 91]}, {"ms": 2, "bytes": [0x97, 64, 80]},
            {"ms": 24, "bytes": [0xd7, 8]}, {"ms": 55, "bytes": [0x97, 64, 0]}]
@@ -327,6 +327,19 @@ class BenchTests(unittest.TestCase):
         self.assertIn(str(path), check["command"])
         self.assertNotIn("bytes", json.dumps(check))
 
+    def test_ewi_buffer_only_applies_to_the_compared_session(self):
+        args, hw, _ = self.ewi_setup()
+        args.midi = self.root / "prior.json"
+        args.ewi_buffer = 512
+        cmd = bench.command("breath", "ks", args, hw)
+        self.assertIn("--compare-breath", cmd)
+        self.assertEqual(cmd[cmd.index("--buffer") + 1], "512")
+        self.assertNotIn("--buffer", bench.command("dexed", "ks", args, hw))
+        for opts in (["--issues", "264", "--ewi-buffer", "511"], ["--issues", "498", "--ewi-buffer", "512"]):
+            with patch.object(sys, "argv", ["stage-bench.py", *opts]), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bench.main()
+
     def test_existing_capture_is_checked_against_port_and_both_replays_before_reporting(self):
         args, hw, manifest = self.ewi_setup()
         args.capture_seconds = None
@@ -417,6 +430,8 @@ class BenchTests(unittest.TestCase):
         for invalid in (dict(data, unmapped=dict(LIVE, voices=[])), dict(data, xruns=1), dict(data, seconds=4),
                         dict(data, channel_mask=0), dict(data, breath_targets=[41]), dict(data, frames=10),
                         dict(data, unmapped=dict(LIVE, voices=[voice], pipewire_clock_samples=None)),
+                        dict(data, budget_overruns=1), dict(data, render_max_us=0),
+                        dict(data, unmapped=dict(LIVE, voices=[voice], budget_overruns=2)),
                         dict(data, unmapped=dict(LIVE, voices=[voice], plugin_late_blocks=1))):
             with self.assertRaises(ValueError):
                 bench.evaluate("breath", json.dumps(invalid), 0)

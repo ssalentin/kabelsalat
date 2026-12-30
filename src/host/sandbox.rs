@@ -4077,7 +4077,7 @@ pub fn run_sandbox_test() -> Result<()> {
 }
 
 /// Scheduling policy of a worker's audio thread (`SCHED_*`), from /proc.
-fn worker_audio_policy(pid: u32) -> Option<i32> {
+pub(crate) fn worker_audio_policy(pid: u32) -> Option<i32> {
     let dir = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
     for t in dir.flatten() {
         let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();

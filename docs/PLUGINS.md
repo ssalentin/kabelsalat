@@ -51,6 +51,13 @@ also checks memory growth, timing and worker survival.
   M1 exercised two sandboxed effects at 512 frames for three minutes.
   All 20 songs ran with 19 pedal changes, 120 chart changes and no crashes,
   stuck notes, late blocks or xruns.
+- **Starbreath CLAP with Surge XT.** The
+  [79210a6 diagnostic](https://github.com/ssalentin/kabelsalat/issues/264)
+  on the M1 restored the original session. All five instruments responded
+  before any editor opened. With a controlled channel 8 input at 256 frames,
+  the mapped 12 seconds had two late blocks and three xruns. The unmapped
+  run had one xrun. Three of eight workers lacked realtime priority. The
+  timing check failed. The physical EWI input still needs verification.
 - **x86_64 inventory.** The Dell OptiPlex had Realtek audio and a Wayland
   desktop. The ThinkPad T480 had HDA and USB audio. Neither had hardware
   MIDI or a bench declaration. The full audio, MIDI, setlist and editor

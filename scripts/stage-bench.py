@@ -380,6 +380,7 @@ def live_result(name, output, policies):
         require(run.get("passed") is True and run.get("seconds", 0) >= 60, "incomplete live-input run")
         require_clock(run)
         require(run.get("plugin_late_blocks") == 0 and run.get("xruns") == 0, "late blocks or xruns")
+        require(run.get("budget_overruns") == 0 and run.get("render_max_us", 0) > 0, "missing or over-budget render")
         require(run["backend"] == "pipewire" and not run["worker_failed"] and not run["disconnected"],
                 "unexpected backend or failed worker")
         require(run["events"] > 0 and run["frames"] >= 60 * run["sample_rate"] * 0.99 and run["quantum"] > 0,
@@ -650,6 +651,8 @@ def command(name, binary, args, hw):
         mode = ["--dexed"] if name == "dexed" else [
             "--compare-breath", "--session", str(args.session.resolve()),
             "--midi", str(args.midi.resolve()), "--device-id", str(args.device_id)]
+        if name == "breath" and getattr(args, "ewi_buffer", None) is not None:
+            mode.extend(["--buffer", str(args.ewi_buffer)])
         return [binary, "live-input-test", *mode, "--seconds", "60", "--backend", "pipewire", "--device", hw["sink"]["name"]]
     if name == "audio-in-test":
         return [binary, name, "--source", hw["source"]["name"], "--sink", hw["sink"]["name"]]
@@ -681,7 +684,7 @@ def run_check(name, binary, args, home, out, hw):
         if name == "gallery":
             gallery(binary, home, out, record)
         else:
-            policies = {} if name == "dexed" else None
+            policies = {} if name in ("dexed", "breath") else None
             env = dict(os.environ) if name in FILTERS else isolated_env(home)
             env.pop("KABELSALAT_SHOW_OUTPUT", None)
             if name == "audio-test":
@@ -796,8 +799,12 @@ def main():
     midi.add_argument("--midi", type=Path, help="captured raw MIDI JSON (#264)")
     midi.add_argument("--capture-seconds", type=int, help="capture the selected EWI for 2–55 seconds (#264 only)")
     parser.add_argument("--device-id", type=int, help="saved input index (#264)")
+    parser.add_argument("--ewi-buffer", type=int, choices=[64, 128, 256, 512, 1024, 2048],
+                        help="requested frames per callback for the two EWI passes (default 256)")
     parser.add_argument("--ewi-port", help="full connected ALSA input from the inventory (#264)")
     args = parser.parse_args()
+    if args.ewi_buffer is not None and 264 not in args.issues:
+        parser.error("--ewi-buffer only applies to issue 264")
     if args.run and not args.out:
         parser.error("--run requires --out")
     if args.capture_seconds is not None:

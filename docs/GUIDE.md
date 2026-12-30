@@ -201,22 +201,28 @@ saturation curve to change the drive.
 
 ### Watch the instrument model
 
-On the front of a compatible CLAP instrument, choose **Model** to watch the
-instrument respond to each note. For example, the piano shows the hammer
-strike and the strings moving. The model stays visible at rest. Choose
-**Frequency** to return to the usual signal history. On short displays,
-the controls can move to the left and **Frequency** can shorten to **Freq**.
+Compatible CLAP instruments open in **Model** view. The rack gives the
+animation room across the front of the module. Play a note to see the
+instrument respond, for example a piano hammer striking its strings.
+The model stays visible at rest. Choose **Frequency** for the signal
+history and a more compact module. On short displays, the controls can
+move to the left and **Frequency** can shorten to **Freq**.
+
+When several narrow modules share a keyboard, a wide display above them
+follows the active sound. If more than one layer is playing, click a layer
+to see its model up there. Double-click the wide display or the module
+to open the [plugin editor](#vst3-plugins-and-native-plugin-guis).
 
 For keyboard control, press **Ctrl+K**, then **Tab** to the view you want
 and press **Enter** or **Space**. Each instrument has its own choice, even
 when the rack is locked. Switching views leaves the sound and saved rack
-unchanged. A newly loaded instrument starts in **Frequency**.
+unchanged.
 
 The switch appears when the sandboxed instrument supplies a rack model.
 Other plugins keep their usual displays. You can leave the plugin editor
 closed.
 
-<p align="center"><img src="shots/rack-model.png" width="90%" alt="Breath soloists showing signal history alongside live piano and vibraphone models in the same rack"/></p>
+<p align="center"><img src="shots/rack-model.png" width="90%" alt="A recorder model filling the instrument display above the rack knobs"/></p>
 
 ### Patch with real cables
 
@@ -455,10 +461,14 @@ per-plugin sandboxes, saves full plugin state inside sessions, and exposes plugi
 parameters through `inspect` (`what: "params"` / `"plugin_details"`) and
 `patch` (`action: "set_param"` / `"reset_params"` / `"randomize_params"`).
 
-Choose **Open plugin GUI** (or **Open plugin window**) from a unit's menu to
-open its native X11 / `IPlugView` / `ui:X11UI` / `ui:showInterface` editor in a
-separate floating XWayland `PluginWindow` while keeping the main app native
-Wayland. Moves in the plugin's native GUI stay synchronized live with rack
+Double-click the title or display of an unlocked plugin module to open
+its own editor. Knobs, switches and display tabs keep their usual gestures.
+If no native editor is available, kabelsalat opens its parameter editor.
+You can also right-click the module and choose **Parameters & presets…**
+or **Open plugin GUI**.
+
+Native editors open in separate floating XWayland windows while the main
+app stays on Wayland. Moves in the plugin's native GUI stay synchronized live with rack
 knobs, mixer quick knobs, setlist part recalls, and learned MIDI CCs.
 
 ### Plugin crash isolation

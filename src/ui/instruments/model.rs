@@ -50,6 +50,23 @@ impl DemoApp {
         self.base_graph.node(u.node_id)?.kind.voice_matches(self.clap_plugin_ids.get(idx)?).then_some((idx, client))
     }
 
+    pub(in crate::ui) fn showing_model(&self, unit: usize) -> bool {
+        self.side == Side::Front && self.model_client(unit).is_some_and(|(_, client)| client.selected())
+    }
+
+    /// Reserve enough height for the rack renderer’s 1000 × 320 view.
+    /// The rest of the stack keeps its normal face height. The cap leaves
+    /// room for the instrument header and knobs on a short stage.
+    pub(in crate::ui) fn model_face_height(&self, unit: usize, width: f32, stage: f32) -> Option<f32> {
+        if !self.showing_model(unit) {
+            return None;
+        }
+        let knobs = FACE_PAD_B + KNOB_LABEL_H + KNOB_LABEL_GAP + 2.0 * KNOB_R;
+        let frame = 68.0 + 19.0 + knobs;
+        let chart = (width - FACE_X - FACE_PAD_R - 14.0).max(0.0) * 0.32;
+        Some(frame + 34.0 + chart.min(stage * 0.44))
+    }
+
     pub(in crate::ui) fn model_tabs(&self, unit: usize) -> Option<([Rect; 2], bool)> {
         let (_, client) = self.model_client(unit)?;
         let panel = self.panel_rect(unit).or_else(|| self.compact_display(unit))?;
@@ -137,6 +154,35 @@ impl DemoApp {
         // The existing history remains live, including during initial startup.
         self.history(&p, chart, &self.units[unit].signal, ink);
         true
+    }
+
+    /// The narrow stacks of a song share one full-width view per input.
+    /// Read the same snapshot as the module, even when it is below the fold.
+    pub(in crate::ui) fn paint_model_overview(&self, painter: &egui::Painter, unit: usize, panel: Rect) {
+        let screen = self.xf.rect(panel);
+        if self.flipping || !painter.clip_rect().intersects(screen) {
+            return;
+        }
+        let Some((_, client)) = self.model_client(unit) else { return };
+        let p = painter.with_clip_rect(screen.intersect(painter.clip_rect()));
+        p.rect(screen, 4.0, theme::KNOB_WELL, Stroke::new(1.0, theme::KNOB_RIM), egui::StrokeKind::Inside);
+        let inside = panel.shrink2(Vec2::new(12.0, 7.0));
+        let header = inside.with_max_y(inside.top() + 22.0);
+        let chart = inside.with_min_y(header.bottom() + 2.0);
+        let picture = client.shown_picture();
+        let name = &self.units[unit].name;
+        self.panel_label(&p, header.with_max_x(header.right() - 70.0), name, 16.0, theme::CREAM);
+        let note = picture.and_then(|v| v.key).map(note_name);
+        p.text(
+            self.xf.p(header.right_center().to_vec2()),
+            egui::Align2::RIGHT_CENTER,
+            note.as_deref().unwrap_or("Idle"),
+            theme::medium_font(13.0),
+            if note.is_some() { theme::CABLE_CYAN } else { theme::CREAM_DIM },
+        );
+        if let Some(picture) = picture {
+            self.paint_model(&p, Layout::fit(chart), picture);
+        }
     }
 
     fn paint_model(&self, p: &egui::Painter, target: Rect, picture: &Picture) {

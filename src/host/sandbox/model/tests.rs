@@ -214,8 +214,7 @@ fn real_model_instrument_in_worker() {
     for id in ids.split(',') {
         let (mut voice, mut main) = spawn_sandboxed_clap(48000.0, id, None).unwrap();
         let client = main.model.as_mut().expect("worker advertised the display");
-        assert!(!client.selected());
-        client.select(true);
+        assert!(client.selected());
         let mut audio = [0.0; 512];
         let mut transport = Transport::default();
         let mut snapshots = Vec::new();
@@ -259,8 +258,7 @@ fn real_model_instrument_in_worker() {
         }
         assert_ne!(main.worker_pid(), pid);
         let client = main.model.as_mut().unwrap();
-        assert!(!client.selected() && client.picture.lines.is_empty());
-        client.select(true);
+        assert!(client.selected() && client.picture.lines.is_empty());
         let start = Instant::now();
         while client.shown_picture().is_none() {
             assert!(start.elapsed() < Duration::from_secs(3), "{id} did not resume display after restart");

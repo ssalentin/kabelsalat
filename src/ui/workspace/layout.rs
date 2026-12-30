@@ -6,11 +6,14 @@ pub(super) const HEAD: f32 = 76.0;
 pub(super) const SECTION: f32 = 28.0;
 const GAP: f32 = 7.0;
 const BOUNDARY: f32 = 14.0;
+/// Below this width, put a second, readable model across the input.
+const NARROW_MODEL: f32 = 480.0;
 
 #[derive(Default)]
 pub(super) struct Placement {
     pub instruments: Vec<(usize, Rect)>,
     pub stacks: Vec<Stack>,
+    pub overviews: Vec<(usize, Rect)>,
     pub shared: Option<Rect>,
     pub master: Option<Rect>,
     pub multiple_keys: bool,
@@ -34,11 +37,14 @@ fn area(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
 }
 
-fn stack_faces(rects: &mut [Rect], units: &[usize], bounds: Rect) {
-    let count = units.len().max(1) as f32;
-    let h = (bounds.height() + GAP) / count - GAP;
-    for (row, &unit) in units.iter().enumerate() {
-        rects[unit] = area(bounds.left(), bounds.top() + row as f32 * (h + GAP), bounds.width(), h);
+fn stack_faces(rects: &mut [Rect], units: &[usize], bounds: Rect, extra: &[f32]) {
+    let reserved: f32 = units.iter().map(|&u| extra[u]).sum();
+    let base = (bounds.height() + GAP - reserved) / units.len().max(1) as f32 - GAP;
+    let mut y = bounds.top();
+    for &unit in units {
+        let h = base + extra[unit];
+        rects[unit] = area(bounds.left(), y, bounds.width(), h);
+        y += h + GAP;
     }
 }
 
@@ -189,6 +195,7 @@ impl DemoApp {
         } else {
             MIN_UNIT_H
         };
+        let mut extra = vec![0.0; self.units.len()];
         for row in open.chunks(per_line) {
             let mut bottom = y;
             let total: usize = row.iter().map(|&i| count(&stacks[i])).sum();
@@ -204,12 +211,28 @@ impl DemoApp {
                 layout.instruments.push((i, area(x, y, w, head)));
                 let mut sy = y + head + GAP;
                 let (closed, expanded): (Vec<_>, Vec<_>) = std::mem::take(&mut stacks[i]).into_iter().partition(folded);
+                let capacity = ((w + GAP) / (column + GAP)).floor().max(1.0) as usize;
+                let visible_columns = capacity.min(expanded.len());
+                // Keep the user's stack order. When several narrow modules fit
+                // side by side, show the current sound across the whole input.
+                if !back && visible_columns > 1 && (w + GAP) / visible_columns as f32 - GAP < NARROW_MODEL {
+                    let models = expanded.iter().flat_map(|s| s.members.iter().copied())
+                        .filter(|&unit| self.showing_model(unit));
+                    // A selected layer takes precedence within the live sounds.
+                    // Switching patches should never leave an old model pinned.
+                    let mut live = models.filter(|&unit| self.source_live(unit));
+                    let picked = live.clone().find(|&unit| self.selected_unit == Some(self.units[unit].node_id));
+                    if let Some(unit) = picked.or_else(|| live.next()) {
+                        let overview_h = 38.0 + ((w - 24.0) * 0.32).min(height * 0.38);
+                        layout.overviews.push((unit, area(x, sy, w, overview_h)));
+                        sy += overview_h + GAP;
+                    }
+                }
                 for mut s in closed {
                     s.rect = area(x, sy, w, SECTION);
                     layout.stacks.push(s);
                     sy += SECTION + GAP;
                 }
-                let capacity = ((w + GAP) / (column + GAP)).floor().max(1.0) as usize;
                 let mut remaining = expanded.into_iter().peekable();
                 while remaining.peek().is_some() {
                     let chunk = remaining.by_ref().take(capacity).collect::<Vec<_>>();
@@ -217,12 +240,26 @@ impl DemoApp {
                     let units = chunk.iter().map(|s| s.members.len()).max().unwrap_or(0);
                     let available = (ch.pad + height - sy - SECTION - GAP).max(0.0);
                     let face_h = if sw >= 268.0 && units == 2 && available >= 375.0 { min_h.min(184.0) } else { min_h };
-                    let natural = (face_h + GAP) * units as f32 - GAP;
-                    let h = if units == 0 { 0.0 } else { natural.max(available.min(530.0)) };
+                    // Allocate extra room only to the actual model face, not
+                    // every EQ, effect and meter sharing the same stack.
+                    let mut dense = false;
+                    for &unit in chunk.iter().flat_map(|s| &s.members) {
+                        if let Some(target) = self.model_face_height(unit, sw, height) {
+                            extra[unit] = (target - face_h).max(0.0);
+                            dense |= sw < NARROW_MODEL;
+                        }
+                    }
+                    let natural = |s: &Stack| {
+                        (face_h + GAP) * s.members.len() as f32 - GAP
+                            + s.members.iter().map(|&u| extra[u]).sum::<f32>()
+                    };
+                    let tallest = chunk.iter().map(natural).fold(0.0_f32, f32::max);
+                    let h = if dense || units == 0 { tallest } else { tallest.max(available.min(530.0)) };
                     for (n, mut s) in chunk.into_iter().enumerate() {
                         let sx = x + n as f32 * (sw + GAP);
-                        s.rect = area(sx, sy, sw, SECTION + GAP + h);
-                        stack_faces(&mut self.unit_rects, &s.members, area(sx, sy + SECTION + GAP, sw, h));
+                        let sh = if dense { natural(&s) } else { h };
+                        s.rect = area(sx, sy, sw, SECTION + GAP + sh);
+                        stack_faces(&mut self.unit_rects, &s.members, area(sx, sy + SECTION + GAP, sw, sh), &extra);
                         layout.stacks.push(s);
                     }
                     sy += SECTION + 2.0 * GAP + h;
@@ -265,7 +302,7 @@ impl DemoApp {
             }
             let h = (side_h - header_h - GAP).max((min_h + GAP) * members.len() as f32 - GAP);
             let faces = area(sx, side_y + header_h + GAP, w, h);
-            stack_faces(&mut self.unit_rects, members, faces);
+            stack_faces(&mut self.unit_rects, members, faces, &extra);
             sx += w + GAP;
             end = end.max(faces.bottom());
         }
@@ -297,6 +334,10 @@ impl DemoApp {
         self.layout_rack_view(rect, 1);
     }
 
+    pub(in crate::ui) fn overview_at(&self, position: Pos2) -> Option<usize> {
+        self.workspace_ui.layout.overviews.iter().find(|(_, r)| r.contains(position)).map(|&(unit, _)| unit)
+    }
+
     pub(in crate::ui) fn workspace_control_at(&self, screen: Pos2) -> bool {
         let p = self.xf.inv(screen).to_pos2();
         let layout = &self.workspace_ui.layout;
@@ -323,5 +364,25 @@ impl DemoApp {
         if let Err(e) = self.workspace_action(&self.workspace(), action) {
             self.notify_patch(&e.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_model_face_grows_and_the_stack_still_fits() {
+        let mut rects = [Rect::NOTHING; 4];
+        let bounds = area(40.0, 100.0, 1100.0, 3.0 * 204.0 + 2.0 * GAP + 340.0);
+        stack_faces(&mut rects, &[2, 0, 3], bounds, &[340.0, 0.0, 0.0, 0.0]);
+        assert_eq!(rects[2].top(), bounds.top());
+        assert_eq!(rects[2].height(), 204.0);
+        assert_eq!(rects[0].top(), rects[2].bottom() + GAP);
+        assert_eq!(rects[0].height(), 544.0);
+        assert_eq!(rects[3].top(), rects[0].bottom() + GAP);
+        assert_eq!(rects[3].height(), 204.0);
+        assert_eq!(rects[3].bottom(), bounds.bottom());
+        assert_eq!(rects[1], Rect::NOTHING);
     }
 }

@@ -4330,9 +4330,8 @@ struct DemoApp {
     prev_stage_view: StageView,
     rack_meta_g: Option<(usize, usize, usize, u8, String, Arc<theme::TrackedLabel>)>,
 
-    // --- Native egui parameter editor (task-26): NO X11 child window. Opens
-    // on double-click of a Clap unit; a scrollable, searchable, module-grouped
-    // slider pane driven by the voice's RT-safe controller. One at a time.
+    // Searchable host parameter editor, also the fallback when the
+    // plug-in does not supply a native window.
     editor_open: bool,
     /// Which rig's editor is open: 0 = Surge A (unit 1), 1 = Surge B (unit 4).
     editor_rig: usize,
@@ -4352,7 +4351,7 @@ struct DemoApp {
     lv2_main_restore: Vec<(crate::session::ParamValue, bool)>,
     /// Search/filter text for the parameter list.
     editor_filter: String,
-    /// Pending open/close request from a unit double-click (task-26).
+    /// Pending open/close request for the host parameter editor.
     editor_request: Option<usize>,
     /// Open/pending LV2 plugin editor (node id, name, controls, presets).
     lv2_editor_node: Option<u32>,
@@ -4390,8 +4389,8 @@ struct DemoApp {
     editor_status: String,
     /// Why the open editor's plugin window did not open.
     plugin_window_error: Option<String>,
-    /// Last single click on a unit (unit, time) for double-click detection.
-    last_unit_click: Option<(usize, std::time::Instant)>,
+    /// Only two clicks on the same plug-in body open its editor.
+    last_unit_click: Option<u32>,
 }
 
 impl DemoApp {
@@ -5622,7 +5621,7 @@ impl DemoApp {
                 (&["SPLIT"], "on the keys: LOW / HIGH MIDI outs"),
                 (&["drag"], "a knob to shape the sound"),
                 (&["Shift", "R"], "reset selected unit / active rack knobs"),
-                (&["double-click"], "a synth to open its editor"),
+                (&["double-click"], "a plugin module to open its GUI"),
                 (&["1–9", "←", "→"], "switch individual patches"),
                 (&["F2"], "Show mode (locked stage screen)"),
                 (&["←", "→", "Shift"], "Show mode: part (Shift: song) · PgUp/Dn · ↑/↓ notes"),
@@ -8233,6 +8232,18 @@ impl DemoApp {
         self.base_graph.node(node_id).is_some_and(|n| {
             n.kind.is_hosted_voice() || matches!(n.kind, NodeKind::Lv2 { .. })
         })
+    }
+
+    fn open_preferred_editor(&mut self, node_id: u32) {
+        match self.unit_native_gui_state(node_id) {
+            Some(true) => return,
+            Some(false) => {
+                self.toggle_unit_native_gui(node_id);
+                if self.plugin_window_error.is_none() { return; }
+            }
+            None => {}
+        }
+        self.open_unit_param_editor(node_id);
     }
 
     fn open_unit_param_editor(&mut self, node_id: u32) {
@@ -11907,8 +11918,7 @@ impl DemoApp {
     // RT-safe VoiceController (ParamValueEvent at the next block); values are
     // formatted by the plugin itself via param_text. One pane at a time.
 
-    /// Open/close a rig's native parameter editor. Double-clicking the same
-    /// unit again closes it; opening another rig's editor replaces it.
+    /// Toggle the host parameter editor, replacing another unit's panel if open.
     fn toggle_param_editor(&mut self, rig: usize) {
         if self.editor_open && self.lv2_editor_node.is_none() && self.editor_rig == rig {
             self.editor_open = false;
@@ -25400,6 +25410,9 @@ impl DemoApp {
 
         match self.side {
             Side::Front => {
+                if self.stage_view == StageView::Instruments {
+                    if let Some(unit) = self.overview_at(lp) { return Hit::Unit(unit); }
+                }
                 for (ui, u) in self.units.iter().enumerate() {
                     if !self.visible(ui) { continue; }
                     if let Some(idx) = self.curve_control(ui, lp) { return Hit::Knob { unit: ui, idx }; }
@@ -26184,6 +26197,7 @@ impl DemoApp {
         }
 
         if released {
+            let previous_unit = self.last_unit_click.take();
             let moved = self.press.map_or(0.0, |(_, p)| (s - p).length());
             let press_hit = self.press.map(|(h, _)| h);
             self.press = None;
@@ -26328,35 +26342,26 @@ impl DemoApp {
                     }
                     Some(Hit::Unit(ui)) if self.activate_face_control(ui, l) => {}
                     Some(Hit::Unit(ui)) => {
-                        // Selecting a unit enables Ctrl+E/D/R shortcuts on it;
-                        // double-click a CLAP or LV2 plugin unit → toggle editor.
-                        if let Some(u) = self.units.get(ui) {
-                            self.selected = None;
-                            self.selected_unit = Some(u.node_id);
-                        }
-                        let lv2_info = self.units.get(ui).and_then(|u| {
-                            self.base_graph.nodes.iter().find(|n| n.id == u.node_id).and_then(|n| match &n.kind {
-                                NodeKind::Lv2 { uri } => Some((u.node_id, uri.as_str().to_string(), u.name.clone())),
-                                _ => None,
-                            })
-                        });
-                        let is_clap = self.units.get(ui).map_or(false, |u| matches!(u.node_kind, UnitKind::Clap));
-                        let has_editor = is_clap || lv2_info.is_some();
-                        let now = std::time::Instant::now();
-                        let double = has_editor && self.last_unit_click
-                            .map_or(false, |(pu, pt)| pu == ui && now.duration_since(pt).as_millis() < 400);
-                        if double {
-                            self.last_unit_click = None;
-                            if let Some(info) = lv2_info {
-                                self.lv2_editor_request = Some(info);
-                            } else {
-                                match self.rig_of_unit(ui) {
-                                    Some(rig) => self.editor_request = Some(rig),
-                                    None => self.editor_status = "no hosted synth voice for this unit".into(),
-                                }
-                            }
+                        let Some(node) = self.units.get(ui).map(|u| u.node_id) else { return };
+                        self.selected = None;
+                        self.selected_unit = Some(node);
+                        let editor = matches!(hit, Hit::Unit(over) if over == ui)
+                            && self.unit_has_param_editor(node);
+                        // egui checks both the timing and pointer distance. A
+                        // slow frame may contain both releases, or the second
+                        // press alongside the first release.
+                        let double = double_clicked && (previous_unit == Some(node) || ctx.input(|i| {
+                            i.events.iter().filter(|e| matches!(e, egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary, pressed: false, ..
+                            })).nth(1).is_some()
+                        }));
+                        if editor && double {
+                            self.open_preferred_editor(node);
                         } else {
-                            if has_editor { self.last_unit_click = Some((ui, now)); }
+                            if editor {
+                                self.last_unit_click = Some(node);
+                                if down && pressed { self.press = Some((hit, s)); }
+                            }
                             self.ping_unit(ui);
                         }
                     }
@@ -33627,8 +33632,7 @@ impl DemoApp {
         self.dock_panel_ui(ui);
         self.navigator_panel_ui(ui);
 
-        // Native rig editor (task-26): handle open/close requests from unit
-        // double-clicks. No X11 — the editor is a plain egui window drawn below.
+        // The host's own parameter editor stays available for every plug-in.
         if let Some(rig) = self.editor_request.take() {
             self.toggle_param_editor(rig);
         }
@@ -50378,7 +50382,16 @@ mod precision_knob_tests {
 
         assert_eq!(app.unit_native_gui_state(n_ui), Some(false), "LV2 unit with has_ui exposes native GUI");
         assert_eq!(app.unit_native_gui_state(n_plain), None, "LV2 unit without UI returns None");
+        // A second double-click must not close a native window.
+        app.lv2_sandbox_guis.push(n_ui);
+        app.open_preferred_editor(n_ui);
+        assert!(app.lv2_sandbox_guis.contains(&n_ui));
+        assert!(app.lv2_editor_request.is_none());
+        app.open_preferred_editor(n_plain);
+        assert_eq!(app.lv2_editor_request.take().unwrap().0, n_plain);
         assert!(app.unit_has_param_editor(n_vst3_a));
+        app.open_preferred_editor(n_vst3_b);
+        assert_eq!(app.editor_request.take(), app.voice_slot_of_node(n_vst3_b));
         assert_eq!(app.unit_compat_key(n_vst3_a), Some(UnitCompatKey::Vst3(cid.to_string())));
         assert_eq!(app.unit_compat_key(n_vst3_a), app.unit_compat_key(n_vst3_b));
         let u_idx = app.units.iter().position(|u| u.node_id == n_vst3_a).unwrap();

@@ -17,6 +17,7 @@ enum EditBy {
     /// The bridge has already recorded a single snapshot for the job.
     Agent,
 }
+mod browser;
 mod check;
 mod group_editor;
 mod review;
@@ -63,6 +64,10 @@ pub(super) struct Library {
     pub(super) dir: PathBuf,
     catalog: Option<Catalog>,
     group: Option<String>,
+    // Session-local disclosure state. An empty key denotes unassigned songs
+    // (library group names cannot be empty).
+    folded: std::collections::BTreeSet<String>,
+    browser_focus: Option<egui::Id>,
     pub(super) editor: Option<group_editor::Editor>,
     refresh_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     query: String,
@@ -82,6 +87,8 @@ impl Default for Library {
             dir,
             catalog: None,
             group: None,
+            folded: Default::default(),
+            browser_focus: None,
             editor: None,
             refresh_pending: Default::default(),
             query: String::new(),
@@ -117,6 +124,7 @@ impl Library {
     pub(super) fn change_dir(&mut self, path: PathBuf) {
         self.dir = path;
         self.group = None;
+        self.folded.clear();
         self.query.clear();
         self.refresh();
     }
@@ -124,11 +132,15 @@ impl Library {
     fn save_group(&mut self, edit: &groups::Edit, by: EditBy) -> anyhow::Result<&Catalog> {
         let catalog = edit.save(&self.dir)?;
         // An agent can organize other groups during a show. Keep the musician's
-        // filter, following its name across a rename or returning to All on removal.
+        // folds and filter across renames, returning to All on removal.
         let editing_current = match edit {
             groups::Edit::Create { .. } => false,
-            groups::Edit::Update { name, .. } | groups::Edit::Remove { name } =>
-                self.group.as_ref() == Some(name),
+            groups::Edit::Update { name, .. } | groups::Edit::Remove { name } => {
+                if self.folded.remove(name) {
+                    self.folded.extend(edit.target().map(str::to_owned));
+                }
+                self.group.as_ref() == Some(name)
+            }
         };
         if by == EditBy::User || editing_current {
             self.group = edit.target().map(str::to_owned);

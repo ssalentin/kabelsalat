@@ -54,7 +54,7 @@ mod transport;
 mod ui;
 mod vst3;
 
-const MODES: &str = "app [--headless], sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, midi-test, host-test, ui-demo, mcp [--attach], send, song-build <description.json> [--check | --replace], setlist-check <package.ksalat|package.ksalat-song> [--portable], song-compress [--dry-run] [<package.ksalat-song>...], session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, many-voices-test, arp-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, send-test, lv2-async-test, editor-test [plugin-id...]";
+const MODES: &str = "app [--headless], sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, midi-test, host-test, ui-demo, mcp [--attach], send, song-build <description.json> [--check | --replace], setlist-check <package.ksalat|package.ksalat-song> [--portable], song-compress [--dry-run] [<package.ksalat-song>...], session-test, stage-soak <new-directory> [--seconds N] [--backend pipewire|jack|alsa] [--device NAME], engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, many-voices-test, arp-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, send-test, lv2-async-test, editor-test [plugin-id...]";
 
 fn main() -> anyhow::Result<()> {
     plugin_window::ensure_x11_egl_platform();
@@ -163,6 +163,7 @@ fn run() -> anyhow::Result<()> {
         "multi-rig-test" => engine::multi_rig_test(),
         "rig-mix-test" => engine::rig_mix_test(),
         "setlist-test" => engine::setlist_test::run(),
+        "stage-soak" => engine::soak::run(std::env::args().skip(2)),
         "setlist-switch-test" => engine::setlist_switch_test::run(),
         "send-test" => engine::send_test(),
         "multi-rig-load-test" => engine::multi_rig_load_test(),

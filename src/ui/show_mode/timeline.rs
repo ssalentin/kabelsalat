@@ -9,7 +9,7 @@ use crate::ui::songs::structure;
 mod strip;
 
 #[derive(Default)]
-pub(super) struct Timeline {
+pub(crate) struct Timeline {
     notes: String,
     shift: i8,
     cues: Vec<ChartCue>,
@@ -40,7 +40,7 @@ pub(super) struct Playhead {
 }
 
 /// One frame. The pinned readout and the scrollable chart use the same cue.
-pub(super) struct Position {
+pub(crate) struct Position {
     pub file: u64,
     pub ab: Option<(f64, f64)>,
     pub index: Option<usize>,

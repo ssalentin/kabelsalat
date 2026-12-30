@@ -8944,6 +8944,7 @@ pub(crate) mod bench;
 pub use bench::bench;
 pub mod analysis_test;
 pub mod setlist_test;
+pub mod soak;
 pub mod setlist_switch_test;
 pub(crate) mod gain_ramp;
 mod balance;

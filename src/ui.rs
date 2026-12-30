@@ -184,6 +184,7 @@ mod knob_history;
 mod auto_balance;
 mod macros_ui;
 mod show_mode;
+pub(crate) use show_mode::timeline::Timeline as StageTimeline;
 mod songs;
 pub(crate) use songs::assemble_song;
 mod song_sounds;

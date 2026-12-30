@@ -22,7 +22,7 @@ mod chart;
 mod jump;
 mod score;
 mod sounds;
-mod timeline;
+pub(super) mod timeline;
 
 /// How long Esc is held before letting go of it leaves.
 #[cfg(test)]

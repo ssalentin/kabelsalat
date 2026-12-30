@@ -22,8 +22,39 @@ Use **Check setlist** in the app to compare the live set with the plugins it fou
   notes, produced a measurable piano signal, released notes and survived
   bypass and removal. The CLAP test uses the plugin’s published numeric
   range, which is offset from the octaves shown in its own UI.
-- Full x86_64 stage hardware verification is tracked in
-  [#297](https://github.com/ssalentin/kabelsalat/issues/297).
+- In the running Wayland app, the MIDI Transposer octave parameter changed
+  from 1 to 2, returned to 1 with undo and reached 2 on redo. The worker
+  process stayed the same. Reopening the saved rack restored 2.
+
+## Stage hardware checks
+
+The [automated checks](STAGE-BENCH.md) keep software loopbacks separate
+from device evidence. A short set checks navigation and playback. The
+[four-hour release gate](https://github.com/ssalentin/kabelsalat/issues/298)
+also checks memory growth, timing and worker survival.
+
+- **MacBook Pro M1, Arch Linux aarch64.** On
+  [b6cbd08](https://github.com/ssalentin/kabelsalat/commit/b6cbd0874163a3281c57cce9a7dc9e3c92860d97),
+  PipeWire 1.6.12 and WirePlumber 0.5.19 linked the probe directly to the
+  MOTU M2 input and output at 48 kHz and 256 frames. Six seconds delivered
+  288,000 frames per direction with no drops or starvation. The private
+  monitoring loop returned 31 passes with a median of 16 ms. The MIDI bench
+  included ESI MIDIMATE eX and CME U6MIDI Pro, with six hardware outputs.
+  Start, Stop, Continue and song position passed with zero dropped events.
+  See [#525](https://github.com/ssalentin/kabelsalat/issues/525).
+- **Dexed 1.0.1 CLAP.** On the same build and interface the active worker
+  ran at round-robin priority 10 for 60 seconds. All 120 events reached
+  the test path with 11,250 graph clock readings, zero late blocks and
+  zero xruns. The separate CPU load test met all 1,500 plugin deadlines.
+- **Surge XT Effects 1.3.4 CLAP.** The
+  [537f2ea test](https://github.com/ssalentin/kabelsalat/issues/298) on the
+  M1 exercised two sandboxed effects at 512 frames for three minutes.
+  All 20 songs ran with 19 pedal changes, 120 chart changes and no crashes,
+  stuck notes, late blocks or xruns.
+- **x86_64 inventory.** The Dell OptiPlex had Realtek audio and a Wayland
+  desktop. The ThinkPad T480 had HDA and USB audio. Neither had hardware
+  MIDI or a bench declaration. The full audio, MIDI, setlist and editor
+  run is pending on [#297](https://github.com/ssalentin/kabelsalat/issues/297).
 
 ## How to verify plugins locally
 

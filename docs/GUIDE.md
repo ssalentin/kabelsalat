@@ -40,6 +40,8 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Follow another clock](#follow-another-clock)
   - [Ableton Link](#ableton-link)
 - [Play live](#play-live)
+  - [Play a three-song set with one pedal](#play-a-three-song-set-with-one-pedal)
+  - [Check a copied set](#check-a-copied-set)
   - [Open a prepared song](#open-a-prepared-song)
   - [Organize songs in groups](#organize-songs-in-groups)
   - [Play a setlist without a gap](#play-a-setlist-without-a-gap)
@@ -565,6 +567,69 @@ with kabelsalat's MIT license. Use MIDI Clock In/Out to stay synchronized with
 hardware and external apps.
 
 ## Play live
+
+### Play a three-song set with one pedal
+
+Start with three [prepared songs](#open-a-prepared-song) in your library.
+Use the pedal to advance to the next song and **Space** to start its
+recording. This leaves time to count in or speak between songs.
+
+1. **Build the running order.** Save any work in progress. In **Songs**
+   (**Ctrl+F12**), select the opener and choose **Open**. For the second
+   song and then the closer, choose **+ Setlist**. Opening another song
+   replaces the working set. Adding one keeps the earlier songs.
+2. **Cue the opener.** Press **F12** and check the order. Select the first
+   title and choose **Prepare** if it isn't already active. During rehearsal,
+   prepare each song with a recording and look for **Manual start** in
+   Playback. **Auto-start on song change** means the track will start
+   as soon as you advance. Prepare the opener again before saving.
+3. **Take the set with you.** In the session menu, name the set and choose
+   [**Save with audio**](#keep-audio-with-a-session). Copy the entire
+   `.ksalat` folder. [Check the copy](#check-a-copied-set) on the stage
+   computer and open it there.
+4. **Bind the pedal on that computer.** In **Settings → Show**, choose
+   **Learn** beside **Next song**, then press and release a momentary MIDI
+   pedal. Use a separate control from sustain. Run **Check setlist** in
+   **F12** with the keyboards connected and resolve any missing inputs or
+   plugins. [Show controls](#permanent-settings-and-show-controls) in
+   Settings stay on this machine.
+5. **Play the set.** Press **F2** and check the title. Press **Space** to
+   start a manual backing. At the end, press and release the pedal once.
+   Check the new title before starting the next track. Repeat for the closer.
+
+Advanced too far? Press **J**, type the intended song number (1–3) and
+check the highlighted title. **Esc** cancels the preview. **Enter** recalls
+the first part of the selected song. It won't resume midway through a song.
+
+### Check a copied set
+
+Run this on the saved folder before opening it in the app. Quote paths
+that contain spaces.
+
+```sh
+kabelsalat setlist-check "Friday set.ksalat" --portable
+kabelsalat setlist-check "Opener.ksalat-song"
+```
+
+The command reads the manifest and saved plugin states, decodes each
+distinct backing and checks each song's part and chart cues against the
+recording. It leaves the files and any running show untouched.
+
+- A successful check prints JSON with `"ok": true` and exits with status 0.
+  On failure, look for a package-level `error` or the `issues` under each
+  song. For example, a shorter replacement recording may put a later
+  part outside the track. Correct the cue or relink the original recording
+  and save again.
+- **Use `--portable` before moving a set.** An external track can play on
+  your laptop because its original path still exists. The flag rejects
+  that reference even there. Without it, working external tracks pass
+  and show `"external": true`. Songs without backing tracks are fine
+  when they have no timed changes.
+- **Check the stage setup separately.** `required_plugins` lists external
+  plugin formats and IDs. Install those plugins and their sample libraries
+  separately. The command doesn't load plugins or test hardware. Use
+  **Check setlist** in the running app to verify detected plugins and MIDI
+  connections.
 
 ### Open a prepared song
 

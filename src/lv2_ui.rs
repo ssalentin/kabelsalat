@@ -812,6 +812,16 @@ static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Compile the pure-C LV2 UI test fixture into a temporary `.lv2` bundle and
 /// register it with [`super::add_bundle`].
 pub fn build_fixture_bundle(tag: &str) -> Result<(std::path::PathBuf, String)> {
+    build_fixture_with_access(tag, false)
+}
+
+fn build_fixture_with_access(tag: &str, required: bool) -> Result<(std::path::PathBuf, String)> {
+    // Model an input-only meter with a direct-access UI, like Carla Big Meter.
+    let (access, output_type) = if required {
+        ("requiredFeature", "ControlPort")
+    } else {
+        ("optionalFeature", "AudioPort")
+    };
     let seq = FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
     let dir = std::env::temp_dir().join(format!("kabelsalat-lv2-ui-fixture-{tag}-{pid}-{seq}"));
@@ -826,7 +836,11 @@ pub fn build_fixture_bundle(tag: &str) -> Result<(std::path::PathBuf, String)> {
     let c_src = include_str!("lv2_ui_fixture.c").replace("urn:kabelsalat:fixture:ui_gain", &plugin_uri);
     std::fs::write(&c_path, c_src)?;
 
-    let status = std::process::Command::new("cc")
+    let mut cc = std::process::Command::new("cc");
+    if required {
+        cc.arg("-DREQUIRE_DIRECT_ACCESS");
+    }
+    let status = cc
         .args(["-shared", "-fPIC", "-O2", "-o"])
         .arg(&so_path)
         .arg(&c_path)
@@ -868,10 +882,10 @@ pub fn build_fixture_bundle(tag: &str) -> Result<(std::path::PathBuf, String)> {
                      a lv2:InputPort, lv2:AudioPort ;\n\
                      lv2:index 1 ; lv2:symbol \"in_r\" ; lv2:name \"In R\" ;\n\
                  ] , [\n\
-                     a lv2:OutputPort, lv2:AudioPort ;\n\
+                     a lv2:OutputPort, lv2:{output_type} ;\n\
                      lv2:index 2 ; lv2:symbol \"out_l\" ; lv2:name \"Out L\" ;\n\
                  ] , [\n\
-                     a lv2:OutputPort, lv2:AudioPort ;\n\
+                     a lv2:OutputPort, lv2:{output_type} ;\n\
                      lv2:index 3 ; lv2:symbol \"out_r\" ; lv2:name \"Out R\" ;\n\
                  ] , [\n\
                      a lv2:InputPort, lv2:ControlPort ;\n\
@@ -895,7 +909,7 @@ pub fn build_fixture_bundle(tag: &str) -> Result<(std::path::PathBuf, String)> {
                  ] .\n\
              <{ui_uri}> a ui:UI ;\n\
                  ui:extensionData ui:idleInterface, ui:showInterface ;\n\
-                 lv2:optionalFeature <http://lv2plug.in/ns/ext/instance-access>,\n\
+                 lv2:{access} <http://lv2plug.in/ns/ext/instance-access>,\n\
                                      <http://lv2plug.in/ns/ext/data-access> ;\n\
                  ui:requiredFeature <http://lv2plug.in/ns/ext/urid#map> .\n"
         ),
@@ -945,6 +959,12 @@ pub fn run_lv2_ui_test(uris: &[String]) -> Result<()> {
                 println!("lv2-ui-test {uri}: SKIP (no native UI)");
                 continue;
             };
+            if ui_info.needs_direct_access {
+                crate::host::sandbox::check_lv2_editor(uri)
+                    .with_context(|| format!("co-hosting LV2 editor for {uri}"))?;
+                println!("lv2-ui-test {uri}: PASS (X11={}, co-hosted)", ui_info.is_x11);
+                continue;
+            }
             let ctrls = control_descs_for_uri(uri);
             let syms = port_symbols_for_uri(uri);
             let init: Vec<(u32, f32)> = ctrls
@@ -961,10 +981,11 @@ pub fn run_lv2_ui_test(uris: &[String]) -> Result<()> {
             ui.close();
             println!("lv2-ui-test {uri}: PASS (X11={})", ui_info.is_x11);
         }
-        // Also check discover() sets has_ui for installed plugins if any exist.
-        let all = discover();
-        let with_ui = all.iter().filter(|p| p.has_ui).count();
-        println!("lv2-ui-test: {with_ui}/{} installed LV2 plugins advertise a native UI", all.len());
+        if !cfg!(test) {
+            let all = discover();
+            let with_ui = all.iter().filter(|p| p.has_ui).count();
+            println!("lv2-ui-test: {with_ui}/{} installed LV2 plugins advertise a native UI", all.len());
+        }
         let _ = Lv2Plugin::load(&fixture_uri, 48_000.0, 256);
         println!("=== lv2-ui-test PASS ===");
         Ok(())
@@ -981,6 +1002,20 @@ mod tests {
     #[test]
     fn lv2_ui_fixture_opens_syncs_controls_and_closes_via_idle() {
         run_lv2_ui_test(&[]).expect("lv2-ui-test fixture passes headlessly");
+    }
+
+    #[test]
+    fn editor_test_cohosts_required_instance_and_data_access() {
+        let (dir, uri) = build_fixture_with_access("required-access", true).unwrap();
+        assert!(discover_ui_for_uri(&uri).unwrap().needs_direct_access);
+        let error = crate::host::sandbox::spawn_sandboxed_lv2(&uri, 48_000.0, 256, None)
+            .err()
+            .expect("an input-only meter must not become a silent insert");
+        assert!(format!("{error:#}").contains("has no audio output"));
+        let result = run_lv2_ui_test(&[uri]);
+        crate::lv2::remove_bundle(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+        result.expect("the installed-editor sweep must exercise a direct-access UI");
     }
 
     #[test]

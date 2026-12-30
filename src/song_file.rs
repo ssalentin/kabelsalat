@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod check;
 pub(crate) mod groups;
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -209,17 +210,7 @@ impl SongSpec {
             let seconds = crate::player::load_file(&file)
                 .with_context(|| format!("Cannot decode '{}'", file.display()))?
                 .duration();
-            ensure!(
-                song.chart_timing.iter().all(|c| c.seconds < seconds),
-                "Chord timing extends beyond the recording ({seconds:.3} s)."
-            );
-            for part in &song.parts {
-                ensure!(
-                    part.at_seconds.is_none_or(|t| t < seconds),
-                    "'{}' starts outside the recording ({seconds:.3} s).",
-                    part.name
-                );
-            }
+            check_recording_bounds(&song, seconds)?;
             duration = Some(seconds);
             song.backing = Some(file.to_str().context("Audio path must be UTF-8.")?.to_owned());
         }
@@ -233,6 +224,21 @@ impl SongSpec {
         result["duration"] = json!(duration);
         Ok(result)
     }
+}
+
+fn check_recording_bounds(song: &Song, seconds: f64) -> Result<()> {
+    ensure!(
+        song.chart_timing.iter().all(|c| c.seconds < seconds),
+        "Chord timing extends beyond the recording ({seconds:.3} s)."
+    );
+    for part in &song.parts {
+        ensure!(
+            part.at_seconds.is_none_or(|t| t < seconds),
+            "'{}' starts outside the recording ({seconds:.3} s).",
+            part.name
+        );
+    }
+    Ok(())
 }
 
 /// Read the finished file back without loading its plugins or selecting it.

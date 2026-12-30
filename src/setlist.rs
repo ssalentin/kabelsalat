@@ -1056,7 +1056,7 @@ impl Setlist {
                             "Setlist song '{}' part '{}' references rack {} (at most {} racks).",
                             song.name,
                             part.name,
-                            pr.rig + 1,
+                            usize::from(pr.rig) + 1,
                             MAX_RIGS
                         );
                     }

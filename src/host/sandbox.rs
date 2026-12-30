@@ -30,7 +30,7 @@ use clack_host::utils::ClapId;
 use serde::{Deserialize, Serialize};
 
 use super::{ClapVoice, ClapVoiceMain, ParamDesc, VoiceCmd};
-use crate::lv2::{FxOutEvent, Lv2ControlDesc, Lv2Plugin, Lv2Preset};
+use crate::lv2::{FxOutEvent, LoadPurpose, Lv2ControlDesc, Lv2Plugin, Lv2Preset};
 use crate::main_controls::{MainControl, MainControls, MainSource};
 use crate::transport::{TimeSig, Transport};
 
@@ -873,6 +873,8 @@ enum CtrlReq {
         controls: Vec<(usize, f32)>,
         #[serde(default)]
         bundle_path: Option<String>,
+        #[serde(default)]
+        purpose: LoadPurpose,
     },
     Lv2SaveState {
         key: String,
@@ -1171,8 +1173,8 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
     // and LV2 use distinct shared-memory layouts (`ShmBlock` vs `Lv2ShmBlock`).
     let (plugin_id, sample_rate, init_state) = match recv_msg::<CtrlReq>(&mut ctrl)? {
         CtrlReq::Init { plugin_id, sample_rate, state } => (plugin_id, sample_rate, state),
-        CtrlReq::InitLv2 { uri, sample_rate, block, state, controls, bundle_path } => {
-            return run_lv2_worker(shm_fd, ctrl, uri, sample_rate, block, state, controls, bundle_path);
+        CtrlReq::InitLv2 { uri, sample_rate, block, state, controls, bundle_path, purpose } => {
+            return run_lv2_worker(shm_fd, ctrl, uri, sample_rate, block, state, controls, bundle_path, purpose);
         }
         _ => {
             unsafe { libc::close(shm_fd); }
@@ -1581,6 +1583,7 @@ fn run_lv2_worker(
     init_state: Option<(String, String, Vec<u8>)>,
     init_controls: Vec<(usize, f32)>,
     bundle_path: Option<String>,
+    purpose: LoadPurpose,
 ) -> Result<()> {
     crate::lv2::load_extra_bundles_from_env();
     let shm = Lv2ShmRegion::from_inherited_fd(shm_fd)?;
@@ -1592,6 +1595,7 @@ fn run_lv2_worker(
         sample_rate,
         block.max(MAX_LV2_SHM_FRAMES),
         bundle_path.as_deref(),
+        purpose,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -1612,7 +1616,9 @@ fn run_lv2_worker(
     for (nth, val) in init_controls {
         plugin.set_control_native(nth, val);
     }
-    if !plugin.is_midi_fx() {
+    // An editor probe needs a live instance, but has no audio graph to
+    // drive it (in particular, no way to supply a plugin's sidechains).
+    if purpose == LoadPurpose::Rack && !plugin.is_midi_fx() {
         let warm_in = [0.0f32; 256 * 2];
         let mut warm_out = [0.0f32; 256 * 2];
         plugin.process(&warm_in, &mut warm_out, 256);
@@ -2866,6 +2872,7 @@ fn spawn_lv2_worker(
     block: usize,
     state: Option<(String, String, Vec<u8>)>,
     controls: Vec<(usize, f32)>,
+    purpose: LoadPurpose,
 ) -> Result<SpawnedLv2Worker> {
     let shm = Lv2ShmRegion::create(sample_rate, false)?;
     let (mut parent_sock, child_sock) = UnixStream::pair().context("UnixStream::pair")?;
@@ -2885,6 +2892,7 @@ fn spawn_lv2_worker(
             state,
             controls,
             bundle_path: crate::lv2::bundle_path_for_uri(uri),
+            purpose,
         },
     )?;
 
@@ -3521,7 +3529,9 @@ impl SandboxLv2Main {
             .map(|(i, a)| (i, f32::from_bits(a.load(Ordering::Acquire))))
             .collect();
 
-        match spawn_lv2_worker(&self.uri, self.sample_rate, self.block, self.last_state.clone(), controls) {
+        match spawn_lv2_worker(
+            &self.uri, self.sample_rate, self.block, self.last_state.clone(), controls, LoadPurpose::Rack,
+        ) {
             Ok(w) => {
                 self.child = Some(w.child);
                 self.ctrl = Some(w.ctrl);
@@ -3570,7 +3580,28 @@ pub fn spawn_sandboxed_lv2(
     block: usize,
     initial_state: Option<(String, String, Vec<u8>)>,
 ) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
-    let w = spawn_lv2_worker(uri, sample_rate, block, initial_state.clone(), Vec::new())?;
+    spawn_lv2(uri, sample_rate, block, initial_state, LoadPurpose::Rack)
+}
+
+pub(crate) fn check_lv2_editor(uri: &str) -> Result<()> {
+    let (_audio, mut main) = spawn_lv2(uri, 48_000.0, 256, None, LoadPurpose::EditorTest)?;
+    main.open_editor(&format!("{uri} · kabelsalat"))?;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(15));
+        anyhow::ensure!(main.poll_editor()?.0, "editor closed during the test");
+    }
+    main.close_editor();
+    Ok(())
+}
+
+fn spawn_lv2(
+    uri: &str,
+    sample_rate: f64,
+    block: usize,
+    initial_state: Option<(String, String, Vec<u8>)>,
+    purpose: LoadPurpose,
+) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
+    let w = spawn_lv2_worker(uri, sample_rate, block, initial_state.clone(), Vec::new(), purpose)?;
     let slot_id = NEXT_LV2_SLOT_ID.fetch_add(1, Ordering::Relaxed);
     let (swap_tx, swap_rx) = rtrb::RingBuffer::<(u64, Lv2ShmRegion)>::new(4);
     let (retire_tx, retire_rx) = rtrb::RingBuffer::<Lv2ShmRegion>::new(4);

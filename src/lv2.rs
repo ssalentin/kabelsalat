@@ -2943,12 +2943,21 @@ pub fn parked_count(uri_part: &str) -> usize {
 // used from two threads at once.
 unsafe impl Send for Lv2Plugin {}
 
+/// An editor probe may instantiate an input-only meter without ever
+/// offering it as an insert, where the lack of output would mute the rack.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum LoadPurpose {
+    #[default]
+    Rack,
+    EditorTest,
+}
+
 impl Lv2Plugin {
     /// Load the first plugin whose URI contains `needle`, instantiate it with
     /// urid-map/unmap + options + buf-size + worker + state path features,
     /// classify ports, and connect 8-byte-aligned buffers.
     pub fn load(needle: &str, sample_rate: f64, block: usize) -> anyhow::Result<Self> {
-        Self::load_with_bundle(needle, sample_rate, block, None)
+        Self::load_with_bundle(needle, sample_rate, block, None, LoadPurpose::Rack)
     }
 
     /// Like [`Lv2Plugin::load`], with an optional `bundle_hint` folder so
@@ -2958,6 +2967,7 @@ impl Lv2Plugin {
         sample_rate: f64,
         block: usize,
         bundle_hint: Option<&str>,
+        purpose: LoadPurpose,
     ) -> anyhow::Result<Self> {
         if let Some(p) = Self::take_parked(needle, sample_rate, block) {
             return Ok(p);
@@ -3198,7 +3208,8 @@ impl Lv2Plugin {
             lilv_node_free(atom_class);
             lilv_node_free(midi_event_node);
             let is_midi_fx = classify_midi_fx(world.0, plugin);
-            anyhow::ensure!(!audio_out.is_empty() || is_midi_fx, "{uri} has no audio output");
+            let meter_probe = purpose == LoadPurpose::EditorTest && !audio_in.is_empty();
+            anyhow::ensure!(!audio_out.is_empty() || is_midi_fx || meter_probe, "{uri} has no audio output");
             anyhow::ensure!(!audio_in.is_empty() || !atom_in.is_empty(), "{uri} has no audio/atom input");
             if let Some(activate) = desc.activate {
                 activate(h);
@@ -5515,6 +5526,7 @@ mod tests {
             48000.0,
             256,
             Some(dir.to_string_lossy().as_ref()),
+            LoadPurpose::Rack,
         )
         .unwrap();
 

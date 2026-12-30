@@ -816,7 +816,12 @@ pub fn build_fixture_bundle(tag: &str) -> Result<(std::path::PathBuf, String)> {
 }
 
 fn build_fixture_with_access(tag: &str, required: bool) -> Result<(std::path::PathBuf, String)> {
-    let access = if required { "requiredFeature" } else { "optionalFeature" };
+    // Model an input-only meter with a direct-access UI, like Carla Big Meter.
+    let (access, output_type) = if required {
+        ("requiredFeature", "ControlPort")
+    } else {
+        ("optionalFeature", "AudioPort")
+    };
     let seq = FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
     let dir = std::env::temp_dir().join(format!("kabelsalat-lv2-ui-fixture-{tag}-{pid}-{seq}"));
@@ -877,10 +882,10 @@ fn build_fixture_with_access(tag: &str, required: bool) -> Result<(std::path::Pa
                      a lv2:InputPort, lv2:AudioPort ;\n\
                      lv2:index 1 ; lv2:symbol \"in_r\" ; lv2:name \"In R\" ;\n\
                  ] , [\n\
-                     a lv2:OutputPort, lv2:AudioPort ;\n\
+                     a lv2:OutputPort, lv2:{output_type} ;\n\
                      lv2:index 2 ; lv2:symbol \"out_l\" ; lv2:name \"Out L\" ;\n\
                  ] , [\n\
-                     a lv2:OutputPort, lv2:AudioPort ;\n\
+                     a lv2:OutputPort, lv2:{output_type} ;\n\
                      lv2:index 3 ; lv2:symbol \"out_r\" ; lv2:name \"Out R\" ;\n\
                  ] , [\n\
                      a lv2:InputPort, lv2:ControlPort ;\n\
@@ -911,21 +916,6 @@ fn build_fixture_with_access(tag: &str, required: bool) -> Result<(std::path::Pa
     )?;
     super::add_bundle(&dir);
     Ok((dir, plugin_uri))
-}
-
-// Direct-access editors need real DSP pointers. Keep both halves in the
-// same worker, as in the app, and exercise the editor while processing.
-fn check_cohosted_editor(uri: &str) -> Result<()> {
-    let (mut audio, mut main) = crate::host::sandbox::spawn_sandboxed_lv2(uri, 48_000.0, 256, None)?;
-    main.open_editor(&format!("{uri} · kabelsalat"))?;
-    let mut output = [0.0; 256 * 2];
-    for _ in 0..20 {
-        audio.process(&[0.0; 256 * 2], &mut output, 256);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        anyhow::ensure!(main.poll_editor()?.0, "editor closed during the test");
-    }
-    main.close_editor();
-    Ok(())
 }
 
 /// `kabelsalat lv2-ui-test [uri...]`: verify native LV2 GUI hosting on the
@@ -970,7 +960,8 @@ pub fn run_lv2_ui_test(uris: &[String]) -> Result<()> {
                 continue;
             };
             if ui_info.needs_direct_access {
-                check_cohosted_editor(uri).with_context(|| format!("co-hosting LV2 editor for {uri}"))?;
+                crate::host::sandbox::check_lv2_editor(uri)
+                    .with_context(|| format!("co-hosting LV2 editor for {uri}"))?;
                 println!("lv2-ui-test {uri}: PASS (X11={}, co-hosted)", ui_info.is_x11);
                 continue;
             }
@@ -1017,6 +1008,10 @@ mod tests {
     fn editor_test_cohosts_required_instance_and_data_access() {
         let (dir, uri) = build_fixture_with_access("required-access", true).unwrap();
         assert!(discover_ui_for_uri(&uri).unwrap().needs_direct_access);
+        let error = crate::host::sandbox::spawn_sandboxed_lv2(&uri, 48_000.0, 256, None)
+            .err()
+            .expect("an input-only meter must not become a silent insert");
+        assert!(format!("{error:#}").contains("has no audio output"));
         let result = run_lv2_ui_test(&[uri]);
         crate::lv2::remove_bundle(&dir);
         let _ = std::fs::remove_dir_all(dir);

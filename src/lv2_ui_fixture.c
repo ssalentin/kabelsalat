@@ -231,8 +231,14 @@ static void dsp_run(LV2_Handle h, uint32_t frames) {
     for (uint32_t i = 0; i < frames; i++) {
         float l = p->in[0] ? p->in[0][i] * g : 0.0f;
         float r = p->in[1] ? p->in[1][i] * g : 0.0f;
+#ifdef REQUIRE_DIRECT_ACCESS
+        /* The meter fixture exposes two control outputs, one value each. */
+        *p->out[0] = l;
+        *p->out[1] = r;
+#else
         p->out[0][i] = l;
         p->out[1][i] = r;
+#endif
         float al = l < 0.0f ? -l : l;
         if (al > peak) peak = al;
     }

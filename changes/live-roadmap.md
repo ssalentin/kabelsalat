@@ -20,6 +20,7 @@
 - Measure monitoring latency through the intended PipeWire sink and count missed graph cycles. Brief scheduling stalls no longer force a healthy plugin to reload.
 - Find CLAP note effects and LV2 controls through MCP when running headless or connected to the app.
 - Start LV2 plugins with their saved patches, avoiding a second set of workers competing for realtime priority.
+- Keep the same engine when switching audio devices and avoid reporting an intentional shutdown as a lost connection.
 - Request realtime priority when a driver leaves the render thread at normal priority. Keep CPU discovery and driver selection out of the audio callback.
 - Open sessions saved with the old loudness settings. Buses that used separate audio devices stay muted until reassigned.
 - Redraw stationary rack dials and sockets faster while keeping their controls and meters live.

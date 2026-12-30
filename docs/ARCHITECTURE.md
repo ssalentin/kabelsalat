@@ -279,10 +279,12 @@ all-dark Hurricane editorial theme (`docs/design-reference-analysis.md`,
   the first callback. A helper checks the scheduler, requests realtime
   priority through RTKit for a normal thread and finds the fastest cores
   within the existing affinity. `KABELSALAT_NO_RT` disables the request.
-  Automatic backend selection transfers the callbacks between attempts.
-  Only the active driver owns them while rendering. Each sandbox worker
-  requests realtime priority for
-  its own audio thread. RTKit can refuse individual requests. The render
+  The active driver owns the live engine and its callbacks. Switching
+  devices or recovering a lost stream returns the same engine through
+  a single-slot ring before another driver can use it. Only opening and
+  closing touch the ring. PipeWire’s control loop handles shutdown
+  separately from rendering. Each sandbox worker requests realtime
+  priority for its own audio thread. RTKit can refuse requests. The render
   path uses bounded waits and counts missed plugin deadlines separately
   from device xruns. The [live input probe](STAGE-BENCH.md#captured-ewi-input)
   records the scheduling policy of the workers after patch restoration.

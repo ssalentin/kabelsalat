@@ -226,7 +226,7 @@ pub fn run_stage_test() -> anyhow::Result<()> {
     engine.set_audio_in_channel(side_rx);
     let (mut feed, rx) = rtrb::RingBuffer::<f32>::new(4096);
     let _ = side_tx.push((tone_in, rx));
-    let engine = Arc::new(Mutex::new(engine));
+    let mut engine = crate::audio_backend::RenderState::new(Box::new(engine));
     // The tone: kept topped up from its own thread while `tone` is on.
     let tone = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
@@ -249,17 +249,13 @@ pub fn run_stage_test() -> anyhow::Result<()> {
             }
         })
     };
-    let open = |sink: &str| -> anyhow::Result<crate::audio_backend::OpenedStream> {
-        let engine = engine.clone();
+    let mut open = |sink: &str| -> anyhow::Result<crate::audio_backend::OpenedStream> {
         crate::audio_backend::open_stream(
             crate::audio_backend::AudioBackendChoice::PipeWire,
             Some(sink),
             Some(RATE as f64),
             256,
-            Box::new(move |data: &mut [f32], ch: usize, _| match engine.try_lock() {
-                Ok(mut e) => e.render(data, ch),
-                Err(_) => data.fill(0.0),
-            }),
+            engine.callback(|e, data, ch, _| e.render(data, ch))?,
             Box::new(|e| eprintln!("stage-out-test: stream error: {e}")),
         )
     };

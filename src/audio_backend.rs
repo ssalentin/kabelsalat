@@ -22,6 +22,8 @@ mod clock;
 mod fallback;
 mod scheduling;
 
+pub(crate) use fallback::RenderState;
+
 /// User-selectable audio backend preference (persisted in `config.json` as
 /// `audio_backend` and overridable via `KABELSALAT_AUDIO_BACKEND`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -467,15 +469,26 @@ fn pw_api() -> Result<&'static PwApi, String> {
     .map_err(Clone::clone)
 }
 
+// PipeWire can run the process callback on a separate realtime data loop.
+// Keep its mutable state disjoint from the thread loop's control callbacks.
 struct PwState {
+    control: PwControl,
+    process: PwProcess,
+}
+
+struct PwControl {
+    on_error: ErrorCb,
+    state: Arc<AtomicI32>,
+    last_err: Arc<Mutex<Option<String>>>,
+    closing: bool,
+}
+
+struct PwProcess {
     api: &'static PwApi,
     stream: *mut c_void,
     render: RenderCb,
-    on_error: ErrorCb,
     default_frames: usize,
     sample_rate: f64,
-    state: Arc<AtomicI32>,
-    last_err: Arc<Mutex<Option<String>>>,
     setup: scheduling::Setup,
     clock: clock::Clock,
     /// Channels of the stream's format (#399).
@@ -495,7 +508,10 @@ extern "C" fn pw_state_changed_cb(data: *mut c_void, old: c_int, state: c_int, e
     if data.is_null() {
         return;
     }
-    let st = unsafe { &mut *(data as *mut PwState) };
+    let st = unsafe { &mut (*(data as *mut PwState)).control };
+    if st.closing {
+        return;
+    }
     st.state.store(state, Ordering::Release);
     if pw_connection_lost(old, state) {
         let msg = if error.is_null() {
@@ -534,7 +550,7 @@ extern "C" fn pw_process_cb(data: *mut c_void) {
     if data.is_null() {
         return;
     }
-    let st = unsafe { &mut *(data as *mut PwState) };
+    let st = unsafe { &mut (*(data as *mut PwState)).process };
     if st.stream.is_null() {
         return;
     }
@@ -586,6 +602,9 @@ impl Drop for PipeWireStream {
         unsafe {
             (self.api.pw_thread_loop_lock)(self.tloop);
             if !self.stream.is_null() {
+                // Destroy sends UNCONNECTED synchronously too. Do not report
+                // a deliberate buffer change or shutdown as a lost device.
+                (*self.state).control.closing = true;
                 (self.api.pw_stream_destroy)(self.stream);
                 self.stream = std::ptr::null_mut();
             }
@@ -716,17 +735,22 @@ fn open_pipewire_inner(
         let clock = graph_clock.counts.clone();
         let (setup, render_thread) = scheduling::prepare(rate_u32);
         let state_ptr = Box::into_raw(Box::new(PwState {
-            clock: graph_clock,
-            api,
-            stream: std::ptr::null_mut(),
-            render,
-            on_error,
-            default_frames: buf_frames as usize,
-            sample_rate,
-            state: state_flag.clone(),
-            last_err: last_err.clone(),
-            setup,
-            channels,
+            control: PwControl {
+                on_error,
+                state: state_flag.clone(),
+                last_err: last_err.clone(),
+                closing: false,
+            },
+            process: PwProcess {
+                clock: graph_clock,
+                api,
+                stream: std::ptr::null_mut(),
+                render,
+                default_frames: buf_frames as usize,
+                sample_rate,
+                setup,
+                channels,
+            },
         }));
 
         let stream = (api.pw_stream_new_simple)(
@@ -741,7 +765,7 @@ fn open_pipewire_inner(
             (api.pw_thread_loop_destroy)(tloop);
             anyhow::bail!("pw_stream_new_simple failed (is the PipeWire daemon running?)");
         }
-        (*state_ptr).stream = stream;
+        (*state_ptr).process.stream = stream;
 
         let pod = SpaAudioFormatPod::stereo_f32(rate_u32);
         let wide_pod = multichannel_f32_pod(rate_u32, channels as u32);
@@ -1383,9 +1407,9 @@ pub fn run_test() -> anyhow::Result<()> {
     }
     std::thread::sleep(Duration::from_millis(300));
     let n_cb = pw_cbs.load(Ordering::Relaxed);
-    let n_err = pw_errs.load(Ordering::Relaxed);
     println!("PipeWire: render realtime={:?}", opened.render_realtime());
     drop(opened);
+    let n_err = pw_errs.load(Ordering::Relaxed);
     println!("PipeWire: node_seen={node_seen}, callbacks={n_cb}, errors={n_err}");
     anyhow::ensure!(node_seen, "PipeWire did not list a 'kabelsalat' node");
     anyhow::ensure!(n_cb > 0, "PipeWire stream ran 0 callbacks");

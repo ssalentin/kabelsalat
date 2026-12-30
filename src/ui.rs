@@ -34244,6 +34244,8 @@ fn startup_voices(sample_rate: f64) -> anyhow::Result<(Vec<(u32, ClapVoice)>, Ve
     Ok((voices, mains))
 }
 
+type LiveEngine = crate::audio_backend::RenderState<Box<GraphEngine>>;
+
 /// Owns the live output stream (native PipeWire, JACK, or ALSA) through its
 /// supervisor (`audio_recover`, #402), so the stream can be reopened live on
 /// a new backend, ALSA device, or buffer size without losing voices, patches,
@@ -34266,7 +34268,7 @@ impl AudioStreamHost {
     fn new(
         opened: crate::audio_backend::OpenedStream,
         health: Arc<crate::audio_recover::Health>,
-        engine: Arc<Mutex<GraphEngine>>,
+        mut engine: LiveEngine,
         clock_pos: Arc<crate::clocksend::ClockPos>,
         backend_choice: crate::audio_backend::AudioBackendChoice,
         target_device: Option<String>,
@@ -34282,7 +34284,7 @@ impl AudioStreamHost {
         };
         let opener: rec::Opener<crate::audio_backend::OutputStream> = Box::new(move |p, health| {
             let o = open_output_stream(
-                engine.clone(),
+                &mut engine,
                 clock_pos.clone(),
                 p.choice,
                 p.target.as_deref(),
@@ -34395,7 +34397,7 @@ impl AudioStreamHost {
 }
 
 fn open_output_stream(
-    engine: Arc<Mutex<GraphEngine>>,
+    engine: &mut LiveEngine,
     clock_pos: Arc<crate::clocksend::ClockPos>,
     backend_choice: crate::audio_backend::AudioBackendChoice,
     target_device: Option<&str>,
@@ -34414,19 +34416,15 @@ fn open_output_stream(
         target_device,
         expected_rate,
         buffer_frames,
-        Box::new(move |data: &mut [f32], ch: usize, latency_ns: Option<u64>| {
+        engine.callback(move |eng, data, ch, latency_ns| {
             if let Some(ns) = latency_ns {
                 clock_pos.publish_out_latency(ns);
             }
             let t0 = std::time::Instant::now();
-            if let Ok(mut eng) = engine.try_lock() {
-                eng.render(data, ch);
-            } else {
-                data.fill(0.0);
-            }
+            eng.render(data, ch);
             crate::bridge::note_render(t0.elapsed(), data.len() / ch.max(1), rate_for_cb);
             beat.beat();
-        }),
+        })?,
         Box::new(move |e| match e {
             crate::audio_backend::StreamFault::Xrun(e) => {
                 crate::bridge::XRUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -34537,11 +34535,11 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
     let audio_in_levels = engine.audio_in_levels_handle();
     engine.spawn_lv2_loader();
     let lv2_loader_client = engine.lv2_loader_client();
-    let engine = Arc::new(Mutex::new(engine));
+    let mut engine = LiveEngine::new(Box::new(engine));
     let mut startup_note: Option<String> = None;
     let health = crate::audio_recover::Health::new();
     let opened = match open_output_stream(
-        engine.clone(),
+        &mut engine,
         clock_pos.clone(),
         backend_choice,
         target_device.as_deref(),
@@ -34553,7 +34551,7 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
         Err(e) if wanted_buffer != crate::bridge::BUFFER_FRAMES => {
             eprintln!("audio: buffer size {wanted_buffer} failed ({e}); falling back to {}", crate::bridge::BUFFER_FRAMES);
             open_output_stream(
-                engine.clone(),
+                &mut engine,
                 clock_pos.clone(),
                 backend_choice,
                 target_device.as_deref(),
@@ -34567,7 +34565,7 @@ fn build_audio() -> anyhow::Result<BuiltAudio> {
             eprintln!("audio: {note}");
             startup_note = Some(note);
             open_output_stream(
-                engine.clone(),
+                &mut engine,
                 clock_pos.clone(),
                 crate::audio_backend::AudioBackendChoice::Auto,
                 target_device.as_deref(),
@@ -45699,10 +45697,10 @@ mod engine_info_tests {
         let choice = crate::audio_backend::AudioBackendChoice::Auto;
         let sr = crate::audio_backend::probe_sample_rate(choice, None);
         let (_bus, drain) = crate::control::command_bus();
-        let engine = Arc::new(Mutex::new(GraphEngine::new(Graph::demo_patch(), drain, sr, Vec::new())));
+        let mut engine = LiveEngine::new(Box::new(GraphEngine::new(Graph::demo_patch(), drain, sr, Vec::new())));
         let clock_pos = crate::clocksend::ClockPos::new();
         let health = crate::audio_recover::Health::new();
-        let opened = open_output_stream(engine.clone(), clock_pos.clone(), choice, None, Some(sr), 256, health.clone()).expect("open 256");
+        let opened = open_output_stream(&mut engine, clock_pos.clone(), choice, None, Some(sr), 256, health.clone()).expect("open 256");
         let mut audio_host = AudioStreamHost::new(opened, health, engine, clock_pos, choice, None, None);
         let wait_frames = |want: u32| -> u32 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

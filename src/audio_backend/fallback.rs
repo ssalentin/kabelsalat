@@ -1,5 +1,6 @@
 //! A failed backend must return both callbacks before we try another driver.
-//! The active driver owns them exclusively. There is no mutex on each block.
+//! The active driver owns them exclusively. The same handoff returns the
+//! app's live engine to the supervisor when an output is closed or replaced.
 use super::{ActiveBackend, ErrorCb, RenderCb};
 use anyhow::{bail, Context, Result};
 
@@ -14,7 +15,7 @@ impl<T> Loan<T> {
         (Self { value: Some(value), back }, receive)
     }
 
-    fn callback(&mut self) -> &mut T {
+    fn get_mut(&mut self) -> &mut T {
         self.value.as_mut().expect("only Drop takes the callback")
     }
 }
@@ -29,6 +30,29 @@ impl<T> Drop for Loan<T> {
     }
 }
 
+/// A single owner for state that must survive driver restarts. Only open and
+/// close touch the queue. The callback has a direct mutable reference, with
+/// no lock, wait or fallback to silence on a busy engine.
+pub(crate) struct RenderState<T>(rtrb::Consumer<T>);
+
+impl<T: Send + 'static> RenderState<T> {
+    pub(crate) fn new(state: T) -> Self {
+        let (mut send, receive) = rtrb::RingBuffer::new(1);
+        assert!(send.push(state).is_ok(), "new render slot is empty");
+        Self(receive)
+    }
+
+    pub(crate) fn callback(
+        &mut self,
+        mut render: impl FnMut(&mut T, &mut [f32], usize, Option<u64>) + Send + 'static,
+    ) -> Result<RenderCb> {
+        let state = self.0.pop().ok().context("the previous driver still owns the render state")?;
+        let (mut loan, back) = Loan::new(state);
+        self.0 = back;
+        Ok(Box::new(move |buf, ch, lat| render(loan.get_mut(), buf, ch, lat)))
+    }
+}
+
 pub(super) fn open<T>(
     mut render: RenderCb,
     mut error: ErrorCb,
@@ -40,8 +64,8 @@ pub(super) fn open<T>(
         let (mut faults, mut faults_back) = Loan::new(error);
         match try_open(
             backend,
-            Box::new(move |buf, ch, lat| audio.callback()(buf, ch, lat)),
-            Box::new(move |fault| faults.callback()(fault)),
+            Box::new(move |buf, ch, lat| audio.get_mut()(buf, ch, lat)),
+            Box::new(move |fault| faults.get_mut()(fault)),
         ) {
             Ok(opened) => return Ok(opened),
             Err(e) => failures.push(format!("{}: {e}", backend.label())),
@@ -60,6 +84,37 @@ mod tests {
     use crate::audio_backend::StreamFault;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_reopen_recovers_the_same_engine_after_driver_exit_and_failed_open() {
+        let state = Box::new(0_u32);
+        let id = std::ptr::from_ref(&*state) as usize;
+        let mut slot = RenderState::new(state);
+        let render = move |value: &mut Box<u32>, _: &mut [f32], _: usize, _: Option<u64>| {
+            assert_eq!(std::ptr::from_ref(&**value) as usize, id);
+            **value += 1;
+        };
+        let mut first = slot.callback(render).unwrap();
+        assert!(slot.callback(render).is_err());
+        std::thread::spawn(move || {
+            for _ in 0..128 {
+                first(&mut [], 2, None);
+            }
+        })
+        .join()
+        .unwrap();
+        // An open can fail before the first block, including on every
+        // backend tried by Auto. Never lose the live state in that case.
+        let failed: Result<()> = open(slot.callback(render).unwrap(), Box::new(|_| {}), |_, _, _| bail!("offline"));
+        assert!(failed.unwrap_err().to_string().contains("no audio backend available"));
+        let mut next = slot
+            .callback(move |value, _, _, _| {
+                assert_eq!(std::ptr::from_ref(&**value) as usize, id);
+                assert_eq!(**value, 128);
+            })
+            .unwrap();
+        next(&mut [], 2, None);
+    }
 
     #[test]
     fn auto_returns_the_same_live_callbacks_between_backends() {

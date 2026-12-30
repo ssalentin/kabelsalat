@@ -28366,13 +28366,14 @@ impl DemoApp {
         let mut ticks = egui::Mesh::default();
         let mut rows = Vec::with_capacity(self.units.len() * 2);
         for (ui, rect) in self.unit_rects.iter().enumerate() {
-            if !self.visible(ui) { continue; }
+            // A rack switch can make a unit visible one pass before its
+            // layout replaces Rect::NOTHING. Never project those infinities.
+            if !rect.is_positive() || !rect.is_finite() || !self.visible(ui) { continue; }
             for y in [rect.top(), rect.bottom()] {
-                let px = (self.xf.p(Vec2::new(0.0, y)).y * ppp).round() as i32;
-                rows.push(px);
+                rows.push((self.xf.p(Vec2::new(0.0, y)).y * ppp).round());
             }
         }
-        rows.sort_unstable();
+        rows.sort_unstable_by(f32::total_cmp);
         rows.dedup();
         ticks.reserve_vertices(rows.len() * 8);
         ticks.reserve_triangles(rows.len() * 4);
@@ -28383,7 +28384,7 @@ impl DemoApp {
             painter.rect(slot, 2.0, theme::RAIL_SLOT, edge, egui::StrokeKind::Inside);
             let x = slot.shrink(2.0 * self.xf.sx).x_range();
             for &row in &rows {
-                let tick = Rect::from_x_y_ranges(x, row as f32 / ppp..=(row + 1) as f32 / ppp);
+                let tick = Rect::from_x_y_ranges(x, row / ppp..=(row + 1.0) / ppp);
                 ticks.add_colored_rect(tick, theme::HAIRLINE);
             }
         }
@@ -28801,6 +28802,16 @@ impl DemoApp {
                 below_zones.unwrap_or(split_readout.bottom() + 8.0)
             }
             None => r.top() + 14.0,
+        };
+        // Beside the second row, leave the full subtitle readable even
+        // when the shorter title would fit alongside the control.
+        let left = r.right() - 36.0 - SCALE_READOUT_W - 1.0 - SPLIT_CHIP_W;
+        let y = if let Some(sub) = u.sub_g.as_ref().filter(|sub| {
+            y + FACE_CTL_H > r.top() + 42.0 && left < r.left() + FACE_X + sub.size.x + 8.0
+        }) {
+            y.max(r.top() + 42.0 + sub.size.y + 6.0)
+        } else {
+            y
         };
         let readout = Rect::from_min_size(
             Pos2::new(r.right() - 36.0 - SCALE_READOUT_W, y),
@@ -41373,6 +41384,19 @@ mod face_layout_tests {
         }
         app.dock = DockView::None;
         assert!(all.is_empty(), "face layout violations:\n{}", all.join("\n"));
+    }
+
+    #[test]
+    fn narrow_keys_keeps_the_scale_chip_off_the_subtitle() {
+        let ctx = egui::Context::default();
+        let mut app = DemoApp::new_with_sink(None);
+        for _ in 0..3 { frame_at(&mut app, &ctx, Vec2::new(1440.0, 900.0)); }
+        let i = app.keys_unit.unwrap();
+        app.unit_rects[i] = Rect::from_min_size(Pos2::ZERO, Vec2::new(252.0, 510.0));
+        let sub = app.units[i].sub_g.as_ref().unwrap();
+        let subtitle = Rect::from_min_size(Pos2::new(34.0, 42.0), sub.size);
+        let (chip, value) = app.scale_rects(i).expect("SCALE stays reachable");
+        assert!(!subtitle.expand(3.0).intersects(chip.union(value)));
     }
 
     #[test]

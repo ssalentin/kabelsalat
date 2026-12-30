@@ -212,6 +212,13 @@ jack to cycle its jacket color within its family palette (warm for audio, cool
 for MIDI) or unplug all cables on that jack. Adjust **Cable opacity** and
 **Cable tension** from the back panel or **Settings → Display**.
 
+For keyboard patching, press **Ctrl+K**, then **Ctrl+9** and **Ctrl+Tab**.
+Move to the output with **Tab**, press **Enter**, then select a compatible
+input and press **Enter** again. The light outline shows keyboard focus.
+MIDI cables have short dark bands. Audio cables are smooth.
+
+![Keyboard navigation on the rack back with a focused unit and traced connections](shots/keyboard-patching.png)
+
 Right-click any unit plate on the front or back for its context menu:
 **Bypass / Enable** (**Ctrl+E**), **Duplicate unit** (**Ctrl+D**, including
 parameters and plugin state), **Initialize parameters**, **Randomize
@@ -319,8 +326,9 @@ MIDI effect or a CLAP note effect. CLAP strips need one note input, one note
 output, no audio ports and CLAP notes or MIDI 1 on each port. A plugin that
 also processes audio belongs in an audio chain.
 
-Patch Keys to the strip and its output to your instrument. Its main controls
-appear on the face and accept MIDI learn. Changing the route, bypassing or
+Adding a strip to a connected rack puts it between Keys and the instruments.
+For a custom route, patch Keys to the strip and its output to your instrument.
+The strip’s main controls appear on its face and accept MIDI learn. Changing the route, bypassing or
 removing the strip releases the notes that travelled through it. Save the rack
 to keep the plugin selection and settings. The destination machine needs the
 same plugin installed.

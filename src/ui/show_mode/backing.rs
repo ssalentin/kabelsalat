@@ -156,6 +156,7 @@ impl DemoApp {
     }
 
     pub(super) fn backing_bar(&mut self, ui: &mut egui::Ui, hero: &mut Rect, timed: bool) {
+        let preparing = self.practice_pending();
         let song = self
             .setlist
             .current()
@@ -257,11 +258,11 @@ impl DemoApp {
         };
         let gap = if compact { 5.0 } else { 8.0 };
         let width = if narrow {
-            (inner.width() / 4.65).clamp(44.0, 72.0)
+            (inner.width() / 5.85).clamp(40.0, 72.0)
         } else if compact {
-            72.0
+            60.0
         } else {
-            101.0
+            83.0
         };
         let mut left = top.left();
         let mut take = |width: f32| {
@@ -312,6 +313,16 @@ impl DemoApp {
         ) {
             command = Some(PlayerAction::Restart);
         }
+        let edited = player.practice != Default::default();
+        let rehearsal = if preparing {
+            "Preparing…".to_string()
+        } else if edited {
+            format!("{}%  {:+}", player.practice.speed_percent, player.practice.semitones)
+        } else {
+            "Practice".to_string()
+        };
+        let open_practice = button(ui, take(width * 1.12), "practice", &rehearsal, State::toggle(edited),
+            "Practice at a different speed or key (R). The original recording stays unchanged.");
         let mut right = lower.right();
         let mut from_right = |width: f32| {
             let rect = lower.with_min_x(right - width).with_max_x(right);
@@ -375,9 +386,9 @@ impl DemoApp {
         let volume_width = if narrow {
             (right - lower.left()).clamp(0.0, 200.0)
         } else if compact {
-            102.0
+            92.0
         } else {
-            175.0
+            158.0
         };
         let vol = lower.with_min_x(right - volume_width).with_max_x(right);
         right -= volume_width + gap;
@@ -386,6 +397,7 @@ impl DemoApp {
         let clock = top.with_min_x(left + gap).with_max_x(clock_right - gap);
         paint_position(&p, clock, filename, player, compact);
 
+        if open_practice { self.open_practice(); }
         let result = if let Some(action) = command {
             self.player_action(player.file, action)
         } else if let Some((song, file, first)) = to_end {
@@ -457,6 +469,7 @@ fn button(ui: &mut egui::Ui, rect: Rect, key: &str, text: &str, state: State, he
         )
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(help);
+    accessibility::button(&response, help);
     let p = ui.painter();
     let (fill, ink) = match state {
         State::Primary => (
@@ -482,7 +495,7 @@ fn button(ui: &mut egui::Ui, rect: Rect, key: &str, text: &str, state: State, he
         let line = if state == State::Selected {
             Stroke::new(1.8, theme::ACCENT)
         } else {
-            Stroke::new(1.0, theme::HAIRLINE)
+            Stroke::new(1.0, theme::CONTROL_EDGE)
         };
         p.rect_stroke(rect, 5.0, line, egui::StrokeKind::Inside);
     }
@@ -514,7 +527,8 @@ fn volume(ui: &mut egui::Ui, rect: Rect, value: f32) -> Option<f32> {
     let new = response
         .interact_pointer_pos()
         .filter(|_| response.clicked() || response.dragged())
-        .map(|pos| ((pos.x - r.left()) / r.width()).clamp(0.0, 1.0));
+        .map(|pos| ((pos.x - r.left()) / r.width()).clamp(0.0, 1.0))
+        .or_else(|| accessibility::adjust(&response, "Backing volume", value, 0.0, 1.0, 0.01));
     let gain = new.unwrap_or(value);
     let p = ui.painter();
     let label = format!("Vol  {:.0}%", gain * 100.0);
@@ -522,7 +536,7 @@ fn volume(ui: &mut egui::Ui, rect: Rect, value: f32) -> Option<f32> {
     p.galley(r.left_top(), g, theme::CREAM_META);
     let track = r.with_min_y(r.bottom() - 9.0).with_max_y(r.bottom() - 5.0);
     let end = track.left() + track.width() * gain;
-    p.rect_filled(track, 2.0, theme::METER_TRACK);
+    p.rect_filled(track, 2.0, theme::CONTROL_EDGE);
     p.rect_filled(track.with_max_x(end), 2.0, theme::CREAM_MID);
     p.circle_filled(Pos2::new(end, track.center().y), 5.5, theme::CREAM);
     new
@@ -587,7 +601,7 @@ fn paint_position(p: &egui::Painter, rect: Rect, name: &str, player: PlayerPub, 
     let point = |s: f64| {
         track.left() + track.width() * (s / player.duration.max(0.001)).clamp(0.0, 1.0) as f32
     };
-    p.rect_filled(track, 2.0, theme::METER_TRACK);
+    p.rect_filled(track, 2.0, theme::CONTROL_EDGE);
     p.rect_filled(track.with_max_x(point(player.pos)), 2.0, theme::LIVE_TEAL);
     if let Some((a, b)) = player.ab {
         let range = track.with_min_x(point(a)).with_max_x(point(b));

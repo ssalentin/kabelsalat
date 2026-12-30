@@ -20,6 +20,8 @@
 //!   leave it through a retirement ring (rule 107 discipline).
 
 mod formats;
+mod practice;
+pub(crate) use practice::Practice;
 pub use formats::is_backing_file;
 
 use std::path::Path;
@@ -34,6 +36,8 @@ pub const DEFAULT_BPM: f32 = 120.0;
 
 enum PlayerMsg {
     Load { path: std::path::PathBuf, id: u64, autoplay: bool },
+    Rehearse { file: u64, revision: u64, settings: Practice },
+    Forget,
 }
 
 /// What the decode thread found in the file it loaded last, beside the audio.
@@ -51,6 +55,8 @@ pub struct PlayerControl {
     tx: Sender<PlayerMsg>,
     requested: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
+    pub(crate) practice_requests: Arc<AtomicU64>,
+    practice_failed: Arc<AtomicU64>,
     info: Arc<std::sync::Mutex<Option<Arc<FileInfo>>>>,
 }
 
@@ -77,6 +83,22 @@ impl PlayerControl {
     /// callback sees the same sequence number at the next block boundary.
     pub fn cancel(&self) {
         self.requested.fetch_add(1, Ordering::Release);
+        let _ = self.tx.send(PlayerMsg::Forget);
+    }
+
+    pub(crate) fn rehearse(&self, file: u64, settings: Practice) -> Result<u64, &'static str> {
+        settings.validate()?;
+        if file == 0 || self.requested.load(Ordering::Acquire) != file {
+            return Err("The backing track changed.");
+        }
+        let revision = self.practice_requests.fetch_add(1, Ordering::AcqRel) + 1;
+        self.tx.send(PlayerMsg::Rehearse { file, revision, settings })
+            .map_err(|_| "File player unavailable.")?;
+        Ok(revision)
+    }
+
+    pub(crate) fn rehearsal_failed(&self, revision: u64) -> bool {
+        revision != 0 && self.practice_failed.load(Ordering::Acquire) == revision
     }
 
     pub fn requests(&self) -> Arc<AtomicU64> {
@@ -107,6 +129,9 @@ pub struct PlayerData {
     /// place. The engine follows only the markers sent for this id.
     pub id: u64,
     pub autoplay: bool,
+    pub(crate) practice: Practice,
+    /// Zero loads a new song. A positive revision replaces only its PCM.
+    pub(crate) revision: u64,
 }
 
 impl PlayerData {
@@ -127,12 +152,12 @@ impl PlayerData {
             samples.push(sample_at(&w.data, f, 0, file_ch));
             samples.push(sample_at(&w.data, f, file_ch - 1, file_ch));
         }
-        Self { samples: samples.into(), sample_rate: w.sample_rate, bpm: None, id: 0, autoplay: true }
+        Self { samples: samples.into(), sample_rate: w.sample_rate, bpm: None, id: 0, autoplay: true, practice: Practice::default(), revision: 0 }
     }
 
     /// Interleaved stereo at `sample_rate`, for tests and self-tests.
     pub fn from_samples(samples: Vec<f32>, sample_rate: u32) -> Self {
-        Self { samples: samples.into(), sample_rate, bpm: None, id: 0, autoplay: true }
+        Self { samples: samples.into(), sample_rate, bpm: None, id: 0, autoplay: true, practice: Practice::default(), revision: 0 }
     }
 }
 
@@ -262,12 +287,40 @@ pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
     let latest = Arc::clone(&requested);
     let failed = Arc::new(AtomicU64::new(0));
     let error = Arc::clone(&failed);
+    let practice_requests = Arc::new(AtomicU64::new(0));
+    let practice_failed = Arc::new(AtomicU64::new(0));
+    let wanted = practice_requests.clone();
+    let failure = practice_failed.clone();
     std::thread::Builder::new()
         .name("file-player".into())
         .spawn(move || {
-            while let Ok(PlayerMsg::Load { path, id, autoplay }) = rx.recv() {
+            let mut original: Option<PlayerData> = None;
+            while let Ok(message) = rx.recv() {
+                let (path, id, autoplay) = match message {
+                    PlayerMsg::Forget => { original = None; continue; }
+                    PlayerMsg::Load { path, id, autoplay } => (path, id, autoplay),
+                    PlayerMsg::Rehearse { file, revision, settings } => {
+                        let current = || latest.load(Ordering::Acquire) == file
+                            && wanted.load(Ordering::Acquire) == revision;
+                        if !current() { continue; }
+                        let rendered = original.as_ref().filter(|d| d.id == file)
+                            .ok_or_else(|| anyhow::anyhow!("source is unavailable"))
+                            .and_then(|d| settings.render(d, revision, current));
+                        if current() {
+                            match rendered {
+                                Ok(data) => push_loaded(&mut loader, data),
+                                Err(e) => {
+                                    failure.store(revision, Ordering::Release);
+                                    eprintln!("file-player: cannot prepare practice audio: {e:#}");
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
                 let current = || latest.load(Ordering::Acquire) == id;
                 if !current() { continue; }
+                original = None;
                 match decode_if_current(&path, current) {
                     _ if !current() => continue,
                     Ok(mut data) => {
@@ -277,6 +330,7 @@ pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
                         if let Ok(mut slot) = found.lock() {
                             *slot = Some(Arc::new(file));
                         }
+                        original = Some(data.clone());
                         push_loaded(&mut loader, data);
                     }
                     Err(e) => {
@@ -287,7 +341,7 @@ pub fn start(mut loader: Producer<PlayerData>) -> PlayerControl {
             }
         })
         .expect("spawn file-player thread");
-    PlayerControl { tx, requested, failed, info }
+    PlayerControl { tx, requested, failed, info, practice_requests, practice_failed }
 }
 
 /// Decode in source time. All formats use the same sample-addressed transport.

@@ -1260,6 +1260,7 @@ impl DemoApp {
                 .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 2, color: Color32::from_black_alpha(120) })
                 .show(ui, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(TUNER_SIZE, egui::Sense::click());
+                    accessibility::button(&resp, "Close tuner");
                     let p = ui.painter_at(rect);
                     let inner = rect.shrink2(Vec2::new(22.0, 16.0));
                     let cap = p.fonts_mut(|f| theme::layout_tracked(f, "TUNER", FontId::proportional(12.0), 0.14));

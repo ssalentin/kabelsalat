@@ -173,7 +173,7 @@ fn backing_row_is_available_with_or_without_timing_in_every_stage_layout() {
             settle(&mut app, &ctx, size);
             let labels = frame(&mut app, &ctx, size, vec![]);
             let mut cells = Vec::new();
-            for label in ["Pause", "Stop", "Restart", "File loop", "0:01 / 3:52"] {
+            for label in ["Pause", "Stop", "Restart", "Practice", "File loop", "0:01 / 3:52"] {
                 let r = labels.iter().find(|(t, _)| t == label)
                     .unwrap_or_else(|| panic!("{size:?}/{layout:?} missing {label}: {labels:?}")).1;
                 assert!(r.left() >= 0.0 && r.right() <= size.x, "{label} {r:?}");
@@ -653,4 +653,68 @@ fn reviewing_a_file_never_falls_through_to_the_master_click() {
     while let Some(cmd) = rx.pop() {
         assert!(!matches!(cmd, Command::PlayerTransport { .. } | Command::TransportPlay | Command::TransportStop));
     }
+}
+
+#[test]
+fn rehearsal_keys_do_not_change_part_and_chart_follows_the_original_occurrence() {
+    let mut app = timed(StageLayout::Musician);
+    let ctx = egui::Context::default();
+    let saved = app.setlist.clone();
+    settle(&mut app, &ctx, WIDE);
+    tap(&mut app, &ctx, Key::R, Modifiers::NONE);
+    // A held arrow can deliver several repeats in a single frame.
+    let mut presses = Vec::new();
+    for k in [Key::ArrowLeft, Key::ArrowLeft, Key::ArrowLeft, Key::ArrowLeft, Key::ArrowUp, Key::ArrowUp] {
+        presses.extend([key(k, true, Modifiers::NONE), key(k, false, Modifiers::NONE)]);
+    }
+    frame(&mut app, &ctx, WIDE, presses);
+    let settings = crate::player::Practice { speed_percent: 80, semitones: 2 };
+    assert_eq!(app.show_mode.as_ref().unwrap().practice, Some((19, settings)));
+    tap(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+    assert!(app.show_mode.as_ref().unwrap().practice.is_none());
+    app.player.practice = settings;
+    let labels = frame(&mut app, &ctx, WIDE, vec![]);
+    let show = app.show_mode.as_ref().unwrap();
+    let position = show.timeline.position(Some(app.player), &app.setlist.songs[0], app.bpm).unwrap();
+    assert_eq!(position.index, Some(1));
+    assert!(labels.iter().any(|(s, _)| s == "Bm"));
+    assert!(labels.iter().any(|(s, _)| s == "A7"));
+    assert_eq!(app.setlist, saved);
+}
+
+#[test]
+fn rehearsal_requires_current_file_and_is_never_an_undoable_rack_edit() {
+    use serde_json::json;
+    let mut app = timed(StageLayout::Musician);
+    let (tx, mut decoded) = rtrb::RingBuffer::new(4);
+    let ctrl = crate::player::start(tx);
+    let file = ctrl.prepare("assets/factory/piano/a4.flac");
+    app.player.file = file;
+    app.player_request.as_mut().unwrap().0 = file;
+    app.player_ctrl = Some(ctrl);
+    app.rack_locked = true;
+    let previous_edits = app.undo_past.len();
+    let request = json!({"action":"set_practice","file_id":file,"speed_percent":80,"semitones":2});
+    assert!(tool_action_changes_only_system("transport", &request));
+    assert!(!tool_action_is_read_only("transport", &request));
+    assert!(crate::bridge::refused_while_paused(&json!({"op":"ui","tool":"transport","args":request})));
+    for args in [json!({"action":"set_practice","file_id":file+1,"semitones":1}),
+                 json!({"action":"set_practice","file_id":file,"speed_percent":49}),
+                 json!({"action":"set_practice","file_id":file,"semitones":-13})] {
+        assert!(app.exec_tool("transport", &args).starts_with("error"));
+    }
+    let got = app.exec_tool("transport", &request);
+    assert!(got.contains("requested_revision"), "{got}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Ok(data) = decoded.pop() {
+            if data.revision > 0 {
+                assert_eq!((data.id, data.practice.speed_percent, data.practice.semitones), (file, 80, 2));
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.undo_past.len(), previous_edits);
 }

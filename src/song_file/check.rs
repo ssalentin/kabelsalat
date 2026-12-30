@@ -40,7 +40,7 @@ fn report(path: &Path, portable: bool) -> Value {
     // Several songs may point to a single collected file. Retain only its
     // duration or failure, never an entire set's worth of decoded samples.
     let mut durations = HashMap::new();
-    let mut ok = true;
+    let mut ok = session.load_warnings.is_empty();
     let mut songs = Vec::new();
     for song in &session.setlist.songs {
         let mut issues = Vec::new();
@@ -67,7 +67,7 @@ fn report(path: &Path, portable: bool) -> Value {
             "duration_seconds":duration, "issues":issues,
         }));
     }
-    json!({"ok":ok, "name":session.name, "required_plugins":requirements(&session), "songs":songs})
+    json!({"ok":ok, "name":session.name, "issues":session.load_warnings, "required_plugins":requirements(&session), "songs":songs})
 }
 
 fn check_audio(
@@ -125,6 +125,7 @@ fn requirements(session: &Session) -> Vec<Value> {
                 }
                 ("CLAP", id)
             }
+            NodeKind::MidiFx { plugin: MidiFxPlugin::Clap { plugin_id } } => ("CLAP", plugin_id.as_str()),
             NodeKind::Vst3 { plugin_id } => ("VST3", plugin_id.as_str()),
             NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: MidiFxPlugin::Lv2 { uri } } => ("LV2", uri.as_str()),
             _ => continue,

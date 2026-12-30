@@ -203,7 +203,10 @@ pub fn knob_specs(kind: &NodeKind) -> &'static [KnobSpec] {
         NodeKind::Clap { .. } | NodeKind::Vst3 { .. } => knobs!(ks("LEVEL", 0.85, Some(P_LEVEL), &[])),
         NodeKind::MasterOut => knobs!(ks("VOLUME", 0.75, Some(P_VOL), &["VOL"]), ks("WARM", 0.15, Some(P_WARM), &["WARMTH"])),
         NodeKind::Dsp(dk) => match dk {
-            DspKind::Delay => knobs!(ks("TIME", 0.4, Some(P_TIME), &[]), ks("MIX", 0.5, Some(P_MIX), &[])),
+            DspKind::Delay => knobs!(
+                ks("TIME", 0.4, Some(P_TIME), &[]), ks("MIX", 0.5, Some(P_MIX), &[]),
+                ks_steps("PING", 0.0, Some(3), 2, &["PINGPONG", "PING-PONG"]),
+            ),
             DspKind::Reverb => knobs!(ks("MIX", 0.35, Some(0), &[]), ks("SIZE", 0.5, Some(1), &[])),
             DspKind::Gain => knobs!(ks("GAIN", 0.9, Some(0), &[])),
             DspKind::Filter => knobs!(ks("CUTOFF", 0.45, Some(0), &[]), ks("RESO", 0.2, Some(1), &["RESONANCE"])),
@@ -342,7 +345,7 @@ pub fn knob_random_bounds(
         }
         NodeKind::MidiFx { plugin } => match plugin {
             MidiFxPlugin::Builtin { .. } => Some((0.25, 0.75)), // ±12 semitones
-            MidiFxPlugin::Lv2 { .. } => Some((0.15, 0.85)),
+            MidiFxPlugin::Lv2 { .. } | MidiFxPlugin::Clap { .. } => Some((0.15, 0.85)),
         },
         NodeKind::Arp => match param {
             Some(crate::arp::P_ARP_GATE) => Some((0.25, 0.95)),
@@ -379,7 +382,7 @@ pub struct VoiceSlot {
     /// Bitmask of MIDI notes currently sounding on this voice (GigChain #53):
     /// a repeated Note On for an already-held note emits Note Off first so
     /// synths that allocate per Note On never leak an orphan voice.
-    held_notes: u128,
+    held_notes: [u128; 16],
 }
 
 impl VoiceSlot {
@@ -397,30 +400,29 @@ impl VoiceSlot {
             latency,
             wet: gain_ramp::GainRamp::UNITY,
             wet_init: false,
-            held_notes: 0,
+            held_notes: [0; 16],
         }
     }
 
     /// Send Note On to the underlying voice, emitting Note Off first if `note`
     /// is already held so a repeated Note On never orphans a voice (GigChain #53).
-    fn note_on(&mut self, note: u8, vel: f64) {
-        let n = note & 0x7F;
+    fn note_on_ch(&mut self, note: u8, vel: f64, ch: u8) {
+        let n = note & 127;
+        let ch = ch & 15;
+        let mask = &mut self.held_notes[ch as usize];
         let bit = 1u128 << n;
-        if (self.held_notes & bit) != 0 {
-            self.voice.note_off(n as u16);
+        if *mask & bit != 0 {
+            self.voice.push_rt(crate::host::VoiceCmd::NoteOff(n as u16, ch));
         }
-        self.held_notes |= bit;
-        self.voice.note_on(n as u16, vel);
+        *mask |= bit;
+        self.voice.push_rt(crate::host::VoiceCmd::NoteOn(n as u16, vel, ch));
     }
 
-    fn note_off(&mut self, note: u8) {
-        let n = note & 0x7F;
-        self.held_notes &= !(1u128 << n);
-        self.voice.note_off(n as u16);
-    }
-
-    fn clear_held_notes(&mut self) {
-        self.held_notes = 0;
+    fn note_off_ch(&mut self, note: u8, ch: u8) {
+        let n = note & 127;
+        let ch = ch & 15;
+        self.held_notes[ch as usize] &= !(1u128 << n);
+        self.voice.push_rt(crate::host::VoiceCmd::NoteOff(n as u16, ch));
     }
 
     pub fn voice_id(&self) -> u64 {
@@ -444,7 +446,7 @@ impl VoiceSlot {
         self.rig_device = None;
         self.wet = gain_ramp::GainRamp::UNITY;
         self.wet_init = false;
-        self.held_notes = 0;
+        self.held_notes = [0; 16];
     }
 }
 
@@ -651,9 +653,6 @@ impl Lv2Slot {
         self.plugin.note_off_ch(n, ch);
     }
 
-    fn clear_held_notes(&mut self) {
-        self.held_notes = [0; 16];
-    }
 }
 
 /// Input events a MIDI-FX unit may hold between blocks (a full queue drops,
@@ -678,17 +677,20 @@ struct MidiFxSlot {
     /// BUILT-IN transposer: the TRANSPOSE knob's semitones (CLAP/LV2 units
     /// ignore this and process with their own plugin).
     semis: i8,
+    /// A full queue may have lost a note-off. Silence its downstream
+    /// notes before accepting the next block instead of stranding them.
+    overflow: bool,
     /// `release_all` recursion guard (a wired FX1 → FX2 → FX1 loop).
     releasing: bool,
     /// Knob values sent before the plugin is live (rule 113): fixed capacity,
-    /// replayed by `attach_midi_fx_lv2`, never grown on the audio thread.
+    /// replayed by `attach_midi_strip`, never grown on the audio thread.
     pending: Vec<(ParamId, f32)>,
 }
 
 enum MidiFxProc {
-    /// The loaded LV2 plugin, in the loader's own slot (so its retirement
-    /// goes back through `retire_lv2`, never a free on the audio thread).
-    Lv2(Lv2Slot),
+    /// Note-only CLAP and LV2 strips share the same bounded worker
+    /// transport and loader retirement queue.
+    Hosted(Lv2Slot),
 }
 
 /// Knob values one unit may hold while its plugin loads.
@@ -701,15 +703,17 @@ impl MidiFxSlot {
             proc: None,
             in_q: Vec::with_capacity(FX_QUEUE_CAP),
             semis,
+            overflow: false,
             releasing: false,
             pending: Vec::with_capacity(FX_PENDING_CAP),
         }
     }
 
-    /// Queue one event (allocation-free; a full queue drops the event).
     fn queue(&mut self, msg: MidiMsg) {
         if self.in_q.len() < FX_QUEUE_CAP {
             self.in_q.push(msg);
+        } else {
+            self.overflow = true;
         }
     }
 }
@@ -746,6 +750,7 @@ pub struct AudioInSlot {
     /// Counters for the UI status readout (test observability too).
     dropped: u64,
     starved: u64,
+    stretched: u64,
 }
 
 impl AudioInSlot {
@@ -763,6 +768,7 @@ impl AudioInSlot {
             refilling: false,
             dropped: 0,
             starved: 0,
+            stretched: 0,
         }
     }
 }
@@ -954,10 +960,11 @@ impl Lv2LoaderClient {
 /// plugin (~200 ms for Vitalium), parsing its presets, saving state and
 /// freeing an instance all block far longer than one audio buffer.
 enum Lv2Request {
+    LoadNotes { node: NodeId, id: crate::control::ClapId, gen: u64 },
     Load { node: NodeId, uri: crate::control::Lv2Uri, gen: u64 },
     Preset { node: NodeId, uri: crate::control::Lv2Uri, preset_uri: String, gen: u64 },
     /// A fresh instance with this state restored, to replace the node's.
-    State { node: NodeId, uri: crate::control::Lv2Uri, gen: u64, state: Vec<u8> },
+    State { node: NodeId, uri: crate::control::Lv2Uri, gen: u64, state: Vec<u8>, initial: bool },
     Retire(Lv2Slot),
     RetirePreset(crate::lv2::Lv2Preset),
     SaveState {
@@ -974,8 +981,9 @@ enum Lv2Response {
     LoadFailed { node: NodeId, gen: u64 },
     Preset { node: NodeId, preset: crate::lv2::Lv2Preset },
     Restored { node: NodeId, gen: u64, slot: Lv2Slot },
-    /// The plugin could not take a state (`State`): the node keeps its own.
-    Refused { node: NodeId, gen: u64 },
+    /// An existing node keeps its old patch on refusal. Only a new
+    /// session needs a fallback instance, loaded off the audio thread.
+    Refused { node: NodeId, gen: u64, fallback: Option<Lv2Slot> },
     Notice { node: NodeId, notice: Lv2NoticePub, crash_msg: Lv2CrashMsgPub },
 }
 
@@ -1190,6 +1198,23 @@ fn lv2_loader_loop(
             continue;
         };
         let out = match r {
+            Lv2Request::LoadNotes { node, id, gen } => Some(
+                match crate::host::sandbox::spawn_note_effect(id.as_str(), sample_rate) {
+                    Ok((audio, main)) => {
+                        mains.push((main.slot_id(), node, main));
+                        let slot = Lv2Slot {
+                            node, plugin: crate::host::HostedLv2::Sandbox(audio),
+                            buf: Vec::new(), latency: 0, wet: gain_ramp::GainRamp::UNITY,
+                            wet_init: false, held_notes: [0;16],
+                        };
+                        Lv2Response::Loaded { node, gen, slot }
+                    }
+                    Err(e) => {
+                        eprintln!("MIDI strip {node} · {}: {e:#}", id.as_str());
+                        Lv2Response::LoadFailed { node, gen }
+                    }
+                }
+            ),
             Lv2Request::Load { node, uri, gen } => Some(
                 match load_lv2_slot_hosted(node, uri.as_str(), sample_rate, None) {
                     Some((slot, main)) => {
@@ -1234,17 +1259,22 @@ fn lv2_loader_loop(
                     None
                 }
             }
-            Lv2Request::State { node, uri, gen, state } => Some(
-                match restored_lv2_slot_hosted(node, uri.as_str(), &state, sample_rate) {
-                    Some((slot, main)) => {
-                        if let Some(m) = main {
-                            mains.push((m.slot_id(), node, m));
-                        }
-                        Lv2Response::Restored { node, gen, slot }
+            Lv2Request::State { node, uri, gen, state, initial } => {
+                let restored = restored_lv2_slot_hosted(node, uri.as_str(), &state, sample_rate);
+                let ok = restored.is_some();
+                let slot = restored.or_else(|| {
+                    if initial { load_lv2_slot_hosted(node, uri.as_str(), sample_rate, None) } else { None }
+                }).map(|(slot, main)| {
+                    if let Some(m) = main {
+                        mains.push((m.slot_id(), node, m));
                     }
-                    None => Lv2Response::Refused { node, gen },
-                },
-            ),
+                    slot
+                });
+                Some(match slot {
+                    Some(slot) if ok => Lv2Response::Restored { node, gen, slot },
+                    fallback => Lv2Response::Refused { node, gen, fallback },
+                })
+            }
             Lv2Request::Retire(slot) => {
                 retire_lv2_slot_off_rt(slot, &mut mains);
                 crate::host::trim_heap();
@@ -1831,6 +1861,9 @@ impl Default for TransportPub {
 /// `player_rev`. Copied under `try_lock`, zero allocation.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct PlayerPub {
+    #[serde(flatten)]
+    pub(crate) practice: crate::player::Practice,
+    pub(crate) practice_revision: u64,
     /// A file is loaded.
     pub loaded: bool,
     /// The play-enable (AUM's circular toggle) is on.
@@ -1874,6 +1907,8 @@ pub struct PlayerPub {
 impl Default for PlayerPub {
     fn default() -> Self {
         Self {
+            practice: Default::default(),
+            practice_revision: 0,
             loaded: false,
             enabled: false,
             pending: false,
@@ -2003,7 +2038,7 @@ fn write_lv2_status(g: &mut GraphPub, lv2: &[Lv2Slot], midi_fx: &[MidiFxSlot], l
         }
     }
     for s in midi_fx {
-        if matches!(s.proc, Some(MidiFxProc::Lv2(_))) && g.lv2_loaded.len() < cap {
+        if matches!(s.proc, Some(MidiFxProc::Hosted(_))) && g.lv2_loaded.len() < cap {
             g.lv2_loaded.push(s.node);
         }
     }
@@ -2054,7 +2089,12 @@ struct PlayerFile {
     /// (freed only through the retire ring).
     samples: Arc<[f32]>,
     frames: usize,
+    /// Buffer frames per original second, including any practice stretch.
     file_sr: f64,
+    /// Physical sample rate at which to read the rendered PCM.
+    sample_rate: u32,
+    practice: crate::player::Practice,
+    revision: u64,
     duration: f64,
     /// Play-enable (AUM's circular toggle).
     enabled: bool,
@@ -2074,6 +2114,11 @@ struct PlayerFile {
     seek_from: f64,
     seek_section: Option<Section>,
     seek_fade: gain_ramp::GainRamp,
+    // Preserve continuity when a new render replaces the entire buffer.
+    // The correction decays to zero over the normal declick interval.
+    swap_from: Option<[f32; 2]>,
+    last_frame: [f32; 2],
+    correction: gain_ramp::GainRamp,
     /// The song-clock mapping: file beats ↔ song beats while synced.
     anchor_song_beats: f64,
     anchor_file_beats: f64,
@@ -2342,6 +2387,7 @@ pub struct GraphEngine {
     // zones are NOT matrix rules — a split Keys node's LOW/HIGH ports gate
     // notes by graph wiring (keys_gate).
     matrix: Matrix,
+    switch_edges: crate::matrix::SwitchEdges,
     route_out: Vec<(NodeId, MidiMsg)>,
     // Hosted MIDI-FX units (AUM MIDI strips): the event path source →
     // MIDI-FX → rig input. `apply` queues into the slots at block
@@ -2447,6 +2493,7 @@ pub struct GraphEngine {
     /// Decode thread → audio: one decoded file per `play_file`.
     player_rx: Option<rtrb::Consumer<PlayerData>>,
     player_requests: Option<Arc<AtomicU64>>,
+    practice_requests: Option<Arc<AtomicU64>>,
     /// Audio → host: buffers to free off the audio thread.
     player_back: Option<rtrb::Producer<Arc<[f32]>>>,
     /// Retires waiting while the return ring is full (preallocated).
@@ -2621,6 +2668,7 @@ impl GraphEngine {
             edge_levels: Arc::new(EdgeLevels::new()),
             node_timer: crate::engine_info::NodeTimer::new(),
             matrix,
+            switch_edges: Default::default(),
             route_out: Vec::with_capacity(route_cap),
             midi_fx,
             fx_in: Vec::with_capacity(FX_QUEUE_CAP),
@@ -2661,6 +2709,7 @@ impl GraphEngine {
             player_buf: vec![0.0; 8192 * 2],
             player_rx: None,
             player_requests: None,
+            practice_requests: None,
             player_back: None,
             player_backlog: Vec::with_capacity(8),
             player_dirty: false,
@@ -2702,6 +2751,10 @@ impl GraphEngine {
             plan_dirty: true,
             plan_pdc_dirty: false,
         };
+        // The initial graph needs the same MIDI strip routes as LoadGraph.
+        for i in 0..engine.midi_fx.len() {
+            engine.route_midi_fx(engine.midi_fx[i].node, None);
+        }
         engine.refresh_always_hosted();
         engine.replan_delays(true);
         engine.compile_render_plan();
@@ -2776,7 +2829,7 @@ impl GraphEngine {
 
     fn is_lv2_attached(&self, node: NodeId) -> bool {
         self.lv2.iter().any(|s| s.node == node)
-            || self.midi_fx.iter().any(|s| s.node == node && matches!(s.proc, Some(MidiFxProc::Lv2(_))))
+            || self.midi_fx.iter().any(|s| s.node == node && matches!(s.proc, Some(MidiFxProc::Hosted(_))))
     }
 
     /// Inspect a bound CLAP voice slot's `(level, src_keys, src_hw, rig_device)` in tests.
@@ -2807,6 +2860,14 @@ impl GraphEngine {
         self.lv2_loader_handle = Some(handle);
         self.lv2.reserve(LV2_SLOT_CAP);
         self.lv2_retire_backlog.reserve(LV2_SLOT_CAP);
+        for i in 0..self.graph.nodes.len() {
+            let node = &self.graph.nodes[i];
+            match node.kind {
+                NodeKind::MidiFx { plugin: MidiFxPlugin::Clap { plugin_id } } => self.request_clap_notes(node.id, plugin_id),
+                NodeKind::MidiFx { plugin: MidiFxPlugin::Lv2 { uri } } => self.request_lv2(node.id, uri),
+                _ => {}
+            }
+        }
     }
 
     /// Queue synthetic LV2 requests without starting a loader or opening plugins.
@@ -2820,6 +2881,19 @@ impl GraphEngine {
     }
 
     /// Load `uri` for `node`: on the loader thread when there is one.
+    /// Only the loader may start note workers. A full ring leaves the
+    /// strip in its normal unloaded pass-through state.
+    fn request_clap_notes(&mut self, node: NodeId, id: crate::control::ClapId) {
+        if self.lv2_in_flight.len() >= self.lv2_in_flight.capacity() || self.lv2_in_flight.contains(&node) {
+            return;
+        }
+        let Some(tx) = self.lv2_req.as_mut() else { return };
+        if tx.push(Lv2Request::LoadNotes { node, id, gen: self.lv2_gen }).is_ok() {
+            self.lv2_in_flight.push(node);
+            self.lv2_dirty = true;
+        }
+    }
+
     fn request_lv2(&mut self, node: NodeId, uri: crate::control::Lv2Uri) {
         if let Some(tx) = self.lv2_req.as_mut() {
             if tx.push(Lv2Request::Load { node, uri, gen: self.lv2_gen }).is_ok() {
@@ -2844,12 +2918,36 @@ impl GraphEngine {
         }
     }
 
+    fn request_lv2_state(&mut self, node: NodeId, uri: crate::control::Lv2Uri, state: Vec<u8>, initial: bool) {
+        let gen = self.lv2_gen;
+        if let Some(tx) = self.lv2_req.as_mut() {
+            if tx.push(Lv2Request::State { node, uri, gen, state, initial }).is_err() {
+                self.lv2_state_answers += 1;
+                self.set_lv2_notice(node, Lv2NoticePub::new(node, "STATE NOT RESTORED"));
+            } else if !self.lv2_in_flight.contains(&node) && self.lv2_in_flight.len() < self.lv2_in_flight.capacity() {
+                self.lv2_in_flight.push(node);
+                self.lv2_dirty = true;
+            }
+            return;
+        }
+        self.lv2_state_answers += 1;
+        if let Some((slot, main)) = restored_lv2_slot_hosted(node, uri.as_str(), &state, self.sample_rate) {
+            if let Some(m) = main {
+                self.initial_lv2_mains.push((m.slot_id(), node, m));
+            }
+            self.adopt_restored_lv2(node, gen, slot);
+        } else {
+            if initial { self.request_lv2(node, uri); }
+            self.set_lv2_notice(node, Lv2NoticePub::new(node, "STATE NOT RESTORED"));
+        }
+    }
+
     /// Put a loaded LV2 slot into the render list; an instrument gets the
     /// default MIDI routes (only its rig's device when the rig has one).
     fn attach_lv2(&mut self, slot: Lv2Slot) {
         let node = slot.node;
         if self.is_midi_fx(node) {
-            self.attach_midi_fx_lv2(slot);
+            self.attach_midi_strip(slot);
             return;
         }
         let inst = slot.plugin.is_instrument();
@@ -2997,10 +3095,21 @@ impl GraphEngine {
                     self.lv2_state_answers += 1;
                     self.adopt_restored_lv2(node, gen, slot);
                 }
-                Lv2Response::Refused { node, gen } => {
-                    if gen == self.lv2_gen {
+                Lv2Response::Refused { node, gen, fallback } => {
+                    let live = gen == self.lv2_gen
+                        && matches!(self.graph.node(node).map(|n| &n.kind), Some(NodeKind::Lv2 { .. }));
+                    if live {
                         self.lv2_in_flight.retain(|&n| n != node);
                         self.lv2_dirty = true;
+                        self.set_lv2_notice(node, Lv2NoticePub::new(node, "STATE NOT RESTORED"));
+                    }
+                    if let Some(slot) = fallback {
+                        if live && !self.is_lv2_attached(node) && self.lv2.len() < self.lv2.capacity() {
+                            self.attach_lv2(slot);
+                            self.publish_graph();
+                        } else {
+                            self.retire_lv2(slot);
+                        }
                     }
                     self.lv2_state_answers += 1;
                 }
@@ -3224,10 +3333,11 @@ impl GraphEngine {
         self.audio_in_levels.clone()
     }
 
-    /// Live input state for the status readout: (dropped, starved) counters.
-    #[allow(dead_code)] // query API; the UI reads `audio_in_levels`/get_status instead
-    pub fn audio_in_status(&self, node: NodeId) -> Option<(u64, u64)> {
-        self.audio_in.iter().find(|s| s.node == node).map(|s| (s.dropped, s.starved))
+    /// Dropped frames, starved samples, stretched frames and fill in frames.
+    pub fn audio_in_status(&self, node: NodeId) -> Option<(u64, u64, u64, usize)> {
+        let s = self.audio_in.iter().find(|s| s.node == node)?;
+        let fill = s.consumer.as_ref().map_or(0, |c| c.slots() / 2);
+        Some((s.dropped, s.starved, s.stretched, fill))
     }
 
     /// Attach the file-player channels: `rx` delivers decoded files from the
@@ -3248,6 +3358,10 @@ impl GraphEngine {
         self.player_requests = Some(requests);
     }
 
+    pub(crate) fn set_practice_requests(&mut self, requests: Arc<AtomicU64>) {
+        self.practice_requests = Some(requests);
+    }
+
     fn obsolete_player(&self, id: u64) -> bool {
         self.player_requests.as_ref().is_some_and(|wanted| wanted.load(Ordering::Acquire) != id)
     }
@@ -3266,6 +3380,8 @@ impl GraphEngine {
         let p = self.player.as_ref();
         PlayerPub {
             loaded: p.is_some(),
+            practice: p.map_or_else(Default::default, |p| p.practice),
+            practice_revision: p.map_or(0, |p| p.revision),
             enabled: p.map_or(false, |p| p.enabled),
             pending: p.map_or(false, |p| p.pending),
             paused: p.is_some_and(|p| p.paused),
@@ -3279,7 +3395,7 @@ impl GraphEngine {
             bpm: cfg.bpm,
             eff_bpm: p.map_or(0.0, |p| cfg.ref_bpm(p.duration) as f32),
             duration: p.map_or(0.0, |p| p.duration),
-            source_sample_rate: p.map_or(0, |p| p.file_sr as u32),
+            source_sample_rate: p.map_or(0, |p| p.sample_rate),
             gain: self.player_gain,
             file: p.map_or(0, |p| p.id),
             pos: p.map_or(0.0, |p| (p.pos / p.file_sr).clamp(0.0, p.duration)),
@@ -3300,6 +3416,9 @@ impl GraphEngine {
         let mut p = PlayerFile {
             samples: d.samples,
             file_sr: d.sample_rate.max(1) as f64,
+            sample_rate: d.sample_rate.max(1),
+            practice: Default::default(),
+            revision: 0,
             duration: frames as f64 / d.sample_rate.max(1) as f64,
             frames,
             enabled: d.autoplay,
@@ -3313,6 +3432,9 @@ impl GraphEngine {
             seek_from: 0.0,
             seek_section: None,
             seek_fade: gain_ramp::GainRamp::UNITY,
+            swap_from: None,
+            last_frame: [0.0; 2],
+            correction: gain_ramp::GainRamp::at(0.0),
             anchor_song_beats: 0.0,
             anchor_file_beats: 0.0,
             finished: false,
@@ -3332,6 +3454,34 @@ impl GraphEngine {
         if let Some(old) = old {
             self.retire_player(old.samples);
         }
+    }
+
+    /// Keep the file identity, chart and A/B anchors when a decoder job
+    /// completes. No file load, analysis, allocation or destruction here.
+    fn apply_practice(&mut self, data: PlayerData) {
+        let stale = self.practice_requests.as_ref().is_some_and(|seq| seq.load(Ordering::Acquire) != data.revision);
+        let Some(p) = self.player.as_mut().filter(|p| !stale && p.id == data.id && data.revision > p.revision) else {
+            self.retire_player(data.samples);
+            return;
+        };
+        let seconds = p.pos / p.file_sr;
+        p.frames = data.frames();
+        p.file_sr = if data.practice == Default::default() { f64::from(p.sample_rate) } else { p.frames as f64 / p.duration };
+        p.pos = seconds * p.file_sr;
+        p.section = p.section.and_then(|s| Section::new(p, s.seconds.0, s.seconds.1));
+        p.seek_fade.settle();
+        p.seek_section = None;
+        p.swap_from = (p.enabled && !p.pending && !p.finished).then_some(p.last_frame);
+        p.practice = data.practice;
+        // A sync request racing the render may have landed between UI
+        // validation and this block. Only one time base can be in charge.
+        if p.practice != Default::default() {
+            self.player_cfg.sync = false;
+        }
+        p.revision = data.revision;
+        let old = std::mem::replace(&mut p.samples, data.samples);
+        self.retire_player(old);
+        self.player_dirty = true;
     }
 
     /// File-player play-enable (`Command::SetPlayerEnable`); no file, no change.
@@ -3459,6 +3609,8 @@ impl GraphEngine {
             let Ok(d) = rx.pop() else { break };
             if self.obsolete_player(d.id) {
                 self.retire_player(d.samples);
+            } else if d.revision != 0 {
+                self.apply_practice(d);
             } else {
                 self.load_player(d);
             }
@@ -3497,7 +3649,7 @@ impl GraphEngine {
         } else if cfg.sync {
             bpm / ref_bpm * p.file_sr / sr
         } else {
-            p.file_sr / sr
+            f64::from(p.sample_rate) / sr
         };
         let mut dirty = false;
         for i in 0..frames {
@@ -3575,6 +3727,20 @@ impl GraphEngine {
                     out[ch] = old[ch] + wet * (out[ch] - old[ch]);
                 }
             }
+            if let Some(from) = p.swap_from.take() {
+                p.correction = gain_ramp::GainRamp::at_stereo(from[0] - out[0], from[1] - out[1]);
+                p.correction.set((0.0, 0.0), (gain_ramp::RAMP_S * sr) as u32);
+            }
+            if p.correction.is_ramping() {
+                if pos.is_some() {
+                    let diff = p.correction.tick();
+                    out[0] += diff.0;
+                    out[1] += diff.1;
+                } else {
+                    p.correction.settle();
+                }
+            }
+            p.last_frame = out;
             self.player_buf[i * 2] = out[0];
             self.player_buf[i * 2 + 1] = out[1];
         }
@@ -3910,7 +4076,7 @@ impl GraphEngine {
             let node = self.midi_fx[i].node;
             if self.node_is_sleeping(node) {
                 let pending = !self.midi_fx[i].in_q.is_empty()
-                    || matches!(&self.midi_fx[i].proc, Some(MidiFxProc::Lv2(s)) if s.plugin.has_pending_work());
+                    || matches!(&self.midi_fx[i].proc, Some(MidiFxProc::Hosted(s)) if s.plugin.has_pending_work());
                 if pending {
                     self.wake_node(node);
                 }
@@ -4598,7 +4764,7 @@ impl GraphEngine {
         for fx in &self.midi_fx {
             if !self.always_hosted_nodes.contains(&fx.node)
                 && (!fx.in_q.is_empty()
-                    || matches!(&fx.proc, Some(MidiFxProc::Lv2(s)) if s.plugin.has_pending_work()))
+                    || matches!(&fx.proc, Some(MidiFxProc::Hosted(s)) if s.plugin.has_pending_work()))
             {
                 if let Some(r) = self.graph.node(fx.node).map(|n| n.rig as usize).filter(|&r| r < MAX_RIGS) {
                     active_rigs |= 1u64 << r;
@@ -4708,7 +4874,7 @@ impl GraphEngine {
     /// The LV2 nodes whose instance the loader thread has attached, MIDI
     /// units included.
     pub fn lv2_attached(&self) -> impl Iterator<Item = NodeId> + '_ {
-        let midi_fx = self.midi_fx.iter().filter(|s| matches!(s.proc, Some(MidiFxProc::Lv2(_)))).map(|s| s.node);
+        let midi_fx = self.midi_fx.iter().filter(|s| matches!(s.proc, Some(MidiFxProc::Hosted(_)))).map(|s| s.node);
         self.lv2.iter().map(|s| s.node).chain(midi_fx)
     }
 
@@ -5230,15 +5396,19 @@ impl GraphEngine {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn lv2_worker_pid_for_test(&self, node: NodeId) -> Option<u32> {
+    /// Latches any supervised LV2 or hosted note effect failure, even after a restart.
+    pub(crate) fn had_lv2_failure(&self) -> bool {
+        self.lv2_crash_msg.len != 0
+    }
+
+    pub(crate) fn lv2_worker_pid(&self, node: NodeId) -> Option<u32> {
         self.lv2
             .iter()
             .find(|s| s.node == node)
             .and_then(|s| s.plugin.worker_pid())
             .or_else(|| {
                 self.midi_fx.iter().find(|s| s.node == node).and_then(|s| match &s.proc {
-                    Some(MidiFxProc::Lv2(l)) => l.plugin.worker_pid(),
+                    Some(MidiFxProc::Hosted(l)) => l.plugin.worker_pid(),
                     None => None,
                 })
             })
@@ -5468,7 +5638,8 @@ impl GraphEngine {
     fn apply_midi_fx_param(&mut self, node: NodeId, param: ParamId, v: f32) -> bool {
         let Some(i) = self.midi_fx.iter().position(|s| s.node == node) else { return false };
         let v = v.clamp(0.0, 1.0);
-        if param == P_MIDIFX_SEMI && matches!(self.midi_fx[i].proc, None) {
+        if param == P_MIDIFX_SEMI && self.graph.node(node).is_some_and(|n|
+            matches!(n.kind, NodeKind::MidiFx { plugin: MidiFxPlugin::Builtin { .. } })) {
             let semis = ((v * 2.0 - 1.0) * MIDIFX_SEMI_MAX as f32).round() as i8;
             if semis != self.midi_fx[i].semis {
                 self.release_all(node);
@@ -5481,14 +5652,14 @@ impl GraphEngine {
         // moves, everything held through the unit is released first
         // (rule 41; found by `midifx-test`: a note-off at the new pitch left
         // the old one sounding).
-        let moves = matches!(&self.midi_fx[i].proc, Some(MidiFxProc::Lv2(s))
+        let moves = matches!(&self.midi_fx[i].proc, Some(MidiFxProc::Hosted(s))
             if s.plugin.control_normalized(param as usize).is_some_and(|cur| (cur - v).abs() > 1e-4));
         if moves {
             self.release_all(node);
         }
         let slot = &mut self.midi_fx[i];
         match &mut slot.proc {
-            Some(MidiFxProc::Lv2(s)) => s.plugin.set_control_normalized(param as usize, v),
+            Some(MidiFxProc::Hosted(s)) => s.plugin.set_control_normalized(param as usize, v),
             _ => match slot.pending.iter_mut().find(|(p, _)| *p == param) {
                 Some(e) => e.1 = v,
                 None => {
@@ -5501,10 +5672,10 @@ impl GraphEngine {
         true
     }
 
-    /// A loaded MIDI-only LV2 plugin takes its node's place in the event
+    /// A loaded MIDI-only plugin takes its node's place in the event
     /// path. The note-off path of everything held changes with it, so the
     /// unit releases (rule 41); parked knob values replay (rule 113).
-    fn attach_midi_fx_lv2(&mut self, slot: Lv2Slot) {
+    fn attach_midi_strip(&mut self, slot: Lv2Slot) {
         let node = slot.node;
         if !slot.plugin.is_midi_fx() || !self.midi_fx.iter().any(|s| s.node == node) {
             eprintln!("midi-fx node {node}: {} is not a MIDI unit", slot.plugin.uri());
@@ -5513,13 +5684,16 @@ impl GraphEngine {
         }
         self.release_all(node);
         let Some(i) = self.midi_fx.iter().position(|s| s.node == node) else { return };
+        // The queued sweep belonged to the previous processor. The freshly
+        // activated plugin never saw the corresponding attacks.
+        self.midi_fx[i].in_q.clear();
         let mut slot = slot;
         for k in 0..self.midi_fx[i].pending.len() {
             let (param, v) = self.midi_fx[i].pending[k];
             slot.plugin.set_control_normalized(param as usize, v);
         }
         self.midi_fx[i].pending.clear();
-        if let Some(MidiFxProc::Lv2(old)) = self.midi_fx[i].proc.replace(MidiFxProc::Lv2(slot)) {
+        if let Some(MidiFxProc::Hosted(old)) = self.midi_fx[i].proc.replace(MidiFxProc::Hosted(slot)) {
             self.retire_lv2(old);
         }
     }
@@ -5534,6 +5708,9 @@ impl GraphEngine {
         use crate::lv2::FxOutEvent;
         for i in 0..self.midi_fx.len() {
             let node = self.midi_fx[i].node;
+            if self.midi_fx[i].overflow {
+                self.release_all(node);
+            }
             self.fx_in.clear();
             self.fx_out.clear();
             {
@@ -5561,11 +5738,15 @@ impl GraphEngine {
                 }
             } else {
             match &mut slot.proc {
-                Some(MidiFxProc::Lv2(s)) => {
+                Some(MidiFxProc::Hosted(s)) => {
                     for &ev in self.fx_in.iter() {
                         s.plugin.send_midi(ev);
                     }
                     s.plugin.process(&[], &mut [], frames);
+                    if s.plugin.take_note_release() {
+                        self.release_all(node);
+                        continue;
+                    }
                     s.plugin.read_midi_out(&mut self.fx_out);
                 }
                 None => {
@@ -5641,9 +5822,9 @@ impl GraphEngine {
                 let mut wake = false;
                 if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
                     if is_on {
-                        s.note_on(note, m.data[1] as f64 / 127.0);
+                        s.note_on_ch(note, m.data[1] as f64 / 127.0, m.channel);
                     } else {
-                        s.note_off(note);
+                        s.note_off_ch(note, m.channel);
                     }
                     wake = is_on || live;
                 }
@@ -6078,6 +6259,25 @@ impl GraphEngine {
         }
     }
 
+    /// Read the processor's actual switch. No UI, plugin calls or allocation
+    /// on the audio thread. An unready plugin cannot safely be toggled.
+    fn rack_switch(&self, node: NodeId, param: ParamId, target: CcTarget) -> Option<bool> {
+        if let Some(s) = self.voices.iter().find(|s| s.node == node) {
+            return (target == CcTarget::PluginParam).then(|| s.voice.switch_value(param)).flatten();
+        }
+        if let Some(s) = self.dsp.iter().find(|s| s.node == node) {
+            return s.proc.switch_value(dsp_native_param(&s.kind, param)?);
+        }
+        if let Some(s) = self.audio_in.iter().find(|s| s.node == node) {
+            return (param == P_AUDIO_IN_MONITOR).then_some(s.monitor);
+        }
+        let lv2 = self.lv2.iter().find(|s| s.node == node).or_else(|| {
+            let fx = self.midi_fx.iter().find(|s| s.node == node)?;
+            match fx.proc.as_ref()? { MidiFxProc::Hosted(s) => Some(s) }
+        })?;
+        lv2.plugin.control_normalized(param as usize).map(|v| v >= 0.5)
+    }
+
     /// Apply an engine-level knob/parameter change (shared by `Command::SetParam`
     /// and `CcTarget::Knob` CC bindings). Allocation-free.
     fn apply_engine_param(&mut self, node: NodeId, param: ParamId, value: f64) -> bool {
@@ -6255,9 +6455,9 @@ impl GraphEngine {
         if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
             if source_accepted(s, source) {
                 if on {
-                    s.note_on(out, vel);
+                    s.note_on_ch(out, vel, m.channel);
                 } else {
-                    s.note_off(out);
+                    s.note_off_ch(out, m.channel);
                 }
                 wake = on || zone.live;
             }
@@ -6333,15 +6533,23 @@ impl GraphEngine {
         });
     }
 
-    /// Note-off for all 128 notes on one instrument (voice or LV2).
+    /// Release each key on the channel on which it was started. Sending a
+    /// blind sweep of 128 channel-zero messages would miss other channels
+    /// and could fill the plugin's bounded event queue.
     fn release_instrument(&mut self, dest: NodeId) {
+        fn release(held: [u128; 16], mut off: impl FnMut(u8, u8)) {
+            for (ch, mut mask) in held.into_iter().enumerate() {
+                while mask != 0 {
+                    off(mask.trailing_zeros() as u8, ch as u8);
+                    mask &= mask - 1;
+                }
+            }
+        }
         if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
-            for n in 0..128u16 { s.voice.note_off(n); }
-            s.clear_held_notes();
+            release(s.held_notes, |key, ch| s.note_off_ch(key, ch));
         }
         if let Some(s) = self.lv2.iter_mut().find(|s| s.node == dest) {
-            for n in 0..128u8 { s.plugin.note_off(n); }
-            s.clear_held_notes();
+            release(s.held_notes, |key, ch| s.note_off_ch(key, ch));
         }
         if self.is_midi_fx(dest) {
             let Some(fx) = self.midi_fx.iter_mut().find(|s| s.node == dest) else { return };
@@ -6351,10 +6559,16 @@ impl GraphEngine {
                 fx.releasing = true;
                 // Own queue: never-delivered events die here.
                 fx.in_q.clear();
-                // All-notes-off INTO the plugin: the queue is capped, and
-                // 128 events fit (FX_QUEUE_CAP = 256), so this never drops.
-                for note in 0..128u8 {
-                    fx.queue(MidiMsg::note_off(0, note, 0));
+                fx.overflow = false;
+                // CLAP reset is delivered on the worker audio thread. It
+                // clears a latch/arp and all note ids on every channel.
+                let reset = match &mut fx.proc {
+                    Some(MidiFxProc::Hosted(slot)) => slot.plugin.reset_notes(),
+                    None => false,
+                };
+                if !reset {
+                    for channel in 0..16 { fx.queue(MidiMsg::cc(channel, 123, 0)); }
+                    for note in 0..128u8 { fx.queue(MidiMsg::note_off(0, note, 0)); }
                 }
                 // Downstream: every instrument the unit feeds, by rule
                 // index (allocation-free), enabled or not — a just-disabled
@@ -6398,6 +6612,10 @@ impl GraphEngine {
         }
         for fx in self.midi_fx.iter_mut() {
             fx.in_q.clear();
+            fx.overflow = false;
+            if let Some(MidiFxProc::Hosted(slot)) = fx.proc.as_mut() {
+                if slot.plugin.reset_notes() { continue; }
+            }
             for ch in 0..16 {
                 fx.queue(MidiMsg::cc(ch, 64, 0));
                 fx.queue(MidiMsg::cc(ch, 123, 0));
@@ -6461,9 +6679,9 @@ impl GraphEngine {
             let mut wake = false;
             if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
                 if on {
-                    s.note_on(note, vel as f64);
+                    s.note_on_ch(note, vel as f64, 0);
                 } else {
-                    s.note_off(note);
+                    s.note_off_ch(note, 0);
                 }
                 wake = on || live;
             }
@@ -6495,6 +6713,10 @@ impl GraphEngine {
     }
 
     fn apply(&mut self, cmd: Command) {
+        self.apply_with_patches(cmd, &mut []);
+    }
+
+    fn apply_with_patches(&mut self, cmd: Command, patches: &mut [crate::control::Lv2Patch]) {
         if matches!(cmd, Command::AddNode { .. } | Command::LoadGraph { .. } | Command::LoadRigs { .. }) {
             self.drain_voice_msgs();
         }
@@ -6549,8 +6771,10 @@ impl GraphEngine {
                         if let Some(n) = self.graph.node(id) {
                             self.midi_fx.push(midi_fx_slot(n));
                         }
-                        if let MidiFxPlugin::Lv2 { uri } = plugin {
-                            self.request_lv2(id, *uri);
+                        match plugin {
+                            MidiFxPlugin::Lv2 { uri } => self.request_lv2(id, *uri),
+                            MidiFxPlugin::Clap { plugin_id } => self.request_clap_notes(id, *plugin_id),
+                            MidiFxPlugin::Builtin { .. } => {}
                         }
                         self.setup_midi_fx(id, wire);
                     }
@@ -6593,7 +6817,7 @@ impl GraphEngine {
                 }
                 if let Some(i) = self.midi_fx.iter().position(|s| s.node == id) {
                     let slot = self.midi_fx.remove(i);
-                    if let Some(MidiFxProc::Lv2(s)) = slot.proc {
+                    if let Some(MidiFxProc::Hosted(s)) = slot.proc {
                         self.retire_lv2(s);
                     }
                     // Notes of the removed unit are released; its rules go
@@ -6709,24 +6933,7 @@ impl GraphEngine {
             Command::LoadLv2State { node, state } => {
                 let Some(NodeKind::Lv2 { uri }) = self.graph.node(node).map(|n| n.kind.clone()) else { return };
                 self.wake_node(node);
-                let gen = self.lv2_gen;
-                if let Some(tx) = self.lv2_req.as_mut() {
-                    if tx.push(Lv2Request::State { node, uri, gen, state }).is_err() {
-                        eprintln!("lv2 loader queue full: state for node {node} dropped");
-                    } else if !self.lv2_in_flight.contains(&node)
-                        && self.lv2_in_flight.len() < self.lv2_in_flight.capacity()
-                    {
-                        self.lv2_in_flight.push(node);
-                        self.lv2_dirty = true;
-                    }
-                    return;
-                }
-                if let Some((slot, main)) = restored_lv2_slot_hosted(node, uri.as_str(), &state, self.sample_rate) {
-                    if let Some(m) = main {
-                        self.initial_lv2_mains.push((m.slot_id(), node, m));
-                    }
-                    self.adopt_restored_lv2(node, gen, slot);
-                }
+                self.request_lv2_state(node, uri, state, false);
             }
             Command::ProgramChange { node, program } => {
                 let program = program.min(127);
@@ -6738,7 +6945,9 @@ impl GraphEngine {
                     self.wake_node(node);
                 }
             }
+            Command::LoadSession { patch, mut lv2 } => self.apply_with_patches(patch.into_command(), &mut lv2),
             Command::LoadGraph { graph } => {
+                self.switch_edges.clear();
                 self.arp_taken = [crate::control::EdgeId::MAX; 8];
                 // Rare structural op (template load): rebuild graph, DSP, voice
                 // mapping, and MIDI matrix. Allocates — acceptable off the hot
@@ -6766,7 +6975,7 @@ impl GraphEngine {
                     .collect();
                 self.audio_in = build_audio_in_slots(&self.graph);
                 while let Some(slot) = self.midi_fx.pop() {
-                    if let Some(MidiFxProc::Lv2(s)) = slot.proc {
+                    if let Some(MidiFxProc::Hosted(s)) = slot.proc {
                         self.retire_lv2(s);
                     }
                 }
@@ -6839,8 +7048,15 @@ impl GraphEngine {
                 for i in 0..self.graph.nodes.len() {
                     let id = self.graph.nodes[i].id;
                     match self.graph.nodes[i].kind {
-                        NodeKind::Lv2 { uri } => self.request_lv2(id, uri),
+                        NodeKind::Lv2 { uri } => {
+                            if let Some((_, _, data)) = patches.iter_mut().find(|(n, u, _)| *n == id && *u == uri) {
+                                self.request_lv2_state(id, uri, std::mem::take(data), true);
+                            } else {
+                                self.request_lv2(id, uri);
+                            }
+                        }
                         NodeKind::MidiFx { plugin: MidiFxPlugin::Lv2 { uri } } => self.request_lv2(id, uri),
+                        NodeKind::MidiFx { plugin: MidiFxPlugin::Clap { plugin_id } } => self.request_clap_notes(id, plugin_id),
                         _ => {}
                     }
                 }
@@ -6874,7 +7090,7 @@ impl GraphEngine {
                 // node-id order, matrix), then bind each rig's
                 // instruments to its MIDI device. Allocates — off the hot path.
                 let merged = crate::control::merge_rigs(&rigs);
-                self.apply(Command::LoadGraph { graph: merged });
+                self.apply_with_patches(Command::LoadGraph { graph: merged }, patches);
                 for (i, rig) in rigs.iter().enumerate() {
                     let tag = i.min(u8::MAX as usize) as u8;
                     if let Some(dev) = rig.midi_device {
@@ -7245,6 +7461,33 @@ impl GraphEngine {
                     let norm = mapping.map_or(m.data[1] as f64 / 127.0, |b| b.scale.norm(m.data[1]));
                     let live = zone_of(&self.rig_zones, &self.graph, dest).live;
                     let rest = at_rest(&m);
+                    if let Some(binding) = mapping.filter(|b| b.scale.toggle) {
+                        if !self.switch_edges.press(source, dest, m.data[0], m.data[1])
+                            || !matches!(binding.target, CcTarget::Knob | CcTarget::PluginParam)
+                            || (!live && !self.graph.is_bus(dest))
+                        {
+                            continue;
+                        }
+                        let param = binding.param;
+                        let target = binding.target;
+                        let Some(current) = self.rack_switch(dest, param, target) else { continue };
+                        let on = !current;
+                        let value = f64::from(u8::from(on));
+                        if is_clap_node {
+                            let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) else { continue };
+                            if !source_accepted(s, source) || s.voice.remaining_rt_capacity() == 0
+                                || s.voice.set_param_normalized_rt(param, value).is_none() {
+                                continue;
+                            }
+                            self.wake_node(dest);
+                        } else if !self.apply_engine_param(dest, param, value) {
+                            continue;
+                        }
+                        let _ = self.drain.switches.push(crate::control::SwitchChange { node: dest, param, target, on });
+                        #[cfg(test)]
+                        self.cc_log.push((dest, param, value));
+                        continue;
+                    }
                     if let Some(CcMapping { target: CcTarget::ChannelPressure, scale, .. }) = mapping {
                         if !live && rest && self.node_is_sleeping(dest) {
                             continue;
@@ -7442,6 +7685,7 @@ impl GraphEngine {
                 }
             }
             Command::MatrixCcMap { source, dest, cc, param, target, scale } => {
+                self.switch_edges.press(source, dest, cc, 0);
                 let changed = match param {
                     Some(p) => match self
                         .matrix
@@ -7517,7 +7761,7 @@ impl GraphEngine {
                     self.player_cfg.loop_on = v;
                 }
                 if let Some(v) = sync {
-                    self.player_cfg.sync = v;
+                    self.player_cfg.sync = v && self.player.as_ref().is_none_or(|p| p.practice == Default::default());
                 }
                 if let Some(v) = beats {
                     self.player_cfg.beats = v.max(0.0);
@@ -7731,6 +7975,7 @@ impl GraphEngine {
             consumer.pop_entire_slice(&mut s.raw[..k]).expect("k <= slots");
             if stretch {
                 s.raw.copy_within(k - 2..k, k);
+                s.stretched += 1;
             } else if k < n2 {
                 // A disconnected input must not hold its last DC sample
                 // indefinitely. Fade the partial block to silence.
@@ -8814,6 +9059,9 @@ pub(crate) mod bench;
 pub use bench::bench;
 pub mod analysis_test;
 pub mod setlist_test;
+pub mod soak;
+mod strip_test;
+pub use strip_test::midifx_test;
 pub mod setlist_switch_test;
 pub(crate) mod gain_ramp;
 mod balance;
@@ -10533,6 +10781,7 @@ mod tests {
         engine.fill_audio_in(8);
         assert_eq!(&engine.audio_in[0].raw[..16], &pair.repeat(8), "one missing frame is held");
         assert_eq!(engine.audio_in[0].starved, 10);
+        assert_eq!(engine.audio_in_status(node), Some((0, 10, 1, 0)));
     }
 
     #[test]
@@ -11622,7 +11871,7 @@ pub fn metro_test() -> anyhow::Result<()> {
 /// the instrument must receive the transposed pitch, a knob value sent while
 /// the plugin still loads must apply (rule 113), and a key released after the
 /// knob moved must leave nothing sounding (rule 41).
-pub fn midifx_test() -> anyhow::Result<()> {
+fn midifx_vitalium_test() -> anyhow::Result<()> {
     use crate::control::{command_bus, name_bytes, Command, Graph, Lv2Uri, MidiFxPlugin, NodeKind, PortKind, PortRef};
     use crate::matrix::SourceId;
     const TRANSPOSE: &str = "http://kxstudio.sf.net/carla/plugins/miditranspose";
@@ -14206,6 +14455,65 @@ mod idle_sleep_tests {
     }
 
     #[test]
+    fn saved_lv2_patch_queues_one_initial_request_and_keeps_later_changes_separate() {
+        use crate::control::{command_bus, name_bytes, Command, Graph, Lv2Uri, NodeKind, Rig, SessionGraph};
+        let uri = Lv2Uri::new("urn:distrho:vitalium");
+        for multi in [false, true] {
+            let mut g = Graph::default();
+            let id = g.add_node(NodeKind::Lv2 { uri }, name_bytes("Synth"));
+            let second = g.add_node(NodeKind::Lv2 { uri }, name_bytes("Unpatched"));
+            let patch = if multi {
+                SessionGraph::Rigs { rigs: vec![Rig::new("Saved", g, Some(2))], active: 0 }
+            } else {
+                SessionGraph::Single(g)
+            };
+            let (mut bus, drain) = command_bus();
+            let mut engine = super::GraphEngine::new(Graph::default(), drain, 48000.0, vec![]);
+            let (tx, mut requests) = rtrb::RingBuffer::new(8);
+            engine.lv2_req = Some(tx);
+            assert!(bus.send(Command::LoadSession { patch, lv2: vec![(id, uri, vec![1, 2, 3])] }));
+            let mut buffer = [0.; 512];
+            engine.render(&mut buffer, 2);
+            assert!(engine.has_lv2_in_flight());
+            assert!(matches!(requests.pop(), Ok(super::Lv2Request::State {
+                node, state, initial: true, ..
+            }) if node == id && state == [1, 2, 3]));
+            assert!(matches!(requests.pop(), Ok(super::Lv2Request::Load { node, .. }) if node == second));
+            assert!(requests.pop().is_err(), "never start a throwaway default instance before a saved patch");
+            assert!(bus.send(Command::LoadLv2State { node: id, state: vec![4] }));
+            engine.render(&mut buffer, 2);
+            assert!(matches!(requests.pop(), Ok(super::Lv2Request::State {
+                node, state, initial: false, ..
+            }) if node == id && state == [4]));
+        }
+    }
+
+    #[test]
+    fn refused_lv2_startup_reports_failure_and_retains_a_playable_instance() {
+        use crate::control::{command_bus, name_bytes, Command, Graph, Lv2Uri, NodeKind, SessionGraph};
+        let (dir, plugin) = crate::lv2::ui::build_fixture_bundle("refused-state").unwrap();
+        let uri = Lv2Uri::new(&plugin);
+        let mut g = Graph::default();
+        let id = g.add_node(NodeKind::Lv2 { uri }, name_bytes("Gain"));
+        let (mut bus, drain) = command_bus();
+        let mut engine = super::GraphEngine::new(Graph::default(), drain, 48000.0, vec![]);
+        engine.spawn_lv2_loader();
+        assert!(bus.send(Command::LoadSession { patch: SessionGraph::Single(g), lv2: vec![(id, uri, vec![5])] }));
+        let mut buffer = [0.; 512];
+        for _ in 0..400 {
+            engine.render(&mut buffer, 2);
+            if !engine.has_lv2_in_flight() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(engine.lv2_states(), (1, 0));
+        assert!(engine.lv2_worker_pid(id).is_some());
+        assert!(engine.lv2_notices.iter().any(|e| e.node == id && e.as_str() == "STATE NOT RESTORED"));
+        drop(engine);
+        crate::lv2::remove_bundle(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn engine_sandboxed_lv2_recovers_from_segv_and_publishes_notice() {
         use crate::control::{
             command_bus, name_bytes, AudioInChannel, Command, Graph, Lv2Uri, NodeKind, PortKind, PortRef,
@@ -14234,10 +14542,11 @@ mod idle_sleep_tests {
 
         bus.send(Command::LoadGraph { graph: g });
         let mut buf = vec![0.0f32; 256 * 2];
+        assert!(!engine.had_lv2_failure());
         let mut pid1 = None;
         for _ in 0..200 {
             engine.render(&mut buf, 2);
-            if let Some(p) = engine.lv2_worker_pid_for_test(lv2) {
+            if let Some(p) = engine.lv2_worker_pid(lv2) {
                 pid1 = Some(p);
                 break;
             }
@@ -14277,7 +14586,7 @@ mod idle_sleep_tests {
                     badge = entry.as_str().to_string();
                 }
             }
-            if let Some(p) = engine.lv2_worker_pid_for_test(lv2) {
+            if let Some(p) = engine.lv2_worker_pid(lv2) {
                 if p != pid1 && !badge.is_empty() {
                     pid2 = Some(p);
                     break;
@@ -14287,6 +14596,7 @@ mod idle_sleep_tests {
         }
         let pid2 = pid2.expect("LV2 worker must restart with a new PID after SIGSEGV");
         assert_ne!(pid2, pid1);
+        assert!(engine.had_lv2_failure(), "a recovered crash must still invalidate a live-input run");
         assert_eq!(badge, "RESTARTED (SIGSEGV)");
 
         feed(&mut data_tx);

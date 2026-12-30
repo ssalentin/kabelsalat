@@ -54,9 +54,21 @@ mod transport;
 mod ui;
 mod vst3;
 
-const MODES: &str = "app [--headless], sandbox-test, analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test, audio-out-test, monitor-latency-test, midi-test, host-test, ui-demo, mcp [--attach], send, song-build <description.json> [--check | --replace], setlist-check <package.ksalat|package.ksalat-song> [--portable], song-compress [--dry-run] [<package.ksalat-song>...], session-test, engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test, main-controls-test, many-voices-test, arp-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, send-test, lv2-async-test, editor-test [plugin-id...]";
+const MODES: &str = "app [--headless], sandbox-test, live-input-test (--dexed | --session PATH --midi PATH --device-id N [--compare-breath]) --backend pipewire|alsa|jack [--device NAME] [--buffer FRAMES] [--seconds N], analysis-test [--save <dir>], audio-doctor [--json], audio-test, audio-backend-test, audio-in-test [--source NAME --sink NAME], audio-out-test, monitor-latency-test, midi-test, capture-midi --port FULL_NAME --seconds N, host-test, ui-demo, mcp [--attach | --reference], send, song-build <description.json> [--check | --replace], setlist-check <package.ksalat|package.ksalat-song> [--portable], song-compress [--dry-run] [<package.ksalat-song>...], session-test, stage-soak <new-directory> [--seconds N] [--backend pipewire|jack|alsa] [--device NAME], engine-bench [--json] [--reps N] [part...], ui-bench [frames] [scene...] [--json], session-load-bench (--builtin | <package.ksalat>...) [--rounds N] [--json], startup-bench [--with-plugins] [--json], capture-test, player-test, lv2-test, lv2-ui-test [uri...], lv2-host-test, lv2-voice-test, lv2-engine-test, metro-test, transport-test, clock-test, cc-map-test, clap-scan-test, scan-vst3 <bundle-path>, vst3-test [cid...], edge-level-test, lv2-instrument-test, lv2-instrument-engine-test, midifx-test [--clap|--lv2], main-controls-test, many-voices-test, arp-test, preset-test, state-race-test [seconds] [patch.fxp...], add-node-test, mono-master-test, multi-rig-test, multi-rig-load-test, rig-mix-test, setlist-test, setlist-switch-test, send-test, lv2-async-test, editor-test [plugin-id...]";
 
 fn main() -> anyhow::Result<()> {
+    // Bench capture writes channel data only to the requesting pipe.
+    // It does not initialize the application or open audio devices.
+    if std::env::args_os().nth(1).is_some_and(|m| m == "capture-midi") {
+        return ui::live_input::capture::run(std::env::args().skip(2));
+    }
+    // Schema export works even on a build host without a desktop or home.
+    if std::env::args_os().nth(1).is_some_and(|m| m == "mcp")
+        && std::env::args_os().skip(2).any(|a| a == "--reference")
+    {
+        anyhow::ensure!(std::env::args_os().len() == 3, "usage: kabelsalat mcp --reference");
+        return mcp::print_reference();
+    }
     plugin_window::ensure_x11_egl_platform();
     plugin_dirs::init();
     config::init();
@@ -82,6 +94,7 @@ fn run() -> anyhow::Result<()> {
         "midi-test" => midi::run_test(),
         "host-test" => host::run_test(),
         "sandbox-test" => host::run_sandbox_test(),
+        "live-input-test" => ui::live_input::run(std::env::args().skip(2)),
         "plugin-worker" => {
             let shm_fd: i32 = std::env::args()
                 .nth(2)
@@ -154,7 +167,7 @@ fn run() -> anyhow::Result<()> {
         "edge-level-test" => engine::edge_level_test(),
         "lv2-instrument-test" => lv2::instrument_test(),
         "lv2-instrument-engine-test" => engine::lv2_instrument_engine_test(),
-        "midifx-test" => engine::midifx_test(),
+        "midifx-test" => engine::midifx_test(std::env::args().nth(2).as_deref()),
         "lv2-async-test" => engine::lv2_async_test(),
         "add-node-test" => engine::add_node_test(),
         "many-voices-test" => engine::many_voices_test(),
@@ -163,12 +176,13 @@ fn run() -> anyhow::Result<()> {
         "multi-rig-test" => engine::multi_rig_test(),
         "rig-mix-test" => engine::rig_mix_test(),
         "setlist-test" => engine::setlist_test::run(),
+        "stage-soak" => engine::soak::run(std::env::args().skip(2)),
         "setlist-switch-test" => engine::setlist_switch_test::run(),
         "send-test" => engine::send_test(),
         "multi-rig-load-test" => engine::multi_rig_load_test(),
         "cc-map-test" => engine::cc_map_test(),
         "main-controls-test" => engine::main_controls_test(),
-        "audio-in-test" => audio_in::run_test(),
+        "audio-in-test" => audio_in::run_test(std::env::args().skip(2)),
         "audio-out-test" => audio_out::run_test(),
         "hotplug-test" => audio_recover::run_test(),
         "stage-out-test" => out_routes::run_stage_test(),

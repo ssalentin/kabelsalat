@@ -9,7 +9,8 @@ name: Bench tests
 # without a valid section still gets an issue, asking for the steps).
 # `bench-check` runs only on release PRs (`release-*`) and runs
 # `bench.py gate`, failing while any `bench` or `bench-failed` issue is open
-# (matching prepare-release.yml).
+# (matching prepare-release.yml). From 1.0 it also verifies hardware
+# evidence, the issue queue and the release PR links against the merge tree.
 #
 # The merge job runs on pull_request_target so a fork's PR can open the
 # issue too. It checks out main, never the PR's head, and reads the PR's
@@ -47,12 +48,19 @@ jobs:
       issues: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A full history proves that the tested source is an ancestor.
+          fetch-depth: ${{ startsWith(github.head_ref, 'release-0.') && 1 || 0 }}
       - name: The parser reads real PR bodies
         run: python3 scripts/ci/bench.py --selftest
       - name: Every merged change is tested on real hardware
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci/bench.py gate
+      - name: Verify the live set and release links from 1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/stage_gate.py check --pr
 
   issue:
     name: bench-issue

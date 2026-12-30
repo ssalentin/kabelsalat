@@ -460,7 +460,7 @@ impl DemoApp {
                             }
                             ui.add(egui::Spinner::new().size(14.0).color(theme::INK_2));
                         } else if theme::chip_button(ui, "Measure", false)
-                            .on_hover_text("Play 4 short test chirps through your output and listen on your input")
+                            .on_hover_text("Play 4 short recorded taps and measure their return through your input")
                             .clicked()
                         {
                             start_latency = true;

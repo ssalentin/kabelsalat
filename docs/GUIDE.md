@@ -52,6 +52,7 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Run the show from a pedal](#run-the-show-from-a-pedal)
   - [Permanent settings and Show controls](#permanent-settings-and-show-controls)
   - [Play along with a backing track](#play-along-with-a-backing-track)
+  - [Change speed and key in Show](#change-speed-and-key-in-show)
   - [Keep audio with a session](#keep-audio-with-a-session)
   - [Choose library folders](#choose-library-folders)
   - [Unplug and replug mid-show](#unplug-and-replug-mid-show)
@@ -63,6 +64,11 @@ for scope and design principles. Press **?** in the app for every keyboard short
   - [Control kabelsalat from your AI agent (MCP)](#control-kabelsalat-from-your-ai-agent-mcp)
 
 ## Find your way around
+
+Press **Ctrl+K** to navigate with the keyboard. Use **Tab** and **Shift+Tab**
+to move the focus ring and **Enter** to operate the focused control.
+**Ctrl+Tab** flips the rack in this mode. **Ctrl+K** restores the playing
+shortcuts. See [keyboard commands and screen reader support](ACCESSIBILITY.md).
 
 ### Navigate racks, sessions and plugins
 
@@ -206,6 +212,13 @@ jack to cycle its jacket color within its family palette (warm for audio, cool
 for MIDI) or unplug all cables on that jack. Adjust **Cable opacity** and
 **Cable tension** from the back panel or **Settings → Display**.
 
+For keyboard patching, press **Ctrl+K**, then **Ctrl+9** and **Ctrl+Tab**.
+Move to the output with **Tab**, press **Enter**, then select a compatible
+input and press **Enter** again. The light outline shows keyboard focus.
+MIDI cables have short dark bands. Audio cables are smooth.
+
+![Keyboard navigation on the rack back with a focused unit and traced connections](shots/keyboard-patching.png)
+
 Right-click any unit plate on the front or back for its context menu:
 **Bypass / Enable** (**Ctrl+E**), **Duplicate unit** (**Ctrl+D**, including
 parameters and plugin state), **Initialize parameters**, **Randomize
@@ -307,11 +320,24 @@ bindings. Save the full session to keep macros that span racks.
 
 ### Put MIDI effects in front of an instrument
 
-A **MIDI strip** sits between Keys and an instrument: either the built-in
-**MIDI transpose** or any installed LV2 MIDI effect (arpeggiators, chord tools,
-filters — choose *Add MIDI strip* in **Plugins**). Its main parameters appear on
-the unit face, support MIDI learn, and safely release held notes when parameters
-change. Agents add them with `patch` (`action: "add_node", kind: "midi_fx"`).
+A **MIDI strip** processes notes between Keys and an instrument. In **Plugins**
+choose **Add MIDI strip** on the built-in **MIDI transpose**, a compatible LV2
+MIDI effect or a CLAP note effect. CLAP strips need one note input, one note
+output, no audio ports and CLAP notes or MIDI 1 on each port. A plugin that
+also processes audio belongs in an audio chain.
+
+Adding a strip to a connected rack puts it between Keys and the instruments.
+For a custom route, patch Keys to the strip and its output to your instrument.
+The strip’s main controls appear on its face and accept MIDI learn. Changing the route, bypassing or
+removing the strip releases the notes that travelled through it. Save the rack
+to keep the plugin selection and settings. The destination machine needs the
+same plugin installed.
+
+![A CLAP MIDI strip between Keys and two pianos, with CC 80 on Delay A’s ping-pong switch](shots/clap-midi-strip.png)
+
+For MCP, inspect `midi_fx` and pass the chosen `plugin_id` (CLAP) or `uri`
+(LV2) to `patch` with `action="add_node"` and `kind="midi_fx"`. Use the
+parameter IDs returned by `inspect` once the worker has loaded.
 
 <p align="center"><img src="shots/midi-strip.png" width="85%" alt="The rack with a Transpose MIDI strip between Keys and the instruments"/></p>
 
@@ -502,6 +528,19 @@ Drag knobs vertically (**Shift** for 10× fine control, double-click to reset).
 Hovering shows physical units (`Hz`, `ms`, `dB`, `%`, semitones); right-click a
 knob to type an exact value (`440 Hz`, `250 ms`, `-6 dB`, `75%`) or press
 **Learn** and move a hardware controller to bind a MIDI CC.
+
+For a two-state control such as **PING** on Delay, open the mapped control’s
+menu and choose **Switch mode**. **Latching** follows the sender, with 0–63
+off and 64–127 on. **Toggle** suits a momentary footswitch. Press once to
+change the current state and release below 64 to arm the next press. Holding
+the pedal down or sending another high value leaves the switch alone. Use
+the full CC range. The choice lives with the mapping in the saved session.
+MCP clients can pass `toggle=true` to `route_midi` with `action="set_cc_map"`.
+
+A continuous knob drag makes one undo step. **Ctrl+Z** restores the previous
+value on the running sound. The backing track, held keys and effect tails
+keep going. This applies to live parameter edits. Structural changes such as
+replacing a rack can still reload instruments.
 
 Binary parameters (two-state switches) render as **buttons** on unit faces and
 can be bound to controller buttons or foot switches (`>= 64` = on, `< 64` = off).
@@ -1148,7 +1187,7 @@ Show uses the first two macros on each selected rack in their stored order. Drag
 
 1. In **Settings → Show**, use **Learn** for Next/Previous song and part and for **Next sound · 1** through **4**. Use momentary pads or buttons. A Note On, a CC rising to 64 or above, or a specific Program Change advances the selection. Release before pressing again. The last sound wraps to the first.
 2. Learn **1 · Macro A (CC)** with an absolute fader and **1 · Macro B (CC)** with a knob. Repeat for group 2. Move slowly through the displayed value until the control takes over (within 1.5 MIDI steps). A new target or an on-screen edit requires pickup again. Use distinct CCs. Show consumes these messages before instrument mappings. Settings saves bindings by port. Session bindings take precedence.
-3. For optional feedback, set `KABELSALAT_SHOW_OUTPUT` to one exact MIDI output port name before launching the app. A single connected surface receives changed macro values on the mapped CC and channel (channel 1 for any-channel mappings). Disable MIDI thru back to the input. Restart after reconnecting the output. This sends no pad colours, display text or motor commands.
+3. For optional feedback, set `KABELSALAT_SHOW_OUTPUT` to a unique MIDI output name before launching the app. Leave it unset to send nothing. A connected surface receives the current macro values on the mapped CC and channel (channel 1 for any-channel mappings). The app resends the values when the song or target changes and reconnects automatically, even if ALSA renumbers the port. Duplicate names suspend feedback. Disable MIDI thru on the controller. The app drops one exact returning message within 60 ms on the mapped input. Feedback consists of standard CC messages only.
 
 ![Show with separate keyboard sounds and active rack macro controls](shots/show-controller.png)
 
@@ -1236,7 +1275,42 @@ of at least one source frame (`player.source_sample_rate`). The player also
 supports `play_file` and `set_player` for direct playback, varispeed tempo
 sync, loop length in beats, beat offset and next-bar starts.
 
+### Change speed and key in Show
+
+Load a song with a backing and turn off tempo sync. Open **Show** with **F2**
+and press **R** or choose **Practice**. To work through a difficult section,
+set an A/B loop on the chart, then try **80%** and **+2 semitones**.
+
+![Practice in Show with the backing at 80 percent and the key raised two semitones](shots/practice.png)
+
+- **Left / Right** change speed by five percentage points, from 50% to 150%.
+  Drag the slider or edit the number for finer control.
+- **Up / Down** shift the backing by a semitone, up to an octave either way.
+  Chord symbols and slash basses follow the new key. The keyboard and rack
+  transpositions stay as saved.
+- **Enter** or **Apply** prepares the audio in the background. The old audio
+  continues until the new version is ready. Cues, jumps, loop markers and
+  the playhead keep their places in the original song.
+- **Home** resets both controls in the dialog. **Original** restores normal
+  playback immediately. **Escape** cancels an unapplied change.
+
+The change lasts for this loaded track. Loading another file restores 100%
+and the original key. The source recording and saved chart stay untouched.
+An attached MCP client can use `transport` with `action="set_practice"`, the
+current `file_id`, `speed_percent` and `semitones`.
+
 ### Keep audio with a session
+
+Older releases can still read sessions that use their supported features.
+A CLAP MIDI strip or a toggle mapping needs session format 5. If a session
+comes from a newer format, update the app before opening it. Check any
+reported missing audio, plugin state or repaired routing before playing a show.
+
+Sessions from 0.2 through 0.4 can include older mixer settings. The app
+reports any active loudness target or trim it can no longer apply. A bus
+that used a separate sound card opens muted so it stays out of the main
+mix. Assign its channel and level in **Stage outputs**. Opening the session
+leaves the original files unchanged.
 
 Ordinary saves keep external tracks at their original absolute paths.
 To make a portable copy, open the session menu, enter a fresh name and click
@@ -1312,6 +1386,16 @@ command when root privileges are required. Includes guided round-trip latency
 measurement and a 60-second cancellable live xrun stress check. Agents run the
 diagnostic via the `audio_doctor` MCP tool.
 
+A plugin can miss its deadline while the device reports zero xruns. If
+one sound cuts out, check the per-unit times and the late plugin count.
+Realtime priority for the main audio thread does not guarantee it for
+every plugin worker. The [automated input check](STAGE-BENCH.md#captured-ewi-input)
+records the host and worker policies and render times after loading the saved sounds.
+If the driver leaves its audio thread at normal priority, the app requests
+realtime scheduling from RTKit at startup. When RTKit is unavailable, the
+stream continues at its existing priority. Set `KABELSALAT_NO_RT=1` to skip
+the app’s priority requests. The driver can still apply its own policy.
+
 <p align="center"><img src="shots/audio-doctor.png" width="85%" alt="Settings → Audio → Audio Doctor showing PipeWire, realtime priority, CPU governor, USB autosuspend, buffer and xrun checks"/></p>
 
 ### Raspberry Pi and headless racks (ARM64)
@@ -1328,6 +1412,12 @@ Raspberry Pi 4/5, Asahi Linux, and ARM64 boards:
 ## AI agents (MCP)
 
 ### Control kabelsalat from your AI agent (MCP)
+
+The [generated MCP reference](MCP.md) lists the available actions, argument
+schemas and which calls require `--attach`. The client can read the same
+[JSON contract](mcp.json) at `kabelsalat://api` or run
+`kabelsalat mcp --reference` without starting audio. The contract has its
+own version, independent of the app release.
 
 kabelsalat includes a native [Model Context Protocol (MCP)](https://modelcontextprotocol.io)
 server (`rmcp`) so external AI agents (**Claude Code**, **Claude Desktop**,
@@ -1370,13 +1460,13 @@ and **6 starter prompts**:
   - `mix` — `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, `collapse_strip`, `set_strip_knob`
   - `route_midi` — `set_cell`, `set_rule`, `set_rig_source`, `set_rack_input`, `set_rig_device`, `set_cc_map`, `clear_cc_map`, `learn_cc`, `set_device_instrument`, `set_input_name` (accepts renamed port names for `source` and `device` when attached)
   - `manage_setlist` — `edit_song_group`, `build_song`, `save_song`, `open_song`, `add_song`, `prepare_song`, `assign_rig`, `set_song`, `select_part`, `select_sound`, `set_jumps`, `seek_chord`, `add_song_from_session`, `set_show_mode`, `set_show_control`
-  - `transport` — `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, `set_count_in`, `play_file`, `stop_file`, `set_player`
+  - `transport` — `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, `set_count_in`, `play_file`, `stop_file`, `set_player`, `set_practice`
   - `play_notes` — `play_note` (single `note` or `notes` chord array 1..=12, optional `listen_secs` to capture Master Out from the attack), `note_on`, `note_off`, `panic`, `set_octave`, `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`
   - `macros` — `set`, `delete`, `set_morph`
   - `audio_settings` — `set_output`, `set_backend`, `set_buffer_size`, `set_midi_clock`, `reset_peaks`, `add_plugin_folder`, `remove_plugin_folder`, `set_config`
   - `audio_doctor` *(read-only)* — run Linux audio diagnostics
   - `listen_master` *(read-only)* — capture live Master Out audio (`source: "master"`, default: post-inserts, post-limiter, post-volume, pre-stage-output matrix) or unfiltered desktop/system output (`source: "system"` via PipeWire/PulseAudio `<sink>.monitor`, optional `device`) as native MCP `audio/wav` `AudioContent` plus objective measurements (`peak_dbfs`, `rms_dbfs`, `crest_db`, `clipped`, `near_ceiling_pct`, `stereo_correlation`, `lr_balance_db`, `spectral_centroid_hz`, `fundamental_hz`, and 4-band `bands_db`). Options: `source` (`"master"` or `"system"`), `device` (sink or `.monitor` name for `"system"`), `seconds` (`0.25..=15.0`, default `4.0`), `wait_for_signal` (`true` waits up to `wait_secs` for audio above `threshold_db` with a 150 ms pre-roll so attacks are preserved), `sample_rate` (default `24000`, min `8000`), `channels` (`"stereo"` or `"mono"`), `include_audio` (`false` returns metrics only), and `save_wav` (`true` keeps up to 5 rolling temp WAV files and returns `wav_path`).
-- **6 JSON resources (`application/json`):** `kabelsalat://status`,
+- **6 live JSON resources** plus the static reference. The live resources are `kabelsalat://status`,
   `kabelsalat://graph`, `kabelsalat://rigs`, `kabelsalat://matrix`,
   `kabelsalat://setlist`, `kabelsalat://mixer`.
 - **6 prompts:** `build-rig`, `setup-keyboard-split`, `mix-check`,

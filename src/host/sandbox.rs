@@ -52,6 +52,7 @@ pub fn sandbox_enabled() -> bool {
 const SHM_MAGIC: u32 = 0x4B53_4C54; // "KSLT"
 const SHM_VERSION: u32 = 2;
 pub const MAX_SHM_FRAMES: usize = 512;
+const _: () = assert!(super::BLOCK * 2 <= MAX_SHM_FRAMES);
 const SHM_EVENT_RING_CAP: usize = 512;
 const _: () = assert!(SHM_EVENT_RING_CAP.is_power_of_two());
 const SHM_RELEASE_RESERVE: usize = 64;
@@ -72,7 +73,7 @@ pub(crate) fn is_midi_release(status: u8, d1: u8, d2: u8) -> bool {
 /// a sandboxed worker falls behind or an event queue fills.
 pub(crate) fn is_release_cmd(cmd: VoiceCmd) -> bool {
     match cmd {
-        VoiceCmd::NoteOff(_) => true,
+        VoiceCmd::NoteOff(_, _) => true,
         VoiceCmd::Midi([s, d1, d2]) => is_midi_release(s, d1, d2),
         _ => false,
     }
@@ -80,15 +81,16 @@ pub(crate) fn is_release_cmd(cmd: VoiceCmd) -> bool {
 
 fn is_note_on_cmd(cmd: VoiceCmd) -> bool {
     match cmd {
-        VoiceCmd::NoteOn(_, _) => true,
+        VoiceCmd::NoteOn(_, _, _) => true,
         VoiceCmd::Midi([s, _, d2]) => (s & 0xF0) == 0x90 && d2 > 0,
         _ => false,
     }
 }
 
-/// Consecutive deadline misses before the audio side stops waiting on a hung
-/// worker and lets the supervisor restart it.
-const DEAD_MISS_THRESHOLD: u32 = 3;
+/// Three missed 4 ms deadlines can be one scheduling hiccup. Keep the
+/// same audio deadline and count every miss, but give a live worker 100 ms
+/// without progress before discarding its process and instrument state.
+const WORKER_STALL: Duration = Duration::from_millis(100);
 
 /// Default per-block wait deadline on the audio thread (microseconds).
 /// Bounded below a 256-frame @ 48 kHz buffer (5333 µs) so a dying/hung plugin
@@ -132,8 +134,8 @@ struct ShmEvent {
 impl ShmEvent {
     fn from_cmd(frame_offset: u32, cmd: VoiceCmd) -> Self {
         match cmd {
-            VoiceCmd::NoteOn(note, vel) => Self { frame_offset, kind: 0, a: note as u32, b: 0, val: vel },
-            VoiceCmd::NoteOff(note) => Self { frame_offset, kind: 1, a: note as u32, b: 0, val: 0.0 },
+            VoiceCmd::NoteOn(note, vel, ch) => Self { frame_offset, kind: 0, a: note as u32, b: ch as u32, val: vel },
+            VoiceCmd::NoteOff(note, ch) => Self { frame_offset, kind: 1, a: note as u32, b: ch as u32, val: 0.0 },
             VoiceCmd::Param(id, v) => Self { frame_offset, kind: 2, a: id.get(), b: 0, val: v },
             VoiceCmd::Midi([s, d1, d2]) => Self {
                 frame_offset,
@@ -147,8 +149,8 @@ impl ShmEvent {
 
     fn to_cmd(self) -> Option<VoiceCmd> {
         match self.kind {
-            0 => Some(VoiceCmd::NoteOn(self.a as u16, self.val)),
-            1 => Some(VoiceCmd::NoteOff(self.a as u16)),
+            0 => Some(VoiceCmd::NoteOn(self.a as u16, self.val, self.b as u8 & 15)),
+            1 => Some(VoiceCmd::NoteOff(self.a as u16, self.b as u8 & 15)),
             2 => Some(VoiceCmd::Param(ClapId::new(self.a), self.val)),
             3 => Some(VoiceCmd::Midi([
                 (self.a & 0xff) as u8,
@@ -381,7 +383,7 @@ impl ShmRegion<ShmBlock> {
 }
 
 const LV2_SHM_MAGIC: u32 = 0x4B53_4C32; // "KSL2"
-const LV2_SHM_VERSION: u32 = 2;
+const LV2_SHM_VERSION: u32 = 3;
 pub const MAX_LV2_SHM_FRAMES: usize = 512;
 const MAX_LV2_CONTROLS: usize = 512;
 const MAX_LV2_MIDI_EVENTS: usize = 256;
@@ -403,6 +405,10 @@ struct Lv2ShmPayload {
     control_count: u32,
     controls_dirty: u32,
     controls: [f32; MAX_LV2_CONTROLS],
+    // A discontinuity in a MIDI strip must release both its input
+    // state and every note already routed out of it.
+    reset_notes: u32,
+    release_notes: u32,
     midi_out_count: u32,
     midi_out: [Lv2ShmMidiEvent; MAX_LV2_MIDI_EVENTS],
     in_buf: [f32; MAX_LV2_SHM_FRAMES * 2],
@@ -474,7 +480,7 @@ trait PendingItem: Copy {
 
 impl PendingItem for VoiceCmd {
     fn dummy() -> Self {
-        VoiceCmd::NoteOff(0)
+        VoiceCmd::NoteOff(0, 0)
     }
 
     fn is_release(self) -> bool {
@@ -495,18 +501,18 @@ impl PendingItem for VoiceCmd {
 
     fn release_note(self) -> Option<u16> {
         match self {
-            VoiceCmd::NoteOff(n) => Some(n),
+            VoiceCmd::NoteOff(n, ch) => Some(u16::from(ch & 15) * 128 + (n & 127)),
             VoiceCmd::Midi([s, d1, d2])
                 if (s & 0xF0) == 0x80 || ((s & 0xF0) == 0x90 && d2 == 0) =>
             {
-                Some((d1 & 0x7F) as u16)
+                Some(u16::from(s & 15) * 128 + u16::from(d1 & 127))
             }
             _ => None,
         }
     }
 
     fn from_note_off(note: u16) -> Self {
-        VoiceCmd::NoteOff(note)
+        VoiceCmd::NoteOff(note & 127, (note >> 7) as u8)
     }
 
     fn all_notes_off() -> Self {
@@ -540,14 +546,14 @@ impl PendingItem for Lv2ShmMidiEvent {
             && ((self.bytes[0] & 0xF0) == 0x80
                 || ((self.bytes[0] & 0xF0) == 0x90 && self.bytes[2] == 0))
         {
-            Some((self.bytes[1] & 0x7F) as u16)
+            Some(u16::from(self.bytes[0] & 15) * 128 + u16::from(self.bytes[1] & 127))
         } else {
             None
         }
     }
 
     fn from_note_off(note: u16) -> Self {
-        Lv2ShmMidiEvent { len: 3, bytes: [0x80, (note & 0x7F) as u8, 0] }
+        Lv2ShmMidiEvent { len: 3, bytes: [0x80 | (note >> 7) as u8, (note & 0x7F) as u8, 0] }
     }
 
     fn all_notes_off() -> Self {
@@ -562,7 +568,7 @@ struct PendingReleaseQueue<T: PendingItem> {
     head: usize,
     len: usize,
     note_on_count: usize,
-    overflow_note_offs: [u64; 2],
+    overflow_note_offs: [u64; 32],
     overflow_all_notes_off: bool,
 }
 
@@ -576,7 +582,7 @@ impl<T: PendingItem> PendingReleaseQueue<T> {
             head: 0,
             len: 0,
             note_on_count: 0,
-            overflow_note_offs: [0; 2],
+            overflow_note_offs: [0; 32],
             overflow_all_notes_off: false,
         }
     }
@@ -585,12 +591,12 @@ impl<T: PendingItem> PendingReleaseQueue<T> {
         self.head = 0;
         self.len = 0;
         self.note_on_count = 0;
-        self.overflow_note_offs = [0; 2];
+        self.overflow_note_offs = [0; 32];
         self.overflow_all_notes_off = false;
     }
 
     fn is_empty(&self) -> bool {
-        self.len == 0 && self.overflow_note_offs == [0; 2] && !self.overflow_all_notes_off
+        self.len == 0 && self.overflow_note_offs == [0; 32] && !self.overflow_all_notes_off
     }
 
     fn has_any_note_on(&self) -> bool {
@@ -633,7 +639,7 @@ impl<T: PendingItem> PendingReleaseQueue<T> {
                 }
                 let back = (self.head + self.len - 1) % PENDING_CMD_CAP;
                 self.buf[back] = item;
-            } else if let Some(note) = item.release_note().filter(|&n| (n as usize) < 128) {
+            } else if let Some(note) = item.release_note().filter(|&n| n < 16 * 128) {
                 let idx = note as usize;
                 self.overflow_note_offs[idx >> 6] |= 1u64 << (idx & 63);
             } else {
@@ -770,21 +776,35 @@ fn wait_until_idle(
     }
 }
 
-#[inline]
-fn record_deadline_miss(
-    worker_seq: &AtomicU32,
-    worker_alive: &AtomicU32,
-    progress_seq: &mut u32,
-    consecutive_misses: &mut u32,
-) -> bool {
-    crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
-    let ws = worker_seq.load(Ordering::Acquire);
-    if ws != *progress_seq {
-        *progress_seq = ws;
-        *consecutive_misses = 0;
+#[derive(Default)]
+struct WorkerProgress {
+    stalled: Option<(u32, Instant)>,
+}
+
+impl WorkerProgress {
+    fn missed(&mut self, requested: u32, completed: u32, now: Instant) -> bool {
+        // A worker can publish between the timed wait and this check. Count
+        // the late block, but never start a stall timer on a completed request.
+        // After a pause that timer would be charged to the next request.
+        if completed == requested {
+            self.stalled = None;
+            return false;
+        }
+        if let Some((previous, since)) = self.stalled {
+            if previous == requested {
+                return now.saturating_duration_since(since) >= WORKER_STALL;
+            }
+        }
+        self.stalled = Some((requested, now));
+        false
     }
-    *consecutive_misses += 1;
-    worker_alive.load(Ordering::Acquire) == 0 || *consecutive_misses >= DEAD_MISS_THRESHOLD
+
+    #[inline]
+    fn record_deadline_miss(&mut self, requested: u32, worker_seq: &AtomicU32, worker_alive: &AtomicU32) -> bool {
+        crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
+        worker_alive.load(Ordering::Acquire) == 0
+            || self.missed(requested, worker_seq.load(Ordering::Acquire), Instant::now())
+    }
 }
 
 /// Give a worker's audio thread the realtime priority the host's render
@@ -865,6 +885,7 @@ enum CtrlReq {
         sample_rate: f64,
         state: Option<Vec<u8>>,
     },
+    InitNotes { plugin_id: String, sample_rate: f64 },
     InitLv2 {
         uri: String,
         sample_rate: f64,
@@ -918,6 +939,7 @@ enum CtrlResp {
         main_controls: MainControls,
         has_editor: bool,
         param_ranges: Vec<(u32, f64, f64)>,
+        switches: Vec<(u32, f64, f64)>,
     },
     InitLv2Ok {
         uri: String,
@@ -927,6 +949,7 @@ enum CtrlResp {
         has_midi_in: bool,
         latency: u32,
         controls: Vec<Lv2ControlDesc>,
+        note_controls: Option<MainControls>,
     },
     Ok,
     Err(String),
@@ -974,17 +997,18 @@ fn recv_msg<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T> 
 }
 
 // ---------------------------------------------------------------------------
-// Built-in synthetic worker plugin for tests, CI, and sandbox-test
+// Recorded sample worker fixture for tests, CI, and sandbox-test
 // ---------------------------------------------------------------------------
 
 struct TestSynthState {
-    sample_rate: f64,
-    phase: f64,
+    attack: Vec<f32>,
+    cursor: usize,
     freq_hz: f64,
     gain: f32,
     held_note: Option<u16>,
-    /// Busy time per block (µs), to stand in for a heavy plugin in tests.
-    work_us: u64,
+    /// Simulated deadline miss in the unit-test worker only.
+    #[cfg(test)]
+    delay_us: u64,
     /// Incremented on every rendered block.
     blocks: u64,
     pending_edits: Vec<(u32, f64)>,
@@ -993,12 +1017,13 @@ struct TestSynthState {
 impl TestSynthState {
     fn new(sample_rate: f64) -> Self {
         Self {
-            sample_rate,
-            phase: 0.0,
+            attack: crate::factory::recorded_attack(sample_rate as u32),
+            cursor: 0,
             freq_hz: 440.0,
             gain: 0.4,
             held_note: None,
-            work_us: 0,
+            #[cfg(test)]
+            delay_us: 0,
             blocks: 0,
             pending_edits: Vec::new(),
         }
@@ -1006,14 +1031,14 @@ impl TestSynthState {
 
     fn apply_cmd(&mut self, cmd: VoiceCmd) {
         match cmd {
-            VoiceCmd::NoteOn(note, vel) => {
+            VoiceCmd::NoteOn(note, vel, _) => {
                 self.held_note = Some(note);
-                self.freq_hz = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0);
+                self.cursor = 0;
                 if vel > 0.0 {
                     self.gain = (vel as f32).clamp(0.05, 1.0) * 0.5;
                 }
             }
-            VoiceCmd::NoteOff(note) => {
+            VoiceCmd::NoteOff(note, _) => {
                 if self.held_note == Some(note) {
                     self.held_note = None;
                 }
@@ -1023,16 +1048,18 @@ impl TestSynthState {
                     self.gain = (v as f32).clamp(0.0, 1.0);
                 } else if id.get() == 1 {
                     self.freq_hz = v.clamp(20.0, 4000.0);
-                } else if id.get() == 2 {
-                    self.work_us = v.clamp(0.0, 200_000.0) as u64;
+                }
+                #[cfg(test)]
+                if id.get() == 2 {
+                    self.delay_us = v.clamp(0.0, 200_000.0) as u64;
                 }
             }
             VoiceCmd::Midi([status, d1, d2]) => {
                 let kind = status & 0xf0;
                 if kind == 0x90 && d2 > 0 {
-                    self.apply_cmd(VoiceCmd::NoteOn(d1 as u16, d2 as f64 / 127.0));
+                    self.apply_cmd(VoiceCmd::NoteOn(d1 as u16, d2 as f64 / 127.0, status & 15));
                 } else if kind == 0x80 || (kind == 0x90 && d2 == 0) {
-                    self.apply_cmd(VoiceCmd::NoteOff(d1 as u16));
+                    self.apply_cmd(VoiceCmd::NoteOff(d1 as u16, status & 15));
                 }
             }
         }
@@ -1040,11 +1067,11 @@ impl TestSynthState {
 
     fn render(&mut self, out: &mut [f32]) {
         self.blocks += 1;
-        if self.work_us > 0 {
-            let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_micros(self.work_us) {
-                std::hint::spin_loop();
-            }
+        // Exercise the real transport and deadlines without spinning an RR
+        // thread for consecutive 60 ms blocks past its RLIMIT_RTTIME.
+        #[cfg(test)]
+        if self.delay_us > 0 {
+            std::thread::sleep(Duration::from_micros(self.delay_us));
         }
         let frames = out.len() / 2;
         if self.held_note.is_none() && self.gain <= 0.0 {
@@ -1052,12 +1079,15 @@ impl TestSynthState {
             return;
         }
         if self.held_note.is_some() {
-            let inc = std::f64::consts::TAU * self.freq_hz / self.sample_rate.max(1.0);
+            // Loop a short existing recording while the test key is held.
+            // Every block must contain a measurable signal, even across a
+            // worker restart. Keep the fixture's control/state ABI intact.
             for i in 0..frames {
-                let s = (self.phase.sin() as f32) * self.gain;
+                let s = self.attack[self.cursor] * self.gain;
                 out[i * 2] = s;
                 out[i * 2 + 1] = s;
-                self.phase = (self.phase + inc) % std::f64::consts::TAU;
+                self.cursor += 1;
+                if self.cursor == self.attack.len() { self.cursor = 0; }
             }
         } else {
             out.fill(0.0);
@@ -1173,6 +1203,9 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
     // and LV2 use distinct shared-memory layouts (`ShmBlock` vs `Lv2ShmBlock`).
     let (plugin_id, sample_rate, init_state) = match recv_msg::<CtrlReq>(&mut ctrl)? {
         CtrlReq::Init { plugin_id, sample_rate, state } => (plugin_id, sample_rate, state),
+        CtrlReq::InitNotes { plugin_id, sample_rate } => {
+            return notes::run(shm_fd, ctrl, plugin_id, sample_rate);
+        }
         CtrlReq::InitLv2 { uri, sample_rate, block, state, controls, bundle_path, purpose } => {
             return run_lv2_worker(shm_fd, ctrl, uri, sample_rate, block, state, controls, bundle_path, purpose);
         }
@@ -1203,6 +1236,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                 main_controls: mc,
                 has_editor: false,
                 param_ranges: ranges,
+                switches: Vec::new(),
             },
         )
     } else {
@@ -1229,11 +1263,11 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                 let latency = voice.latency();
                 let main_controls = main.main_controls().clone();
                 let has_editor = main.has_editor();
-                let param_ranges = main
-                    .param_list()
-                    .into_iter()
-                    .map(|p| (p.id, p.min, p.max))
-                    .collect();
+                let params = main.param_list();
+                let switches = params.iter()
+                    .filter(|p| !p.readonly && crate::main_controls::is_switch_range(p.stepped, p.min, p.max))
+                    .map(|p| (p.id, p.min, p.value)).collect();
+                let param_ranges = params.iter().map(|p| (p.id, p.min, p.max)).collect();
                 shm.block().latency_frames.store(latency, Ordering::Release);
                 (
                     WorkerAudio::Clap(voice),
@@ -1244,6 +1278,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                         main_controls,
                         has_editor,
                         param_ranges,
+                        switches,
                     },
                 )
             }
@@ -1525,7 +1560,7 @@ fn handle_worker_req(
                 CtrlResp::Ok
             }
             CtrlReq::DrainParamEdits => CtrlResp::ParamEdits(Vec::new()),
-            CtrlReq::Init { .. } | CtrlReq::InitLv2 { .. } | CtrlReq::Shutdown => CtrlResp::Ok,
+            CtrlReq::Init { .. } | CtrlReq::InitLv2 { .. } | CtrlReq::InitNotes { .. } | CtrlReq::Shutdown => CtrlResp::Ok,
             CtrlReq::Lv2SaveState { .. }
             | CtrlReq::Lv2OpenEditor { .. }
             | CtrlReq::Lv2CloseEditor
@@ -1560,6 +1595,7 @@ fn handle_worker_req(
                 | CtrlReq::Pump
                 | CtrlReq::Init { .. }
                 | CtrlReq::InitLv2 { .. }
+                | CtrlReq::InitNotes { .. }
                 | CtrlReq::Shutdown => CtrlResp::Ok,
                 CtrlReq::Lv2SaveState { .. }
                 | CtrlReq::Lv2OpenEditor { .. }
@@ -1573,6 +1609,8 @@ fn handle_worker_req(
         }
     }
 }
+
+mod notes;
 
 fn run_lv2_worker(
     shm_fd: RawFd,
@@ -1721,6 +1759,7 @@ fn run_lv2_worker(
             has_midi_in,
             latency,
             controls: controls.clone(),
+            note_controls: None,
         },
     )?;
 
@@ -2139,10 +2178,7 @@ pub(crate) struct SandboxVoice {
     deadline_ns: u64,
     first_block: bool,
     in_flight_seq: u32,
-    consecutive_misses: u32,
-    /// Worker seq seen at the last miss: a worker that still finishes blocks,
-    /// only late, is slow, not hung, and a restart would not make it faster.
-    progress_seq: u32,
+    progress: WorkerProgress,
     pending: PendingCmdQueue,
     crashed: Arc<AtomicBool>,
     latency: Arc<AtomicU32>,
@@ -2177,6 +2213,13 @@ impl SandboxVoice {
             || blk.event_head.load(Ordering::Relaxed) != blk.event_tail.load(Ordering::Acquire)
     }
 
+    pub(super) fn can_pair_blocks(&self) -> bool {
+        !self.first_block
+            && self.progress.stalled.is_none()
+            && self.shm.block().worker_seq.load(Ordering::Acquire) == self.in_flight_seq
+            && !self.has_pending_events()
+    }
+
     fn push_events_to_shm(&mut self, cmds: &[VoiceCmd]) {
         let blk = self.shm.block();
         flush_to_shm_ring(
@@ -2199,8 +2242,7 @@ impl SandboxVoice {
                 // Ring full (should never happen with cap 4); avoid munmap on RT thread.
                 std::mem::forget(old);
             }
-            self.consecutive_misses = 0;
-            self.progress_seq = 0;
+            self.progress = WorkerProgress::default();
             self.in_flight_seq = 0;
             self.first_block = true;
             self.pending.clear();
@@ -2233,7 +2275,10 @@ impl SandboxVoice {
         // drops or races commands (#517).
         self.push_events_to_shm(cmds);
 
-        let total_wait_ns = take_wait_budget(&mut self.first_block, self.deadline_ns);
+        // A paired insert gets the same total wait as its two original
+        // requests. Never extend the initial or single-block allowance.
+        let allowance = if n == 2 * super::BLOCK { self.deadline_ns * 2 } else { self.deadline_ns };
+        let total_wait_ns = take_wait_budget(&mut self.first_block, allowance);
         let idle = wait_until_idle(
             &self.shm.block().worker_seq,
             &self.shm.block().worker_alive,
@@ -2296,16 +2341,10 @@ impl SandboxVoice {
             if blk.param_edits_pending.swap(0, Ordering::AcqRel) != 0 {
                 self.param_edits_pending.store(true, Ordering::Release);
             }
-            self.progress_seq = self.in_flight_seq;
-            self.consecutive_misses = 0;
+            self.progress = WorkerProgress::default();
         } else {
             out[..n2].fill(0.0);
-            if record_deadline_miss(
-                &blk.worker_seq,
-                &blk.worker_alive,
-                &mut self.progress_seq,
-                &mut self.consecutive_misses,
-            ) {
+            if self.progress.record_deadline_miss(self.in_flight_seq, &blk.worker_seq, &blk.worker_alive) {
                 self.crashed.store(true, Ordering::Release);
             }
         }
@@ -2314,6 +2353,7 @@ impl SandboxVoice {
 
 /// UI / main-thread supervisor for an out-of-process plugin worker.
 pub struct SandboxMain {
+    switches: super::SwitchValues,
     plugin_id: String,
     sample_rate: f64,
     child: Option<Child>,
@@ -2336,6 +2376,7 @@ pub struct SandboxMain {
 }
 
 struct SpawnedWorker {
+    switches: Vec<(u32, f64, f64)>,
     child: Child,
     ctrl: UnixStream,
     shm: ShmRegion,
@@ -2420,9 +2461,11 @@ fn spawn_worker(plugin_id: &str, sample_rate: f64, state: Option<Vec<u8>>) -> Re
             main_controls,
             has_editor,
             param_ranges,
+            switches,
         }) => {
             parent_sock.set_read_timeout(Some(Duration::from_secs(3)))?;
             Ok(SpawnedWorker {
+                switches,
                 child,
                 ctrl: parent_sock,
                 shm,
@@ -2474,8 +2517,7 @@ pub fn spawn_sandboxed_clap(
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
         in_flight_seq: 0,
-        consecutive_misses: 0,
-        progress_seq: 0,
+        progress: WorkerProgress::default(),
         pending: PendingCmdQueue::new(),
         crashed: crashed.clone(),
         latency: latency_atom.clone(),
@@ -2484,8 +2526,10 @@ pub fn spawn_sandboxed_clap(
         tail_length: None,
     };
 
-    let voice = ClapVoice::from_sandbox(plugin_id.to_string(), w.is_effect, sample_rate, latency_atom, sv);
+    let mut voice = ClapVoice::from_sandbox(plugin_id.to_string(), w.is_effect, sample_rate, latency_atom, sv);
+    voice.switches = super::SwitchValues::new(w.switches);
     let main = SandboxMain {
+        switches: voice.switches.clone(),
         plugin_id: plugin_id.to_string(),
         sample_rate,
         child: Some(w.child),
@@ -2593,6 +2637,9 @@ impl SandboxMain {
                 self.child = Some(w.child);
                 self.ctrl = Some(w.ctrl);
                 self.worker_pid = w.pid;
+                for (id, _, value) in w.switches {
+                    self.switches.set(id, value);
+                }
                 self.main_controls = w.main_controls;
                 self.has_editor = w.has_editor;
                 self.latency = w.latency;
@@ -2626,7 +2673,10 @@ impl SandboxMain {
     pub fn drain_param_edits(&mut self) -> Vec<(u32, f64)> {
         self.param_edits_pending.store(false, Ordering::Release);
         match self.rpc(CtrlReq::DrainParamEdits) {
-            Some(CtrlResp::ParamEdits(edits)) => edits,
+            Some(CtrlResp::ParamEdits(edits)) => {
+                for &(id, v) in &edits { self.switches.set(id, v); }
+                edits
+            }
             _ => Vec::new(),
         }
     }
@@ -2685,7 +2735,12 @@ impl SandboxMain {
     pub fn load_state(&mut self, data: &[u8]) -> Result<()> {
         self.last_state = Some(data.to_vec());
         match self.rpc(CtrlReq::LoadState { data: data.to_vec() }) {
-            Some(CtrlResp::Ok) => Ok(()),
+            Some(CtrlResp::Ok) => {
+                if !self.switches.0.is_empty() {
+                    for p in self.param_list() { self.switches.set(p.id, p.value); }
+                }
+                Ok(())
+            }
             Some(CtrlResp::Err(e)) => bail!("{e}"),
             _ => bail!("plugin worker unavailable"),
         }
@@ -2852,6 +2907,14 @@ fn detect_worker_death(
 
 static NEXT_LV2_SLOT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Both kinds of MIDI strip use the same fixed-size shared memory and
+/// supervisory loader. CLAP effects have their own process entry point.
+#[derive(Clone, Copy)]
+enum StripWorker {
+    Lv2(LoadPurpose),
+    ClapNote,
+}
+
 struct SpawnedLv2Worker {
     child: Child,
     ctrl: UnixStream,
@@ -2863,6 +2926,7 @@ struct SpawnedLv2Worker {
     has_midi_in: bool,
     latency: u32,
     controls: Vec<Lv2ControlDesc>,
+    stepped_notes: [bool; crate::main_controls::MAX_MAIN_CONTROLS],
     pid: u32,
 }
 
@@ -2872,7 +2936,7 @@ fn spawn_lv2_worker(
     block: usize,
     state: Option<(String, String, Vec<u8>)>,
     controls: Vec<(usize, f32)>,
-    purpose: LoadPurpose,
+    kind: StripWorker,
 ) -> Result<SpawnedLv2Worker> {
     let shm = Lv2ShmRegion::create(sample_rate, false)?;
     let (mut parent_sock, child_sock) = UnixStream::pair().context("UnixStream::pair")?;
@@ -2883,18 +2947,14 @@ fn spawn_lv2_worker(
     parent_sock.set_read_timeout(Some(Duration::from_secs(15)))?;
     parent_sock.set_write_timeout(Some(Duration::from_secs(5)))?;
 
-    send_msg(
-        &mut parent_sock,
-        &CtrlReq::InitLv2 {
-            uri: uri.to_string(),
-            sample_rate,
-            block,
-            state,
-            controls,
-            bundle_path: crate::lv2::bundle_path_for_uri(uri),
-            purpose,
-        },
-    )?;
+    let init = match kind {
+        StripWorker::ClapNote => CtrlReq::InitNotes { plugin_id: uri.into(), sample_rate },
+        StripWorker::Lv2(purpose) => CtrlReq::InitLv2 {
+            uri: uri.to_string(), sample_rate, block, state, controls,
+            bundle_path: crate::lv2::bundle_path_for_uri(uri), purpose,
+        }
+    };
+    send_msg(&mut parent_sock, &init)?;
 
     match recv_msg::<CtrlResp>(&mut parent_sock) {
         Ok(CtrlResp::InitLv2Ok {
@@ -2905,7 +2965,15 @@ fn spawn_lv2_worker(
             has_midi_in,
             latency,
             controls,
+            note_controls,
         }) => {
+            let mut stepped_notes = [false; crate::main_controls::MAX_MAIN_CONTROLS];
+            if let Some(main) = note_controls {
+                for (stepped, control) in stepped_notes.iter_mut().zip(&main.controls) {
+                    *stepped = control.stepped;
+                }
+                super::note_fx::remember(uri, main);
+            }
             parent_sock.set_read_timeout(Some(Duration::from_secs(3)))?;
             Ok(SpawnedLv2Worker {
                 child,
@@ -2918,23 +2986,24 @@ fn spawn_lv2_worker(
                 has_midi_in,
                 latency,
                 controls,
+                stepped_notes,
                 pid,
             })
         }
         Ok(CtrlResp::Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("lv2 worker init failed for {uri}: {e}");
+            bail!("plugin worker init failed for {uri}: {e}");
         }
         Ok(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("unexpected lv2 worker init reply for {uri}");
+            bail!("unexpected plugin worker init reply for {uri}");
         }
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            Err(e).with_context(|| format!("lv2 worker handshake failed for {uri}"))
+            Err(e).with_context(|| format!("plugin worker handshake failed for {uri}"))
         }
     }
 }
@@ -2958,6 +3027,10 @@ pub struct SandboxLv2Audio {
     controls_shadow: Arc<Vec<AtomicU32>>,
     controls_dirty: bool,
     midi_in_q: PendingLv2MidiQueue,
+    clap_notes: bool,
+    stepped_notes: [bool; crate::main_controls::MAX_MAIN_CONTROLS],
+    reset_notes: bool,
+    release_notes: bool,
     midi_out_q: Vec<Lv2ShmMidiEvent>,
     last_event: Option<[u8; 3]>,
     latency: u32,
@@ -2965,10 +3038,7 @@ pub struct SandboxLv2Audio {
     deadline_ns: u64,
     first_block: bool,
     in_flight_seq: u32,
-    consecutive_misses: u32,
-    /// Worker seq seen at the last miss: a worker that still finishes blocks,
-    /// only late, is slow, not hung, and a restart would not make it faster.
-    progress_seq: u32,
+    progress: WorkerProgress,
     crashed_gen: Arc<AtomicU64>,
 }
 
@@ -3010,8 +3080,9 @@ impl SandboxLv2Audio {
                 std::mem::forget(old);
             }
             self.current_gen = new_gen;
-            self.consecutive_misses = 0;
-            self.progress_seq = 0;
+            self.release_notes |= self.is_midi_fx;
+            self.reset_notes |= self.clap_notes;
+            self.progress = WorkerProgress::default();
             self.in_flight_seq = 0;
             self.first_block = true;
             self.midi_in_q.clear();
@@ -3063,15 +3134,26 @@ impl SandboxLv2Audio {
         self.controls_meta.len()
     }
 
+    fn control_slot(&self, id:usize) -> Option<usize> {
+        // CLAP parameters have stable, sparse 32-bit ids. The fixed IPC
+        // array from the worker carries only the eight selected controls.
+        if self.clap_notes { self.controls_meta.iter().position(|c| c.index == id) } else { Some(id) }
+    }
+
     pub fn set_control_normalized(&mut self, nth: usize, value: f32) {
+        let Some(nth) = self.control_slot(nth) else { return };
         let Some(meta) = self.controls_meta.get(nth) else { return };
         let Some(atom) = self.controls_shadow.get(nth) else { return };
         let v = meta.min + (meta.max - meta.min) * value.clamp(0.0, 1.0);
+        let v = if self.clap_notes && self.stepped_notes.get(nth) == Some(&true) {
+            v.round().clamp(meta.min, meta.max)
+        } else { v };
         atom.store(v.to_bits(), Ordering::Release);
         self.controls_dirty = true;
     }
 
     pub fn control_normalized(&self, nth: usize) -> Option<f32> {
+        let nth = self.control_slot(nth)?;
         let meta = self.controls_meta.get(nth)?;
         let atom = self.controls_shadow.get(nth)?;
         let v = f32::from_bits(atom.load(Ordering::Relaxed));
@@ -3180,6 +3262,7 @@ impl SandboxLv2Audio {
         self.midi_out_q.clear();
         let out_total = (frames * 2).min(output.len());
         if self.is_crashed_now() {
+            self.release_notes |= self.is_midi_fx && !self.reset_notes;
             if out_total > 0 {
                 output[..out_total].fill(0.0);
             }
@@ -3222,6 +3305,8 @@ impl SandboxLv2Audio {
                     let p = unsafe { &mut *blk.payload.get() };
                     p.frames = chunk as u32;
                     p.is_midi_fx = u32::from(self.is_midi_fx);
+                    p.reset_notes = u32::from(std::mem::take(&mut self.reset_notes));
+                    p.release_notes = 0;
                     if sent_controls {
                         let cc = self.controls_shadow.len().min(MAX_LV2_CONTROLS);
                         p.control_count = cc as u32;
@@ -3279,7 +3364,9 @@ impl SandboxLv2Audio {
                             output[dst_start..dst_start + avail].copy_from_slice(&p.out_buf[..avail]);
                         }
                     }
+                    self.release_notes |= p.release_notes != 0;
                     let moc = (p.midi_out_count as usize).min(MAX_LV2_MIDI_EVENTS);
+                    self.release_notes |= self.midi_out_q.len() + moc > self.midi_out_q.capacity();
                     for ev in &p.midi_out[..moc] {
                         if self.midi_out_q.len() < self.midi_out_q.capacity() {
                             self.midi_out_q.push(*ev);
@@ -3288,9 +3375,11 @@ impl SandboxLv2Audio {
                 }
                 self.latency = blk.latency_frames.load(Ordering::Acquire);
                 self.pending_worker_resp = blk.pending_worker_resp.load(Ordering::Acquire) != 0;
-                self.progress_seq = self.in_flight_seq;
-                self.consecutive_misses = 0;
+                self.progress = WorkerProgress::default();
             } else {
+                // A late worker may have consumed the only note-off for
+                // this block. Do not let a discarded reply strand a voice.
+                self.release_notes |= self.is_midi_fx;
                 if !self.is_midi_fx {
                     let dst_start = offset * 2;
                     if dst_start < output.len() {
@@ -3299,12 +3388,7 @@ impl SandboxLv2Audio {
                     }
                 }
                 self.pending_worker_resp = false;
-                if record_deadline_miss(
-                    &blk.worker_seq,
-                    &blk.worker_alive,
-                    &mut self.progress_seq,
-                    &mut self.consecutive_misses,
-                ) {
+                if self.progress.record_deadline_miss(self.in_flight_seq, &blk.worker_seq, &blk.worker_alive) {
                     self.mark_crashed_now();
                 }
                 break;
@@ -3321,6 +3405,7 @@ impl SandboxLv2Audio {
 
 /// Off-RT supervisor for a sandboxed LV2 worker (#413).
 pub struct SandboxLv2Main {
+    kind: StripWorker,
     slot_id: u64,
     uri: String,
     sample_rate: f64,
@@ -3530,7 +3615,7 @@ impl SandboxLv2Main {
             .collect();
 
         match spawn_lv2_worker(
-            &self.uri, self.sample_rate, self.block, self.last_state.clone(), controls, LoadPurpose::Rack,
+            &self.uri, self.sample_rate, self.block, self.last_state.clone(), controls, self.kind,
         ) {
             Ok(w) => {
                 self.child = Some(w.child);
@@ -3580,11 +3665,15 @@ pub fn spawn_sandboxed_lv2(
     block: usize,
     initial_state: Option<(String, String, Vec<u8>)>,
 ) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
-    spawn_lv2(uri, sample_rate, block, initial_state, LoadPurpose::Rack)
+    spawn_strip(uri, sample_rate, block, initial_state, StripWorker::Lv2(LoadPurpose::Rack))
+}
+
+pub(crate) fn spawn_note_effect(id: &str, sample_rate: f64) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
+    spawn_strip(id, sample_rate, MAX_LV2_SHM_FRAMES, None, StripWorker::ClapNote)
 }
 
 pub(crate) fn check_lv2_editor(uri: &str) -> Result<()> {
-    let (_audio, mut main) = spawn_lv2(uri, 48_000.0, 256, None, LoadPurpose::EditorTest)?;
+    let (_audio, mut main) = spawn_strip(uri, 48_000.0, 256, None, StripWorker::Lv2(LoadPurpose::EditorTest))?;
     main.open_editor(&format!("{uri} · kabelsalat"))?;
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(15));
@@ -3594,14 +3683,14 @@ pub(crate) fn check_lv2_editor(uri: &str) -> Result<()> {
     Ok(())
 }
 
-fn spawn_lv2(
+fn spawn_strip(
     uri: &str,
     sample_rate: f64,
     block: usize,
     initial_state: Option<(String, String, Vec<u8>)>,
-    purpose: LoadPurpose,
+    kind: StripWorker,
 ) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
-    let w = spawn_lv2_worker(uri, sample_rate, block, initial_state.clone(), Vec::new(), purpose)?;
+    let w = spawn_lv2_worker(uri, sample_rate, block, initial_state.clone(), Vec::new(), kind)?;
     let slot_id = NEXT_LV2_SLOT_ID.fetch_add(1, Ordering::Relaxed);
     let (swap_tx, swap_rx) = rtrb::RingBuffer::<(u64, Lv2ShmRegion)>::new(4);
     let (retire_tx, retire_rx) = rtrb::RingBuffer::<Lv2ShmRegion>::new(4);
@@ -3632,6 +3721,10 @@ fn spawn_lv2(
         controls_shadow: controls_shadow.clone(),
         controls_dirty: false,
         midi_in_q: PendingLv2MidiQueue::new(),
+        clap_notes: matches!(kind, StripWorker::ClapNote),
+        stepped_notes: w.stepped_notes,
+        release_notes: false,
+        reset_notes: false,
         midi_out_q: Vec::with_capacity(MAX_LV2_MIDI_EVENTS),
         last_event: None,
         latency: w.latency,
@@ -3639,12 +3732,12 @@ fn spawn_lv2(
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
         in_flight_seq: 0,
-        consecutive_misses: 0,
-        progress_seq: 0,
+        progress: WorkerProgress::default(),
         crashed_gen: crashed_gen.clone(),
     };
 
     let main = SandboxLv2Main {
+        kind,
         slot_id,
         uri: w.uri,
         sample_rate,
@@ -3861,6 +3954,24 @@ impl HostedLv2 {
         }
     }
 
+    pub(crate) fn reset_notes(&mut self) -> bool {
+        if let Self::Sandbox(s) = self {
+            if s.clap_notes {
+                s.midi_in_q.clear();
+                s.reset_notes = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn take_note_release(&mut self) -> bool {
+        match self {
+            Self::Sandbox(s) => std::mem::take(&mut s.release_notes),
+            Self::InProcess(_) => false,
+        }
+    }
+
     pub fn has_pending_work(&self) -> bool {
         match self {
             Self::InProcess(p) => p.has_pending_worker_response(),
@@ -3988,7 +4099,7 @@ pub fn run_sandbox_test() -> Result<()> {
 }
 
 /// Scheduling policy of a worker's audio thread (`SCHED_*`), from /proc.
-fn worker_audio_policy(pid: u32) -> Option<i32> {
+pub(crate) fn worker_audio_policy(pid: u32) -> Option<i32> {
     let dir = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
     for t in dir.flatten() {
         let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
@@ -4188,6 +4299,32 @@ mod tests {
         assert!(cpu < 10_000_000, "the wait burned {} ms of CPU in 40 ms", cpu / 1_000_000);
     }
 
+    #[test]
+    fn deadline_misses_require_a_sustained_stall_before_restarting_a_live_worker() {
+        let start = Instant::now();
+        let mut progress = WorkerProgress::default();
+        for ms in [0, 4, 8, 12, 16, 20, 99] {
+            assert!(!progress.missed(7, 6, start + Duration::from_millis(ms)));
+        }
+        assert!(!progress.missed(8, 7, start + WORKER_STALL), "a completion resets the timer");
+        assert!(progress.missed(8, 7, start + WORKER_STALL * 2));
+        let mut wrap = WorkerProgress::default();
+        assert!(!wrap.missed(u32::MAX, u32::MAX - 1, start));
+        assert!(!wrap.missed(0, u32::MAX, start + WORKER_STALL));
+    }
+
+    #[test]
+    fn a_completion_at_the_deadline_cannot_age_the_next_request_during_a_pause() {
+        let start = Instant::now();
+        let mut progress = WorkerProgress::default();
+        assert!(!progress.missed(7, 6, start));
+        assert!(!progress.missed(7, 7, start + WORKER_STALL));
+        assert!(progress.stalled.is_none());
+        let resume = start + Duration::from_secs(3);
+        assert!(!progress.missed(8, 7, resume));
+        assert!(progress.missed(8, 7, resume + WORKER_STALL));
+    }
+
     /// A plugin slower than the deadline still finishes every block, late:
     /// it is not hung, and killing it (3 misses) made a heavy instrument such
     /// as Unsampled Piano restart over and over instead of playing.
@@ -4205,10 +4342,18 @@ mod tests {
         // three misses (#493).
         voice.sandbox.as_mut().expect("a sandboxed voice").deadline_ns = 40_000_000;
         voice.push_rt(VoiceCmd::Param(ClapId::new(2), 60_000.0));
+        let worker = main.worker_pid();
+        let first = voice.sandbox.as_ref().unwrap().in_flight_seq;
+        let mut late = 0;
         for _ in 0..24 {
             voice.render(&mut buf, t);
-            assert!(main.poll_recovery().is_none(), "a slow worker was restarted as hung");
+            if let Some(reason) = main.poll_recovery() {
+                panic!("unexpected slow-worker recovery: {reason}");
+            }
+            late += usize::from(voice.sandbox.as_ref().unwrap().progress.stalled.is_some());
         }
+        assert!(late > 0, "the slow-worker test must actually miss a deadline");
+        assert!(voice.sandbox.as_ref().unwrap().in_flight_seq > first + 1, "the worker made no progress");
         // Once it is fast again it plays on, in the same process.
         // Sent once after the slow loop: commands sent with a skipped block
         // must survive in the SPSC SHM event ring (#517).
@@ -4220,6 +4365,7 @@ mod tests {
             sounding |= buf.iter().any(|x| x.abs() > 0.1);
         }
         assert_eq!(main.crash_count(), 0);
+        assert_eq!(main.worker_pid(), worker);
         assert!(sounding, "the worker never caught up");
         main.shutdown();
     }
@@ -4286,6 +4432,46 @@ mod tests {
         main.load_state(&blob).unwrap();
         assert!((main.param_value(0).unwrap() - 0.3).abs() < 1e-4);
 
+        main.shutdown();
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    #[test]
+    fn sandbox_effect_pairs_idle_transfers_but_keeps_scheduled_gain_at_the_block_edge() {
+        let (bundle, _, gain) = crate::vst3::build_fixture_bundle("paired-insert").unwrap();
+        let key = crate::vst3::voice_key(&gain);
+        let (mut fx, mut main) = spawn_sandboxed_clap(48000.0, &key, None).unwrap();
+        assert!(fx.is_effect());
+        let seq = |voice: &ClapVoice| voice.sandbox.as_ref().unwrap().in_flight_seq;
+        // Test scheduling and data integrity independently of CPU load in CI.
+        fx.sandbox.as_mut().unwrap().deadline_ns = 40_000_000;
+        let piano = crate::player::load_file(std::path::Path::new("assets/factory/piano/a4.flac")).unwrap();
+        let input = &piano.samples[8000..9024];
+        let mut out = [0f32; 1024];
+        let render = |voice: &mut ClapVoice, output: &mut [f32]| {
+            voice.process(input, output, Transport::default());
+        };
+        let check = |samples: &[f32], gain_a: f32, gain_b: f32| {
+            for (i, (&x, &y)) in input.iter().zip(samples).enumerate() {
+                let gain = if i < 512 { gain_a } else { gain_b };
+                assert!((x * gain - y).abs() < 1e-6, "sample {i}, input {x}, gain {gain}, got {y}");
+            }
+        };
+        fx.push_rt(VoiceCmd::Param(ClapId::new(0), 0.5));
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 2);
+        check(&out, 0.5, 0.5);
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 3, "one worker wakeup for the whole callback");
+        check(&out, 0.5, 0.5);
+
+        fx.set_schedule(vec![(1024 + 256, VoiceCmd::Param(ClapId::new(0), 0.25))]);
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 5, "a scheduled edit still has two boundaries");
+        check(&out, 0.5, 0.25);
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 6);
+        check(&out, 0.25, 0.25);
         main.shutdown();
         let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
     }
@@ -4395,7 +4581,7 @@ mod tests {
         assert!(main.poll_recovery().is_none());
 
         // Worker is busy on the 60 ms block; send NoteOff + speed restore ONCE.
-        voice.push_rt(VoiceCmd::NoteOff(69));
+        voice.push_rt(VoiceCmd::NoteOff(69, 0));
         voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
         voice.render(&mut buf, t);
 
@@ -4432,7 +4618,7 @@ mod tests {
             let mut flood: Vec<VoiceCmd> = (0..1_200u32)
                 .map(|i| VoiceCmd::Param(ClapId::new(100 + i), 0.5))
                 .collect();
-            flood.push(VoiceCmd::NoteOff(69));
+            flood.push(VoiceCmd::NoteOff(69, 0));
             sb.render_block(256, None, &mut buf, &t, &flood);
 
             for _ in 0..24 {
@@ -4456,6 +4642,29 @@ mod tests {
     }
 
     #[test]
+    fn worker_and_overflow_keep_channels_distinct_for_the_same_key() {
+        let on = ShmEvent::from_cmd(3, VoiceCmd::NoteOn(56, 0.75, 12));
+        assert!(matches!(on.to_cmd(), Some(VoiceCmd::NoteOn(56, 0.75, 12))));
+        let mut q = PendingCmdQueue::new();
+        let mut lv2 = PendingLv2MidiQueue::new();
+        for _ in 0..PENDING_CMD_CAP {
+            q.push(VoiceCmd::NoteOff(20, 0));
+            lv2.push(Lv2ShmMidiEvent { len: 3, bytes: [0x80, 20, 0] });
+        }
+        for ch in [0, 7, 12, 15] {
+            q.push(VoiceCmd::NoteOff(56, ch));
+            lv2.push(Lv2ShmMidiEvent { len: 3, bytes: [0x80 | ch, 56, 0] });
+        }
+        for _ in 0..PENDING_CMD_CAP { q.pop_front(); lv2.pop_front(); }
+        for ch in [0, 7, 12, 15] {
+            let item = ShmEvent::from_cmd(4, q.pop_front().unwrap());
+            assert!(matches!(item.to_cmd(), Some(VoiceCmd::NoteOff(56, c)) if c == ch));
+            assert_eq!(lv2.pop_front().unwrap().bytes, [0x80 | ch, 56, 0]);
+        }
+        assert!(q.is_empty() && lv2.is_empty());
+    }
+
+    #[test]
     fn pending_cmd_queue_coalesces_params_evicts_non_releases_and_tracks_overflow() {
         // 1. Param coalescing when full + non-coalescible overflow drop.
         let mut q = PendingCmdQueue::new();
@@ -4474,12 +4683,12 @@ mod tests {
 
         // 2. Evicting non-release entries (including NoteOn) when full so NoteOff survives.
         q.clear();
-        q.push(VoiceCmd::NoteOn(60, 0.8));
+        q.push(VoiceCmd::NoteOn(60, 0.8, 0));
         for i in 0..(PENDING_CMD_CAP as u32 - 1) {
             q.push(VoiceCmd::Param(ClapId::new(i), 0.2));
         }
         assert!(q.has_any_note_on());
-        q.push(VoiceCmd::NoteOff(69));
+        q.push(VoiceCmd::NoteOff(69, 0));
         assert!(!q.has_any_note_on(), "evicting oldest non-release NoteOn clears note_on_count");
         q.push(VoiceCmd::Midi([0xB0, 64, 0]));
         let mut released = Vec::new();
@@ -4487,21 +4696,21 @@ mod tests {
             released.push(c);
         }
         assert_eq!(released.len(), PENDING_CMD_CAP);
-        assert!(released.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))));
+        assert!(released.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69, 0))));
         assert!(released.iter().any(|c| matches!(c, VoiceCmd::Midi([0xB0, 64, 0]))));
 
         // 3. 128-bit overflow_note_offs + overflow_all_notes_off when all 512 slots are releases.
         q.clear();
         for i in 0..PENDING_CMD_CAP {
-            q.push(VoiceCmd::NoteOff((i % 120) as u16));
+            q.push(VoiceCmd::NoteOff((i % 120) as u16, 0));
         }
-        q.push(VoiceCmd::NoteOff(125));
+        q.push(VoiceCmd::NoteOff(125, 0));
         q.push(VoiceCmd::Midi([0xB0, 64, 0]));
         for _ in 0..PENDING_CMD_CAP {
             assert!(q.pop_front().is_some());
         }
         assert!(!q.is_empty());
-        assert!(matches!(q.pop_front(), Some(VoiceCmd::NoteOff(125))));
+        assert!(matches!(q.pop_front(), Some(VoiceCmd::NoteOff(125, 0))));
         assert!(matches!(q.pop_front(), Some(VoiceCmd::Midi([0xB0, 123, 0]))));
         assert!(q.is_empty());
     }
@@ -4567,13 +4776,13 @@ mod tests {
             &blk.events,
             SHM_RELEASE_RESERVE,
             &mut pending,
-            &[VoiceCmd::NoteOff(69)],
+            &[VoiceCmd::NoteOff(69, 0)],
             |c| ShmEvent::from_cmd(0, c),
         );
         let head2 = blk.event_head.load(Ordering::Acquire);
         assert_eq!(head2.wrapping_sub(tail) as usize, SHM_EVENT_RING_CAP - SHM_RELEASE_RESERVE + 1);
         let last_slot = unsafe { *blk.events[(head as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
-        assert!(matches!(last_slot.to_cmd(), Some(VoiceCmd::NoteOff(69))));
+        assert!(matches!(last_slot.to_cmd(), Some(VoiceCmd::NoteOff(69, 0))));
 
         // Drain all 449 SHM events, then flush remaining 64 Params from pending.
         blk.event_tail.store(head2, Ordering::Release);
@@ -4615,7 +4824,7 @@ mod tests {
             &blk2.events,
             SHM_RELEASE_RESERVE,
             &mut pending,
-            &[VoiceCmd::NoteOn(69, 0.8), VoiceCmd::NoteOff(69)],
+            &[VoiceCmd::NoteOn(69, 0.8, 0), VoiceCmd::NoteOff(69, 0)],
             |c| ShmEvent::from_cmd(0, c),
         );
         assert_eq!(
@@ -4641,7 +4850,7 @@ mod tests {
         assert_eq!(final_head.wrapping_sub(base_head), 2);
         let first = unsafe { *blk2.events[(base_head as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
         let second = unsafe { *blk2.events[((base_head + 1) as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
-        assert!(matches!(first.to_cmd(), Some(VoiceCmd::NoteOn(69, _))));
-        assert!(matches!(second.to_cmd(), Some(VoiceCmd::NoteOff(69))));
+        assert!(matches!(first.to_cmd(), Some(VoiceCmd::NoteOn(69, _, 0))));
+        assert!(matches!(second.to_cmd(), Some(VoiceCmd::NoteOff(69, 0))));
     }
 }

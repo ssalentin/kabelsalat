@@ -484,9 +484,7 @@ impl DemoApp {
                 Some("rename_midi_port_text"),
                 Some(MAX_MIDI_INPUT_NAME_LEN),
             );
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
-            }
+            accessibility::focus_on_open(&edit);
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 decision = Some(ModalDecision::Save(normalize_midi_input_name(&dlg.text)));
             }

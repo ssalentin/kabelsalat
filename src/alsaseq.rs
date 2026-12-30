@@ -1,7 +1,5 @@
 //! Minimal ALSA sequencer client over /dev/snd/seq, written directly with
-//! libc ioctls — no new crate (the `alsa` crate is already a transitive
-//! dependency of cpal/midir, but adding it directly would touch Cargo.toml,
-//! which this repo keeps out of feature PRs).
+//! libc ioctls. The isolated live-input capture probe uses the `alsa` crate.
 //!
 //! Why raw: the MIDI clock sender needs SCHEDULED events — the ALSA
 //! sequencer queue holds each event until its (real-time) timestamp, so

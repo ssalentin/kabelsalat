@@ -83,7 +83,7 @@ impl DemoApp {
         if self.same_undo_job(origin) {
             match self.undo_past.last_mut() {
                 Some(UndoStep::Groups(old)) if old.same_song(&self.setlist) => old.extend(edit),
-                Some(UndoStep::Groups(_)) => self.note_agent_change(origin),
+                Some(UndoStep::Groups(_) | UndoStep::Knobs(_)) => self.note_agent_change(origin),
                 _ => {}
             }
         } else {

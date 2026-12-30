@@ -136,6 +136,12 @@ def prepare(bump):
     text = sub_once(r"^\[Unreleased\]: .*$",
                     f"[Unreleased]: {REPO}/compare/v{new}...HEAD\n"
                     f"[{new}]: {REPO}/compare/v{old}...v{new}", text, "CHANGELOG compare links")
+    # The release writer owns the changelog preamble as well as the entries.
+    text = text.replace(
+        "While the version is `0.x`, minor\nreleases may still change behaviour and session files.",
+        "Sessions from every published 0.x release remain readable.\n"
+        "From 1.0 onward, incompatible data or missing sounds are reported on load.",
+    )
     CHANGELOG.write_text(text)
     for p in fragments():
         p.unlink()

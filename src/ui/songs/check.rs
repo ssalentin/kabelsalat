@@ -6,9 +6,10 @@ use std::collections::BTreeSet;
 
 impl DemoApp {
     pub(in crate::ui) fn song_checks(&mut self) -> Vec<String> {
-        let mut issues = Vec::new();
+        let mut issues = self.session_warnings[..self.session_repairs].to_vec();
         if self.setlist.songs.is_empty() {
-            return vec!["The setlist is empty.".into()];
+            issues.push("The setlist is empty.".into());
+            return issues;
         }
         if let Err(e) = self.setlist.validate(&self.base_graph) {
             issues.push(e.to_string());
@@ -105,7 +106,7 @@ impl DemoApp {
                     NodeKind::Clap { .. }
                         | NodeKind::Vst3 { .. }
                         | NodeKind::Lv2 { .. }
-                        | NodeKind::MidiFx { plugin: MidiFxPlugin::Lv2 { .. } }
+                        | NodeKind::MidiFx { plugin: MidiFxPlugin::Lv2 { .. } | MidiFxPlugin::Clap { .. } }
                 )
         });
         if hosted && !self.plugins_loaded && (cfg!(test) || !self.plugin_lists_ready()) {
@@ -114,7 +115,7 @@ impl DemoApp {
         }
         for node in self.base_graph.nodes.iter().filter(|n| used.contains(&n.rig)) {
             let (id, present) = match &node.kind {
-                NodeKind::Clap { plugin_id } => {
+                NodeKind::Clap { plugin_id } | NodeKind::MidiFx { plugin: MidiFxPlugin::Clap { plugin_id } } => {
                     (plugin_id.as_str(), self.plugins_clap.iter().any(|p| p.id == plugin_id.as_str()))
                 }
                 NodeKind::Vst3 { plugin_id } => (
@@ -137,7 +138,8 @@ impl DemoApp {
             {
                 issues.push(format!("{rack} · Instrument is unavailable · {id}"));
             } else if self.lv2_loader_client.is_some()
-                && matches!(node.kind, NodeKind::Lv2 { .. })
+                && matches!(node.kind, NodeKind::Lv2 { .. }
+                    | NodeKind::MidiFx { plugin: MidiFxPlugin::Clap { .. } | MidiFxPlugin::Lv2 { .. } })
                 && !self.lv2_loaded.contains(&node.id)
             {
                 issues.push(format!("{rack} · Plugin is not ready · {id}"));

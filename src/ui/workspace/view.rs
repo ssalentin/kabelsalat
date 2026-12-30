@@ -7,6 +7,8 @@ fn cell(ui: &mut Ui, value: &str, width: f32, size: f32, color: Color32, clickab
     let width = width.max(1.0);
     let sense = if clickable { Sense::click() } else { Sense::hover() };
     let (r, response) = ui.allocate_exact_size(vec2(width, size + 8.0), sense);
+    let role = if clickable { egui::Role::Button } else { egui::Role::Label };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, response.enabled(), value));
     if ui.is_rect_visible(r) {
         let color = if clickable && response.hovered() { theme::CREAM } else { color };
         let mut job = egui::text::LayoutJob::simple_singleline(value.into(), theme::medium_font(size), color);
@@ -28,6 +30,7 @@ fn text(ui: &mut Ui, value: &str, width: f32, size: f32, color: Color32) -> egui
 
 fn more(ui: &mut Ui, tip: &str, menu: impl FnOnce(&mut theme::DropdownMenu<'_>)) {
     let (r, response) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+    accessibility::button(&response, tip);
     let open = egui::Popup::is_id_open(ui.ctx(), response.id.with("button_menu"));
     paint_nav_more(ui, r, open, response.hovered());
     theme::Dropdown::new(response.id, "").popup_min_width(224.0).show_button_menu(&response, menu);
@@ -36,6 +39,7 @@ fn more(ui: &mut Ui, tip: &str, menu: impl FnOnce(&mut theme::DropdownMenu<'_>))
 
 fn fold(ui: &mut Ui, folded: bool, label: &str) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(21.0, 24.0), Sense::click());
+    accessibility::button(&response, format!("{} {label}", if folded { "Expand" } else { "Collapse" }));
     let color = if response.hovered() { theme::CREAM } else { theme::CREAM_META };
     let p = r.center();
     let (a, b) = if folded { (vec2(-2.0, -4.0), vec2(2.0, 0.0)) } else { (vec2(-4.0, -2.0), vec2(0.0, 2.0)) };

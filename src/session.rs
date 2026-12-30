@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod backings;
+mod legacy;
 
 use crate::control::{
     name_bytes, AudioInChannel, DspKind, EdgeId, Graph, NodeId, NodeKind,
@@ -54,7 +55,7 @@ use crate::engine::{RigMix, P_LEVEL, P_MIX, P_TIME, P_VOL, P_WARM};
 
 /// On-disk format version. Bump on breaking layout changes; `load` rejects
 /// versions it does not understand with a plain-language error.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 /// The manifest inside a package.
 pub const SESSION_FILE: &str = "session.json";
 /// Subdirectory holding opaque plugin state blobs.
@@ -103,6 +104,8 @@ pub struct PluginState {
 /// MIDI-matrix config slot (task-9 fills the slot; the session keeps it opaque).
 #[derive(Clone, Debug)]
 pub struct Session {
+    /// Diagnostics belong to this read, never to the saved document.
+    pub(crate) load_warnings: Vec<String>,
     pub name: String,
     pub graph: Graph,
     params: Vec<ParamValue>, // sorted by (node, param), unique
@@ -300,6 +303,7 @@ impl Default for Session {
 impl Session {
     pub fn new(name: impl Into<String>, graph: Graph) -> Self {
         Self {
+            load_warnings: Vec::new(),
             name: name.into(),
             graph,
             params: Vec::new(),
@@ -423,6 +427,23 @@ impl Session {
     /// session persists it verbatim without understanding it.
     pub fn matrix(&self) -> Option<&Value> {
         self.matrix.as_ref()
+    }
+
+    /// Decode before remapping nodes or replacing anything on stage. In
+    /// particular one malformed binding must not erase every other route.
+    pub(crate) fn saved_rules(&self) -> Result<Vec<crate::matrix::SavedRule>> {
+        let Some(matrix) = &self.matrix else { return Ok(Vec::new()) };
+        let rules: Vec<crate::matrix::SavedRule> = serde_json::from_value(matrix.clone())
+            .map_err(|e| anyhow::anyhow!("Cannot restore MIDI routes: {e}"))?;
+        for route in &rules {
+            if self.graph.node(route.dest).is_none() {
+                bail!("MIDI route to missing unit {}.", route.dest);
+            }
+            if route.edit.channel.is_some_and(|c| c > 15) || route.edit.cc_map.iter().any(|m| m.cc > 127) {
+                bail!("Invalid MIDI channel or controller on unit {}.", route.dest);
+            }
+        }
+        Ok(rules)
     }
 
     pub fn set_matrix(&mut self, matrix: Option<Value>) {
@@ -827,7 +848,18 @@ impl Session {
             let playback = setlist.songs.iter().any(|song| song.manual_start
                 || song.backing_gain.is_some() || song.follow_parts
                 || song.parts.iter().any(|part| part.at_seconds.is_some()));
-            let version = if setlist.has_instrument_layout() { FORMAT_VERSION } else if playback { 3 } else if extended { 2 } else { 1 };
+            // Older readers ignore unknown CC scaling fields. They would
+            // turn an edge-triggered footswitch into a momentary switch.
+            let toggles = self.matrix.as_ref().and_then(Value::as_array).is_some_and(|routes| {
+                routes.iter().filter_map(|r| r["cc_map"].as_array()).flatten()
+                    .any(|binding| binding["scale"]["toggle"] == true)
+            });
+            // Format 5 also introduces the CLAP note-effect node variant.
+            let clap_notes = self.graph.nodes.iter().any(|n| matches!(
+                n.kind, NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Clap { .. } }
+            ));
+            let version = if toggles || clap_notes { FORMAT_VERSION } else if setlist.has_instrument_layout() { 4 }
+                else if playback { 3 } else if extended { 2 } else { 1 };
             self.write_to_dir(staging, &setlist, version)
         })?;
         Ok(setlist)
@@ -850,6 +882,8 @@ impl Session {
             strip_order: self.strip_order.clone(),
             strip_knobs: self.strip_knobs.clone(),
             sends: self.sends.clone(),
+            bus_outs: Vec::new(),
+            master_target: None,
             out_routes: self.out_routes.clone(),
             master_mute: self.master_mute,
             rack_locked: self.rack_locked,
@@ -889,23 +923,55 @@ impl Session {
                 manifest_path.display()
             )
         })?;
-        let manifest: SessionFile = serde_json::from_str(&text)
+        // Check the header first. A future graph can contain unknown
+        // node types and must still report the actual compatibility issue.
+        #[derive(Deserialize)]
+        struct Header { format: u32 }
+        let Header { format } = serde_json::from_str(&text)
             .with_context(|| format!("{} is not valid {kind} JSON.", manifest_path.display()))?;
-        if !(1..=expected_format).contains(&manifest.format) {
+        if !(1..=expected_format).contains(&format) {
             bail!(
                 "This {kind} uses format version {} but this build understands version {}. \
                  It may have been written by a newer kabelsalat.",
-                manifest.format,
+                format,
                 expected_format
             );
         }
+        // v1: byte-array plugin ids and the old keyboard pin are migrated
+        // by ClapId and rig_types_of. Formats 2–5 are additive. Defaults
+        // on the typed fields supply the semantics of each earlier format.
+        let mut manifest: SessionFile = serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("Cannot read {kind} format {format} in {}: {e}", manifest_path.display()))?;
+        let legacy_warnings = manifest.migrate_outputs()?;
         let states = read_state_files(package, &manifest.states, kind, read)?;
         let rig_types = rig_types_of(&manifest);
         let mut setlist = manifest.setlist;
         backings::bind(&mut setlist, package)?;
+        let mut load_warnings = Vec::new();
+        let saved_setlist = setlist.clone();
         setlist.normalize();
+        if saved_setlist != setlist {
+            for (saved, restored) in saved_setlist.songs.iter().zip(&setlist.songs) {
+                if saved != restored {
+                    load_warnings.push(format!("{} · Corrected invalid tempo, meter or part settings.", saved.name));
+                }
+            }
+            if saved_setlist.active != setlist.active { load_warnings.push("Invalid setlist position adjusted.".into()); }
+            if load_warnings.is_empty() { load_warnings.push("Duplicate or unsupported Show controls adjusted.".into()); }
+        }
+        load_warnings.extend(legacy_warnings);
         let has_node: Vec<NodeId> = manifest.graph.nodes.iter().map(|n| n.id).collect();
+        let time_sig = manifest.time_signature.map(|s| crate::transport::TimeSig::normalized(s.num, s.den));
+        if time_sig != manifest.time_signature { load_warnings.push("Invalid time signature adjusted.".into()); }
+        for place in &manifest.places {
+            if !has_node.contains(&place.node) { load_warnings.push(format!("Missing unit {} in the rack layout.", place.node)); }
+        }
+        let macros = crate::macros::remap(&manifest.macros, |n| has_node.contains(&n).then_some(n));
+        for m in &manifest.macros {
+            if !macros.contains(m) { load_warnings.push(format!("{} · Missing macro target or unit.", m.name)); }
+        }
         let session = Session {
+            load_warnings,
             name: manifest.name,
             graph: manifest.graph,
             params: manifest.params,
@@ -921,7 +987,7 @@ impl Session {
             rack_locked: manifest.rack_locked,
             rig_types,
             // A hand-edited file cannot give the clock a bar it cannot count.
-            time_sig: manifest.time_signature.map(|s| crate::transport::TimeSig::normalized(s.num, s.den)),
+            time_sig,
             midi_sources: manifest.midi_sources,
             // A hand-edited file may place a node that is gone.
             places: manifest.places.into_iter().filter(|p| has_node.contains(&p.node)).collect(),
@@ -929,9 +995,14 @@ impl Session {
             hw_ports: manifest.hw_ports,
             rig_devices: manifest.rig_devices,
             // A macro of a hand-edited file may name a node that is gone.
-            macros: crate::macros::remap(&manifest.macros, |n| has_node.contains(&n).then_some(n)),
+            macros,
         };
         session.validate()?;
+        // A few callers store opaque non-route metadata in this field.
+        // Never interpret that as an empty list in the actual player.
+        if session.matrix().is_some_and(Value::is_array) {
+            session.saved_rules()?;
+        }
         Ok(session)
     }
 }
@@ -1055,6 +1126,7 @@ fn read_state_files(package: &Path, refs: &[StateRef], kind: &str, read: StateRe
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionFile {
     format: u32,
     name: String,
@@ -1081,6 +1153,12 @@ struct SessionFile {
     /// Sends into aux buses (issue #5); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sends: Vec<crate::control::AuxSend>,
+    // The 0.2–0.4 UI serialized the master target even while disabled.
+    // Read the two retired fields explicitly so unrelated keys still fail.
+    #[serde(default, skip_serializing)]
+    master_target: Option<legacy::MasterTarget>,
+    #[serde(default, skip_serializing)]
+    bus_outs: Vec<legacy::BusOut>,
     /// The stage output matrix (#399); older sessions have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     out_routes: Vec<crate::control::OutRoute>,
@@ -2087,7 +2165,7 @@ mod tests {
 
     /// Test packages live under the cargo target dir (never /tmp — small
     /// tmpfs on this machine); fall back to the repo target dir.
-    fn test_dir(tag: &str) -> PathBuf {
+    pub(super) fn test_dir(tag: &str) -> PathBuf {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
@@ -2105,6 +2183,102 @@ mod tests {
             "params": serde_json::to_value(s.params()).unwrap(),
             "matrix": s.matrix().cloned().unwrap_or(Value::Null),
         })
+    }
+
+    #[test]
+    fn released_sessions_restore_the_saved_show_and_round_trip_without_feature_loss() {
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sessions");
+        let dir = test_dir("released");
+        let mut files: Vec<_> = fs::read_dir(&corpus).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|f| f.ends_with(".ksalat")).collect();
+        files.sort();
+        assert!(!files.is_empty());
+        for name in files {
+            let version = name.strip_suffix(".ksalat").unwrap();
+            let s = Session::load(&corpus.join(&name)).unwrap_or_else(|e| panic!("{version}: {e:#}"));
+            assert!(s.load_warnings.is_empty(), "{version}: {:?}", s.load_warnings);
+            assert_eq!(s.graph.nodes.len(), 6);
+            let edges: Vec<_> = s.graph.edges.iter().map(|e| (e.id, e.from.node, e.from.port, e.to.node, e.to.port)).collect();
+            assert_eq!(edges, [(1,0,0,1,0),(3,1,0,2,0),(4,2,0,3,0),(5,1,0,3,1),
+                (6,0,0,4,0),(7,4,0,5,0),(8,5,0,3,0),(9,4,0,3,1)], "{version}");
+            for id in [1, 4] {
+                assert_eq!(s.graph.node(id).unwrap().kind.hosted_plugin_id(), Some("org.surge-synth-team.surge-xt"));
+            }
+            assert!(matches!(s.graph.node(2).unwrap().kind, NodeKind::Dsp(DspKind::Delay)));
+            assert_eq!(s.param(2, P_MIX), Some(0.375));
+            let rules = s.saved_rules().unwrap();
+            assert_eq!(rules.len(), 1);
+            let restored = &rules[0];
+            assert_eq!(restored.source, crate::matrix::SourceId::Hardware(2));
+            assert_eq!((restored.dest, restored.edit.channel, restored.edit.enabled, restored.edit.cc_only), (2, Some(5), true, true));
+            let rule = &s.matrix().unwrap()[0];
+            assert_eq!(rule["source"], json!({"Hardware":2}));
+            assert_eq!(rule["channel"], 5);
+            assert_eq!(rule["dest"], 2);
+            let map: crate::matrix::CcMapping = serde_json::from_value(rule["cc_map"][0].clone()).unwrap();
+            assert_eq!((map.cc, map.param, map.target), (74, P_MIX, crate::matrix::CcTarget::PluginParam));
+            assert!(!map.scale.toggle);
+            if version == "v0.1.0" {
+                assert!(s.strips().is_empty() && s.setlist.songs.is_empty() && s.rig_names.is_empty());
+            } else {
+                assert_eq!(s.rig_names, ["Stage left"]);
+                assert_eq!(s.strip(1).unwrap().pan, -0.25);
+                let song = &s.setlist.songs[0];
+                assert_eq!(song.name, "First song");
+                assert_eq!(song.parts.iter().map(|p| (&*p.name, p.rigs[0].rig)).collect::<Vec<_>>(), [("Opening", 0), ("Ending", 0)]);
+            }
+            let copy = dir.join(&name);
+            s.save(&copy).unwrap();
+            let reloaded = Session::load(&copy).unwrap();
+            assert!(s.same_content(&reloaded), "{version}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn all_intermediate_formats_restore_bindings_and_invalid_data_is_reported() {
+        let pkg = test_dir("schema-paths").join("New.ksalat");
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sessions/v0.4.0.ksalat");
+        let mut s = Session::load(&archive).unwrap();
+        s.save(&pkg).unwrap();
+        let file = pkg.join(SESSION_FILE);
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for version in 1..=FORMAT_VERSION {
+            data["format"] = json!(version);
+            fs::write(&file, data.to_string()).unwrap();
+            let reloaded = Session::load(&pkg).unwrap();
+            assert!(s.same_content(&reloaded), "v{version}");
+        }
+        let mut rules = s.saved_rules().unwrap();
+        rules[0].edit.cc_map[0].scale.toggle = true;
+        rules[0].edit.cc_map[0].param = 3; // Delay ping-pong
+        s.set_matrix(Some(serde_json::to_value(&rules).unwrap()));
+        s.save(&pkg).unwrap();
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(data["format"], 5);
+        assert!(Session::load(&pkg).unwrap().saved_rules().unwrap()[0].edit.cc_map[0].scale.toggle);
+        data["future_switches"] = json!([]);
+        fs::write(&file, data.to_string()).unwrap();
+        assert!(Session::load(&pkg).unwrap_err().to_string().contains("future_switches"));
+        data.as_object_mut().unwrap().remove("future_switches");
+        data["matrix"][0]["dest"] = json!(9999);
+        fs::write(&file, data.to_string()).unwrap();
+        assert!(Session::load(&pkg).unwrap_err().to_string().contains("9999"));
+        data["matrix"][0]["cc_map"][0]["cc"] = json!("broken");
+        fs::write(&file, data.to_string()).unwrap();
+        assert!(Session::load(&pkg).unwrap_err().to_string().contains("MIDI"));
+        fs::remove_dir_all(pkg.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn future_schema_reports_its_version_before_parsing_unknown_nodes() {
+        let dir = test_dir("future");
+        let package = dir.join("Future.ksalat");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join(SESSION_FILE), r#"{"format":99,"graph":{"nodes":[{"kind":"FutureSynth"}]}}"#).unwrap();
+        let err = Session::load(&package).unwrap_err().to_string();
+        assert!(err.contains("99") && err.contains("newer kabelsalat"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn blobs(s: &Session) -> Vec<(NodeId, String, Vec<u8>)> {
@@ -2538,7 +2712,9 @@ mod tests {
         let mut v: Value = serde_json::from_str(&json).unwrap();
         v["time_signature"] = serde_json::json!({"num": 99, "den": 5});
         std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
-        assert_eq!(Session::load(&pkg).unwrap().time_sig, Some(TimeSig { num: 12, den: 4 }));
+        let corrected = Session::load(&pkg).unwrap();
+        assert_eq!(corrected.time_sig, Some(TimeSig { num: 12, den: 4 }));
+        assert!(corrected.load_warnings.iter().any(|w| w.contains("time signature")));
         // A session that says nothing has none (rule 165).
         s.time_sig = None;
         let pkg2 = dir.join("plain.ksalat");

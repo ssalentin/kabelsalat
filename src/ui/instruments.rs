@@ -80,6 +80,8 @@ impl DemoApp {
         for u in &mut self.units {
             let v = if matches!(u.node_kind, UnitKind::Master) {
                 meter_db_pos(lr[0].max(lr[1]))
+            } else if matches!(u.node_kind, UnitKind::MidiFx) {
+                u.led.clamp(0.0, 1.0)
             } else {
                 u.signal.level
             };
@@ -89,7 +91,7 @@ impl DemoApp {
 
     pub(super) fn panel_rect(&self, i: usize) -> Option<Rect> {
         let u = &self.units[i];
-        if u.transport || matches!(u.node_kind, UnitKind::Arp | UnitKind::AudioIn | UnitKind::MidiFx) {
+        if u.transport || matches!(u.node_kind, UnitKind::Arp | UnitKind::AudioIn) {
             return None;
         }
         let r = self.unit_rects[i];
@@ -223,6 +225,23 @@ impl DemoApp {
                     if self.master_mute { theme::CLIP_BRIGHT } else { theme::CREAM },
                 );
             }
+            UnitKind::MidiFx => {
+                // A tall strip has room to spell out the visible knobs.
+                // Keep the activity trace even on a compact face.
+                let visible = u.knobs.iter().filter(|k| !k.hidden).count();
+                let rows = visible.min(((r.height() - 50.0) / 26.0) as usize);
+                let top = r.bottom() - rows as f32 * 26.0;
+                let chart = Rect::from_min_max(r.min, Pos2::new(r.right(), top - if rows > 0 { 10.0 } else { 0.0 }));
+                self.history(p, chart, &u.signal, ink);
+                for (row, (ki, k)) in u.knobs.iter().enumerate().filter(|(_, k)| !k.hidden).take(rows).enumerate() {
+                    let y = top + row as f32 * 26.0;
+                    let value_w = (r.width() * 0.30).min(60.0);
+                    let label = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width() - value_w - 4.0, 26.0));
+                    let value = Rect::from_min_size(Pos2::new(r.right() - value_w, y), Vec2::new(value_w, 26.0));
+                    self.panel_label(p, label, k.source.plugin_name().unwrap_or(&k.label), 13.0, theme::CREAM_META);
+                    self.panel_label(p, value, &self.knob_value_text(i, ki), 14.0, theme::CREAM);
+                }
+            }
             UnitKind::Dsp(DspKind::Delay) => {
                 let t = knob_val(u, P_TIME, 0.4);
                 let wet = knob_val(u, P_MIX, 0.5);
@@ -230,13 +249,15 @@ impl DemoApp {
                 let spacing = r.width() * seconds / 2.0;
                 let origin = r.left() + 1.0;
                 let feedback = self.node_params.get(&(u.node_id, 0)).copied().unwrap_or(0.35) * 0.95;
+                // Batch the grid and the taps, just like history and the
+                // master meter. A tempo change only alters their positions.
+                let mut taps = egui::Mesh::default();
+                taps.reserve_vertices(50 * 4);
+                taps.reserve_triangles(50 * 2);
                 for i in 0..=8 {
                     let x = r.left() + r.width() * i as f32 / 8.0;
-                    p.vline(
-                        self.xf.p(Vec2::new(x, 0.0)).x,
-                        self.xf.rect(r).y_range(),
-                        Stroke::new(1.0, alpha(theme::KNOB_RIM, 0.65)),
-                    );
+                    let line = Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::new(1.0, r.height()));
+                    taps.add_colored_rect(self.xf.rect(line), alpha(theme::KNOB_RIM, 0.65));
                 }
                 // A fixed two-second ruler. The first line is dry, subsequent
                 // lines mark the repeat interval, tinted by the wet control.
@@ -252,8 +273,9 @@ impl DemoApp {
                     let h = r.height() * strength.sqrt();
                     let color = if j == 0 { theme::CREAM } else { theme::CABLE_AMBER };
                     let bar = Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::new(3.0, h));
-                    p.rect_filled(self.xf.rect(bar), 1.0, color);
+                    taps.add_colored_rect(self.xf.rect(bar), color);
                 }
+                p.add(Shape::mesh(taps));
                 let time = KnobFormat::LogSecs {
                     lo: crate::dsp::DELAY_MIN_S,
                     hi: crate::dsp::DELAY_MAX_S,

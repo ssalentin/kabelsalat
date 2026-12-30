@@ -280,18 +280,18 @@ impl Vst3Voice {
 
     fn apply_cmd(&mut self, cmd: VoiceCmd, sample_offset: i32) {
         match cmd {
-            VoiceCmd::NoteOn(note, vel) => {
+            VoiceCmd::NoteOn(note, vel, ch) => {
                 if !self.has_event_in {
                     return;
                 }
                 let mut u = Event__type0 {
                     noteOn: NoteOnEvent {
-                        channel: 0,
+                        channel: ch as i16,
                         pitch: note as i16,
                         tuning: 0.0,
                         velocity: vel.clamp(0.0, 1.0) as f32,
                         length: 0,
-                        noteId: note as i32,
+                        noteId: ch as i32 * 128 + note as i32,
                     },
                 };
                 let _ = &mut u;
@@ -304,7 +304,7 @@ impl Vst3Voice {
                     __field0: u,
                 });
             }
-            VoiceCmd::NoteOff(note) => {
+            VoiceCmd::NoteOff(note, ch) => {
                 if !self.has_event_in {
                     return;
                 }
@@ -316,10 +316,10 @@ impl Vst3Voice {
                     r#type: EventTypes_::kNoteOffEvent as u16,
                     __field0: Event__type0 {
                         noteOff: NoteOffEvent {
-                            channel: 0,
+                            channel: ch as i16,
                             pitch: note as i16,
                             velocity: 0.0,
-                            noteId: note as i32,
+                            noteId: ch as i32 * 128 + note as i32,
                             tuning: 0.0,
                         },
                     },
@@ -1388,7 +1388,7 @@ pub fn run_vst3_test(args: &[String]) -> Result<()> {
         let (mut synth_v, mut synth_m) = Vst3VoiceMain::load_from_info(&scanned[0], 48_000.0)?;
         let mut out = vec![0.0f32; BLOCK * 2];
         let tr = Transport::default();
-        synth_v.render_block(BLOCK, None, &mut out, &tr, &[VoiceCmd::NoteOn(69, 1.0)]);
+        synth_v.render_block(BLOCK, None, &mut out, &tr, &[VoiceCmd::NoteOn(69, 1.0, 0)]);
         let loud = peak_of(&out);
         anyhow::ensure!(loud > 0.25, "synth note produced insufficient audio: {loud}");
 
@@ -1406,7 +1406,7 @@ pub fn run_vst3_test(args: &[String]) -> Result<()> {
         synth_m.set_param_value(0, 0.1);
         synth_v.render_block(BLOCK, None, &mut out, &tr, &[]);
         synth_m.load_state(&saved)?;
-        synth_v.render_block(BLOCK, None, &mut out, &tr, &[VoiceCmd::NoteOff(69)]);
+        synth_v.render_block(BLOCK, None, &mut out, &tr, &[VoiceCmd::NoteOff(69, 0)]);
         let restored = synth_m.param_value(0).unwrap_or(0.0);
         anyhow::ensure!((restored - 0.8).abs() < 0.01, "state load_state should restore gain ~0.8, got {restored}");
 
@@ -1470,7 +1470,7 @@ fn exit_probe_child() -> Result<()> {
     let res = (|| -> Result<()> {
         let (mut v, m) = Vst3VoiceMain::load(&synth_cid, 48_000.0)?;
         let mut out = vec![0.0f32; BLOCK * 2];
-        v.render_block(BLOCK, None, &mut out, &Transport::default(), &[VoiceCmd::NoteOn(69, 1.0)]);
+        v.render_block(BLOCK, None, &mut out, &Transport::default(), &[VoiceCmd::NoteOn(69, 1.0, 0)]);
         anyhow::ensure!(peak_of(&out) > 0.25, "the exit probe's synth is silent");
         m.retire();
         Ok(())

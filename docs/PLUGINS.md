@@ -15,10 +15,61 @@ Use **Check setlist** in the app to compare the live set with the plugins it fou
   Xvfb, `editor-test` opened all nine Carla 2.5.10 LV2 editors, including
   Big Meter and MIDI Pattern. This verifies the editor lifecycle only.
   Input-only meters still cannot be used as audio inserts.
-- CLAP note effects are discoverable. Hosting them is tracked in
-  [#115](https://github.com/ssalentin/kabelsalat/issues/115).
-- Full x86_64 stage hardware verification is tracked in
-  [#297](https://github.com/ssalentin/kabelsalat/issues/297).
+- On Linux aarch64, `midifx-test --clap` hosted the real
+  [MIDI Transposer](https://github.com/stfufane/midi_transpose_rs/tree/58361202e60b55656fae4b2ebf78340338596180)
+  (`com.stfefane.midi-transposer`). Its octave control uses ID 1985924970.
+  `midifx-test --lv2` exercised Carla 2.5.10 MIDI Transpose. Both changed
+  notes, produced a measurable piano signal, released notes and survived
+  bypass and removal. The CLAP test uses the plugin’s published numeric
+  range, which is offset from the octaves shown in its own UI.
+- In the running Wayland app, the MIDI Transposer octave parameter changed
+  from 1 to 2, returned to 1 with undo and reached 2 on redo. The worker
+  process stayed the same. Reopening the saved rack restored 2.
+
+## Stage hardware checks
+
+The [automated checks](STAGE-BENCH.md) keep software loopbacks separate
+from device evidence. A short set checks navigation and playback. The
+[four-hour release gate](https://github.com/ssalentin/kabelsalat/issues/298)
+also checks memory growth, timing and worker survival.
+
+- **MacBook Pro M1, Arch Linux aarch64.** On
+  [b6cbd08](https://github.com/ssalentin/kabelsalat/commit/b6cbd0874163a3281c57cce9a7dc9e3c92860d97),
+  PipeWire 1.6.12 and WirePlumber 0.5.19 linked the probe directly to the
+  MOTU M2 input and output at 48 kHz and 256 frames. Six seconds delivered
+  288,000 frames per direction with no drops or starvation. The private
+  monitoring loop returned 31 passes with a median of 16 ms. The MIDI bench
+  included ESI MIDIMATE eX and CME U6MIDI Pro, with six hardware outputs.
+  Start, Stop, Continue and song position passed with zero dropped events.
+  See [#525](https://github.com/ssalentin/kabelsalat/issues/525).
+- **Dexed 1.0.1 CLAP.** On the same build and interface the active worker
+  ran at round-robin priority 10 for 60 seconds. All 120 events reached
+  the test path with 11,250 graph clock readings, zero late blocks and
+  zero xruns. The separate CPU load test met all 1,500 plugin deadlines.
+- **Surge XT Effects 1.3.4 CLAP.** The
+  [537f2ea test](https://github.com/ssalentin/kabelsalat/issues/298) on the
+  M1 exercised two sandboxed effects at 512 frames for three minutes.
+  All 20 songs ran with 19 pedal changes, 120 chart changes and no crashes,
+  stuck notes, late blocks or xruns.
+- **Starbreath CLAP with Surge XT.** The
+  [79210a6 diagnostic](https://github.com/ssalentin/kabelsalat/issues/264)
+  on the M1 restored the original session. All five instruments responded
+  before any editor opened. With a controlled channel 8 input at 256 frames,
+  the mapped 12 seconds had two late blocks and three xruns. The unmapped
+  run had one xrun. Three of eight workers lacked realtime priority. The
+  timing check failed.
+- **Wind-controller startup on the M1.** With
+  [36eac3e](https://github.com/ssalentin/kabelsalat/commit/36eac3e1407b30fa2cc0d700ae8c48d026c193c0)
+  loading saved patches on the first attempt, all eight workers stayed
+  at realtime priority in all four passes. The two 512-frame passes had
+  zero xruns, late blocks or render overruns. At 256 frames, the mapped
+  pass was clean. The unmapped pass had one xrun and two render overruns.
+  Both settings used the same controlled events. The physical EWI input
+  still needs verification on [#264](https://github.com/ssalentin/kabelsalat/issues/264).
+- **x86_64 inventory.** The Dell OptiPlex had Realtek audio and a Wayland
+  desktop. The ThinkPad T480 had HDA and USB audio. Neither had hardware
+  MIDI or a bench declaration. The full audio, MIDI, setlist and editor
+  run is pending on [#297](https://github.com/ssalentin/kabelsalat/issues/297).
 
 ## How to verify plugins locally
 

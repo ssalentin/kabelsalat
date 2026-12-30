@@ -2,7 +2,7 @@
 //! --attach` (task-16).
 //!
 //! A sibling frontend to the one typed control plane (`control.rs`), giving
-//! agents 1:1 access to the graph engine. ONE set of 20 tool definitions
+//! agents 1:1 access to the graph engine. One set of workflow tools
 //! serves two backends ([`Backend`]):
 //!
 //! - **Local (headless):** this process owns a local [`Graph`] model (started
@@ -26,6 +26,8 @@
 //!   fd 1 is rerouted to stderr for the whole process (the CLAP host logs
 //!   to stdout while loading plugins) and the server writes to a private
 //!   duplicate of the original stdout.
+
+mod reference;
 
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -233,6 +235,7 @@ struct InspectArgs {
     /// `output_routes` | `strip_knobs` | `matrix` | `cc_maps` | `instrument_profiles` |
     /// `setlist` | `show_controls` | `keyboard` | `macros` | `audio_outputs` |
     /// `audio_devices` | `midi_clock` | `plugin_folders` | `config`.
+    #[schemars(extend("enum" = reference::names("inspect")))]
     what: String,
     /// Target node id (for `params`, `plugin_details`, `strip_knobs`, `cc_maps`).
     #[serde(default)]
@@ -292,6 +295,7 @@ struct PatchArgs {
     /// `connect` | `disconnect` | `add_insert` | `remove_insert` | `save_fx_chain` |
     /// `insert_fx_chain` | `set_param` | `reset_params` | `randomize_params` |
     /// `set_audio_in` | `set_plugin_favorite` | `flip_rack`.
+    #[schemars(extend("enum" = reference::names("patch")))]
     action: String,
     /// Target node id (`remove_node`, `duplicate_node`, `rename_node`, `set_bypass`,
     /// `set_param`, `reset_params`, `randomize_params`, `set_audio_in`).
@@ -304,7 +308,8 @@ struct PatchArgs {
     /// Built-in DSP kind (`gain`, `pan`, `eq3`, `filter`, `limiter`, `saturation`, `delay`, `reverb`, `metronome`, `crossfade`, `split`).
     #[serde(default)]
     dsp: Option<String>,
-    /// CLAP plugin id (`add_node`, `add_insert`).
+    /// CLAP plugin id (`add_node`, `add_insert`). For `kind="midi_fx"`, use a note effect from
+    /// `inspect(what="midi_fx")`, an LV2 `uri`, or omit both for the built-in transposer.
     #[serde(default)]
     plugin_id: Option<String>,
     /// 32-char VST3 TUID CID (`add_node`, `add_insert`).
@@ -397,6 +402,7 @@ struct PatchArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ManageRacksArgs {
     /// Rack action, including attached instrument groups (see inspect(what="instruments")).
+    #[schemars(extend("enum" = reference::names("manage_racks")))]
     action: String,
     /// One source node of the instrument being edited, from inspect(what="instruments").
     #[serde(default)]
@@ -446,6 +452,7 @@ struct ManageSessionArgs {
     #[serde(default)]
     collect_backings: bool,
     /// Session action: `save` | `load` | `load_template` | `undo` | `redo` | `set_rack_locked`.
+    #[schemars(extend("enum" = reference::names("manage_session")))]
     action: String,
     /// Session package name (`save`/`load`) or template name (`load_template`: `factory_piano` | `factory_epiano` | `ambient_pad` | `synth_lead` | `audio_input` | `demo` | `multi_rig`).
     #[serde(default)]
@@ -461,6 +468,7 @@ struct MixArgs {
     /// Mixer action: `set_rig_mix` | `set_strip_mix` | `add_bus` | `remove_bus` | `set_send` |
     /// `set_output_route` | `set_system_audio` | `set_master_mute` | `set_strip_color` |
     /// `move_strip` | `collapse_strip` | `set_strip_knob`.
+    #[schemars(extend("enum" = reference::names("mix")))]
     action: String,
     /// 0-based rig index (`set_rig_mix`, `add_bus`, `set_send`, `set_output_route`).
     #[serde(default)]
@@ -529,6 +537,7 @@ struct MixArgs {
 struct RouteMidiArgs {
     /// MIDI routing action: `set_cell` | `set_rule` | `set_rig_source` | `set_rack_input` | `set_rig_device` |
     /// `set_cc_map` | `clear_cc_map` | `learn_cc` | `set_device_instrument` | `set_input_name`.
+    #[schemars(extend("enum" = reference::names("route_midi")))]
     action: String,
     /// Zero-based rack for set_rack_input (attached app, requires device).
     #[serde(default)]
@@ -609,6 +618,9 @@ struct RouteMidiArgs {
     /// `set_cc_map`: input CC range high (0..=127, default 127).
     #[serde(default)]
     in_max: Option<u8>,
+    /// `set_cc_map`: a momentary button flips a binary rack switch on each press.
+    #[serde(default)]
+    toggle: Option<bool>,
     /// `learn_cc`: true cancels armed MIDI-learn.
     #[serde(default)]
     cancel: Option<bool>,
@@ -632,6 +644,7 @@ impl RouteMidiArgs {
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct ManageSetlistArgs {
     /// Setlist action: `edit_song_group` | `build_song` | `save_song` | `open_song` | `add_song` | `assign_rig` | `prepare_song` | `set_song` | `select_part` | `select_sound` | `seek_chord` | `set_jumps` | `add_song_from_session` | `set_show_mode` | `set_show_control`.
+    #[schemars(extend("enum" = reference::names("manage_setlist")))]
     action: String,
     /// `edit_song_group`: create (name, songs), update (name, optional rename_to, add/remove song names),
     /// or remove (name). Library metadata only. Use exact package names without extensions.
@@ -755,12 +768,19 @@ struct ManageSetlistArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct TransportArgs {
     /// Transport action: `play` | `stop` | `set_node_playing` | `set_bpm` |
-    /// `set_time_signature` | `set_count_in` | `play_file` | `pause_file` | `resume_file` | `stop_file` | `restart_file` | `set_ab_loop` | `clear_ab_loop` | `set_player`.
+    /// `set_time_signature` | `set_count_in` | `play_file` | `pause_file` | `resume_file` | `stop_file` | `restart_file` | `set_ab_loop` | `clear_ab_loop` | `set_practice` | `set_player`.
+    #[schemars(extend("enum" = reference::names("transport")))]
     action: String,
     /// Current player.file_id from inspect status. Required for pause_file,
-    /// resume_file, restart_file, set_ab_loop and clear_ab_loop.
+    /// resume_file, restart_file, set_ab_loop, clear_ab_loop and set_practice.
     #[serde(default)]
     file_id: Option<u64>,
+    /// set_practice: backing tempo as a whole percentage (50..150, original 100).
+    #[serde(default)]
+    speed_percent: Option<u16>,
+    /// set_practice: pitch change in semitones (-12..12, original 0).
+    #[serde(default)]
+    semitones: Option<i8>,
     /// set_ab_loop: first included position in the original file.
     #[serde(default)]
     start_seconds: Option<f64>,
@@ -813,6 +833,7 @@ struct TransportArgs {
 struct PlayNotesArgs {
     /// Action: `play_note` | `note_on` | `note_off` | `panic` | `set_octave` |
     /// `set_keyboard_mode` | `set_split` | `set_scale` | `set_arp`.
+    #[schemars(extend("enum" = reference::names("play_notes")))]
     action: String,
     /// MIDI note number 0..=127 (`play_note`, `note_on`, `note_off`).
     #[serde(default)]
@@ -904,6 +925,7 @@ struct PlayNotesArgs {
 #[derive(Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 struct MacrosArgs {
     /// Macro action: `set` | `delete` | `set_morph`.
+    #[schemars(extend("enum" = reference::names("macros")))]
     action: String,
     /// Macro id or name (`set` to update, `delete` required).
     #[serde(default, rename = "macro", skip_serializing_if = "Option::is_none")]
@@ -960,6 +982,7 @@ struct MacrosArgs {
 struct AudioSettingsArgs {
     /// Action: `set_output` | `set_backend` | `set_buffer_size` | `set_midi_clock` |
     /// `reset_peaks` | `add_plugin_folder` | `remove_plugin_folder` | `set_config`.
+    #[schemars(extend("enum" = reference::names("audio_settings")))]
     action: String,
     /// `set_output`: audio output device name (null/empty = system default); `set_midi_clock`: MIDI out port filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2068,15 +2091,9 @@ fn parse_node_kind(args: &PatchArgs) -> Result<NodeKind, String> {
         }),
         "master_out" => Ok(NodeKind::MasterOut),
         "midi_fx" | "midi-fx" => Ok(NodeKind::MidiFx {
-            plugin: match (args.uri.as_deref(), args.plugin_id.as_deref()) {
-                (Some(uri), _) => crate::control::MidiFxPlugin::Lv2 { uri: crate::control::Lv2Uri::new(uri) },
-                (None, Some(_)) => {
-                    return Err("CLAP note effects are listed by inspect(what='midi_fx') but cannot be hosted yet; use an LV2 MIDI plugin (uri) or the built-in transposer".into());
-                }
-                (None, None) => crate::control::MidiFxPlugin::Builtin {
-                    semis: args.semis.unwrap_or(0).clamp(-crate::engine::MIDIFX_SEMI_MAX, crate::engine::MIDIFX_SEMI_MAX),
-                },
-            },
+            plugin: crate::control::MidiFxPlugin::from_args(
+                args.uri.as_deref(), args.plugin_id.as_deref(), args.semis.unwrap_or(0) as i64,
+            )?,
         }),
         "lv2" => {
             let uri = args
@@ -2138,6 +2155,79 @@ fn parse_source(s: Option<&str>) -> Result<SourceId, String> {
     }
 }
 
+/// Only ask for catalogs allowed by this filter. Tests supply in-memory
+/// catalogs so no installed plugins are scanned on the test thread.
+pub(crate) fn append_headless_plugin_details(
+    matches: &mut Vec<Value>,
+    format: &str,
+    words: &[&str],
+    list_clap: impl FnOnce() -> Vec<crate::host::ClapPluginInfo>,
+    list_lv2: impl FnOnce() -> Vec<crate::lv2::Lv2PluginInfo>,
+) {
+    if matches!(format, "all" | "clap") {
+        append_clap_plugin_details(matches, &list_clap(), words, |_, _| {});
+    }
+    if matches!(format, "all" | "lv2") {
+        append_lv2_plugin_details(matches, &list_lv2(), words, |uri| Some(crate::lv2::control_infos_blocking(uri)));
+    }
+}
+
+/// Searching the scanned descriptor never opens the plugin. The UI can add
+/// module counts from an existing voice.
+pub(crate) fn append_clap_plugin_details(
+    matches: &mut Vec<Value>,
+    plugins: &[crate::host::ClapPluginInfo],
+    words: &[&str],
+    mut add_live_details: impl FnMut(&str, &mut Value),
+) {
+    for p in plugins {
+        if matches.len() >= 12 { break; }
+        let hay = format!("{} {} {} {}", p.id, p.name, p.vendor, p.features.join(" ")).to_lowercase();
+        if !words.iter().all(|w| hay.contains(w)) { continue; }
+        let mut entry = json!({
+            "format": "clap", "plugin_id": p.id, "name": p.name, "vendor": p.vendor,
+            "features": p.features, "is_instrument": crate::plugins::clap_is_instrument(p),
+            "is_effect": crate::plugins::clap_is_audio_insert(p),
+            "is_midi_fx": crate::host::is_note_effect(p),
+        });
+        add_live_details(&p.id, &mut entry);
+        matches.push(entry);
+    }
+}
+
+/// Installed LV2 matches for inspect(plugin_details). A pending UI lookup still
+/// returns the catalog entry. Only the headless caller can wait for controls.
+pub(crate) fn append_lv2_plugin_details(
+    matches: &mut Vec<Value>,
+    plugins: &[crate::lv2::Lv2PluginInfo],
+    words: &[&str],
+    controls: impl Fn(&str) -> Option<Vec<crate::lv2::Lv2ControlInfo>>,
+) {
+    for p in plugins {
+        if matches.len() >= 16 { break; }
+        let hay = format!("{} {} {} {}", p.uri, p.name, p.author, p.lv2_class).to_lowercase();
+        if !words.iter().all(|w| hay.contains(w)) { continue; }
+        let mut entry = json!({
+            "format": "lv2", "uri": p.uri, "name": p.name, "author": p.author,
+            "lv2_class": p.lv2_class, "is_instrument": p.is_instrument,
+            "is_midi_fx": p.is_midi_fx, "num_ports": p.num_ports,
+        });
+        if let Some(infos) = controls(&p.uri) {
+            entry["param_count"] = json!(infos.len());
+            entry["params"] = Value::Array(infos.iter().take(40).map(|i| json!({
+                "id": i.index as u32, "symbol": i.symbol, "name": i.name,
+                "min": i.min, "max": i.max, "default": i.default,
+                "unit": i.unit, "toggled": i.toggled, "integer": i.integer,
+                "logarithmic": i.logarithmic,
+                "options": i.scale_points.iter().map(|sp| json!({
+                    "value": sp.value, "label": sp.label,
+                })).collect::<Vec<_>>(),
+            })).collect());
+        }
+        matches.push(entry);
+    }
+}
+
 /// Agent-friendly view of the graph (names as strings, kinds as tags).
 fn graph_json(g: &Graph) -> Value {
     let nodes: Vec<Value> = g
@@ -2163,6 +2253,9 @@ fn graph_json(g: &Graph) -> Value {
                 NodeKind::Arp => json!({"type": "arp"}),
                 NodeKind::MasterOut => json!({"type": "master_out"}),
                 NodeKind::MidiFx { plugin } => match plugin {
+                    crate::control::MidiFxPlugin::Clap { plugin_id } => {
+                        json!({"type": "midi_fx", "plugin": "clap", "plugin_id": plugin_id.as_str()})
+                    }
                     crate::control::MidiFxPlugin::Lv2 { uri } => {
                         json!({"type": "midi_fx", "plugin": "lv2", "uri": uri.as_str()})
                     }
@@ -2495,6 +2588,7 @@ impl McpServer {
             NodeKind::MasterOut => "MASTER OUT".into(),
             NodeKind::MidiFx { plugin } => match plugin {
                 crate::control::MidiFxPlugin::Builtin { .. } => "TRANSPOSE".into(),
+                crate::control::MidiFxPlugin::Clap { plugin_id } => plugin_id.as_str().to_ascii_uppercase(),
                 crate::control::MidiFxPlugin::Lv2 { uri } => {
                     uri.as_str().rsplit(['/', '#']).next().unwrap_or("MIDI FX").to_ascii_uppercase()
                 }
@@ -2698,8 +2792,8 @@ impl McpServer {
                 let txt = crate::dsp::format_dsp_value(dk, spec.native_param, norm);
                 (spec.engine_param, spec.label.to_string(), norm as f64, norm as f64, txt)
             }
-            NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } => {
-                let infos = crate::lv2::control_infos_blocking(uri.as_str());
+            kind if let Some(ports) = kind.knob_ports() => {
+                let infos = ports.infos_blocking();
                 let found = if let Some(pid) = args.param {
                     infos.iter().find(|i| i.index as u32 == pid)
                 } else if let Some(n) = name_q {
@@ -2712,13 +2806,14 @@ impl McpServer {
                 if let Some(info) = found {
                     let native = if let Some(t) = text_q {
                         let Some(v) = crate::lv2::parse_lv2_control_text(info, t) else {
-                            return tool_err(format!("could not parse '{t}' for LV2 control '{}'", info.name));
+                            return tool_err(format!("could not parse '{t}' for control '{}'", info.name));
                         };
                         v
                     } else if let Some(n) = args.normalized {
                         crate::lv2::lv2_norm_to_native(info, n as f32)
                     } else {
-                        (args.value.unwrap() as f32).clamp(info.min, info.max)
+                        let value = (args.value.unwrap() as f32).clamp(info.min, info.max);
+                        if info.integer { value.round().clamp(info.min, info.max) } else { value }
                     };
                     let norm = crate::lv2::lv2_native_to_norm(info, native);
                     let txt = crate::lv2::format_lv2_control_value(info, native);
@@ -2726,7 +2821,7 @@ impl McpServer {
                 } else if let Some(n) = name_q {
                     match Self::resolve_headless_knob(&node.kind, n) {
                         Ok((pid, crate::matrix::CcTarget::Knob)) => {
-                            let mc = crate::lv2::main_controls_blocking(uri.as_str()).controls.into_iter().find(|c| c.id == pid);
+                            let mc = ports.main_blocking().controls.into_iter().find(|c| c.id == pid);
                             let (norm, disp) = if let Some(c) = mc {
                                 let span = c.max - c.min;
                                 if let Some(nv) = args.normalized {
@@ -2743,13 +2838,16 @@ impl McpServer {
                             };
                             (pid, n.to_string(), norm, disp, format!("{disp:.3}"))
                         }
-                        _ => return tool_err(format!("LV2 parameter '{n}' not found")),
+                        _ => return tool_err(format!("Parameter '{n}' not found")),
                     }
                 } else if let Some(pid) = args.param {
+                    if matches!(ports, crate::main_controls::KnobPorts::Notes(_)) {
+                        return tool_err(format!("No parameter {pid} on this MIDI strip. Inspect params once the plugin loads."));
+                    }
                     let norm = args.normalized.or(args.value).unwrap_or(0.5).clamp(0.0, 1.0);
                     (pid, format!("param {pid}"), norm, norm, format!("{norm:.3}"))
                 } else {
-                    return tool_err("LV2 parameter not found");
+                    return tool_err("Parameter not found");
                 }
             }
             NodeKind::MasterOut => {
@@ -3476,8 +3574,8 @@ impl McpServer {
             let p = spec.param.ok_or_else(|| format!("knob '{}' is local-only", spec.label))?;
             return Ok((p, crate::matrix::CcTarget::Knob));
         }
-        if let NodeKind::Lv2 { uri } = kind {
-            if let Some(c) = crate::lv2::main_controls_blocking(uri.as_str()).find(knob) {
+        if let Some(ports) = kind.knob_ports() {
+            if let Some(c) = ports.main_blocking().find(knob) {
                 return Ok((c.id, crate::matrix::CcTarget::Knob));
             }
         }
@@ -3504,6 +3602,7 @@ impl McpServer {
         max: Option<f32>,
         in_min: Option<u8>,
         in_max: Option<u8>,
+        toggle: bool,
     ) -> Result<CallToolResult, McpError> {
         if cc > 127 {
             return tool_err("cc must be 0..=127");
@@ -3528,6 +3627,7 @@ impl McpServer {
                     "max": max,
                     "in_min": in_min,
                     "in_max": in_max,
+                    "toggle": toggle,
                 }),
             );
         }
@@ -3589,6 +3689,19 @@ impl McpServer {
                 return tool_err("target='cc' param must be 0..=127");
             }
         }
+        let scale = if toggle {
+            let binary = param.is_some_and(|id| match &node_kind {
+                kind if let Some(ports) = kind.knob_ports() => ports.main_blocking()
+                    .controls.iter().any(|c| c.id == id && c.is_switch()),
+                _ => crate::engine::knob_specs(&node_kind).iter().any(|k| k.param == Some(id) && k.steps == 2),
+            });
+            if !binary || !matches!(target, crate::matrix::CcTarget::Knob | crate::matrix::CcTarget::PluginParam)
+                || !scale.is_identity()
+            {
+                return tool_err("Toggle needs a binary rack switch with the full CC range. Use --attach for live plugin controls.");
+            }
+            crate::matrix::CcScale::switch(true)
+        } else { scale };
         if let Err(e) = send_cmd(&mut st, Command::MatrixCcMap { source, dest: node, cc, param, target, scale }) {
             return tool_err(e);
         }
@@ -3606,7 +3719,7 @@ impl McpServer {
             None => entry.retain(|m| m.cc != cc),
         }
         let map: Vec<Value> = st.cc_maps.get(&(source, node))
-            .map(|v| v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect())
+            .map(|v| v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "toggle": m.scale.toggle, "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect())
             .unwrap_or_default();
         if map.is_empty() {
             st.cc_maps.remove(&(source, node));
@@ -3734,7 +3847,7 @@ impl McpServer {
                     other => format!("{other:?}"),
                 },
                 "node": node,
-                "bindings": v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect::<Vec<_>>(),
+                "bindings": v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "toggle": m.scale.toggle, "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect::<Vec<_>>(),
             }))
             .collect();
         ok_json(json!({"cc_maps": entries}))
@@ -3800,8 +3913,8 @@ impl McpServer {
                     .collect();
                 (specs.len(), list)
             }
-            NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } => {
-                let infos = crate::lv2::control_infos_blocking(uri.as_str());
+            kind if let Some(ports) = kind.knob_ports() => {
+                let infos = ports.infos_blocking();
                 let list: Vec<Value> = infos
                     .iter()
                     .filter(|i| {
@@ -3869,10 +3982,10 @@ impl McpServer {
                 j
             }))
             .collect();
-        // No plugin runs headless: an LV2 control shows the default it starts at.
+        // Headless inspection describes the initial control defaults.
         let found = match &n.kind {
-            NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } => {
-                crate::lv2::main_controls_blocking(uri.as_str())
+            kind if let Some(ports) = kind.knob_ports() => {
+                ports.main_blocking()
             }
             _ => Default::default(),
         };
@@ -3951,6 +4064,9 @@ impl McpServer {
                 }
             }
         }
+        append_headless_plugin_details(
+            &mut matches, &format, &words, crate::host::list_clap_plugins, crate::lv2::discover,
+        );
         if matches!(format.as_str(), "all" | "vst3" | "vst") {
             for p in crate::vst3::list_vst3_plugins() {
                 let hay = format!("{} {} {} {}", p.cid, p.name, p.vendor, p.sub_categories.join(" ")).to_lowercase();
@@ -4015,8 +4131,8 @@ impl McpServer {
                     reset_names.push(spec.label.to_string());
                 }
             }
-            NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } => {
-                for info in crate::lv2::control_infos_blocking(uri.as_str()) {
+            kind if let Some(ports) = kind.knob_ports() => {
+                for info in ports.infos_blocking() {
                     if !words.is_empty() && !words.iter().all(|w| format!("{} {}", info.name, info.symbol).to_lowercase().contains(w)) {
                         continue;
                     }
@@ -4993,7 +5109,7 @@ impl McpServer {
         ok_json(json!({
             "builtin": [{"name": "Transpose", "add_with": "patch(action='add_node', kind='midi_fx', semis=...)"}],
             "lv2": lv2,
-            "clap_not_hostable_yet": clap,
+            "clap": clap,
         }))
     }
 
@@ -6415,6 +6531,7 @@ impl McpServer {
                     args.max,
                     args.in_min,
                     args.in_max,
+                    args.toggle.unwrap_or(false),
                 )
             }
             "clear_cc_map" => {
@@ -6555,7 +6672,7 @@ impl McpServer {
                 self.play_file(path, args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm)
             }
             "stop_file" if args.file_id.is_none() => self.stop_file(),
-            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "stop_file" => {
+            "pause_file" | "resume_file" | "restart_file" | "set_ab_loop" | "clear_ab_loop" | "set_practice" | "stop_file" => {
                 if !matches!(self.state.lock().unwrap().backend, Backend::Remote) {
                     return tool_err(format!("{} needs the running app (kabelsalat mcp --attach)", args.action));
                 }
@@ -6564,12 +6681,13 @@ impl McpServer {
                 };
                 Self::ui_bridge_tool("transport", json!({
                     "action":args.action.trim(), "file_id":file,
+                    "speed_percent": args.speed_percent, "semitones": args.semitones,
                     "start_seconds":args.start_seconds, "end_seconds":args.end_seconds
                 }))
             }
             "set_player" => self.set_player(args.gain, args.loop_on, args.sync, args.beats, args.offset, args.bpm),
             other => tool_err(format!(
-                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|pause_file|resume_file|stop_file|restart_file|set_ab_loop|clear_ab_loop|set_player)"
+                "unknown transport action '{other}' (use play|stop|set_node_playing|set_bpm|set_time_signature|set_count_in|play_file|pause_file|resume_file|stop_file|restart_file|set_ab_loop|clear_ab_loop|set_practice|set_player)"
             )),
         }
     }
@@ -6748,7 +6866,7 @@ impl McpServer {
     }
 
     /// Control master transport, tempo, time signature, count-in, and backing-track player.
-    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | pause_file | resume_file | stop_file | restart_file | set_ab_loop | clear_ab_loop | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    #[tool(name = "transport", description = "Start/stop master transport or metronome nodes, set BPM, time signature, or count-in bars, and control the backing-track player. `action`: play | stop | set_node_playing | set_bpm | set_time_signature | set_count_in | play_file | pause_file | resume_file | stop_file | restart_file | set_ab_loop | clear_ab_loop | set_practice | set_player.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     fn transport(&self, Parameters(args): Parameters<TransportArgs>) -> Result<CallToolResult, McpError> {
         self.handle_transport(args)
     }
@@ -6799,6 +6917,15 @@ impl McpServer {
     }
 }
 
+/// Print the API without touching the runtime, settings, plugins or desktop.
+pub fn print_reference() -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, &reference::document())?;
+    writeln!(out)?;
+    Ok(())
+}
+
 /// Comprehensive domain guide delivered to external MCP clients in `ServerInfo::instructions`.
 const MCP_INSTRUCTIONS: &str = "\
 You are connected to kabelsalat, a live audio/MIDI rack and modular routing application for Linux \
@@ -6818,7 +6945,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `connect`, `disconnect`, `add_insert`, `remove_insert`, `save_fx_chain`, `insert_fx_chain`, \
 `set_param`, `reset_params`, `randomize_params`, `set_audio_in`, `set_plugin_favorite`, `flip_rack`.
 - **`manage_racks`**: `add`, `clone`, `rename`, `delete` (requires `confirm: true`), `select`, \
-`save_preset`, `load_preset`, `load_rigs`.
+`save_preset`, `load_preset`, `load_rigs`. Attached instrument actions are `set_groups`, `set_variants`, `select_sound`, `save_group` and `load_group`.
 - **`manage_session`**: `save`, `load`, `load_template`, `undo`, `redo`, `set_rack_locked`.
 - **`mix`**: `set_rig_mix`, `set_strip_mix`, `add_bus`, `remove_bus`, `set_send`, \
 `set_output_route`, `set_system_audio`, `set_master_mute`, `set_strip_color`, `move_strip`, \
@@ -6829,7 +6956,7 @@ standalone GraphEngine instance with the same 13 coarse workflow tools.
 `set_song`, `select_part`, `select_sound`, `seek_chord`, `set_jumps`, `add_song_from_session`, `set_show_mode`, \
 `set_show_control`.
 - **`transport`**: `play`, `stop`, `set_node_playing`, `set_bpm`, `set_time_signature`, \
-`set_count_in`, `play_file`, `pause_file`, `resume_file`, `stop_file`, `restart_file`, `set_ab_loop`, `clear_ab_loop`, `set_player`.
+`set_count_in`, `play_file`, `pause_file`, `resume_file`, `stop_file`, `restart_file`, `set_ab_loop`, `clear_ab_loop`, `set_practice`, `set_player`.
 - **`play_notes`**: `play_note`, `note_on`, `note_off`, `panic`, `set_octave`, \
 `set_keyboard_mode`, `set_split`, `set_scale`, `set_arp`.
 - **`macros`**: `set`, `delete`, `set_morph` (`--attach` only).
@@ -6992,12 +7119,17 @@ impl McpServer {
                     "Live mixer snapshot: aux buses & sends, and stage output routes.",
                 )
                 .with_mime_type("application/json"),
+            Resource::new(reference::URI, "api")
+                .with_title("Workflow API")
+                .with_description("Compatibility version, tool schemas, operation arguments, availability and results.")
+                .with_mime_type("application/json"),
         ]
     }
 
     /// Read one live MCP resource URI as pretty-printed JSON.
     fn read_resource_uri(&self, uri: &str) -> Result<ReadResourceResult, McpError> {
         let val = match uri {
+            reference::URI => reference::document(),
             "kabelsalat://status" => extract_tool_json(self.handle_inspect(InspectArgs::what("status")))?,
             "kabelsalat://graph" => extract_tool_json(self.handle_inspect(InspectArgs::what("graph")))?,
             "kabelsalat://rigs" => extract_tool_json(self.handle_inspect(InspectArgs::what("rigs")))?,
@@ -7229,7 +7361,10 @@ impl ServerHandler for McpServer {
             "kabelsalat",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(MCP_INSTRUCTIONS)
+        .with_instructions(format!(
+            "{MCP_INSTRUCTIONS}\nWorkflow API {}. Read {} for tool schemas, attached-only actions and results.",
+            reference::VERSION, reference::URI,
+        ))
     }
 
     async fn list_resources(
@@ -7712,14 +7847,15 @@ mod tests {
         assert_eq!(McpServer::resolve_headless_knob(&NodeKind::SystemAudio, "GAIN"), Ok((crate::engine::P_SYSTEM_GAIN, crate::matrix::CcTarget::Knob)));
 
         let (server, _engine) = local_server();
-        // Demo node 2 = DELAY A: knobs TIME + MIX.
+        // Demo node 2 = DELAY A: two continuous knobs and PING.
         let out = tool_json(&server.inspect(Parameters(InspectArgs {
             what: "params".into(),
             node: Some(2),
             ..Default::default()
         })));
         let labels: Vec<&str> = out["knobs"].as_array().unwrap().iter().map(|k| k["label"].as_str().unwrap()).collect();
-        assert_eq!(labels, ["TIME", "MIX"], "{out}");
+        assert_eq!(labels, ["TIME", "MIX", "PING"], "{out}");
+        assert_eq!(out["knobs"][2]["switch"], true);
         assert_eq!(out["knobs"][0]["target"], json!("knob"));
         // set_cc_map with a rack label works headless.
         let set: RouteMidiArgs = serde_json::from_value(json!({"action": "set_cc_map", "node": 2, "source": "hw:0", "cc": 20, "knob": "mix"})).unwrap();
@@ -7781,6 +7917,38 @@ mod tests {
         })));
         assert_eq!(delay["main_controls"], json!([]));
         assert_eq!(delay["main_controls_source"], Value::Null);
+    }
+
+    #[test]
+    fn headless_clap_note_uses_the_same_stepped_controls_for_inspect_patch_reset_and_cc() {
+        use crate::main_controls::{MainControl, MainControls, MainSource};
+        let plugin = "test.kabelsalat.note-params";
+        let id = 1_985_924_970;
+        crate::host::note_fx::remember(plugin, MainControls {
+            source: MainSource::Fallback,
+            controls: vec![MainControl { id, name: "Octave".into(), page: String::new(),
+                min: 0., max: 5., default: 1., stepped: true }],
+        });
+        let kind = NodeKind::MidiFx { plugin: control::MidiFxPlugin::Clap { plugin_id: control::ClapId::new(plugin) } };
+        assert_eq!(McpServer::resolve_headless_knob(&kind, "octave"), Ok((id, crate::matrix::CcTarget::Knob)));
+        let (server, _engine) = local_server();
+        let node = server.state.lock().unwrap().graph.add_node(kind, name_bytes("Note effect"));
+        let out = tool_json(&server.inspect(Parameters(InspectArgs {
+            what: "params".into(), node: Some(node), ..Default::default()
+        })));
+        assert_eq!(out["params"][0]["id"], id, "{out}");
+        assert_eq!(out["params"][0]["integer"], true);
+        assert_eq!(out["main_controls"][0]["id"], id);
+        let patch = |args| server.patch(Parameters(serde_json::from_value(args).unwrap()));
+        let by_name = tool_json(&patch(json!({"action":"set_param","node":node,"name":"Octave","value":2.7})));
+        assert_eq!(by_name["param"], id);
+        assert_eq!(by_name["value"], 3.0);
+        let by_id = tool_json(&patch(json!({"action":"set_param","node":node,"param":id,"normalized":0.44})));
+        assert_eq!(by_id["value"], 2.0);
+        let unknown = patch(json!({"action":"set_param","node":node,"param":0,"value":1})).unwrap();
+        assert_eq!(unknown.is_error, Some(true));
+        let reset = tool_json(&patch(json!({"action":"reset_params","node":node})));
+        assert_eq!(reset["params"], json!(["Octave"]));
     }
 
     #[test]
@@ -8219,6 +8387,27 @@ mod tests {
 
     /// #75: a mixer control binds headless too: the rig bus on the rig's
     /// Master out node, a source strip's pan/mute/solo on the source node.
+    #[test]
+    fn momentary_cc_map_is_binary_and_roundtrips_headlessly() {
+        let (server, mut engine) = local_server();
+        let node = server.state.lock().unwrap().graph.nodes.iter()
+            .find(|n| matches!(n.kind, NodeKind::Dsp(crate::control::DspKind::Delay))).unwrap().id;
+        let set = |knob: &str| server.route_midi(Parameters(RouteMidiArgs {
+            action: "set_cc_map".into(), node: Some(node), source: Some("hw:0".into()),
+            cc: Some(81), knob: Some(knob.into()), toggle: Some(true), ..Default::default()
+        }));
+        let answer = tool_json(&set("PING"));
+        assert_eq!(answer["cc_map"][0]["toggle"], true, "{answer}");
+        assert_eq!(set("MIX").unwrap().is_error, Some(true));
+        for value in [127, 127, 0, 127, 0] {
+            send_cmd(&mut server.state.lock().unwrap(), Command::Cc {
+                source: SourceId::Hardware(0), channel: 0, cc: 81, value,
+            }).unwrap();
+        }
+        engine.render(&mut [0.0; 128], 2);
+        assert_eq!(engine.cc_log, vec![(node, 3, 1.0), (node, 3, 0.0)]);
+    }
+
     #[test]
     fn a_mixer_control_binds_through_set_cc_map_headless() {
         let (server, mut engine) = local_server();
@@ -8821,10 +9010,14 @@ mod tests {
             seed: Some(42),
             ..Default::default()
         })));
-        assert_eq!(rnd["randomized_count"], json!(2));
+        assert_eq!(rnd["randomized_count"], json!(3));
         for k in rnd["knobs"].as_array().unwrap() {
             let v = k["value"].as_f64().unwrap();
-            assert!((0.15..=0.85).contains(&v), "bounded delay knob: {k}");
+            if k["label"] == "PING" {
+                assert!(v == 0.0 || v == 1.0, "binary switch: {k}");
+            } else {
+                assert!((0.15..=0.85).contains(&v), "bounded delay knob: {k}");
+            }
         }
         engine.render(&mut buf, 2);
 
@@ -8835,7 +9028,8 @@ mod tests {
             target: Some("knob".into()),
             ..Default::default()
         })));
-        assert_eq!(rst["reset_count"], json!(2));
+        assert_eq!(rst["reset_count"], json!(3));
+        assert_eq!(rst["knobs"][2]["value"], 0.0);
         let knobs = rst["knobs"].as_array().unwrap();
         assert!((knobs[0]["value"].as_f64().unwrap() - 0.4).abs() < 1e-5);
         assert!((knobs[1]["value"].as_f64().unwrap() - 0.5).abs() < 1e-5);
@@ -9027,6 +9221,8 @@ mod tests {
         assert!(info.capabilities.resources.is_some(), "resources capability advertised");
         assert!(info.capabilities.prompts.is_some(), "prompts capability advertised");
         let instructions = info.instructions.expect("server instructions present");
+        assert!(instructions.contains(reference::URI));
+        assert!(instructions.contains(reference::VERSION));
         for needle in [
             "kabelsalat://status",
             "kabelsalat://graph",
@@ -9169,6 +9365,7 @@ mod tests {
                 "kabelsalat://matrix",
                 "kabelsalat://setlist",
                 "kabelsalat://mixer",
+                reference::URI,
             ]
         );
         for def in &defs {
@@ -9182,6 +9379,7 @@ mod tests {
             assert_eq!(mime_type.as_deref(), Some("application/json"));
             let parsed: Value = serde_json::from_str(text).expect("resource is valid JSON");
             match def.uri.as_str() {
+                reference::URI => assert_eq!(parsed, reference::document()),
                 "kabelsalat://status" => {
                     assert!(parsed.get("sample_rate").is_some(), "{parsed}");
                     assert!(parsed.get("nodes").is_some(), "{parsed}");

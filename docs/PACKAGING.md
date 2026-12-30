@@ -64,10 +64,11 @@ advisory until someone makes it required.
 
 ### Bench tests for what no server can check
 
-CI and the development servers have no sound card, MIDI device, display or
-listener. Every PR body says what is left to test on a machine that has
-them, under `## Bench test`: `none: <reason>`, or a `Needs:` line (`audio`,
-`midi`, `display`, `human`) and the steps (AGENTS.md, "Bench tests").
+Every PR body describes the remaining automated checks under `## Bench test`.
+Use `none: <reason>` for local or headless coverage. Otherwise give a
+`Needs:` line (`audio`, `midi`, `display`), unattended commands and measurable
+`Expect:` assertions. The [stage runner](STAGE-BENCH.md) checks device
+eligibility and records the results.
 `.github/workflows/bench.yml` runs `scripts/ci/bench.py` (self-tested on a
 real PR body, `--selftest`):
 

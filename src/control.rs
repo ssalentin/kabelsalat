@@ -309,12 +309,35 @@ impl AudioInChannel {
 /// chord tools, MIDI filters, transposers). `NodeKind::MidiFx` carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidiFxPlugin {
+    /// A CLAP note effect with a compatible note input and output.
+    Clap { plugin_id: ClapId },
     /// LV2 MIDI plugin, by URI: MIDI in, MIDI out, no audio port (a plugin
     /// that is no instrument, rule 72, and could never be an audio effect).
     Lv2 { uri: Lv2Uri },
     /// Built-in transposer — always available, no plugin to load. Also the
     /// portable engine-test path (rule 37: unit tests never host a plugin).
     Builtin { semis: i8 },
+}
+
+impl MidiFxPlugin {
+    /// Shared by the UI bridge and the headless MCP server. A truncated
+    /// plugin identity could silently select a different plugin.
+    pub fn from_args(uri: Option<&str>, id: Option<&str>, semis: i64) -> Result<Self, String> {
+        match (uri, id) {
+            (Some(_), Some(_)) => Err("Choose one MIDI effect by LV2 uri or CLAP plugin_id".into()),
+            (None, Some(s)) if !s.trim().is_empty() && ClapId::new(s).as_str() == s => {
+                Ok(Self::Clap { plugin_id: ClapId::new(s) })
+            }
+            (Some(s), None) if !s.trim().is_empty() && Lv2Uri::new(s).as_str() == s => {
+                Ok(Self::Lv2 { uri: Lv2Uri::new(s) })
+            }
+            (None, None) => {
+                let max = crate::engine::MIDIFX_SEMI_MAX as i64;
+                Ok(Self::Builtin { semis: semis.clamp(-max, max) as i8 })
+            }
+            _ => Err("A MIDI effect needs a non-empty plugin id or URI of at most 127 bytes".into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1207,6 +1230,25 @@ pub enum PlayerAction {
     SetJumps { enabled: bool },
 }
 
+/// Session loads must hand the graph and its saved LV2 patches to the
+/// loader together. These node IDs refer to the merged, canonical graph.
+#[derive(Clone, Debug)]
+pub enum SessionGraph {
+    Single(Graph),
+    Rigs { rigs: Vec<Rig>, active: usize },
+}
+
+impl SessionGraph {
+    pub fn into_command(self) -> Command {
+        match self {
+            Self::Single(graph) => Command::LoadGraph { graph },
+            Self::Rigs { rigs, active } => Command::LoadRigs { rigs, active },
+        }
+    }
+}
+
+pub type Lv2Patch = (NodeId, Lv2Uri, Vec<u8>);
+
 /// Everything a frontend can ask the engine to do. Fixed-size: no heap.
 /// Serde is for off-thread frontends only (bridge socket, sessions); the RT
 /// bus still moves plain fixed-size values — no allocation on the audio path.
@@ -1327,6 +1369,10 @@ pub enum Command {
     /// the existing CLAP voices onto the new Clap nodes, and rebuilds the MIDI
     /// matrix. Rare structural op: allocates (bends RT discipline by design).
     LoadGraph { graph: Graph },
+    /// A single internal session transaction. The public graph and state
+    /// commands retain their existing wire formats.
+    #[serde(skip)]
+    LoadSession { patch: SessionGraph, lv2: Vec<Lv2Patch> },
     /// Load several independent rigs at once: their graphs are merged
     /// ([`merge_rigs`]), DSP/LV2 rebuilt, the existing CLAP voices remapped to
     /// Clap nodes in node-id order, and each rig's instruments driven by that
@@ -1498,19 +1544,32 @@ pub enum Command {
     Panic,
 }
 
+/// The audio thread owns toggle edges. A face follows the applied value even
+/// when a complete tap arrived between two frames or a plugin edited itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SwitchChange {
+    pub node: NodeId,
+    pub param: ParamId,
+    pub target: crate::matrix::CcTarget,
+    pub on: bool,
+}
+
 /// Lock-free UI/frontend → engine command bus (rtrb SPSC ring).
 pub struct CommandBus {
+    pub(crate) switches: rtrb::Consumer<SwitchChange>,
     tx: rtrb::Producer<Command>,
 }
 
 /// Engine side: drained at block boundaries, never mid-block.
 pub struct CommandDrain {
+    pub(crate) switches: rtrb::Producer<SwitchChange>,
     rx: rtrb::Consumer<Command>,
 }
 
 pub fn command_bus() -> (CommandBus, CommandDrain) {
     let (tx, rx) = rtrb::RingBuffer::new(1024);
-    (CommandBus { tx }, CommandDrain { rx })
+    let (to_ui, to_face) = rtrb::RingBuffer::new(1024);
+    (CommandBus { tx, switches: to_face }, CommandDrain { rx, switches: to_ui })
 }
 
 impl Command {
@@ -1520,7 +1579,7 @@ impl Command {
         matches!(self,
             Command::AddNode { .. } | Command::RemoveNode { .. } | Command::Connect { .. }
             | Command::Disconnect { .. } | Command::SetParam { .. } | Command::SetRigSource { .. }
-            | Command::SetRigDevice { .. } | Command::SetRackInput { .. } | Command::RenameRig { .. } | Command::SetRigMix { .. } | Command::LoadGraph { .. }
+            | Command::SetRigDevice { .. } | Command::SetRackInput { .. } | Command::RenameRig { .. } | Command::SetRigMix { .. } | Command::LoadGraph { .. } | Command::LoadSession { .. }
             | Command::SetStripMix { .. } | Command::SetStripBypass { .. } | Command::SetOutRoute { .. } | Command::RenameNode { .. }
             | Command::SetAudioIn { .. } | Command::LoadRigs { .. } | Command::SetNodeSplit { .. } | Command::SetZoneOctave { .. } | Command::MatrixRule { .. }
             | Command::MatrixCcMap { .. } | Command::LoadLv2Preset { .. } | Command::LoadLv2State { .. } | Command::ProgramChange { .. }

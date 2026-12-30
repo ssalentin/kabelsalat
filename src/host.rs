@@ -62,6 +62,7 @@ use crate::transport::Transport;
 
 pub mod exit;
 mod loader;
+pub(crate) mod note_fx;
 pub mod sandbox;
 pub use loader::{ClapLoader, ClapLoaderResp, HostedClapMain};
 pub(crate) use loader::trim_heap;
@@ -89,6 +90,7 @@ struct HostShared {
     state: OnceLock<Option<PluginState>>,
     latency: OnceLock<Option<PluginLatency>>,
     audio_ports: OnceLock<Option<PluginAudioPorts>>,
+    note_ports: OnceLock<Option<clack_extensions::note_ports::PluginNotePorts>>,
     remote_controls: OnceLock<Option<PluginRemoteControls>>,
     gui: OnceLock<Option<PluginGui>>,
     timer: OnceLock<Option<PluginTimer>>,
@@ -115,6 +117,7 @@ impl<'a> SharedHandler<'a> for HostShared {
         let _ = self.state.set(instance.get_extension());
         let _ = self.latency.set(instance.get_extension());
         let _ = self.audio_ports.set(instance.get_extension());
+        let _ = self.note_ports.set(instance.get_extension());
         let _ = self.remote_controls.set(instance.get_extension());
         let _ = self.gui.set(instance.get_extension());
         let _ = self.timer.set(instance.get_extension());
@@ -293,7 +296,8 @@ impl HostHandlers for TestHost {
             .register::<HostGui>()
             .register::<HostTimer>()
             .register::<HostPosixFd>()
-            .register::<HostTail>();
+            .register::<HostTail>()
+            .register::<clack_extensions::note_ports::HostNotePorts>();
     }
 }
 
@@ -317,8 +321,9 @@ struct Exts {
 /// A command bound for the voice, applied at the next rendered block.
 #[derive(Copy, Clone)]
 pub enum VoiceCmd {
-    NoteOn(u16, f64),
-    NoteOff(u16),
+    /// (key, velocity, zero-based MIDI channel)
+    NoteOn(u16, f64, u8),
+    NoteOff(u16, u8),
     Param(ClapId, f64),
     Midi([u8; 3]),
 }
@@ -329,23 +334,49 @@ const EVENT_CAP: u32 = 256;
 /// Command ring depth (UI -> audio).
 const CMD_RING: usize = 1024;
 
+/// Plain switch values shared by host writes, editor readback and MIDI.
+/// Created on the loader thread. Lookup never calls the plugin or locks.
+#[derive(Clone, Default)]
+struct SwitchValues(Arc<[(u32, f64, AtomicBool)]>);
+
+impl SwitchValues {
+    fn new(mut values: Vec<(u32, f64, f64)>) -> Self {
+        values.sort_unstable_by_key(|s| s.0);
+        Self(values.into_iter().map(|(id, min, v)| (id, min, AtomicBool::new(v >= min + 0.5))).collect())
+    }
+
+    fn set(&self, id: u32, value: f64) {
+        if let Ok(i) = self.0.binary_search_by_key(&id, |s| s.0) {
+            let (_, min, on) = &self.0[i];
+            on.store(value >= min + 0.5, Ordering::Release);
+        }
+    }
+
+    fn get(&self, id: u32) -> Option<bool> {
+        let i = self.0.binary_search_by_key(&id, |s| s.0).ok()?;
+        Some(self.0[i].2.load(Ordering::Acquire))
+    }
+}
+
 /// Send handle for pushing notes/params into a [`ClapVoice`] from any non-RT
 /// thread (e.g. the egui keyboard handler). Cheap to clone.
 #[derive(Clone)]
-pub struct VoiceController(Arc<Mutex<rtrb::Producer<VoiceCmd>>>);
+pub struct VoiceController(Arc<Mutex<rtrb::Producer<VoiceCmd>>>, SwitchValues);
 
 impl VoiceController {
     /// Press a key (MIDI note number, velocity 0.0..=1.0).
     pub fn note_on(&self, note: u16, velocity: f64) {
-        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity));
+        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity, 0));
     }
     /// Release a key.
     pub fn note_off(&self, note: u16) {
-        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOff(note));
+        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOff(note, 0));
     }
     /// Set a plugin parameter (plain value) at the next block.
     pub fn set_param(&self, id: ClapId, value: f64) {
-        let _ = self.0.lock().unwrap().push(VoiceCmd::Param(id, value));
+        if self.0.lock().unwrap().push(VoiceCmd::Param(id, value)).is_ok() {
+            self.1.set(id.get(), value);
+        }
     }
 }
 
@@ -575,6 +606,7 @@ pub struct ClapVoice {
     /// Built-in factory sample player (#221); the other backends are `None`.
     factory: Option<Box<crate::factory::Player>>,
     link: AudioLink,
+    switches: SwitchValues,
     cmds_tx: Arc<Mutex<rtrb::Producer<VoiceCmd>>>,
     cmds_rx: rtrb::Consumer<VoiceCmd>,
     /// Preallocated audio-thread command queue (avoids Mutex lock in `GraphEngine`).
@@ -760,7 +792,7 @@ impl ClapVoice {
         let (out_param_tx, out_param_rx) = rtrb::RingBuffer::<(u32, f64)>::new(EVENT_CAP as usize);
         let gate = Arc::new(StateGate::default());
         let is_effect = entry_is_effect(&entry, &id_str);
-        let voice = ClapVoice {
+        let mut voice = ClapVoice {
             voice_id: NEXT_VOICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             plugin_id: id_str.clone(),
             is_effect,
@@ -769,6 +801,7 @@ impl ClapVoice {
             sandbox: None,
             factory: None,
             link: audio_link,
+            switches: SwitchValues::default(),
             cmds_tx: Arc::new(Mutex::new(cmds_tx)),
             cmds_rx,
             rt_cmds: Vec::with_capacity(EVENT_CAP as usize),
@@ -790,6 +823,7 @@ impl ClapVoice {
         };
         let main_id = id_str;
         let mut main = ClapVoiceMain::from_clap(ClapMainInner {
+            switches: SwitchValues::default(),
             instance: plugin,
             exts,
             main_controls: MainControls::default(),
@@ -806,7 +840,22 @@ impl ClapVoice {
             pending_param_edits: Vec::new(),
             _entry: entry,
         });
-        main.as_clap_mut().unwrap().refresh_main_controls();
+        let inner = main.as_clap_mut().unwrap();
+        inner.refresh_main_controls();
+        if let Some(params) = exts.params {
+            let handle = inner.instance.plugin_handle();
+            let mut buf = ParamInfoBuffer::new();
+            voice.switches = SwitchValues::new((0..params.count(&handle)).filter_map(|i| {
+                let info = params.get_info(&handle, i, &mut buf)?;
+                if !crate::main_controls::is_switch_range(
+                    info.flags.contains(ParamInfoFlags::IS_STEPPED), info.min_value, info.max_value,
+                ) || info.flags.contains(ParamInfoFlags::IS_READONLY) {
+                    return None;
+                }
+                Some((info.id.get(), info.min_value, params.get_value(&handle, info.id).unwrap_or(info.default_value)))
+            }).collect());
+            inner.switches = voice.switches.clone();
+        }
         Ok((voice, main))
     }
 
@@ -826,6 +875,7 @@ impl ClapVoice {
             sandbox: None,
             factory: Some(Box::new(crate::factory::Player::new(kind, sample_rate))),
             link,
+            switches: SwitchValues::default(),
             cmds_tx: Arc::new(Mutex::new(cmds_tx)),
             cmds_rx,
             rt_cmds: Vec::with_capacity(EVENT_CAP as usize),
@@ -866,6 +916,7 @@ impl ClapVoice {
             sandbox: None,
             factory: None,
             link,
+            switches: SwitchValues::default(),
             cmds_tx: Arc::new(Mutex::new(cmds_tx)),
             cmds_rx,
             rt_cmds: Vec::with_capacity(EVENT_CAP as usize),
@@ -907,6 +958,7 @@ impl ClapVoice {
             sandbox: Some(Box::new(sandbox)),
             factory: None,
             link,
+            switches: SwitchValues::default(),
             cmds_tx: Arc::new(Mutex::new(cmds_tx)),
             cmds_rx,
             rt_cmds: Vec::with_capacity(EVENT_CAP as usize),
@@ -940,17 +992,21 @@ impl ClapVoice {
 
     /// A `Send` controller for UI threads; grab it before moving the voice.
     pub fn controller(&self) -> VoiceController {
-        VoiceController(self.cmds_tx.clone())
+        VoiceController(self.cmds_tx.clone(), self.switches.clone())
+    }
+
+    pub(crate) fn switch_value(&self, id: u32) -> Option<bool> {
+        self.switches.get(id)
     }
 
     /// Press a key. Locks a mutex — call from non-RT threads only.
     pub fn note_on(&self, note: u16, velocity: f64) {
-        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity));
+        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity, 0));
     }
 
     /// Release a key. Locks a mutex — call from non-RT threads only.
     pub fn note_off(&self, note: u16) {
-        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOff(note));
+        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOff(note, 0));
     }
 
     /// Push a command directly from the audio thread (lock-free, allocation-free).
@@ -958,6 +1014,9 @@ impl ClapVoice {
     /// when `rt_cmds` is full: evicts the oldest non-release entry instead.
     pub fn push_rt(&mut self, cmd: VoiceCmd) {
         if self.rt_cmds.len() < self.rt_cmds.capacity() {
+            if let VoiceCmd::Param(id, v) = cmd {
+                self.switches.set(id.get(), v);
+            }
             self.rt_cmds.push(cmd);
         } else if sandbox::is_release_cmd(cmd) {
             if let Some(pos) = self.rt_cmds.iter().position(|&c| !sandbox::is_release_cmd(c)) {
@@ -1147,7 +1206,22 @@ impl ClapVoice {
         let frames = (out.len() / 2).min(inp.len() / 2);
         let mut done = 0usize;
         while done < frames {
-            let n = (frames - done).min(BLOCK);
+            // The worker still processes 256 frames at a time. For a full
+            // 512-frame insert with no outstanding commands, transfer both
+            // halves in one round trip. Keep separate boundaries for any
+            // automation, pending MIDI and partially completed requests.
+            let left = frames - done;
+            let n = if left >= 2 * BLOCK
+                && self.is_effect
+                && self.sched_idx == self.schedule.len()
+                && self.rt_cmds.is_empty()
+                && self.cmds_rx.is_empty()
+                && self.sandbox.as_ref().is_some_and(|s| s.can_pair_blocks())
+            {
+                2 * BLOCK
+            } else {
+                left.min(BLOCK)
+            };
             let range = done * 2..(done + n) * 2;
             self.render_block(n, Some(&inp[range.clone()]), &mut out[range], &transport);
             transport.advance(n, self.sample_rate);
@@ -1285,6 +1359,7 @@ impl ClapVoice {
                 if let Some(id) = pv.param_id() {
                     let val = pv.value();
                     if val.is_finite() {
+                        self.switches.set(id.get(), val);
                         let _ = self.out_param_tx.push((id.get(), val));
                         self.out_param_dirty = true;
                     }
@@ -1402,11 +1477,11 @@ fn has_param(ranges: &[(u32, f64, f64)], id: u32) -> bool {
 fn push_cmd(ev_in: &mut EventBuffer, params: &[(u32, f64, f64)], time: u32, cmd: VoiceCmd) {
     match cmd {
         VoiceCmd::Param(id, _) if !has_param(params, id.get()) => {}
-        VoiceCmd::NoteOn(k, v) => {
-            ev_in.push(&NoteOnEvent::new(time, Pckn::new(0u16, 0u16, k, k as u32), v))
+        VoiceCmd::NoteOn(k, v, ch) => {
+            ev_in.push(&NoteOnEvent::new(time, Pckn::new(0u16, u16::from(ch), k, u32::from(ch) * 128 + u32::from(k)), v))
         }
-        VoiceCmd::NoteOff(k) => {
-            ev_in.push(&NoteOffEvent::new(time, Pckn::new(0u16, 0u16, k, k as u32), 0.5))
+        VoiceCmd::NoteOff(k, ch) => {
+            ev_in.push(&NoteOffEvent::new(time, Pckn::new(0u16, u16::from(ch), k, u32::from(ch) * 128 + u32::from(k)), 0.5))
         }
         VoiceCmd::Param(id, v) => ev_in.push(&ParamValueEvent::new(
             time,
@@ -1796,7 +1871,7 @@ mod param_event_tests {
         push_cmd(&mut events, &declared, 0, VoiceCmd::Param(ClapId::new(8), 0.5));
         assert_eq!(events.len(), 0, "an undeclared id is dropped");
         push_cmd(&mut events, &declared, 0, VoiceCmd::Param(ClapId::new(40), 0.5));
-        push_cmd(&mut events, &declared, 0, VoiceCmd::NoteOn(60, 0.9));
+        push_cmd(&mut events, &declared, 0, VoiceCmd::NoteOn(60, 0.9, 0));
         assert_eq!(events.len(), 2, "declared parameters and notes pass");
         push_cmd(&mut events, &[], 0, VoiceCmd::Param(ClapId::new(40), 0.5));
         assert_eq!(events.len(), 2, "a plugin without parameters gets none");
@@ -2150,6 +2225,7 @@ pub fn parked_clap_count(plugin_id: &str) -> usize {
 /// thread that called `ClapVoice::new`.
 /// CLAP backend state held inside [`ClapVoiceMain`].
 struct ClapMainInner {
+    switches: SwitchValues,
     instance: PluginInstance<TestHost>,
     exts: Exts,
     /// Resolved when the instance is created, and again only when the plugin
@@ -2514,6 +2590,14 @@ impl ClapMainInner {
     pub fn load_state(&mut self, data: &[u8]) -> Result<()> {
         let state = self.exts.state.ok_or_else(|| anyhow!("Surge XT has no state extension"))?;
         state.load(&mut self.instance.plugin_handle(), &mut &data[..]).context("loading plugin state")?;
+        if let Some(params) = self.exts.params {
+            let handle = self.instance.plugin_handle();
+            for (id, _, _) in self.switches.0.iter() {
+                if let Some(v) = params.get_value(&handle, ClapId::new(*id)) {
+                    self.switches.set(*id, v);
+                }
+            }
+        }
         self.load_mark = Some(self.gate.mark());
         self.gate.request_wake();
         self.main_controls_rechecks = MAIN_CONTROLS_RECHECKS;
@@ -2561,7 +2645,7 @@ impl ClapMainInner {
                 std::ptr::read(&me.link),
             )
         };
-        drop((controls, gate, shared_latency, link));
+        drop((controls, gate, shared_latency, link, unsafe { std::ptr::read(&me.switches) }));
         let parked = ParkedClap { plugin_id, instance, exts, _entry: entry };
         CLAP_PARKED.with(|pool| {
             if let Ok(mut pool) = pool.try_borrow_mut() {
@@ -2627,16 +2711,16 @@ impl ClapMainInner {
     }
 
     fn refresh_main_controls(&mut self) {
-        let pages = self.remote_pages();
-        let params = self.param_candidates();
+        let pages = Self::remote_pages(&mut self.instance, self.exts.remote_controls);
+        let params = Self::param_candidates(&mut self.instance, self.exts.params);
         self.main_controls = main_controls::resolve(&pages, &params);
     }
 
-    fn remote_pages(&mut self) -> Vec<RemotePage> {
-        let Some(rc) = self.exts.remote_controls else {
+    fn remote_pages(instance: &mut PluginInstance<TestHost>, remote: Option<PluginRemoteControls>) -> Vec<RemotePage> {
+        let Some(rc) = remote else {
             return Vec::new();
         };
-        let handle = self.instance.plugin_handle();
+        let handle = instance.plugin_handle();
         let mut buf = RemoteControlsPageBuffer::new();
         (0..rc.count(&handle))
             .filter_map(|i| {
@@ -2649,11 +2733,11 @@ impl ClapMainInner {
             .collect()
     }
 
-    fn param_candidates(&mut self) -> Vec<Candidate> {
-        let Some(params) = self.exts.params else {
+    fn param_candidates(instance: &mut PluginInstance<TestHost>, params: Option<PluginParams>) -> Vec<Candidate> {
+        let Some(params) = params else {
             return Vec::new();
         };
-        let handle = self.instance.plugin_handle();
+        let handle = instance.plugin_handle();
         let mut info_buf = ParamInfoBuffer::new();
         (0..params.count(&handle))
             .filter_map(|i| {
@@ -3355,7 +3439,7 @@ pub struct ClapPluginInfo {
 
 /// Is a scanned CLAP plugin a MIDI effect — one that declares the
 /// `note-effect` feature (what an arpeggiator or chord tool declares)?
-/// Such plugins are listed; hosting them is not implemented yet.
+/// The note worker checks the actual ports and dialects before attaching.
 pub fn is_note_effect(p: &ClapPluginInfo) -> bool {
     p.features.iter().any(|f| f == "note-effect")
 }
@@ -4487,8 +4571,8 @@ fn build_schedule(sample_rate: f64, mod_param: Option<&ModParam>) -> Vec<(u64, V
     for cycle in 0..4u64 {
         for (i, &key) in notes.iter().enumerate() {
             let t = (cycle * 8 + i as u64) * step;
-            schedule.push((t, VoiceCmd::NoteOn(key, 0.85)));
-            schedule.push((t + step * 3 / 4, VoiceCmd::NoteOff(key)));
+            schedule.push((t, VoiceCmd::NoteOn(key, 0.85, 0)));
+            schedule.push((t + step * 3 / 4, VoiceCmd::NoteOff(key, 0)));
         }
     }
     if let Some(mp) = mod_param {
@@ -4673,10 +4757,10 @@ mod patch_search_tests {
             voice.push_rt(VoiceCmd::Param(ClapId::new(i), 0.25));
         }
         assert_eq!(voice.remaining_rt_capacity(), 0);
-        voice.push_rt(VoiceCmd::NoteOff(69));
+        voice.push_rt(VoiceCmd::NoteOff(69, 0));
         assert_eq!(voice.rt_cmds.len(), EVENT_CAP as usize);
         assert!(
-            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))),
+            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69, 0))),
             "NoteOff must evict a non-release entry instead of being dropped"
         );
         voice.rt_cmds.clear();
@@ -4698,7 +4782,7 @@ mod patch_search_tests {
         voice.drain_rt_cmds(256);
         assert_eq!(voice.rt_cmds.len(), 301 - EVENT_CAP as usize);
         assert!(
-            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))),
+            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69, 0))),
             "queued NoteOff must drain on the following block"
         );
         assert!(voice.cmds_rx.is_empty());

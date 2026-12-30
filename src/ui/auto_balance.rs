@@ -116,6 +116,7 @@ impl DemoApp {
         let resp = ui.interact(rect, ui.scope_id().with("auto_balance"), egui::Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("Use Lead or Solo as a word in a rack or instrument name to keep its level. Auto Balance trims other inputs by up to 2 dB and backing by up to 1.5 dB. Click to switch modes for this song.");
+        accessibility::toggle_info(&resp, "Auto Balance", enabled);
         let (bg, fg) = if enabled {
             (theme::CHIP_ON, theme::DARK_PANEL)
         } else {
@@ -197,6 +198,8 @@ mod tests {
                 bpm: None,
                 id: 0,
                 autoplay: true,
+                practice: Default::default(),
+                revision: 0,
             })
             .ok()
             .unwrap();

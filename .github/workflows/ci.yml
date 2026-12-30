@@ -68,6 +68,9 @@ jobs:
       - name: Build
         if: ${{ matrix.shard == 1 }}
         run: cargo build --locked
+      - name: Check public MCP contract and reference
+        if: ${{ matrix.shard == 1 }}
+        run: python3 scripts/check-mcp-reference.py --binary ./target/debug/kabelsalat
       - name: Test
         run: scripts/ci/test.sh --shard ${{ matrix.shard }}/3
       - name: Performance budgets
@@ -87,6 +90,10 @@ jobs:
         run: scripts/check-images.sh
       - name: Changelog fragments are well-formed
         run: python3 scripts/release.py check
+      - name: Stage hardware eligibility and evidence checks
+        run: python3 scripts/ci/test_stage_bench.py
+      - name: Release evidence gate tests
+        run: python3 scripts/ci/test_stage_gate.py
       - name: Build and unit tests passed
         env:
           TEST_RESULT: ${{ needs.test.result }}

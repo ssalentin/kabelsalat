@@ -361,10 +361,13 @@ fn show_pad_cycles_only_one_keyboard_and_absolute_cc_picks_up_the_active_macro()
     app.show_macro_cc(src, 0, 22, 112);
     assert_eq!(app.macros.last().unwrap().value, 112.0 / 127.0);
     let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    app.send_show_feedback();
+    assert_eq!(app.show_feedback, [None; 4], "no frame consumed while output is disabled");
+    assert!(rx.try_recv().is_err());
     app.show_output = Some(tx);
     app.send_show_feedback();
     app.send_show_feedback();
-    assert_eq!(rx.try_recv().unwrap(), [0xb0, 22, 112]);
+    assert_eq!(rx.try_recv().unwrap()[0].unwrap().bytes, [0xb0, 22, 112]);
     assert!(rx.try_recv().is_err());
     app.set_macro_value(501, 0.25);
     app.show_macro_cc(src, 0, 22, 113);
@@ -478,6 +481,14 @@ fn auto_balance_stage_window() {
             cc.egui_ctx.set_visuals(theme::visuals());
             theme::install_spacing(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
+            if std::env::var_os("KS_PRACTICE_SHOT").is_some() {
+                let mut app = super::timed::timed(StageLayout::Musician);
+                app.setlist.songs[0].backing = Some("Soundcheck.flac".into());
+                app.player_request = Some((19, "Soundcheck.flac".into()));
+                app.player.gain = 0.8;
+                app.open_practice();
+                return Ok(Box::new(app));
+            }
             let mut app = duo(StageLayout::Musician);
             app.player.gain = 0.8;
             let levels = Arc::new(crate::engine::EdgeLevels::new());

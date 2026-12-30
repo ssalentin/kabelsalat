@@ -165,6 +165,19 @@ fn decode(flac: &[u8]) -> Option<(u32, Vec<f32>)> {
     Some((info.sample_rate, out))
 }
 
+/// Resample the recorded factory clave attack for short latency probes and
+/// sandbox fixtures. Called before stream startup, never by the render callback.
+pub(crate) fn recorded_attack(rate: u32) -> Vec<f32> {
+    let (source_rate, data) = decode(include_bytes!("../assets/factory/drums/claves.flac"))
+        .expect("bundled clave sample must decode");
+    let rate = rate.clamp(8_000, 384_000);
+    (0..rate / 160).map(|i| {
+        let at = i as f64 * source_rate as f64 / rate as f64;
+        let j = at as usize;
+        data[j] + (data[j + 1] - data[j]) * at.fract() as f32
+    }).collect()
+}
+
 fn build(kind: Kind) -> Bank {
     let mut regions = Vec::new();
     match kind {
@@ -383,8 +396,8 @@ impl Player {
     pub fn render_block(&mut self, out: &mut [f32], cmds: &[VoiceCmd]) {
         for &c in cmds {
             match c {
-                VoiceCmd::NoteOn(n, v) if v > 0.0 => self.note_on(n.min(127) as u8, v),
-                VoiceCmd::NoteOn(n, _) | VoiceCmd::NoteOff(n) => self.note_off(n.min(127) as u8),
+                VoiceCmd::NoteOn(n, v, _) if v > 0.0 => self.note_on(n.min(127) as u8, v),
+                VoiceCmd::NoteOn(n, _, _) | VoiceCmd::NoteOff(n, _) => self.note_off(n.min(127) as u8),
                 VoiceCmd::Midi(m) => self.midi(m),
                 VoiceCmd::Param(..) => {}
             }
@@ -507,7 +520,7 @@ mod tests {
         let mut p = Player::new(kind, 48000.0);
         let mut all = Vec::new();
         let mut buf = vec![0.0f32; 512];
-        p.render_block(&mut buf, &[VoiceCmd::NoteOn(note as u16, 0.8)]);
+        p.render_block(&mut buf, &[VoiceCmd::NoteOn(note as u16, 0.8, 0)]);
         all.extend_from_slice(&buf);
         for _ in 1..blocks {
             p.render_block(&mut buf, &[]);
@@ -553,8 +566,8 @@ mod tests {
         assert!(wait_ready(Kind::Piano, Duration::from_secs(60)));
         let mut p = Player::new(Kind::Piano, 48000.0);
         let mut buf = vec![0.0f32; 512];
-        p.render_block(&mut buf, &[VoiceCmd::Midi([0xB0, 64, 127]), VoiceCmd::NoteOn(60, 0.8)]);
-        p.render_block(&mut buf, &[VoiceCmd::NoteOff(60)]);
+        p.render_block(&mut buf, &[VoiceCmd::Midi([0xB0, 64, 127]), VoiceCmd::NoteOn(60, 0.8, 0)]);
+        p.render_block(&mut buf, &[VoiceCmd::NoteOff(60, 0)]);
         for _ in 0..40 { p.render_block(&mut buf, &[]); }
         assert!(p.sounding(), "the pedal holds the note");
         p.render_block(&mut buf, &[VoiceCmd::Midi([0xB0, 64, 0])]);
@@ -567,7 +580,7 @@ mod tests {
         assert!(wait_ready(Kind::Piano, Duration::from_secs(60)));
         let mut p = Player::new(Kind::Piano, 48000.0);
         let mut buf = vec![0.0f32; 512];
-        let cmds: Vec<VoiceCmd> = (30..100).map(|n| VoiceCmd::NoteOn(n, 0.9)).collect();
+        let cmds: Vec<VoiceCmd> = (30..100).map(|n| VoiceCmd::NoteOn(n, 0.9, 0)).collect();
         p.render_block(&mut buf, &cmds);
         assert!(p.voices.iter().filter(|v| v.active).count() <= VOICES);
         assert!(peak(&buf).is_finite());

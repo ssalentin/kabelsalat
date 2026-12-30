@@ -35,11 +35,15 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `kabelsalat mcp --attach` remote) exposing **13 coarse workflow tools**
   (`inspect`, `patch`, `manage_racks`, `manage_session`, `mix`, `route_midi`,
   `manage_setlist`, `transport`, `play_notes`, `macros`, `audio_settings`,
-  `audio_doctor`, `listen_master`), **5 live JSON resources**
-  (`kabelsalat://status`, `graph`, `rigs`, `setlist`, `mixer`), **6 starter
+  `audio_doctor`, `listen_master`), **6 live JSON resources**
+  (`kabelsalat://status`, `graph`, `rigs`, `matrix`, `setlist`, `mixer`),
+  the [versioned workflow contract](MCP.md) at `kabelsalat://api`, **6 starter
   prompts** (`build-rig`, `setup-keyboard-split`, `mix-check`, `setup-setlist`,
   `troubleshoot-audio`, `listen-and-improve`), native MCP `audio/wav`
   `AudioContent`, tool annotations, and server instructions.
+- `mcp/reference.rs` combines argument schemas, workflow metadata and
+  dispatch policy. `scripts/check-mcp-reference.py` compares the binary’s
+  export with [the public API snapshot](mcp.json) and the generated reference.
 - `main.rs` — CLI dispatcher (`app`, `mcp [--attach]`, `send`,
   `plugin-worker`, `scan-clap`, `scan-vst3`, `audio-doctor`, benchmarks, and
   headless self-tests).
@@ -82,6 +86,9 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
 - `audio.rs` & `audio_backend.rs` — `dlopen`-loaded native PipeWire
   (`libpipewire-0.3.so.0`), JACK (`libjack.so.0` / `pipewire-jack`), and ALSA
   (`cpal`) backends with live switching (`Auto`, `PipeWire`, `Jack`, `Alsa`).
+- `audio_backend/clock.rs` samples the native PipeWire graph clock at each
+  process callback. It counts gaps only across comparable clock readings.
+  The live probes record coverage so missing samples cannot certify a run.
 - `audio_out.rs` & `audio_recover.rs` — PipeWire sink enumeration/selection for
   Master out and background `Supervisor` auto-reopening dropped output streams
   and restoring JACK connections.
@@ -98,6 +105,9 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `engine/player_transport.rs` handles pauses, seeks and fractional A/B
   boundaries on the source clock. A/B overrides whole-file looping until
   cleared. Both loops support varispeed playback and quantized starts.
+  Practice requests are scoped to a file and revision. The decoder renders
+  Signalsmith Stretch off the audio thread, then hands off the newest result.
+  The engine keeps cues and loop points in original media seconds.
 - `midi.rs`, `matrix.rs`, `instruments.rs` — `midir` ALSA-seq hot-plug I/O,
   deterministic allocation-free `Matrix` routing (`route_into`: channels,
   key splits, transpose, velocity filters, CC bindings with `CcScale`), and
@@ -114,12 +124,23 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   `kabelsalat plugin-worker <shm_fd> <ctrl_fd>` sandboxing over `memfd_create`
   shared memory, cross-process futexes, and Unix control sockets (with
   realtime worker priority and automatic `SIGSEGV`/hang recovery).
+  An insert can transfer two 256-frame blocks together when it has no
+  queued events or scheduled edits. The worker processes each block
+  separately. This halves the wakeups for a 512-frame buffer while
+  preserving the combined wait budget and plugin processing size.
+- `host/note_fx.rs` and `host/sandbox/notes.rs` handle CLAP note events and
+  MIDI 1.0 in a sandbox worker. The handshake returns main controls with
+  their original 32-bit parameter IDs. Note and control queues are bounded.
+  An overflow releases the strip’s output notes before processing resumes.
 - `vst3/` (`mod.rs`, `scan.rs`, `com.rs`) — out-of-process scanner (`scan-vst3`)
   and COM host for Linux-native and yabridge-bridged Windows `.vst3` plugins,
   routed through the same sandbox worker with monotonic `param_seq` sync.
 - `lv2.rs` & `lv2_ui.rs` — hand-written `lilv` FFI and background loader thread
   for LV2 instruments, effects, MIDI FX, and native `ui:X11UI` /
-  `ui:showInterface` GUIs.
+  `ui:showInterface` GUIs. A session load pairs the canonical graph with
+  saved LV2 patches. The loader starts each worker with its patch in one
+  request. A rejected patch raises a strip notice. An existing instance
+  stays live during an independent patch change.
 - `plugin_window.rs` — separate floating `_NET_WM_WINDOW_TYPE_DIALOG` XWayland
   window host for CLAP, VST3, and LV2 plugin GUIs, keeping the main app native
   Wayland (`EGL_PLATFORM=x11` asserted for editors).
@@ -138,7 +159,15 @@ and contributor/agent rules in [AGENTS.md](../AGENTS.md).
   media, state and JSON before the swap. Embedded files, chart timing or
   sound groups require at least format 2. Song start policy, playback gain and
   part cues require format 3. Instrument layouts and free-play variants
-  require format 4. Each save uses the lowest applicable format.
+  require format 4. Pedal toggles and CLAP MIDI strips require format 5.
+  Each save uses the lowest applicable format. The compatibility tests load
+  [sessions from the published writers](../tests/sessions) and check their
+  meaning after another save and load.
+- `ui/accessibility.rs` exposes custom rack controls to AccessKit and
+  routes focus, value changes and cable patching to the regular edit paths.
+  [Keyboard navigation](ACCESSIBILITY.md) yields Tab back to performance
+  shortcuts on exit. Knob gestures retain their starting and ending values
+  so undo can update a live node without a session reload.
 - `ui/workspace.rs` and `ui/workspace/` project the current song or free play
   into the existing front, back and hit-test geometry. The projection groups
   sources by real input filters, follows audio downstream and MIDI upstream,
@@ -246,10 +275,19 @@ all-dark Hurricane editorial theme (`docs/design-reference-analysis.md`,
 
 ### Threading & realtime safety
 
-- **Audio callback thread:** promoted to realtime via `audio_thread_priority`
-  (`rtkit`/D-Bus). Strictly lock-free and allocation-free; plugin worker audio
-  threads (`plugin-worker`) are also promoted to realtime so the callback never
-  waits on a non-RT worker.
+- **Audio callback thread.** The driver publishes its rendering thread ID on
+  the first callback. A helper checks the scheduler, requests realtime
+  priority through RTKit for a normal thread and finds the fastest cores
+  within the existing affinity. `KABELSALAT_NO_RT` disables the request.
+  The active driver owns the live engine and its callbacks. Switching
+  devices or recovering a lost stream returns the same engine through
+  a single-slot ring before another driver can use it. Only opening and
+  closing touch the ring. PipeWire’s control loop handles shutdown
+  separately from rendering. Each sandbox worker requests realtime
+  priority for its own audio thread. RTKit can refuse requests. The render
+  path uses bounded waits and counts missed plugin deadlines separately
+  from device xruns. The [live input probe](STAGE-BENCH.md#captured-ewi-input)
+  records the scheduling policy of the workers after patch restoration.
 - **MIDI I/O & Clock threads:** `midir` / `alsaseq` threads handle hardware
   MIDI input, hot-plug detection, kernel-scheduled MIDI Clock Send, and phase
   tracking without waiting on UI frames.
@@ -272,6 +310,16 @@ live latency updates never allocate on the audio thread.
 `analysis.rs` + `engine/probe.rs` + `kabelsalat analysis-test` verify spectra,
 aliasing, saturation, routing tables, and cross-correlated latency alignment
 without hardware audio I/O.
+
+## Automated show verification
+
+`ui/live_input.rs` replays captured events through the live MIDI path.
+`engine/soak.rs` saves and reopens a portable 20-song set. The control
+thread verifies the pedal destination before requesting the backing file.
+The render callback publishes a fixed-size observation, then mutes the
+device output. Only the control thread writes reports and samples RSS.
+[Stage checks](STAGE-BENCH.md) separate local regression coverage from a
+four-hour run on an identified physical output.
 
 ## Performance budgets
 

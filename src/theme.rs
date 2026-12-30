@@ -32,7 +32,10 @@ pub const PAPER_SINK: Color32 = Color32::from_rgb(0x10, 0x0F, 0x0E); // recessed
 pub const INK: Color32 = Color32::from_rgb(0xEF, 0xEE, 0xE9); // primary text (= CREAM)
 pub const INK_2: Color32 = Color32::from_rgb(0xB4, 0xB4, 0xB0); // secondary text (= CREAM_MID)
 pub const HAIRLINE: Color32 = Color32::from_rgb(0x3A, 0x38, 0x35); // 1px rules on dark chrome
-pub const MUTED: Color32 = Color32::from_rgb(0x6E, 0x6A, 0x66); // decorative / hover rules
+pub const MUTED: Color32 = Color32::from_rgb(0x9E, 0x99, 0x93); // small metadata on warm surfaces
+pub const CONTROL_EDGE: Color32 = Color32::from_rgb(0x84, 0x80, 0x7B); // meaningful edges and slider rails
+pub const KEY_IVORY: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xE6);
+pub const KEY_INK: Color32 = Color32::from_rgb(0x37, 0x34, 0x30);
 
 // The inverted hero panel (dark side).
 pub const DARK_PANEL: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C); // rack chassis, help card
@@ -59,14 +62,14 @@ pub const CREAM_MID: Color32 = Color32::from_rgb(0xB4, 0xB4, 0xB0); // rack micr
 /// Engaged chip fill: a slightly warmed cream so ON chips read as part of the
 /// dark language, not OS-white (DARK_PANEL text on it ≈ 13:1).
 pub const CHIP_ON: Color32 = Color32::from_rgb(0xE6, 0xE4, 0xDC);
-pub const CREAM_DIM: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x8C); // secondary text on dark
+pub const CREAM_DIM: Color32 = Color32::from_rgb(0x99, 0x99, 0x96); // secondary text on dark
 pub const HAIRLINE_DARK: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x8C); // 1px rules on dark
 pub const METER_TRACK: Color32 = Color32::from_rgb(0x35, 0x35, 0x35); // unlit meter segments
 
 // The one hot accent + its text-safe variants (§5 contrast table).
 pub const ACCENT: Color32 = Color32::from_rgb(0xEF, 0x48, 0x25); // graphics / fills / large text
 pub const ACCENT_DEEP: Color32 = Color32::from_rgb(0xC0, 0x39, 0x1B); // small filled buttons, warn text on paper
-pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(0xF1, 0x55, 0x2E); // small orange text on dark
+pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0x66, 0x40); // small orange text on dark
 pub const ON_ACCENT: Color32 = Color32::from_rgb(0xFF, 0xFB, 0xFA); // text/glyphs on accent fills
 
 // Semantic expansion, sampled from the reference imagery (§3).
@@ -77,20 +80,20 @@ pub const LIVE_TEAL: Color32 = Color32::from_rgb(0x2E, 0x9E, 0x9B); // active / 
 pub const LIVE_TEAL_DEEP: Color32 = Color32::from_rgb(0x1F, 0x7A, 0x70); // active text on paper
 /// Semantic agent highlight (consistent across rack, cables, matrix, and assistant).
 pub const AGENT_COLOR: Color32 = LIVE_TEAL;
-pub const AGENT_TEXT: Color32 = Color32::from_rgb(0x72, 0xBA, 0xB5); // legible agent teal text on dark (8.8:1 on PAPER)
+pub const AGENT_TEXT: Color32 = Color32::from_rgb(0x72, 0xBA, 0xB5); // legible agent teal text on dark
 pub const AGENT_COLOR_TEXT: Color32 = DARK_PANEL;
 pub const CLIP_RED: Color32 = Color32::from_rgb(0xD9, 0x25, 0x1C); // clip graphics
 /// Organ drawbar caps: the sub-octave bars (16', 5⅓') are brown on a tonewheel organ.
 pub const DRAWBAR_BROWN: Color32 = Color32::from_rgb(0x7A, 0x4E, 0x2E);
 pub const CLIP_TEXT: Color32 = Color32::from_rgb(0xB9, 0x1C, 0x14); // danger text on paper
-pub const CLIP_BRIGHT: Color32 = Color32::from_rgb(0xF0, 0x55, 0x4A); // danger text on dark
-pub const DANGER_BG: Color32 = Color32::from_rgb(0x2B, 0x18, 0x17); // outlined danger button fill (4.9:1 with CLIP_BRIGHT)
+pub const CLIP_BRIGHT: Color32 = Color32::from_rgb(0xFB, 0x66, 0x5D); // danger text on dark
+pub const DANGER_BG: Color32 = Color32::from_rgb(0x2B, 0x18, 0x17); // outlined danger button fill
 
 // Cable-salad palette (user request 2026-11-15): harmonious jacket colors for
 // the back panel, split by family so the audio≠MIDI hue semantics survive:
 // audio = warm/neutral jackets, MIDI = cool jackets. Terminal shape (round vs
 // square) remains the primary separator; selection is the one tomato swap.
-// All ≥ 5.9:1 on the near-black hero. CABLE_CYAN is deliberately cooler than
+// All ≥ 5:1 on the near-black hero. CABLE_CYAN is deliberately cooler than
 // LIVE_TEAL so a jacket never reads as "active/playing".
 pub const CABLE_AMBER: Color32 = Color32::from_rgb(0xE2, 0xA6, 0x4E);
 pub const CABLE_ROSE: Color32 = Color32::from_rgb(0xD9, 0x8B, 0xA0);
@@ -401,23 +404,25 @@ pub fn value_arc_sized(
     const SWEEP: f32 = 270.0 * std::f32::consts::PI / 180.0;
     let arc_r = r + arc_gap;
     let v = value.clamp(0.0, 1.0);
-    let mut track_pts = Vec::with_capacity(ARC_LUT.len());
-    let mut val_pts = Vec::with_capacity(ARC_LUT.len() + 1);
-    let last = (ARC_LUT.len() - 1) as f32;
-    for (i, &(cx, cy)) in ARC_LUT.iter().enumerate() {
-        let f = i as f32 / last;
-        let p = map(center + Vec2::new(cx, cy) * arc_r);
-        track_pts.push(p);
-        if f <= v {
-            val_pts.push(p);
-        }
-    }
-    let ang = A0 + SWEEP * v;
-    let dot = map(center + Vec2::new(ang.cos(), ang.sin()) * arc_r);
-    if v > 0.001 && (val_pts.last().is_none_or(|p| p.distance_sq(dot) > 0.25)) {
+    // The value arc is opaque. Split the lookup table at the pointer
+    // instead of tessellating a full track beneath every lit segment.
+    let (sin, cos) = (A0 + SWEEP * v).sin_cos();
+    let dot = map(center + Vec2::new(cos, sin) * arc_r);
+    let split = (v * (ARC_LUT.len() - 1) as f32) as usize + 1;
+    let point = |&(x, y): &(f32, f32)| map(center + Vec2::new(x, y) * arc_r);
+    let mut val_pts = Vec::with_capacity(split + 1);
+    val_pts.extend(ARC_LUT[..split].iter().map(point));
+    if v > 0.001 && val_pts.last().is_some_and(|p| p.distance_sq(dot) > 0.25) {
         val_pts.push(dot);
     }
-    painter.add(egui::Shape::line(track_pts, Stroke::new(track_w, alpha(HAIRLINE_DARK, 0.35))));
+    if split < ARC_LUT.len() {
+        let mut track_pts = Vec::with_capacity(ARC_LUT.len() - split + 1);
+        track_pts.push(dot);
+        track_pts.extend(ARC_LUT[split..].iter().map(point).filter(|p| p.distance_sq(dot) > 0.25));
+        if track_pts.len() >= 2 {
+            painter.add(egui::Shape::line(track_pts, Stroke::new(track_w, alpha(HAIRLINE_DARK, 0.35))));
+        }
+    }
     if val_pts.len() >= 2 {
         painter.add(egui::Shape::line(val_pts, Stroke::new(arc_w, accent)));
     }
@@ -619,6 +624,7 @@ pub fn segmented_item(
     style: SegmentStyle,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), active, label));
     if ui.is_rect_visible(rect) {
         let hov = resp.hovered();
         let (fill, stroke, txt) = match (active, style) {
@@ -741,7 +747,7 @@ pub fn chip_button(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
         (CHIP_ON, hf, Stroke::new(1.0, CHIP_ON), Stroke::new(1.0, hf), DARK_PANEL, DARK_PANEL)
     } else {
         let hf = mix(DARK_PANEL_HI, CREAM, 0.07);
-        (DARK_PANEL_HI, hf, Stroke::new(1.0, HAIRLINE), Stroke::new(1.0, MUTED), CREAM, CREAM)
+        (DARK_PANEL_HI, hf, Stroke::new(1.0, CONTROL_EDGE), Stroke::new(1.0, MUTED), CREAM, CREAM)
     };
     styled_chip_button(ui, text, StyledButtonColors { fill, hot_fill, stroke, hot_stroke, text: text_col, hot_text }, CONTROL_H)
 }
@@ -950,7 +956,7 @@ pub fn visuals() -> egui::Visuals {
     v.widgets.noninteractive.corner_radius = r.into();
     v.widgets.inactive.bg_fill = PAPER;
     v.widgets.inactive.weak_bg_fill = PAPER_SINK;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, HAIRLINE);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, CONTROL_EDGE);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, INK);
     v.widgets.inactive.corner_radius = r.into();
     v.widgets.hovered.bg_fill = PAPER_SINK;
@@ -965,7 +971,7 @@ pub fn visuals() -> egui::Visuals {
     v.widgets.active.corner_radius = r.into();
     v.widgets.open.bg_fill = PAPER_SINK;
     v.widgets.open.weak_bg_fill = PAPER_SINK;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, HAIRLINE);
+    v.widgets.open.bg_stroke = Stroke::new(1.0, CONTROL_EDGE);
     v.widgets.open.fg_stroke = Stroke::new(1.0, INK);
     v.widgets.open.corner_radius = r.into();
     v
@@ -1287,6 +1293,7 @@ impl DropdownMenu<'_> {
         let row_h = (galley.size().y + pad_y * 2.0).max(24.0);
         let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
         let (rect, mut resp) = self.ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItem, enabled && resp.enabled(), selected, label));
         if self.ui.is_rect_visible(rect) {
             let hovered = enabled && resp.hovered();
             let fill = if hovered {
@@ -1312,7 +1319,13 @@ impl DropdownMenu<'_> {
         if elided {
             resp = resp.on_hover_text(label);
         }
-        enabled && resp.clicked()
+        let picked = enabled && resp.clicked();
+        if picked && !resp.clicked_by(egui::PointerButton::Primary) {
+            // CloseOnClick only observes pointer clicks. Keyboard and
+            // screen-reader selections must dismiss the menu as well.
+            self.ui.close();
+        }
+        picked
     }
 
     /// Muted informational row (e.g. filter hint or empty state).
@@ -1384,6 +1397,8 @@ impl Dropdown {
         let btn_h = (natural.y + pad_y * 2.0).max(26.0);
         let (_, rect) = ui.allocate_space(Vec2::new(btn_w, btn_h));
         let mut resp = ui.interact(rect, button_id, egui::Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, resp.enabled(), &self.selected_text));
+        ui.ctx().accesskit_node_builder(button_id, |node| node.set_expanded(is_open));
 
         let max_text_w = (rect.width() - pad_x * 2.0 - gap - chevron_w).max(12.0);
         let mut job = egui::text::LayoutJob::simple_singleline(self.selected_text.clone(), font, CREAM);
@@ -1448,13 +1463,22 @@ impl Dropdown {
         );
     }
 
-    /// Open a context menu (right-click on `anchor`) using the same Hurricane
+    /// Open a context menu (right-click or Shift+F10) using the same Hurricane
     /// dropdown frame, scroll list and `DropdownMenu` rows.
     pub fn show_context_menu(self, anchor: &egui::Response, add_contents: impl FnOnce(&mut DropdownMenu<'_>)) {
         let popup_id = anchor.id.with("context_menu");
         let popup_w = self.popup_min_width.unwrap_or(180.0).clamp(140.0, 380.0);
+        if anchor.has_focus() && anchor.ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)) {
+            egui::Popup::open_id(&anchor.ctx, popup_id);
+        }
+        let mut popup = egui::Popup::context_menu(anchor);
+        // A keyboard invocation has no pointer position. Keep the menu
+        // attached to the focused control while Tab moves into its rows.
+        if !anchor.secondary_clicked() && egui::Popup::position_of_id(&anchor.ctx, popup_id).is_none() {
+            popup = popup.anchor(anchor);
+        }
         show_dropdown_popup(
-            egui::Popup::context_menu(anchor),
+            popup,
             popup_id,
             popup_w,
             self.max_popup_height,
@@ -1833,6 +1857,41 @@ mod tests {
 
     /// assets/logo.svg is the full-detail mark in a 392 px glyph box centered
     /// on the 512 tile — same control points and proportions as the painter.
+    #[test]
+    fn hurricane_contrast_covers_text_controls_focus_and_routing() {
+        let check = |fg, bg, minimum| {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(ratio >= minimum, "{fg:?} on {bg:?} has {ratio:.3}:1, needs {minimum}:1");
+        };
+        let v = visuals();
+        for bg in [PAPER_SINK, PAPER, DARK_PANEL, DARK_PANEL_HI, UNIT_FACE, UNIT_FACE_HOVER,
+                   STRIP_BG, STRIP_BUS_BG, STRIP_MASTER_BG] {
+            for fg in [INK, INK_2, CREAM_META, CREAM_DIM, MUTED, MIDI_BLUE, LIVE_TEAL,
+                       ACCENT_BRIGHT, CLIP_BRIGHT, AGENT_TEXT] {
+                check(fg, bg, 4.5);
+            }
+            for fg in [CONTROL_EDGE, v.widgets.inactive.bg_stroke.color, v.widgets.hovered.bg_stroke.color,
+                       v.widgets.open.bg_stroke.color, ACCENT, CLIP_RED, CREAM] {
+                check(fg, bg, 3.);
+            }
+            for fg in CABLE_AUDIO_PALETTE.into_iter().chain(CABLE_MIDI_PALETTE) {
+                check(fg, bg, 3.);
+            }
+        }
+        for bg in [ACCENT_DEEP, CLIP_RED] {
+            check(ON_ACCENT, bg, 4.5);
+            check(ON_ACCENT, mix(bg, INK, 0.08), 4.5);
+        }
+        for bg in [CHIP_ON, mix(CHIP_ON, DARK_PANEL, 0.10), LIVE_TEAL, ACCENT] {
+            check(DARK_PANEL, bg, 4.5);
+        }
+        check(CLIP_BRIGHT, DANGER_BG, 4.5);
+        check(KEY_INK, KEY_IVORY, 4.5);
+        check(KEY_INK, mix(KEY_IVORY, LIVE_TEAL, 0.22), 4.5);
+        check(PAPER_SINK, mix(KEY_IVORY, PAPER, 0.44), 4.5);
+        check(CREAM, CONTROL_EDGE, 3.);
+    }
+
     #[test]
     fn mark_geometry_matches_logo_svg() {
         let svg = include_str!("../assets/logo.svg");

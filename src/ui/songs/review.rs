@@ -1110,6 +1110,7 @@ impl Reader {
 
                     let resp = ui.interact(block, ui.scope_id().with(("song_span", i)), egui::Sense::click());
                     let is_selected = i == selected;
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, is_selected, &span.name));
                     let is_live = live == Some(i);
                     let fill = if is_selected {
                         theme::ACCENT

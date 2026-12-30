@@ -180,6 +180,7 @@ use crate::theme::{alpha, mix};
 mod show_controls;
 mod sound_switches;
 mod show_feedback;
+mod knob_history;
 mod auto_balance;
 mod macros_ui;
 mod show_mode;
@@ -2958,7 +2959,7 @@ enum Drag {
     /// Incremental knob drag: `accum` tracks continuous travel (so stepped knobs
     /// and mid-drag Shift fine-tune toggles never jump), `last_y` is the previous
     /// frame's pointer y, and `fine` records whether Shift is currently held (#304).
-    Knob { unit: usize, idx: usize, accum: f32, last_y: f32, fine: bool },
+    Knob { unit: usize, idx: usize, start: f32, accum: f32, last_y: f32, fine: bool },
     /// Holding a plug: `id` is the cable id, `end` the held end.
     Plug { id: u32, end: Dir },
     Cable { id: u32, u: f32 },
@@ -3164,6 +3165,7 @@ enum DropAt {
 }
 
 enum UndoStep {
+    Knobs(knob_history::Edit),
     Rack(Box<UndoSnap>),
     Groups(workspace::GroupEdit),
 }
@@ -3173,6 +3175,7 @@ impl From<UndoSnap> for UndoStep {
 }
 
 struct UndoSnap {
+    plugin_knobs: Vec<knob_history::Change>,
     session: crate::session::Session,
     /// Only a step that actually opened a song crosses a document boundary.
     song_open: Option<songs::OpenContext>,
@@ -4052,6 +4055,7 @@ struct DemoApp {
     mixer_learn_rects: Vec<(CcDest, Rect)>,
     /// Active drag on a mixer quick knob: (node_id, knob_idx, unquantized value).
     mixer_knob_drag: Option<(u32, usize, f32)>,
+    mixer_knob_start: f32,
     /// The strip being dragged to reorder (#77): (node, rig).
     mixer_strip_drag: Option<(u32, u8)>,
     /// Strip rename popup (#77): the node being renamed + its edit buffer.
@@ -4649,6 +4653,7 @@ impl DemoApp {
             mixer_quick_knob_rects: Vec::new(),
             mixer_learn_rects: Vec::new(),
             mixer_knob_drag: None,
+            mixer_knob_start: 0.0,
             mixer_strip_drag: None,
             strip_rename: None,
             strip_color_pick: None,
@@ -7193,6 +7198,7 @@ impl DemoApp {
         let session = self.capture_session("Undo").ok()?;
         let rigs = self.rig_snapshot.lock().map(|s| s.rigs.clone()).unwrap_or_default();
         Some(UndoSnap {
+            plugin_knobs: Vec::new(),
             session,
             song_open: None,
             rigs,
@@ -7373,11 +7379,13 @@ impl DemoApp {
     /// to a full snapshot when the job actually starts changing the graph.
     fn note_agent_change(&mut self, origin: AgentOrigin) {
         let same = self.same_undo_job(origin);
-        if !same || matches!(self.undo_past.last(), Some(UndoStep::Groups(_))) {
+        if !same || matches!(self.undo_past.last(), Some(UndoStep::Groups(_) | UndoStep::Knobs(_))) {
             if let Some(mut snap) = self.capture_undo() {
                 if same {
-                    if let Some(UndoStep::Groups(edit)) = self.undo_past.pop() {
-                        edit.rewind(&mut snap.session.setlist);
+                    match self.undo_past.pop() {
+                        Some(UndoStep::Groups(edit)) => edit.rewind(&mut snap.session.setlist),
+                        Some(UndoStep::Knobs(edit)) => edit.rewind(&mut snap),
+                        _ => unreachable!(),
                     }
                 }
                 snap.is_agent = true;
@@ -8221,6 +8229,7 @@ impl DemoApp {
         self.active_rig = usize::MAX; // force set_active_rig to regroup
         self.set_active_rig(active);
         for i in 0..list.len() { self.send_rig_mix(i); }
+        for change in snap.plugin_knobs { self.apply_knob_change(change, true); }
         if let Some(context) = snap.song_open {
             context.restore(self);
         }
@@ -8237,6 +8246,15 @@ impl DemoApp {
             return Err(msg.into());
         };
         let (current, agent) = match target {
+            UndoStep::Knobs(edit) => {
+                if let Err(message) = edit.apply(self, undo) {
+                    let from = if undo { &mut self.undo_past } else { &mut self.undo_future };
+                    from.push(UndoStep::Knobs(edit));
+                    return Err(message);
+                }
+                let agent = edit.agent;
+                (UndoStep::Knobs(edit), agent)
+            }
             UndoStep::Groups(edit) => match edit.restore(self) {
                 Ok(inverse) => (UndoStep::Groups(inverse), edit.agent),
                 Err(e) => {
@@ -9538,6 +9556,8 @@ impl DemoApp {
         };
         if !tool_action_is_read_only(name, args) && !tool_action_changes_only_system(name, args) {
             match (resolved_name, args["action"].as_str()) {
+                // Record only validated changes at the actual write below.
+                ("set_param", _) => {}
                 ("edit_instruments", Some("set_groups")) => self.note_instrument_change(origin, false),
                 ("edit_instruments", Some("select_sound" | "set_variants")) | ("select_sound", _) => {
                     self.note_instrument_change(origin, true);
@@ -13878,7 +13898,7 @@ impl DemoApp {
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0) as f32;
                     let before = self.current_node_param(node, P_LEVEL, 1.0);
-                    self.send_node_engine_param(node, P_LEVEL, target);
+                    self.agent_engine_param(origin, node, P_LEVEL, before, target);
                     self.agent_activity.touch_node(node, now);
                     self.agent_activity.record(origin, format!("{unit_name} LEVEL → {:.0}%", target * 100.0), vec![node], now);
                     return serde_json::json!({
@@ -13895,7 +13915,7 @@ impl DemoApp {
                             .unwrap_or(1.0)
                             .clamp(0.0, 1.0) as f32;
                         let before = self.current_node_param(node, P_LEVEL, 1.0);
-                        self.send_node_engine_param(node, P_LEVEL, target);
+                        self.agent_engine_param(origin, node, P_LEVEL, before, target);
                         self.agent_activity.touch_node(node, now);
                         self.agent_activity.record(origin, format!("{unit_name} LEVEL → {:.0}%", target * 100.0), vec![node], now);
                         return serde_json::json!({
@@ -13982,6 +14002,7 @@ impl DemoApp {
                     (before, before_text, new_val, after_text)
                 };
 
+                self.agent_plugin_param(origin, node, &p, before, new_val);
                 if let Some(ctrl) = self.surge_controllers.get(idx) {
                     ctrl.set_param(ClapId::new(p.id), new_val);
                 }
@@ -14058,7 +14079,7 @@ impl DemoApp {
                 };
                 let before = self.current_node_param(node, spec.engine_param, spec.default);
                 let before_text = crate::dsp::format_dsp_value_with_mode(&dk, spec.native_param, before, self.current_node_param(node, 2, 0.0));
-                self.send_node_engine_param(node, spec.engine_param, new_norm);
+                self.agent_engine_param(origin, node, spec.engine_param, before, new_norm);
                 let after_text = crate::dsp::format_dsp_value_with_mode(&dk, spec.native_param, new_norm, mode_val);
                 if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
                 self.agent_activity.touch_node(node, now);
@@ -14108,7 +14129,7 @@ impl DemoApp {
                         if info.integer { raw.round().clamp(info.min, info.max) } else { raw }
                     };
                     let new_norm = crate::lv2::lv2_native_to_norm(&info, new_native);
-                    self.send_node_engine_param(node, info.index as u32, new_norm);
+                    self.agent_engine_param(origin, node, info.index as u32, before_norm, new_norm);
                     let after_text = crate::lv2::format_lv2_control_value(&info, new_native);
                     if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
                     self.agent_activity.touch_node(node, now);
@@ -14166,7 +14187,7 @@ impl DemoApp {
                         } else {
                             (c.default, 0.5)
                         };
-                        self.send_node_engine_param(node, c.id, norm as f32);
+                        self.agent_engine_param(origin, node, c.id, self.current_node_param(node, c.id, if span.abs() > 1e-12 { ((c.default - c.min) / span) as f32 } else { 0.0 }), norm as f32);
                         if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
                         self.agent_activity.touch_node(node, now);
                         self.agent_activity.record(origin, format!("{unit_name} · {} → {plain:.3}", c.name), vec![node], now);
@@ -14197,7 +14218,7 @@ impl DemoApp {
                             .unwrap_or(0.5)
                             .clamp(0.0, 1.0) as f32;
                         let before = self.current_node_param(node, pid, 0.5);
-                        self.send_node_engine_param(node, pid, new_norm);
+                        self.agent_engine_param(origin, node, pid, before, new_norm);
                         self.agent_activity.touch_node(node, now);
                         self.agent_activity.record(origin, format!("{unit_name} · param {pid} → {:.2}", new_norm), vec![node], now);
                         serde_json::json!({
@@ -14228,7 +14249,7 @@ impl DemoApp {
                     .unwrap_or(default as f64)
                     .clamp(0.0, 1.0) as f32;
                 let before = self.current_node_param(node, pid, default);
-                self.send_node_engine_param(node, pid, new_norm);
+                self.agent_engine_param(origin, node, pid, before, new_norm);
                 self.agent_activity.touch_node(node, now);
                 self.agent_activity.record(origin, format!("{unit_name} · {pname} → {:.0}%", new_norm * 100.0), vec![node], now);
                 serde_json::json!({
@@ -14261,7 +14282,7 @@ impl DemoApp {
                     (n, n as f64 * 4.0)
                 };
                 let before = self.current_node_param(node, pid, default);
-                self.send_node_engine_param(node, pid, new_norm);
+                self.agent_engine_param(origin, node, pid, before, new_norm);
                 self.agent_activity.touch_node(node, now);
                 self.agent_activity.record(origin, format!("{unit_name} · {pname} → {:.2}", plain_val), vec![node], now);
                 serde_json::json!({
@@ -14274,7 +14295,7 @@ impl DemoApp {
             Some(NodeKind::SystemAudio) => {
                 let new_norm = norm_arg.or(val_arg).or_else(|| text_arg.and_then(|t| t.trim_end_matches('%').parse::<f64>().ok().map(|v| if t.ends_with('%') { v / 100.0 } else { v }))).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
                 let before = self.current_node_param(node, crate::engine::P_SYSTEM_GAIN, 0.0);
-                self.send_node_engine_param(node, crate::engine::P_SYSTEM_GAIN, new_norm);
+                self.agent_engine_param(origin, node, crate::engine::P_SYSTEM_GAIN, before, new_norm);
                 self.agent_activity.touch_node(node, now);
                 self.agent_activity.record(origin, format!("{unit_name} · Gain → {:.0}%", new_norm * 100.0), vec![node], now);
                 serde_json::json!({
@@ -14297,7 +14318,7 @@ impl DemoApp {
                     if raw.abs() > 1.0 || raw < 0.0 { ((raw.clamp(-24.0, 24.0) + 24.0) / 48.0).clamp(0.0, 1.0) } else { raw }
                 };
                 let before = self.current_node_param(node, crate::engine::P_MIDIFX_SEMI, 0.5);
-                self.send_node_engine_param(node, crate::engine::P_MIDIFX_SEMI, new_norm);
+                self.agent_engine_param(origin, node, crate::engine::P_MIDIFX_SEMI, before, new_norm);
                 let semis = (new_norm * 48.0 - 24.0).round() as i32;
                 self.agent_activity.touch_node(node, now);
                 self.agent_activity.record(origin, format!("{unit_name} · Transpose → {semis:+} st"), vec![node], now);
@@ -14322,7 +14343,7 @@ impl DemoApp {
                 };
                 let new_norm = norm_arg.or(val_arg).unwrap_or(0.5).clamp(0.0, 1.0) as f32;
                 let before = self.current_node_param(node, pid, 0.5);
-                self.send_node_engine_param(node, pid, new_norm);
+                self.agent_engine_param(origin, node, pid, before, new_norm);
                 self.agent_activity.touch_node(node, now);
                 self.agent_activity.record(origin, format!("{unit_name} · {pname} → {:.2}", new_norm), vec![node], now);
                 serde_json::json!({
@@ -25784,6 +25805,7 @@ impl DemoApp {
                             self.drag = Drag::Knob {
                                 unit,
                                 idx,
+                                start: self.units[unit].knobs[idx].value,
                                 accum: self.units[unit].knobs[idx].value,
                                 last_y: s.y,
                                 fine: shift,
@@ -25825,7 +25847,7 @@ impl DemoApp {
 
         if down {
             match self.drag {
-                Drag::Knob { unit, idx, mut accum, last_y, .. } => {
+                Drag::Knob { unit, idx, start, mut accum, last_y, .. } => {
                     let dy = last_y - s.y;
                     if dy != 0.0 {
                         let sens = if shift {
@@ -25837,7 +25859,7 @@ impl DemoApp {
                         self.units[unit].knobs[idx].set_immediate(accum);
                         self.mirror_master_edit(unit, idx);
                     }
-                    self.drag = Drag::Knob { unit, idx, accum, last_y: s.y, fine: shift };
+                    self.drag = Drag::Knob { unit, idx, start, accum, last_y: s.y, fine: shift };
                 }
                 Drag::Plug { id, end } => {
                     match self.live_cable(id) {
@@ -25920,6 +25942,9 @@ impl DemoApp {
             let moved = self.press.map_or(0.0, |(_, p)| (s - p).length());
             let press_hit = self.press.map(|(h, _)| h);
             self.press = None;
+            if let Drag::Knob { unit, idx, start, .. } = self.drag {
+                self.remember_gesture(unit, idx, start);
+            }
             let was_plug = matches!(self.drag, Drag::Plug { .. });
             let plug_info = if let Drag::Plug { id, end } = self.drag { Some((id, end)) } else { None };
             let unit_drag = if let Drag::Unit { unit, .. } = self.drag { Some(unit) } else { None };
@@ -26022,7 +26047,7 @@ impl DemoApp {
                     }
                     Some(Hit::Knob { unit, idx }) if double_clicked && !ctrl && self.side == Side::Front => {
                         let def = self.units[unit].knobs[idx].default;
-                        self.set_unit_knob(unit, idx, def);
+                        self.edit_knob_once(unit, idx, def);
                     }
                     Some(Hit::Play) => self.toggle_play(),
                     Some(Hit::Jack { unit, jack }) if self.side == Side::Back => {
@@ -26626,13 +26651,12 @@ impl DemoApp {
     /// `SetParam` for engine/LV2 knobs, `ClapController::set_param` for CLAP
     /// main/pinned knobs).
     /// Flip an on/off knob (a face button): the same path a drag takes, so
-    /// the engine, the plugin and an open editor all follow (like a knob
-    /// move, not an undo step).
+    /// the engine, the plugin and an open editor all follow.
     fn toggle_unit_switch(&mut self, unit: usize, knob: usize) {
         let Some(k) = self.units.get(unit).and_then(|u| u.knobs.get(knob)) else { return };
         if !k.is_switch() { return; }
         let next = if k.value >= 0.5 { 0.0 } else { 1.0 };
-        self.set_unit_knob(unit, knob, next);
+        self.edit_knob_once(unit, knob, next);
     }
 
     // MasterOut endpoints have separate jacks, but the engine has exactly
@@ -27531,6 +27555,7 @@ impl DemoApp {
 
         if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical); }
         if resp.drag_started() {
+            self.mixer_knob_start = val;
             self.mixer_knob_drag = Some((node_id, ki, val));
         }
         if resp.dragged() {
@@ -27547,10 +27572,11 @@ impl DemoApp {
         }
         if resp.drag_stopped() && self.mixer_knob_drag.is_some_and(|(n, _, _)| n == node_id) {
             self.mixer_knob_drag = None;
+            self.remember_gesture(unit, ki, self.mixer_knob_start);
         }
         if resp.double_clicked() {
             self.mixer_knob_drag = None;
-            self.set_unit_knob(unit, ki, default);
+            self.edit_knob_once(unit, ki, default);
         }
 
         let disp = self.units[unit].knobs[ki].display_value;
@@ -30759,7 +30785,7 @@ impl DemoApp {
         if let (true, Some((unit, idx))) = (submit_val, knob) {
             let input = self.knob_menu_text.clone();
             if let Some(norm) = self.parse_knob_value(unit, idx, &input) {
-                self.set_unit_knob(unit, idx, norm);
+                self.edit_knob_once(unit, idx, norm);
                 if learning {
                     self.cc_learn = None;
                 }
@@ -30801,7 +30827,7 @@ impl DemoApp {
             self.clear_knob_bindings(node_id, param, target);
         } else if let (true, Some((unit, idx))) = (reset_val, knob) {
             let def = self.units[unit].knobs[idx].default;
-            self.set_unit_knob(unit, idx, def);
+            self.edit_knob_once(unit, idx, def);
         }
     }
 
@@ -48992,6 +49018,12 @@ mod precision_knob_tests {
         run_at(&mut app, &ctx, size, t, vec![
             egui::Event::PointerButton { pos: p3, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
         ]);
+
+        assert!(matches!(app.undo_past.as_slice(), [UndoStep::Knobs(_)]), "one edit per gesture");
+        app.undo_agent(true).unwrap();
+        assert_eq!(app.units[delay_ui].knobs[time_ki].value, 0.30);
+        app.undo_agent(false).unwrap();
+        assert_eq!(app.units[delay_ui].knobs[time_ki].value, after_resume);
 
         // 6. Ctrl+drag on a knob still starts Drag::Unit (unit rearranging untouched).
         t += 0.1;

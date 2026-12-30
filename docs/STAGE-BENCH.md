@@ -68,6 +68,9 @@ For [#298](https://github.com/ssalentin/kabelsalat/issues/298), use a clean
 detached worktree of the release candidate on a declared Linux audio bench
 with Surge XT Effects, `pactl`, `pw-dump` and a physical ALSA output
 on PipeWire. The app meters playback, then silences the device buffers.
+The [recorded runs](PLUGINS.md#four-hour-set) identify the source revision
+and output used for each measurement. A clean short run, a virtual sink
+or an older build cannot certify a new release candidate.
 
 ```sh
 python3 scripts/ci/stage_gate.py record target/release-soak --sink "$M2_OUTPUT" \

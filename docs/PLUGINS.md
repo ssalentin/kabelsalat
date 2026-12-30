@@ -25,51 +25,90 @@ Use **Check setlist** in the app to compare the live set with the plugins it fou
 - In the running Wayland app, the MIDI Transposer octave parameter changed
   from 1 to 2, returned to 1 with undo and reached 2 on redo. The worker
   process stayed the same. Reopening the saved rack restored 2.
+- On Linux aarch64, all 14 Standard instruments from
+  [kabelsalat-instruments 0dff067](https://github.com/ssalentin/kabelsalat-instruments/commit/0dff06738933a7ca716ca1b7a01fea414b46c6c9)
+  showed live movement in the [rack display](GUIDE.md#watch-the-instrument-model).
+  The isolated Wayland test loaded and saved all 172 presets. The worker
+  test exercised the current and earlier display layouts, state reload,
+  crash recovery and replacement of the host executable during playback.
+  Instruments without the extension kept the existing signal display.
+  See [#554](https://github.com/ssalentin/kabelsalat/pull/554).
 
 ## Stage hardware checks
 
 The [automated checks](STAGE-BENCH.md) keep software loopbacks separate
-from device evidence. A short set checks navigation and playback. The
-[four-hour release gate](https://github.com/ssalentin/kabelsalat/issues/298)
+from device evidence. The [four-hour gate](https://github.com/ssalentin/kabelsalat/issues/298)
 also checks memory growth, timing and worker survival.
 
-- **MacBook Pro M1, Arch Linux aarch64.** On
-  [b6cbd08](https://github.com/ssalentin/kabelsalat/commit/b6cbd0874163a3281c57cce9a7dc9e3c92860d97),
-  PipeWire 1.6.12 and WirePlumber 0.5.19 linked the probe directly to the
-  MOTU M2 input and output at 48 kHz and 256 frames. Six seconds delivered
-  288,000 frames per direction with no drops or starvation. The private
-  monitoring loop returned 31 passes with a median of 16 ms. The MIDI bench
-  included ESI MIDIMATE eX and CME U6MIDI Pro, with six hardware outputs.
-  Start, Stop, Continue and song position passed with zero dropped events.
-  See [#525](https://github.com/ssalentin/kabelsalat/issues/525).
-- **Dexed 1.0.1 CLAP.** On the same build and interface the active worker
-  ran at round-robin priority 10 for 60 seconds. All 120 events reached
-  the test path with 11,250 graph clock readings, zero late blocks and
-  zero xruns. The separate CPU load test met all 1,500 plugin deadlines.
-- **Surge XT Effects 1.3.4 CLAP.** The
-  [537f2ea test](https://github.com/ssalentin/kabelsalat/issues/298) on the
-  M1 exercised two sandboxed effects at 512 frames for three minutes.
-  All 20 songs ran with 19 pedal changes, 120 chart changes and no crashes,
-  stuck notes, late blocks or xruns.
-- **Starbreath CLAP with Surge XT.** The
-  [79210a6 diagnostic](https://github.com/ssalentin/kabelsalat/issues/264)
-  on the M1 restored the original session. All five instruments responded
-  before any editor opened. With a controlled channel 8 input at 256 frames,
-  the mapped 12 seconds had two late blocks and three xruns. The unmapped
-  run had one xrun. Three of eight workers lacked realtime priority. The
-  timing check failed.
-- **Wind-controller startup on the M1.** With
-  [36eac3e](https://github.com/ssalentin/kabelsalat/commit/36eac3e1407b30fa2cc0d700ae8c48d026c193c0)
-  loading saved patches on the first attempt, all eight workers stayed
-  at realtime priority in all four passes. The two 512-frame passes had
-  zero xruns, late blocks or render overruns. At 256 frames, the mapped
-  pass was clean. The unmapped pass had one xrun and two render overruns.
-  Both settings used the same controlled events. The physical EWI input
-  still needs verification on [#264](https://github.com/ssalentin/kabelsalat/issues/264).
-- **x86_64 inventory.** The Dell OptiPlex had Realtek audio and a Wayland
-  desktop. The ThinkPad T480 had HDA and USB audio. Neither had hardware
-  MIDI or a bench declaration. The full audio, MIDI, setlist and editor
-  run is pending on [#297](https://github.com/ssalentin/kabelsalat/issues/297).
+### MacBook Pro M1 with MOTU M2
+
+On [the merged build of #551](https://github.com/ssalentin/kabelsalat/commit/eeda36bbf93fac7ca533e0cb6bb3979bc7cc9697),
+all eight short checks passed on Arch Linux ARM with PipeWire 1.6.12.
+The running app, its configuration, device defaults, subscriptions and
+routing matched all 29 pre-test checks after the run.
+
+| Check | Result |
+| --- | --- |
+| [MOTU M2 duplex](https://github.com/ssalentin/kabelsalat/issues/486) | Six simultaneous observations confirmed the input and output on the same card. At 48 kHz and 256 frames, each direction moved 288,000 frames. There were 36 drift corrections, zero drops and zero starved samples. |
+| [Monitoring](https://github.com/ssalentin/kabelsalat/issues/486) | The private PipeWire loop returned 30 markers at a 24.12 ms median. Its ring dropped 161 frames and reported zero starved samples. This measures the digital route only. |
+| [MIDI clock](https://github.com/ssalentin/kabelsalat/issues/525) | Six physical inputs and six outputs across the MOTU M2, ESI MIDIMATE eX and U6MIDI Pro. The virtual receiver saw Start, Stop, Continue and song position 10. Clock deviation at the 95th percentile was 0.50 ms with no dropped events. |
+| [Controller feedback](https://github.com/ssalentin/kabelsalat/issues/218) | A private Show port received the current value exactly once on each of two reconnections. |
+| [Dexed CLAP](https://github.com/ssalentin/kabelsalat/issues/498) | 60 seconds of active playback at 48 kHz and 256 frames. The host ran round-robin and the worker ran at RR10. All 11,250 callbacks had clock samples. No late blocks, render overruns, xruns or restarts. |
+| [Sandbox load](https://github.com/ssalentin/kabelsalat/issues/498) | The host and worker ran at realtime priority and met all 1,500 plugin deadlines under full CPU load. Both CLAP and LV2 recovered from injected crashes. |
+
+### Four-hour set
+
+The [stage test](STAGE-BENCH.md#four-hour-release-check) meters the show
+and then silences the output. It uses two sandboxed Surge XT Effects
+instances, 48 kHz audio and a requested buffer of 512 frames. Each full
+run repeats the 20-song set 24 times.
+
+The earlier [three-minute M1 check](https://github.com/ssalentin/kabelsalat/issues/298)
+on `537f2ea` ran all 20 songs on the M2 with Surge XT Effects 1.3.4.
+It had no late blocks, render overruns, xruns, crashes or stuck notes.
+That single set establishes the memory baseline.
+
+**Virtual machine diagnostic.** On `eeda36b`, a private aarch64 KVM
+guest with a PipeWire null sink completed 480 song plays, 456 pedal
+changes, 480 timed transitions and 9,600 chart changes. Each song ended
+with zero held notes. Both workers survived. All 1,349,939 blocks had
+clock readings, and the observation queue lost no samples. Combined
+resident memory fell from 118,356 to 69,560 KiB after warmup, with a
+122,548 KiB peak. Timing failed with 63 xruns, 100 late plugin blocks
+and 157 render overruns. The longest render took 23.991 ms against a
+10.667 ms buffer. A virtual output cannot qualify for release.
+
+A separate three-minute run on [the merged rack display](https://github.com/ssalentin/kabelsalat/commit/c3a0b1a0eeb7b546e4b6de1799e39bc9d5c13dec)
+used the same virtual output. All 16,875 callbacks had clock readings.
+It completed 20 song plays, 19 pedal changes and 120 chart changes with
+no late blocks, render overruns, xruns, crashes or stuck notes. The
+shorter run cannot establish sustained timing or memory use.
+
+### Wind-controller startup
+
+The [startup diagnostics](https://github.com/ssalentin/kabelsalat/issues/264)
+used the original Starbreath rack and controlled input. Each comparison
+lasted 12 seconds per pass, first with the saved breath mapping and then
+without it. The five instruments responded before an editor opened.
+
+| Build on the M1 | What changed | Measured result |
+| --- | --- | --- |
+| [79210a6](https://github.com/ssalentin/kabelsalat/issues/264) | Restored the saved rack | At 256 frames, two late blocks and three xruns with the mapping, one xrun without it. Three of eight workers lacked realtime priority. |
+| [36eac3e](https://github.com/ssalentin/kabelsalat/commit/36eac3e1407b30fa2cc0d700ae8c48d026c193c0) | Loaded LV2 patches on the first attempt | All eight workers stayed realtime. Both 512-frame passes and the mapped 256-frame pass were clean. At 256 frames without the mapping, one xrun and two render overruns. |
+| [e6133d3](https://github.com/ssalentin/kabelsalat/commit/e6133d335dc0ce8f7f064490f4a0126c4abc3ce5) | Read the actual render thread’s scheduler | Both buffer sizes passed with zero late blocks, render overruns, xruns and worker restarts. All eight workers retained RR10. RTKit reported a process limit and the host ran at normal priority. |
+
+The most recent comparison verified the M2 output 64 times. It could not
+establish which MIDI port and channel carried the original silent input.
+The physical EWI remains unverified.
+
+### x86_64 stage desktop
+
+All three x86_64 unit-test shards passed on
+[PR #551](https://github.com/ssalentin/kabelsalat/pull/551). The Dell
+OptiPlex had Realtek audio and Wayland. The ThinkPad T480 had HDA and USB
+audio. Neither had connected hardware MIDI or a bench declaration. The
+physical audio, MIDI, setlist and editor run is pending on
+[#297](https://github.com/ssalentin/kabelsalat/issues/297).
 
 ## How to verify plugins locally
 

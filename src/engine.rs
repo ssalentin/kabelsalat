@@ -382,7 +382,7 @@ pub struct VoiceSlot {
     /// Bitmask of MIDI notes currently sounding on this voice (GigChain #53):
     /// a repeated Note On for an already-held note emits Note Off first so
     /// synths that allocate per Note On never leak an orphan voice.
-    held_notes: u128,
+    held_notes: [u128; 16],
 }
 
 impl VoiceSlot {
@@ -400,30 +400,29 @@ impl VoiceSlot {
             latency,
             wet: gain_ramp::GainRamp::UNITY,
             wet_init: false,
-            held_notes: 0,
+            held_notes: [0; 16],
         }
     }
 
     /// Send Note On to the underlying voice, emitting Note Off first if `note`
     /// is already held so a repeated Note On never orphans a voice (GigChain #53).
-    fn note_on(&mut self, note: u8, vel: f64) {
-        let n = note & 0x7F;
+    fn note_on_ch(&mut self, note: u8, vel: f64, ch: u8) {
+        let n = note & 127;
+        let ch = ch & 15;
+        let mask = &mut self.held_notes[ch as usize];
         let bit = 1u128 << n;
-        if (self.held_notes & bit) != 0 {
-            self.voice.note_off(n as u16);
+        if *mask & bit != 0 {
+            self.voice.push_rt(crate::host::VoiceCmd::NoteOff(n as u16, ch));
         }
-        self.held_notes |= bit;
-        self.voice.note_on(n as u16, vel);
+        *mask |= bit;
+        self.voice.push_rt(crate::host::VoiceCmd::NoteOn(n as u16, vel, ch));
     }
 
-    fn note_off(&mut self, note: u8) {
-        let n = note & 0x7F;
-        self.held_notes &= !(1u128 << n);
-        self.voice.note_off(n as u16);
-    }
-
-    fn clear_held_notes(&mut self) {
-        self.held_notes = 0;
+    fn note_off_ch(&mut self, note: u8, ch: u8) {
+        let n = note & 127;
+        let ch = ch & 15;
+        self.held_notes[ch as usize] &= !(1u128 << n);
+        self.voice.push_rt(crate::host::VoiceCmd::NoteOff(n as u16, ch));
     }
 
     pub fn voice_id(&self) -> u64 {
@@ -447,7 +446,7 @@ impl VoiceSlot {
         self.rig_device = None;
         self.wet = gain_ramp::GainRamp::UNITY;
         self.wet_init = false;
-        self.held_notes = 0;
+        self.held_notes = [0; 16];
     }
 }
 
@@ -654,9 +653,6 @@ impl Lv2Slot {
         self.plugin.note_off_ch(n, ch);
     }
 
-    fn clear_held_notes(&mut self) {
-        self.held_notes = [0; 16];
-    }
 }
 
 /// Input events a MIDI-FX unit may hold between blocks (a full queue drops,
@@ -5646,9 +5642,9 @@ impl GraphEngine {
                 let mut wake = false;
                 if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
                     if is_on {
-                        s.note_on(note, m.data[1] as f64 / 127.0);
+                        s.note_on_ch(note, m.data[1] as f64 / 127.0, m.channel);
                     } else {
-                        s.note_off(note);
+                        s.note_off_ch(note, m.channel);
                     }
                     wake = is_on || live;
                 }
@@ -6279,9 +6275,9 @@ impl GraphEngine {
         if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
             if source_accepted(s, source) {
                 if on {
-                    s.note_on(out, vel);
+                    s.note_on_ch(out, vel, m.channel);
                 } else {
-                    s.note_off(out);
+                    s.note_off_ch(out, m.channel);
                 }
                 wake = on || zone.live;
             }
@@ -6357,15 +6353,23 @@ impl GraphEngine {
         });
     }
 
-    /// Note-off for all 128 notes on one instrument (voice or LV2).
+    /// Release each key on the channel on which it was started. Sending a
+    /// blind sweep of 128 channel-zero messages would miss other channels
+    /// and could fill the plugin's bounded event queue.
     fn release_instrument(&mut self, dest: NodeId) {
+        fn release(held: [u128; 16], mut off: impl FnMut(u8, u8)) {
+            for (ch, mut mask) in held.into_iter().enumerate() {
+                while mask != 0 {
+                    off(mask.trailing_zeros() as u8, ch as u8);
+                    mask &= mask - 1;
+                }
+            }
+        }
         if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
-            for n in 0..128u16 { s.voice.note_off(n); }
-            s.clear_held_notes();
+            release(s.held_notes, |key, ch| s.note_off_ch(key, ch));
         }
         if let Some(s) = self.lv2.iter_mut().find(|s| s.node == dest) {
-            for n in 0..128u8 { s.plugin.note_off(n); }
-            s.clear_held_notes();
+            release(s.held_notes, |key, ch| s.note_off_ch(key, ch));
         }
         if self.is_midi_fx(dest) {
             let Some(fx) = self.midi_fx.iter_mut().find(|s| s.node == dest) else { return };
@@ -6485,9 +6489,9 @@ impl GraphEngine {
             let mut wake = false;
             if let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) {
                 if on {
-                    s.note_on(note, vel as f64);
+                    s.note_on_ch(note, vel as f64, 0);
                 } else {
-                    s.note_off(note);
+                    s.note_off_ch(note, 0);
                 }
                 wake = on || live;
             }

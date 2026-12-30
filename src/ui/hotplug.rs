@@ -104,10 +104,14 @@ pub(super) fn input_retry_due(dead_for: f32, attempts: u32, listed: bool) -> boo
 pub(super) fn release_hw_device(dev: u32, queues: &HwQueues, direct: &HwDirect) -> usize {
     let (notes, pedals) = direct.take_held(dev);
     let mut n = 0;
-    for note in 0..128u8 {
-        if notes[(note / 64) as usize] & (1u64 << (note % 64)) != 0 {
-            hw_midi_in(dev, &[0x80, note, 0], queues, direct);
-            n += 1;
+    for (ch, words) in notes.into_iter().enumerate() {
+        for (i, mut word) in words.into_iter().enumerate() {
+            while word != 0 {
+                let note = (i * 64 + word.trailing_zeros() as usize) as u8;
+                hw_midi_in(dev, &[0x80 | ch as u8, note, 0], queues, direct);
+                word &= word - 1;
+                n += 1;
+            }
         }
     }
     for ch in 0..16u8 {
@@ -395,6 +399,29 @@ mod tests {
         let mut out = Vec::new();
         drain.drain(|c| out.push(c));
         out
+    }
+
+    #[test]
+    fn breath_and_notes_keep_the_same_channel_including_unplug_and_zero_velocity() {
+        let (queues, direct, mut drain) = rig();
+        for bytes in [[0xb7, 2, 101], [0xb7, 34, 3], [0x97, 63, 84], [0x9f, 63, 55],
+                      [0x97, 63, 0], [0x92, 63, 83], [0x82, 63, 43]] {
+            hw_midi_in(3, &bytes, &queues, &direct);
+        }
+        assert_eq!(release_hw_device(3, &queues, &direct), 1);
+        assert!(matches!(drained(&mut drain).as_slice(), [
+            Command::Cc { source: SourceId::Hardware(3), channel: 7, cc: 2, value: 101 },
+            Command::Cc { channel: 7, cc: 34, value: 3, .. },
+            Command::NoteOn { source: SourceId::Hardware(3), channel: 7, note: 63, .. },
+            Command::NoteOn { channel: 15, note: 63, .. },
+            Command::NoteOff { channel: 7, note: 63, .. },
+            Command::NoteOn { channel: 2, note: 63, .. },
+            Command::NoteOff { channel: 2, note: 63, .. },
+            Command::NoteOff { channel: 15, note: 63, .. },
+        ]));
+        assert_eq!(release_hw_device(3, &queues, &direct), 0);
+        let channels: Vec<_> = queues.notes.lock().unwrap().iter().map(|(ev, _)| ev.channel).collect();
+        assert_eq!(channels, [7, 15, 7, 2, 2, 15]);
     }
 
     /// The bug this closes: a chord held when the USB cable comes out never

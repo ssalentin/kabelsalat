@@ -238,6 +238,7 @@ fn ease_out_back(x: f32) -> f32 {
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)] // fields are read by the audio engine's sink (task-4)
 pub struct NoteEvent {
+    pub channel: u8,
     pub note: u8,
     pub velocity: f32,
     pub source: SourceId,
@@ -496,8 +497,8 @@ fn hw_midi_in(dev: u32, msg: &[u8], queues: &HwQueues, direct: &HwDirect) {
         let st = msg[0] & 0xF0;
         if st == 0x90 || st == 0x80 {
             let vel = if st == 0x90 { msg[2] as f32 / 127.0 } else { 0.0 };
-            let ev = NoteEvent { note: msg[1], velocity: vel, source: SourceId::Hardware(dev), created: std::time::Instant::now() };
-            direct.track_note(dev, msg[1], st == 0x90 && msg[2] > 0);
+            let ev = NoteEvent { channel: msg[0] & 15, note: msg[1] & 127, velocity: vel, source: SourceId::Hardware(dev), created: std::time::Instant::now() };
+            direct.track_note(dev, ev.channel, ev.note, st == 0x90 && msg[2] > 0);
             let sounded = direct.send(&ev);
             push_bounded(&queues.notes, (ev, sounded));
         } else if st == 0xB0 {
@@ -537,7 +538,7 @@ struct HwDirect {
     /// Per device: the keys that are down (one bit per note) and the
     /// channels whose sustain pedal is down, so an unplugged device can be
     /// released (#402, `hotplug::release_hw_device`).
-    held: [[std::sync::atomic::AtomicU64; 2]; MAX_HW_IGNORED_DEVS],
+    held: [[[std::sync::atomic::AtomicU64; 2]; 16]; MAX_HW_IGNORED_DEVS],
     pedals: [std::sync::atomic::AtomicU32; MAX_HW_IGNORED_DEVS],
 }
 
@@ -551,10 +552,7 @@ impl Default for HwDirect {
                 std::sync::atomic::AtomicU64::new(0),
                 std::sync::atomic::AtomicU64::new(0),
             ]),
-            held: std::array::from_fn(|_| [
-                std::sync::atomic::AtomicU64::new(0),
-                std::sync::atomic::AtomicU64::new(0),
-            ]),
+            held: std::array::from_fn(|_| Default::default()),
             pedals: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)),
         }
     }
@@ -564,8 +562,9 @@ impl HwDirect {
     fn set_keys_vel(&self, v: f32) { self.keys_vel.store(v.to_bits(), Ordering::Relaxed); }
 
     /// A key of device `dev` went down or came up.
-    fn track_note(&self, dev: u32, note: u8, down: bool) {
-        let Some(mask) = self.held.get(dev as usize) else { return };
+    fn track_note(&self, dev: u32, channel: u8, note: u8, down: bool) {
+        let Some(channels) = self.held.get(dev as usize) else { return };
+        let mask = &channels[usize::from(channel & 15)];
         let (word, bit) = (&mask[((note & 0x7F) / 64) as usize], 1u64 << ((note & 0x7F) % 64));
         if down { word.fetch_or(bit, Ordering::Relaxed); } else { word.fetch_and(!bit, Ordering::Relaxed); }
     }
@@ -578,11 +577,11 @@ impl HwDirect {
     }
 
     /// What device `dev` holds right now (notes, pedal channels), cleared.
-    fn take_held(&self, dev: u32) -> ([u64; 2], u32) {
+    fn take_held(&self, dev: u32) -> ([[u64; 2]; 16], u32) {
         let (Some(held), Some(pedals)) = (self.held.get(dev as usize), self.pedals.get(dev as usize)) else {
-            return ([0; 2], 0);
+            return ([[0; 2]; 16], 0);
         };
-        ([held[0].swap(0, Ordering::Relaxed), held[1].swap(0, Ordering::Relaxed)], pedals.swap(0, Ordering::Relaxed))
+        (std::array::from_fn(|ch| std::array::from_fn(|i| held[ch][i].swap(0, Ordering::Relaxed))), pedals.swap(0, Ordering::Relaxed))
     }
 
     fn is_cc_ignored(&self, dev: u32, cc: u8) -> bool {
@@ -609,9 +608,9 @@ impl HwDirect {
         let Some(bus) = guard.as_ref() else { return false };
         let kv = f32::from_bits(self.keys_vel.load(Ordering::Relaxed));
         let cmd = if ev.velocity > 0.0 {
-            Command::NoteOn { note: ev.note, velocity: (ev.velocity * (0.35 + kv * 0.65)).clamp(0.0, 1.0), source: ev.source, channel: 0 }
+            Command::NoteOn { note: ev.note, velocity: (ev.velocity * (0.35 + kv * 0.65)).clamp(0.0, 1.0), source: ev.source, channel: ev.channel }
         } else {
-            Command::NoteOff { note: ev.note, source: ev.source, channel: 0 }
+            Command::NoteOff { note: ev.note, source: ev.source, channel: ev.channel }
         };
         let ok = bus.lock().map(|mut b| b.send(cmd)).unwrap_or(false);
         crate::bridge::record_midi_latency(ev.created.elapsed().as_micros() as u32);
@@ -23381,6 +23380,10 @@ impl DemoApp {
 
     /// `send = false`: visuals only (the note already reached the engine).
     fn fire_keys_with(&mut self, semitone: usize, amp: f32, send: bool) {
+        self.fire_keys_on(semitone, amp, send, 0);
+    }
+
+    fn fire_keys_on(&mut self, semitone: usize, amp: f32, send: bool, channel: u8) {
         // VEL knob scales keyboard velocity (note-offs pass through at 0).
         let ki = self.keys_idx();
         let vel = self.units.get(ki).and_then(|u| u.knobs.get(1)).map(|k| k.value).unwrap_or(0.8);
@@ -23414,7 +23417,7 @@ impl DemoApp {
         }
         if !send { return; }
         if let Some(sink) = &mut self.note_sink {
-            sink(NoteEvent { note: semitone.min(127) as u8, velocity: amp.clamp(0.0, 1.0), source: self.current_source, created: std::time::Instant::now() });
+            sink(NoteEvent { channel, note: semitone.min(127) as u8, velocity: amp.clamp(0.0, 1.0), source: self.current_source, created: std::time::Instant::now() });
         }
     }
 
@@ -33548,7 +33551,7 @@ impl DemoApp {
             } else {
                 format!("{} off", note_name(ev.note))
             }));
-            if self.show_control_msg(ev.source, 0, crate::show::ShowMsg::Note(ev.note & 0x7F), ev.velocity > 0.0) {
+            if self.show_control_msg(ev.source, ev.channel, crate::show::ShowMsg::Note(ev.note & 0x7F), ev.velocity > 0.0) {
                 if ev.velocity == 0.0 {
                     let bit = note_source_bit(ev.source);
                     self.notes_down[(ev.note as usize).min(127)] &= !bit;
@@ -33557,7 +33560,7 @@ impl DemoApp {
             }
             let semi = ev.note as usize;
             self.current_source = ev.source;
-            self.fire_keys_with(semi, ev.velocity, !sounded);
+            self.fire_keys_on(semi, ev.velocity, !sounded, ev.channel);
         }
         let hw_ccs: Vec<(SourceId, u8, u8, u8)> = self
             .hw_cc_queue
@@ -34485,9 +34488,9 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                             // ev.note is an absolute MIDI note (0..127).
                             let note = ev.note;
                             let cmd = if ev.velocity > 0.0 {
-                                Command::NoteOn { note, velocity: ev.velocity, source: ev.source, channel: 0 }
+                                Command::NoteOn { note, velocity: ev.velocity, source: ev.source, channel: ev.channel }
                             } else {
-                                Command::NoteOff { note, source: ev.source, channel: 0 }
+                                Command::NoteOff { note, source: ev.source, channel: ev.channel }
                             };
                             let _ = b.lock().unwrap().send(cmd);
                         }));
@@ -35902,7 +35905,7 @@ mod rig_switch_tests {
         let bus = Arc::new(Mutex::new(tx));
         if let Ok(mut b) = app.hw_direct.bus.lock() { *b = Some(bus.clone()); }
         app.hw_direct.set_keys_vel(0.0); // a real 0.0 knob, not "unset"
-        let on = NoteEvent { note: 60, velocity: 1.0, source: SourceId::Hardware(2), created: std::time::Instant::now() };
+        let on = NoteEvent { channel: 0, note: 60, velocity: 1.0, source: SourceId::Hardware(2), created: std::time::Instant::now() };
         assert!(app.hw_direct.send(&on), "sounded on the MIDI thread");
         let off = NoteEvent { velocity: 0.0, ..on };
         assert!(app.hw_direct.send(&off));
@@ -36905,7 +36908,7 @@ mod rig_switch_tests {
         frame(&mut app, &ctx, key(Key::I));
         assert!(app.show_stats, "I shows the info line");
         app.hw_devices = vec!["ESI MIDIMATE eX:ESI MIDIMATE eX MIDI 1 28:0".into()];
-        app.hw_queue.lock().unwrap().push_back((NoteEvent { note: 60, velocity: 100.0 / 127.0, source: SourceId::Hardware(0), created: std::time::Instant::now() }, true));
+        app.hw_queue.lock().unwrap().push_back((NoteEvent { channel: 0, note: 60, velocity: 100.0 / 127.0, source: SourceId::Hardware(0), created: std::time::Instant::now() }, true));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.last_midi.as_deref(), Some("ESI MIDIMATE eX MIDI 1 · C4 v100"));
         app.hw_cc_queue.lock().unwrap().push_back((SourceId::Hardware(0), 0, 74, 64));
@@ -40640,7 +40643,7 @@ mod ui_polish_agent_tests {
         app.dock = DockView::Keyboard;
         let ctx = egui::Context::default();
         let size = Vec2::new(1600.0, 1000.0);
-        let ev = |note: u8, velocity: f32, dev: u32| (NoteEvent { note, velocity, source: SourceId::Hardware(dev), created: std::time::Instant::now() }, true);
+        let ev = |note: u8, velocity: f32, dev: u32| (NoteEvent { channel: 0, note, velocity, source: SourceId::Hardware(dev), created: std::time::Instant::now() }, true);
         run_frame(&mut app, &ctx, size, vec![]);
         app.hw_queue.lock().unwrap().push_back(ev(60, 0.8, 0));
         app.hw_queue.lock().unwrap().push_back(ev(64, 0.8, 1));

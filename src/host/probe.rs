@@ -67,6 +67,7 @@ pub struct Probe {
     sine_phase: AtomicU64,
     /// Recorded `(key, is_note_on)` note events delivered to `process()`.
     note_events: Mutex<Vec<(u16, bool)>>,
+    pub midi: Mutex<Vec<[u8; 3]>>,
     /// Plugin-initiated `(param_id, value)` events to emit via `out_events` on
     /// the next `process()` or `flush()` call (GigChain #60).
     pending_out_params: Mutex<Vec<(u32, f64)>>,
@@ -95,6 +96,7 @@ impl Probe {
             note_held: AtomicBool::new(false),
             sine_phase: AtomicU64::new(0.0f64.to_bits()),
             note_events: Mutex::new(Vec::new()),
+            midi: Mutex::new(Vec::new()),
             pending_out_params: Mutex::new(Vec::new()),
             host: AtomicPtr::new(std::ptr::null_mut()),
         })
@@ -388,8 +390,13 @@ unsafe fn apply_events(probe: &Probe, events: *const clap_input_events) {
                     probe.level.store((ev.value as f32).to_bits(), Ordering::SeqCst);
                 }
             }
+            clap_sys::events::CLAP_EVENT_MIDI => {
+                let ev = &*(header as *const clap_sys::events::clap_event_midi);
+                probe.midi.lock().unwrap().push(ev.data);
+            }
             CLAP_EVENT_NOTE_ON => {
                 let ev = &*(header as *const clap_event_note);
+                probe.midi.lock().unwrap().push([0x90 | ev.channel as u8, ev.key as u8, (ev.velocity * 127.0).round() as u8]);
                 probe.note_events.lock().unwrap().push((ev.key as u16, true));
                 if sine_on_note && !probe.note_held.swap(true, Ordering::SeqCst) {
                     probe.sine_phase.store(0.0f64.to_bits(), Ordering::SeqCst);
@@ -397,6 +404,7 @@ unsafe fn apply_events(probe: &Probe, events: *const clap_input_events) {
             }
             CLAP_EVENT_NOTE_OFF => {
                 let ev = &*(header as *const clap_event_note);
+                probe.midi.lock().unwrap().push([0x80 | ev.channel as u8, ev.key as u8, 0]);
                 probe.note_events.lock().unwrap().push((ev.key as u16, false));
                 if sine_on_note {
                     probe.note_held.store(false, Ordering::SeqCst);

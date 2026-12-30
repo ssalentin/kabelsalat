@@ -72,7 +72,7 @@ pub(crate) fn is_midi_release(status: u8, d1: u8, d2: u8) -> bool {
 /// a sandboxed worker falls behind or an event queue fills.
 pub(crate) fn is_release_cmd(cmd: VoiceCmd) -> bool {
     match cmd {
-        VoiceCmd::NoteOff(_) => true,
+        VoiceCmd::NoteOff(_, _) => true,
         VoiceCmd::Midi([s, d1, d2]) => is_midi_release(s, d1, d2),
         _ => false,
     }
@@ -80,7 +80,7 @@ pub(crate) fn is_release_cmd(cmd: VoiceCmd) -> bool {
 
 fn is_note_on_cmd(cmd: VoiceCmd) -> bool {
     match cmd {
-        VoiceCmd::NoteOn(_, _) => true,
+        VoiceCmd::NoteOn(_, _, _) => true,
         VoiceCmd::Midi([s, _, d2]) => (s & 0xF0) == 0x90 && d2 > 0,
         _ => false,
     }
@@ -132,8 +132,8 @@ struct ShmEvent {
 impl ShmEvent {
     fn from_cmd(frame_offset: u32, cmd: VoiceCmd) -> Self {
         match cmd {
-            VoiceCmd::NoteOn(note, vel) => Self { frame_offset, kind: 0, a: note as u32, b: 0, val: vel },
-            VoiceCmd::NoteOff(note) => Self { frame_offset, kind: 1, a: note as u32, b: 0, val: 0.0 },
+            VoiceCmd::NoteOn(note, vel, ch) => Self { frame_offset, kind: 0, a: note as u32, b: ch as u32, val: vel },
+            VoiceCmd::NoteOff(note, ch) => Self { frame_offset, kind: 1, a: note as u32, b: ch as u32, val: 0.0 },
             VoiceCmd::Param(id, v) => Self { frame_offset, kind: 2, a: id.get(), b: 0, val: v },
             VoiceCmd::Midi([s, d1, d2]) => Self {
                 frame_offset,
@@ -147,8 +147,8 @@ impl ShmEvent {
 
     fn to_cmd(self) -> Option<VoiceCmd> {
         match self.kind {
-            0 => Some(VoiceCmd::NoteOn(self.a as u16, self.val)),
-            1 => Some(VoiceCmd::NoteOff(self.a as u16)),
+            0 => Some(VoiceCmd::NoteOn(self.a as u16, self.val, self.b as u8 & 15)),
+            1 => Some(VoiceCmd::NoteOff(self.a as u16, self.b as u8 & 15)),
             2 => Some(VoiceCmd::Param(ClapId::new(self.a), self.val)),
             3 => Some(VoiceCmd::Midi([
                 (self.a & 0xff) as u8,
@@ -474,7 +474,7 @@ trait PendingItem: Copy {
 
 impl PendingItem for VoiceCmd {
     fn dummy() -> Self {
-        VoiceCmd::NoteOff(0)
+        VoiceCmd::NoteOff(0, 0)
     }
 
     fn is_release(self) -> bool {
@@ -495,18 +495,18 @@ impl PendingItem for VoiceCmd {
 
     fn release_note(self) -> Option<u16> {
         match self {
-            VoiceCmd::NoteOff(n) => Some(n),
+            VoiceCmd::NoteOff(n, ch) => Some(u16::from(ch & 15) * 128 + (n & 127)),
             VoiceCmd::Midi([s, d1, d2])
                 if (s & 0xF0) == 0x80 || ((s & 0xF0) == 0x90 && d2 == 0) =>
             {
-                Some((d1 & 0x7F) as u16)
+                Some(u16::from(s & 15) * 128 + u16::from(d1 & 127))
             }
             _ => None,
         }
     }
 
     fn from_note_off(note: u16) -> Self {
-        VoiceCmd::NoteOff(note)
+        VoiceCmd::NoteOff(note & 127, (note >> 7) as u8)
     }
 
     fn all_notes_off() -> Self {
@@ -540,14 +540,14 @@ impl PendingItem for Lv2ShmMidiEvent {
             && ((self.bytes[0] & 0xF0) == 0x80
                 || ((self.bytes[0] & 0xF0) == 0x90 && self.bytes[2] == 0))
         {
-            Some((self.bytes[1] & 0x7F) as u16)
+            Some(u16::from(self.bytes[0] & 15) * 128 + u16::from(self.bytes[1] & 127))
         } else {
             None
         }
     }
 
     fn from_note_off(note: u16) -> Self {
-        Lv2ShmMidiEvent { len: 3, bytes: [0x80, (note & 0x7F) as u8, 0] }
+        Lv2ShmMidiEvent { len: 3, bytes: [0x80 | (note >> 7) as u8, (note & 0x7F) as u8, 0] }
     }
 
     fn all_notes_off() -> Self {
@@ -562,7 +562,7 @@ struct PendingReleaseQueue<T: PendingItem> {
     head: usize,
     len: usize,
     note_on_count: usize,
-    overflow_note_offs: [u64; 2],
+    overflow_note_offs: [u64; 32],
     overflow_all_notes_off: bool,
 }
 
@@ -576,7 +576,7 @@ impl<T: PendingItem> PendingReleaseQueue<T> {
             head: 0,
             len: 0,
             note_on_count: 0,
-            overflow_note_offs: [0; 2],
+            overflow_note_offs: [0; 32],
             overflow_all_notes_off: false,
         }
     }
@@ -585,12 +585,12 @@ impl<T: PendingItem> PendingReleaseQueue<T> {
         self.head = 0;
         self.len = 0;
         self.note_on_count = 0;
-        self.overflow_note_offs = [0; 2];
+        self.overflow_note_offs = [0; 32];
         self.overflow_all_notes_off = false;
     }
 
     fn is_empty(&self) -> bool {
-        self.len == 0 && self.overflow_note_offs == [0; 2] && !self.overflow_all_notes_off
+        self.len == 0 && self.overflow_note_offs == [0; 32] && !self.overflow_all_notes_off
     }
 
     fn has_any_note_on(&self) -> bool {
@@ -633,7 +633,7 @@ impl<T: PendingItem> PendingReleaseQueue<T> {
                 }
                 let back = (self.head + self.len - 1) % PENDING_CMD_CAP;
                 self.buf[back] = item;
-            } else if let Some(note) = item.release_note().filter(|&n| (n as usize) < 128) {
+            } else if let Some(note) = item.release_note().filter(|&n| n < 16 * 128) {
                 let idx = note as usize;
                 self.overflow_note_offs[idx >> 6] |= 1u64 << (idx & 63);
             } else {
@@ -1007,14 +1007,14 @@ impl TestSynthState {
 
     fn apply_cmd(&mut self, cmd: VoiceCmd) {
         match cmd {
-            VoiceCmd::NoteOn(note, vel) => {
+            VoiceCmd::NoteOn(note, vel, _) => {
                 self.held_note = Some(note);
                 self.freq_hz = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0);
                 if vel > 0.0 {
                     self.gain = (vel as f32).clamp(0.05, 1.0) * 0.5;
                 }
             }
-            VoiceCmd::NoteOff(note) => {
+            VoiceCmd::NoteOff(note, _) => {
                 if self.held_note == Some(note) {
                     self.held_note = None;
                 }
@@ -1031,9 +1031,9 @@ impl TestSynthState {
             VoiceCmd::Midi([status, d1, d2]) => {
                 let kind = status & 0xf0;
                 if kind == 0x90 && d2 > 0 {
-                    self.apply_cmd(VoiceCmd::NoteOn(d1 as u16, d2 as f64 / 127.0));
+                    self.apply_cmd(VoiceCmd::NoteOn(d1 as u16, d2 as f64 / 127.0, status & 15));
                 } else if kind == 0x80 || (kind == 0x90 && d2 == 0) {
-                    self.apply_cmd(VoiceCmd::NoteOff(d1 as u16));
+                    self.apply_cmd(VoiceCmd::NoteOff(d1 as u16, status & 15));
                 }
             }
         }
@@ -4415,7 +4415,7 @@ mod tests {
         assert!(main.poll_recovery().is_none());
 
         // Worker is busy on the 60 ms block; send NoteOff + speed restore ONCE.
-        voice.push_rt(VoiceCmd::NoteOff(69));
+        voice.push_rt(VoiceCmd::NoteOff(69, 0));
         voice.push_rt(VoiceCmd::Param(ClapId::new(2), 0.0));
         voice.render(&mut buf, t);
 
@@ -4452,7 +4452,7 @@ mod tests {
             let mut flood: Vec<VoiceCmd> = (0..1_200u32)
                 .map(|i| VoiceCmd::Param(ClapId::new(100 + i), 0.5))
                 .collect();
-            flood.push(VoiceCmd::NoteOff(69));
+            flood.push(VoiceCmd::NoteOff(69, 0));
             sb.render_block(256, None, &mut buf, &t, &flood);
 
             for _ in 0..24 {
@@ -4476,6 +4476,29 @@ mod tests {
     }
 
     #[test]
+    fn worker_and_overflow_keep_channels_distinct_for_the_same_key() {
+        let on = ShmEvent::from_cmd(3, VoiceCmd::NoteOn(56, 0.75, 12));
+        assert!(matches!(on.to_cmd(), Some(VoiceCmd::NoteOn(56, 0.75, 12))));
+        let mut q = PendingCmdQueue::new();
+        let mut lv2 = PendingLv2MidiQueue::new();
+        for _ in 0..PENDING_CMD_CAP {
+            q.push(VoiceCmd::NoteOff(20, 0));
+            lv2.push(Lv2ShmMidiEvent { len: 3, bytes: [0x80, 20, 0] });
+        }
+        for ch in [0, 7, 12, 15] {
+            q.push(VoiceCmd::NoteOff(56, ch));
+            lv2.push(Lv2ShmMidiEvent { len: 3, bytes: [0x80 | ch, 56, 0] });
+        }
+        for _ in 0..PENDING_CMD_CAP { q.pop_front(); lv2.pop_front(); }
+        for ch in [0, 7, 12, 15] {
+            let item = ShmEvent::from_cmd(4, q.pop_front().unwrap());
+            assert!(matches!(item.to_cmd(), Some(VoiceCmd::NoteOff(56, c)) if c == ch));
+            assert_eq!(lv2.pop_front().unwrap().bytes, [0x80 | ch, 56, 0]);
+        }
+        assert!(q.is_empty() && lv2.is_empty());
+    }
+
+    #[test]
     fn pending_cmd_queue_coalesces_params_evicts_non_releases_and_tracks_overflow() {
         // 1. Param coalescing when full + non-coalescible overflow drop.
         let mut q = PendingCmdQueue::new();
@@ -4494,12 +4517,12 @@ mod tests {
 
         // 2. Evicting non-release entries (including NoteOn) when full so NoteOff survives.
         q.clear();
-        q.push(VoiceCmd::NoteOn(60, 0.8));
+        q.push(VoiceCmd::NoteOn(60, 0.8, 0));
         for i in 0..(PENDING_CMD_CAP as u32 - 1) {
             q.push(VoiceCmd::Param(ClapId::new(i), 0.2));
         }
         assert!(q.has_any_note_on());
-        q.push(VoiceCmd::NoteOff(69));
+        q.push(VoiceCmd::NoteOff(69, 0));
         assert!(!q.has_any_note_on(), "evicting oldest non-release NoteOn clears note_on_count");
         q.push(VoiceCmd::Midi([0xB0, 64, 0]));
         let mut released = Vec::new();
@@ -4507,21 +4530,21 @@ mod tests {
             released.push(c);
         }
         assert_eq!(released.len(), PENDING_CMD_CAP);
-        assert!(released.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))));
+        assert!(released.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69, 0))));
         assert!(released.iter().any(|c| matches!(c, VoiceCmd::Midi([0xB0, 64, 0]))));
 
         // 3. 128-bit overflow_note_offs + overflow_all_notes_off when all 512 slots are releases.
         q.clear();
         for i in 0..PENDING_CMD_CAP {
-            q.push(VoiceCmd::NoteOff((i % 120) as u16));
+            q.push(VoiceCmd::NoteOff((i % 120) as u16, 0));
         }
-        q.push(VoiceCmd::NoteOff(125));
+        q.push(VoiceCmd::NoteOff(125, 0));
         q.push(VoiceCmd::Midi([0xB0, 64, 0]));
         for _ in 0..PENDING_CMD_CAP {
             assert!(q.pop_front().is_some());
         }
         assert!(!q.is_empty());
-        assert!(matches!(q.pop_front(), Some(VoiceCmd::NoteOff(125))));
+        assert!(matches!(q.pop_front(), Some(VoiceCmd::NoteOff(125, 0))));
         assert!(matches!(q.pop_front(), Some(VoiceCmd::Midi([0xB0, 123, 0]))));
         assert!(q.is_empty());
     }
@@ -4587,13 +4610,13 @@ mod tests {
             &blk.events,
             SHM_RELEASE_RESERVE,
             &mut pending,
-            &[VoiceCmd::NoteOff(69)],
+            &[VoiceCmd::NoteOff(69, 0)],
             |c| ShmEvent::from_cmd(0, c),
         );
         let head2 = blk.event_head.load(Ordering::Acquire);
         assert_eq!(head2.wrapping_sub(tail) as usize, SHM_EVENT_RING_CAP - SHM_RELEASE_RESERVE + 1);
         let last_slot = unsafe { *blk.events[(head as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
-        assert!(matches!(last_slot.to_cmd(), Some(VoiceCmd::NoteOff(69))));
+        assert!(matches!(last_slot.to_cmd(), Some(VoiceCmd::NoteOff(69, 0))));
 
         // Drain all 449 SHM events, then flush remaining 64 Params from pending.
         blk.event_tail.store(head2, Ordering::Release);
@@ -4635,7 +4658,7 @@ mod tests {
             &blk2.events,
             SHM_RELEASE_RESERVE,
             &mut pending,
-            &[VoiceCmd::NoteOn(69, 0.8), VoiceCmd::NoteOff(69)],
+            &[VoiceCmd::NoteOn(69, 0.8, 0), VoiceCmd::NoteOff(69, 0)],
             |c| ShmEvent::from_cmd(0, c),
         );
         assert_eq!(
@@ -4661,7 +4684,7 @@ mod tests {
         assert_eq!(final_head.wrapping_sub(base_head), 2);
         let first = unsafe { *blk2.events[(base_head as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
         let second = unsafe { *blk2.events[((base_head + 1) as usize) & (SHM_EVENT_RING_CAP - 1)].get() };
-        assert!(matches!(first.to_cmd(), Some(VoiceCmd::NoteOn(69, _))));
-        assert!(matches!(second.to_cmd(), Some(VoiceCmd::NoteOff(69))));
+        assert!(matches!(first.to_cmd(), Some(VoiceCmd::NoteOn(69, _, 0))));
+        assert!(matches!(second.to_cmd(), Some(VoiceCmd::NoteOff(69, 0))));
     }
 }

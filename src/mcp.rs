@@ -7731,14 +7731,15 @@ mod tests {
         assert_eq!(McpServer::resolve_headless_knob(&NodeKind::SystemAudio, "GAIN"), Ok((crate::engine::P_SYSTEM_GAIN, crate::matrix::CcTarget::Knob)));
 
         let (server, _engine) = local_server();
-        // Demo node 2 = DELAY A: knobs TIME + MIX.
+        // Demo node 2 = DELAY A: two continuous knobs and PING.
         let out = tool_json(&server.inspect(Parameters(InspectArgs {
             what: "params".into(),
             node: Some(2),
             ..Default::default()
         })));
         let labels: Vec<&str> = out["knobs"].as_array().unwrap().iter().map(|k| k["label"].as_str().unwrap()).collect();
-        assert_eq!(labels, ["TIME", "MIX"], "{out}");
+        assert_eq!(labels, ["TIME", "MIX", "PING"], "{out}");
+        assert_eq!(out["knobs"][2]["switch"], true);
         assert_eq!(out["knobs"][0]["target"], json!("knob"));
         // set_cc_map with a rack label works headless.
         let set: RouteMidiArgs = serde_json::from_value(json!({"action": "set_cc_map", "node": 2, "source": "hw:0", "cc": 20, "knob": "mix"})).unwrap();
@@ -8861,10 +8862,14 @@ mod tests {
             seed: Some(42),
             ..Default::default()
         })));
-        assert_eq!(rnd["randomized_count"], json!(2));
+        assert_eq!(rnd["randomized_count"], json!(3));
         for k in rnd["knobs"].as_array().unwrap() {
             let v = k["value"].as_f64().unwrap();
-            assert!((0.15..=0.85).contains(&v), "bounded delay knob: {k}");
+            if k["label"] == "PING" {
+                assert!(v == 0.0 || v == 1.0, "binary switch: {k}");
+            } else {
+                assert!((0.15..=0.85).contains(&v), "bounded delay knob: {k}");
+            }
         }
         engine.render(&mut buf, 2);
 
@@ -8875,7 +8880,8 @@ mod tests {
             target: Some("knob".into()),
             ..Default::default()
         })));
-        assert_eq!(rst["reset_count"], json!(2));
+        assert_eq!(rst["reset_count"], json!(3));
+        assert_eq!(rst["knobs"][2]["value"], 0.0);
         let knobs = rst["knobs"].as_array().unwrap();
         assert!((knobs[0]["value"].as_f64().unwrap() - 0.4).abs() < 1e-5);
         assert!((knobs[1]["value"].as_f64().unwrap() - 0.5).abs() < 1e-5);

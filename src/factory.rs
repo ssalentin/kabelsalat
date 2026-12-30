@@ -383,8 +383,8 @@ impl Player {
     pub fn render_block(&mut self, out: &mut [f32], cmds: &[VoiceCmd]) {
         for &c in cmds {
             match c {
-                VoiceCmd::NoteOn(n, v) if v > 0.0 => self.note_on(n.min(127) as u8, v),
-                VoiceCmd::NoteOn(n, _) | VoiceCmd::NoteOff(n) => self.note_off(n.min(127) as u8),
+                VoiceCmd::NoteOn(n, v, _) if v > 0.0 => self.note_on(n.min(127) as u8, v),
+                VoiceCmd::NoteOn(n, _, _) | VoiceCmd::NoteOff(n, _) => self.note_off(n.min(127) as u8),
                 VoiceCmd::Midi(m) => self.midi(m),
                 VoiceCmd::Param(..) => {}
             }
@@ -507,7 +507,7 @@ mod tests {
         let mut p = Player::new(kind, 48000.0);
         let mut all = Vec::new();
         let mut buf = vec![0.0f32; 512];
-        p.render_block(&mut buf, &[VoiceCmd::NoteOn(note as u16, 0.8)]);
+        p.render_block(&mut buf, &[VoiceCmd::NoteOn(note as u16, 0.8, 0)]);
         all.extend_from_slice(&buf);
         for _ in 1..blocks {
             p.render_block(&mut buf, &[]);
@@ -553,8 +553,8 @@ mod tests {
         assert!(wait_ready(Kind::Piano, Duration::from_secs(60)));
         let mut p = Player::new(Kind::Piano, 48000.0);
         let mut buf = vec![0.0f32; 512];
-        p.render_block(&mut buf, &[VoiceCmd::Midi([0xB0, 64, 127]), VoiceCmd::NoteOn(60, 0.8)]);
-        p.render_block(&mut buf, &[VoiceCmd::NoteOff(60)]);
+        p.render_block(&mut buf, &[VoiceCmd::Midi([0xB0, 64, 127]), VoiceCmd::NoteOn(60, 0.8, 0)]);
+        p.render_block(&mut buf, &[VoiceCmd::NoteOff(60, 0)]);
         for _ in 0..40 { p.render_block(&mut buf, &[]); }
         assert!(p.sounding(), "the pedal holds the note");
         p.render_block(&mut buf, &[VoiceCmd::Midi([0xB0, 64, 0])]);
@@ -567,7 +567,7 @@ mod tests {
         assert!(wait_ready(Kind::Piano, Duration::from_secs(60)));
         let mut p = Player::new(Kind::Piano, 48000.0);
         let mut buf = vec![0.0f32; 512];
-        let cmds: Vec<VoiceCmd> = (30..100).map(|n| VoiceCmd::NoteOn(n, 0.9)).collect();
+        let cmds: Vec<VoiceCmd> = (30..100).map(|n| VoiceCmd::NoteOn(n, 0.9, 0)).collect();
         p.render_block(&mut buf, &cmds);
         assert!(p.voices.iter().filter(|v| v.active).count() <= VOICES);
         assert!(peak(&buf).is_finite());

@@ -317,8 +317,9 @@ struct Exts {
 /// A command bound for the voice, applied at the next rendered block.
 #[derive(Copy, Clone)]
 pub enum VoiceCmd {
-    NoteOn(u16, f64),
-    NoteOff(u16),
+    /// (key, velocity, zero-based MIDI channel)
+    NoteOn(u16, f64, u8),
+    NoteOff(u16, u8),
     Param(ClapId, f64),
     Midi([u8; 3]),
 }
@@ -361,11 +362,11 @@ pub struct VoiceController(Arc<Mutex<rtrb::Producer<VoiceCmd>>>, SwitchValues);
 impl VoiceController {
     /// Press a key (MIDI note number, velocity 0.0..=1.0).
     pub fn note_on(&self, note: u16, velocity: f64) {
-        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity));
+        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity, 0));
     }
     /// Release a key.
     pub fn note_off(&self, note: u16) {
-        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOff(note));
+        let _ = self.0.lock().unwrap().push(VoiceCmd::NoteOff(note, 0));
     }
     /// Set a plugin parameter (plain value) at the next block.
     pub fn set_param(&self, id: ClapId, value: f64) {
@@ -996,12 +997,12 @@ impl ClapVoice {
 
     /// Press a key. Locks a mutex — call from non-RT threads only.
     pub fn note_on(&self, note: u16, velocity: f64) {
-        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity));
+        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOn(note, velocity, 0));
     }
 
     /// Release a key. Locks a mutex — call from non-RT threads only.
     pub fn note_off(&self, note: u16) {
-        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOff(note));
+        let _ = self.cmds_tx.lock().unwrap().push(VoiceCmd::NoteOff(note, 0));
     }
 
     /// Push a command directly from the audio thread (lock-free, allocation-free).
@@ -1457,11 +1458,11 @@ fn has_param(ranges: &[(u32, f64, f64)], id: u32) -> bool {
 fn push_cmd(ev_in: &mut EventBuffer, params: &[(u32, f64, f64)], time: u32, cmd: VoiceCmd) {
     match cmd {
         VoiceCmd::Param(id, _) if !has_param(params, id.get()) => {}
-        VoiceCmd::NoteOn(k, v) => {
-            ev_in.push(&NoteOnEvent::new(time, Pckn::new(0u16, 0u16, k, k as u32), v))
+        VoiceCmd::NoteOn(k, v, ch) => {
+            ev_in.push(&NoteOnEvent::new(time, Pckn::new(0u16, u16::from(ch), k, u32::from(ch) * 128 + u32::from(k)), v))
         }
-        VoiceCmd::NoteOff(k) => {
-            ev_in.push(&NoteOffEvent::new(time, Pckn::new(0u16, 0u16, k, k as u32), 0.5))
+        VoiceCmd::NoteOff(k, ch) => {
+            ev_in.push(&NoteOffEvent::new(time, Pckn::new(0u16, u16::from(ch), k, u32::from(ch) * 128 + u32::from(k)), 0.5))
         }
         VoiceCmd::Param(id, v) => ev_in.push(&ParamValueEvent::new(
             time,
@@ -1851,7 +1852,7 @@ mod param_event_tests {
         push_cmd(&mut events, &declared, 0, VoiceCmd::Param(ClapId::new(8), 0.5));
         assert_eq!(events.len(), 0, "an undeclared id is dropped");
         push_cmd(&mut events, &declared, 0, VoiceCmd::Param(ClapId::new(40), 0.5));
-        push_cmd(&mut events, &declared, 0, VoiceCmd::NoteOn(60, 0.9));
+        push_cmd(&mut events, &declared, 0, VoiceCmd::NoteOn(60, 0.9, 0));
         assert_eq!(events.len(), 2, "declared parameters and notes pass");
         push_cmd(&mut events, &[], 0, VoiceCmd::Param(ClapId::new(40), 0.5));
         assert_eq!(events.len(), 2, "a plugin without parameters gets none");
@@ -4551,8 +4552,8 @@ fn build_schedule(sample_rate: f64, mod_param: Option<&ModParam>) -> Vec<(u64, V
     for cycle in 0..4u64 {
         for (i, &key) in notes.iter().enumerate() {
             let t = (cycle * 8 + i as u64) * step;
-            schedule.push((t, VoiceCmd::NoteOn(key, 0.85)));
-            schedule.push((t + step * 3 / 4, VoiceCmd::NoteOff(key)));
+            schedule.push((t, VoiceCmd::NoteOn(key, 0.85, 0)));
+            schedule.push((t + step * 3 / 4, VoiceCmd::NoteOff(key, 0)));
         }
     }
     if let Some(mp) = mod_param {
@@ -4737,10 +4738,10 @@ mod patch_search_tests {
             voice.push_rt(VoiceCmd::Param(ClapId::new(i), 0.25));
         }
         assert_eq!(voice.remaining_rt_capacity(), 0);
-        voice.push_rt(VoiceCmd::NoteOff(69));
+        voice.push_rt(VoiceCmd::NoteOff(69, 0));
         assert_eq!(voice.rt_cmds.len(), EVENT_CAP as usize);
         assert!(
-            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))),
+            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69, 0))),
             "NoteOff must evict a non-release entry instead of being dropped"
         );
         voice.rt_cmds.clear();
@@ -4762,7 +4763,7 @@ mod patch_search_tests {
         voice.drain_rt_cmds(256);
         assert_eq!(voice.rt_cmds.len(), 301 - EVENT_CAP as usize);
         assert!(
-            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69))),
+            voice.rt_cmds.iter().any(|c| matches!(c, VoiceCmd::NoteOff(69, 0))),
             "queued NoteOff must drain on the following block"
         );
         assert!(voice.cmds_rx.is_empty());

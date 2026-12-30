@@ -1291,3 +1291,33 @@ fn held_notes_are_released_across_shared_instrument_song_switches() {
     assert!(report.stuck.is_empty(), "stuck notes across shared-instrument switches (traces above)");
     assert!(report.complete, "state bound hit before fixpoint: the shared alphabet's state space grew");
 }
+
+/// Breath (MSB + LSB), key, and release must reach the plugin on the same
+/// channel. A pin edit must end each voice even for two copies of a key.
+#[test]
+fn held_notes_are_released_on_their_own_input_channels() {
+    let (voice, main, probe) = crate::host::probe::host_probe();
+    let (mut bus, drain) = command_bus();
+    let mut engine = GraphEngine::new(Graph::demo_patch(), drain, 48_000.0, vec![(1, voice)]);
+    let mut block = [0.0; 128];
+    bus.send(Command::SetRigDevice { node: 1, device: Some(2) });
+    engine.render(&mut block, 2);
+    probe.midi.lock().unwrap().clear();
+    for dev in [1, 2] {
+        let source = SourceId::Hardware(dev);
+        bus.send(Command::Cc { source, channel: 7, cc: 2, value: 100 });
+        bus.send(Command::Cc { source, channel: 7, cc: 34, value: 6 });
+        for channel in [7, 11] {
+            bus.send(Command::NoteOn { source, channel, note: 65, velocity: 1.0 });
+        }
+        engine.render(&mut block, 2);
+        if dev == 1 { assert!(probe.midi.lock().unwrap().is_empty(), "wrong input reached pinned layer"); }
+    }
+    assert_eq!(*probe.midi.lock().unwrap(), [[0xb7, 2, 100], [0xb7, 34, 6], [0x97, 65, 127], [0x9b, 65, 127]]);
+    probe.midi.lock().unwrap().clear();
+    bus.send(Command::SetRigDevice { node: 1, device: Some(1) });
+    engine.render(&mut block, 2);
+    let offs: Vec<_> = probe.midi.lock().unwrap().iter().copied().filter(|m| m[0] & 0xf0 == 0x80).collect();
+    assert_eq!(offs, [[0x87, 65, 0], [0x8b, 65, 0]]);
+    main.retire(engine.voices.pop().unwrap().into_voice());
+}

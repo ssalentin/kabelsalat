@@ -414,6 +414,12 @@ static LV2UI_Handle ui_inst(
             ui->direct_ok = 1;
         }
     }
+#ifdef REQUIRE_DIRECT_ACCESS
+    if (!ui->direct_ok) {
+        free(ui);
+        return NULL;
+    }
+#endif
     if (widget) *widget = ui;
     return ui;
 }

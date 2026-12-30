@@ -1,12 +1,53 @@
 # Plugin compatibility and test status
 
-Single source of truth for which plugins have been tested in kabelsalat, what
-works, and what is still untested. Every entry in `src/catalog.rs` (`CATALOG`)
-must have a row here (enforced by
-`catalog::tests::every_catalog_entry_is_tracked_in_docs_plugins_md`).
+Kabelsalat hosts installed plugins. Add custom folders in **Settings → Plugins**.
+To see the external plugins a saved show needs, [check the copied set](GUIDE.md#check-a-copied-set).
+Use **Check setlist** in the app to compare the live set with the plugins it found.
 
-Update this file whenever you add a catalog plugin, run a plugin test on real
-hardware or another CPU, or fix a plugin-specific bug.
+## Current verification
+
+- The [aarch64 Arch/Hyprland editor run](https://github.com/ssalentin/kabelsalat/issues/447)
+  passed all ten CLAP and four VST3 editors, including Unsampled Piano,
+  Six Sines and Surge XT. It passed 74 LV2 editors before failing on
+  Carla's direct-access UI ([#487](https://github.com/ssalentin/kabelsalat/issues/487)).
+- `editor-test` and `lv2-ui-test` now open LV2 editors requiring instance
+  or data access in the same sandbox worker as the DSP. A headless fixture
+  rejects invalid access and exercises the worker. A desktop run with
+  Carla is still needed to verify that particular editor.
+- CLAP note effects are discoverable. Hosting them is tracked in
+  [#115](https://github.com/ssalentin/kabelsalat/issues/115).
+- Full x86_64 stage hardware verification is tracked in
+  [#297](https://github.com/ssalentin/kabelsalat/issues/297).
+
+## How to verify plugins locally
+
+Build once with `cargo build`. Use the relevant command with installed
+plugins. Omit IDs for a full editor sweep on a desktop. The LV2 command
+without a URI runs the headless fixture.
+
+```sh
+./target/debug/kabelsalat editor-test [plugin_id...]
+./target/debug/kabelsalat lv2-ui-test [plugin_uri...]
+./target/debug/kabelsalat vst3-test
+./target/debug/kabelsalat sandbox-test
+./target/debug/kabelsalat host-test
+./target/debug/kabelsalat midifx-test
+./target/debug/kabelsalat lv2-instrument-engine-test
+./target/debug/kabelsalat analysis-test
+```
+
+Record the plugin version, architecture, command and result when a run
+changes compatibility status. A skipped plugin still needs verification.
+
+## Historical compatibility matrix
+
+These results predate the removal of the installer, dedicated plugin
+panels and built-in assistant in [#516](https://github.com/ssalentin/kabelsalat/pull/516).
+The old catalog names, install routes and test commands below identify
+what was tested at the time. Use the commands above for current builds.
+
+<details>
+<summary>Earlier test results by plugin and format</summary>
 
 ## Legend
 
@@ -76,46 +117,4 @@ otherwise, **x86_64** prebuilt release and Arch package runs are still untested
 | **LSP Plugins** (`in.lsp-plug.comp_delay_mono`, `in.lsp-plug.sc_compressor_stereo`, LV2 effects) | CLAP & LV2 | **Headless** CLAP mono-in/mono-out and stereo+sidechain effects (peak 0.500 in #197); LV2 effects (`lv2-engine-test`, `lv2-test`). | Mixer `+ insert` picker flow (open bench test #177), CLAP GUI windows, `x86_64`. |
 | **Carla MIDI Transpose** | LV2 | **Headless** MIDI strip routing into real Vitalium (`midifx-test` in #114), including knob changes while holding notes with no hung notes. | Interactive UI use, `x86_64`. |
 
----
-
-## Untested or unsupported areas
-
-- **`x86_64` runtime installs:** Prebuilt `x86_64` release routes (`six-sines`, `starbreath`, `floe`, `aeolus`, `airwindows`) and Arch `x86_64` packages are covered by install-plan and SHA-256 unit tests, but have not been run on an `x86_64` host (only Ubuntu `setbfree` runs in `x86_64` CI).
-- **CLAP note-effect plugins:** Discovered and listed, but hosting is deferred (#115).
-- **LV2 native X11 / `ui:showInterface` GUIs (#70):** Implemented (`ui:X11UI` embedded in `PluginWindow` plus `ui:showInterface`/`ui:idleInterface` fallback) and verified headlessly with a fixture UI via `lv2-ui-test` (under `Xvfb`), but real desktop LV2 plugin UIs (e.g. Vitalium, Guitarix, LSP, x42) remain **Untested** on a desktop display.
-- **VST3 plugins (#285):** Out-of-process scan (`scan-vst3`), native Linux + yabridge Windows bridging, shared-memory `plugin-worker` sandboxing, state (`"KSV3"`), MIDI CC mapping, and X11 `IPlugView` editor hosting are verified headlessly against a C probe fixture (`vst3-test`, `sandbox-test`), while third-party installed `.vst3` and yabridge plugins remain **Untested** on real audio/display hardware.
-- **Open plugin bench tests:**
-  - `#177` — Plugins browser add-to-rig / Master FX / mixer `+ insert` with Surge XT, Guitarix, and LSP.
-  - `#186` — Cardinal (`cardinal-data`), Starbreath (`x86_64` release), and live app play of OB-Xf, KR-106, OneTrick KEYS, and OneTrick CRYPTID.
-
----
-
-## How to verify plugins locally
-
-Build once (`cargo build`), then run the relevant self-tests against installed
-or fetched plugins:
-
-```sh
-# Fetch (without root) and play catalog cards:
-./target/debug/kabelsalat catalog-install-test [id...]
-
-# Sound libraries (patches, cartridges, registrations, Vital patches):
-./target/debug/kabelsalat sound-library-test [id=query...]
-
-# Native plugin X11 / GUI & VST3 self-tests:
-./target/debug/kabelsalat editor-test [plugin_id...]
-./target/debug/kabelsalat lv2-ui-test [plugin_uri...]
-./target/debug/kabelsalat vst3-test
-./target/debug/kabelsalat sandbox-test
-
-# Engine & host self-tests with real plugins:
-./target/debug/kabelsalat host-test
-./target/debug/kabelsalat organ-test
-./target/debug/kabelsalat guitar-rig-test
-./target/debug/kabelsalat midifx-test
-./target/debug/kabelsalat lv2-instrument-engine-test
-./target/debug/kabelsalat analysis-test
-```
-
-When a run confirms or changes a plugin's status, update the tables above in
-the same PR.
+</details>

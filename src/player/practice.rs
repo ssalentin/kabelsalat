@@ -99,43 +99,57 @@ mod tests {
         super::super::load_file(Path::new("assets/factory/piano/a4.flac")).unwrap()
     }
 
-    // Compare the fundamental of the same recorded A4 before and after the
-    // edit. Estimate its period with a local autocorrelation maximum.
-    fn pitch(data: &PlayerData) -> f64 {
+    // A one-sample lag at 32 kHz is roughly 24 cents around A4. Measure
+    // the recorded piano spectrum instead. Goertzel evaluates only the
+    // fundamental's neighbourhood, with 1/8 Hz spacing and a Hann window.
+    fn pitch(data: &PlayerData, expected: f64) -> f64 {
         let sr = f64::from(data.sample_rate);
-        let left: Vec<_> = data
+        let len = (0.98 * sr).round() as usize;
+        let window: Vec<_> = data
             .samples
             .chunks_exact(2)
-            .skip((sr * 0.12) as usize)
-            .take((sr * 0.35) as usize)
-            .map(|p| f64::from(p[0]))
+            .skip((0.16 * sr).round() as usize)
+            .take(len)
+            .enumerate()
+            .map(|(i, p)| {
+                let phase = std::f64::consts::TAU * i as f64 / (len - 1) as f64;
+                f64::from(p[0]) * (0.5 - 0.5 * phase.cos())
+            })
             .collect();
-        let score = |lag: usize| {
-            let (mut sum, mut power) = (0., 0.);
-            for (&a, &b) in left.iter().zip(&left[lag..]) {
-                sum += a * b;
-                power += a * a + b * b;
+        assert_eq!(window.len(), len);
+        let energy = |bin: i32| {
+            let coefficient = 2. * (std::f64::consts::TAU * f64::from(bin) / (8. * sr)).cos();
+            let (mut a, mut b) = (0., 0.);
+            for &sample in &window {
+                (a, b) = (sample + coefficient * a - b, a);
             }
-            2. * sum / power
+            a * a + b * b - coefficient * a * b
         };
-        let lo = (sr / 550.) as usize;
-        let hi = (sr / 360.) as usize;
-        let lag = (lo..hi).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap();
-        assert!(score(lag) > 0.4);
-        sr / lag as f64
+        let center = (8. * expected).round() as i32;
+        let (bin, power) = (center - 160..=center + 160)
+            .map(|bin| (bin, energy(bin)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!(power > 1., "no recorded fundamental near {expected} Hz");
+        let (left, right) = (energy(bin - 1), energy(bin + 1));
+        let offset = 0.5 * (left - right) / (left - 2. * power + right);
+        (f64::from(bin) + offset) / 8.
     }
 
     #[test]
     fn recording_changes_tempo_and_pitch_independently_and_reset_reuses_pcm() {
         let original = recording();
-        let hz = pitch(&original);
+        let hz = pitch(&original, 440.);
         assert!((hz - 440.).abs() < 7., "{hz}");
         for (speed_percent, semitones) in [(80, 0), (100, 2), (80, 2), (115, -2)] {
             let setting = Practice { speed_percent, semitones };
             let data = setting.render(&original, 7, || true).unwrap();
-            let shifted = pitch(&data);
             let expected = hz * 2f64.powf(f64::from(semitones) / 12.);
-            assert!((shifted - expected).abs() < 7., "{setting:?} expected {expected} Hz, got {shifted}");
+            let shifted = pitch(&data, expected);
+            let cents = 1200. * (shifted / expected).log2();
+            let tolerance = if semitones == 0 { 4.0 } else { 10.0 };
+            eprintln!("{setting:?} {shifted:.3} Hz, {cents:+.2} cents, {} frames", data.frames());
+            assert!(cents.abs() < tolerance, "{setting:?} expected {expected} Hz, got {shifted}");
             assert_eq!(data.frames(), (original.frames() as f64 / setting.rate()).round() as usize);
             assert!(data.samples.iter().all(|v| v.is_finite()));
         }

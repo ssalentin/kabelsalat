@@ -364,7 +364,7 @@ fn show_pad_cycles_only_one_keyboard_and_absolute_cc_picks_up_the_active_macro()
     app.show_output = Some(tx);
     app.send_show_feedback();
     app.send_show_feedback();
-    assert_eq!(rx.try_recv().unwrap(), [0xb0, 22, 112]);
+    assert_eq!(rx.try_recv().unwrap()[0].unwrap().bytes, [0xb0, 22, 112]);
     assert!(rx.try_recv().is_err());
     app.set_macro_value(501, 0.25);
     app.show_macro_cc(src, 0, 22, 113);

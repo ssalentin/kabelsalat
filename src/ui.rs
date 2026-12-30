@@ -323,6 +323,11 @@ fn match_midi_device(devices: &[(String, bool)], name: &str) -> Result<Option<us
 /// subscription silently; the name alone said "still connected" and the
 /// keyboard stayed dead.
 fn alsa_port_subscribed(seq_clients: &str, name: &str) -> Option<bool> {
+    alsa_subscription(seq_clients, name, "kabelsalat-hw", "Connecting To:")
+}
+
+fn alsa_subscription(seq_clients: &str, name: &str, client_name: &str, direction: &str) -> Option<bool> {
+    let client_name = format!("\"{client_name}\"");
     let (c, p) = name.rsplit_once(' ')?.1.split_once(':')?;
     let (c, p): (u32, u32) = (c.parse().ok()?, p.parse().ok()?);
     let mut ours = Vec::new();
@@ -330,7 +335,7 @@ fn alsa_port_subscribed(seq_clients: &str, name: &str) -> Option<bool> {
     for line in seq_clients.lines() {
         if let Some(rest) = line.strip_prefix("Client") {
             let n = rest.trim_start().split(|ch: char| !ch.is_ascii_digit()).next().and_then(|x| x.parse().ok());
-            if let Some(n) = n { if line.contains("\"kabelsalat-hw\"") { ours.push(n); } }
+            if let Some(n) = n { if line.contains(&client_name) { ours.push(n); } }
             client = n;
         }
     }
@@ -351,7 +356,7 @@ fn alsa_port_subscribed(seq_clients: &str, name: &str) -> Option<bool> {
             continue;
         }
         if in_port {
-            if let Some(targets) = t.strip_prefix("Connecting To:") {
+            if let Some(targets) = t.strip_prefix(direction) {
                 let to_us = targets.split(',').any(|x| {
                     x.trim().split(':').next().and_then(|n| n.trim().parse::<u32>().ok()).is_some_and(|n| ours.contains(&n))
                 });
@@ -498,7 +503,7 @@ fn hw_midi_in(dev: u32, msg: &[u8], queues: &HwQueues, direct: &HwDirect) {
             let ch = msg[0] & 0x0F;
             let cc = msg[1] & 0x7F;
             let val = msg[2] & 0x7F;
-            if direct.is_cc_ignored(dev, cc) {
+            if direct.is_cc_ignored(dev, cc) || direct.echoes.take(dev, [msg[0], cc, val]) {
                 return;
             }
             let src = SourceId::Hardware(dev);
@@ -522,6 +527,7 @@ const MAX_HW_IGNORED_DEVS: usize = 64;
 
 struct HwDirect {
     bus: Mutex<Option<Arc<Mutex<CommandBus>>>>,
+    echoes: Arc<show_feedback::Echoes>,
     /// Keys VEL knob as f32 bits (starts at the knob's 0.8 default).
     keys_vel: std::sync::atomic::AtomicU32,
     /// Lock-free per-device bitmask of ignored MIDI CCs (0..=127), synced from
@@ -538,6 +544,7 @@ impl Default for HwDirect {
     fn default() -> Self {
         Self {
             bus: Mutex::new(None),
+            echoes: Default::default(),
             keys_vel: std::sync::atomic::AtomicU32::new(0.8f32.to_bits()),
             ignored_ccs: std::array::from_fn(|_| [
                 std::sync::atomic::AtomicU64::new(0),
@@ -3929,8 +3936,9 @@ struct DemoApp {
     macros_sent: crate::macros::MacrosSent,
     /// `GraphPub::show_steps` last followed.
     show_steps_seen: u64,
-    show_output: Option<std::sync::mpsc::SyncSender<[u8; 3]>>,
-    show_feedback: [Option<[u8; 3]>; 4],
+    show_output: Option<std::sync::mpsc::SyncSender<show_feedback::Frame>>,
+    show_output_name: Option<String>,
+    show_feedback: show_feedback::Frame,
     show_pickup: [Option<(usize, u32, SourceId, u8, u8, f32)>; 4],
     /// `GraphPub::show_presses` last followed.
     show_presses_seen: [u64; crate::show::ShowAction::ALL.len()],
@@ -4588,6 +4596,7 @@ impl DemoApp {
             macros_sent: crate::macros::MacrosSent::default(),
             show_steps_seen: 0,
             show_output: None,
+            show_output_name: None,
             show_feedback: [None; 4],
             show_pickup: [None; 4],
             show_presses_seen: [0; crate::show::ShowAction::ALL.len()],
@@ -34485,7 +34494,12 @@ fn run_inner(sink: Option<NoteSink>, with_audio: bool) -> anyhow::Result<()> {
                 }
             }
             let mut app = DemoApp::new_with_sink(sink);
-            if with_audio { app.show_output = show_feedback::connect(); }
+            if with_audio {
+                app.show_output_name = std::env::var("KABELSALAT_SHOW_OUTPUT").ok().filter(|s| !s.trim().is_empty());
+                if let Some(name) = &app.show_output_name {
+                    app.show_output = Some(show_feedback::connect(name.clone(), app.hw_direct.echoes.clone()));
+                }
+            }
             app.audio_backend_err = no_output;
             app.stage_clock = stage_clock;
             // Scan plugins in the background from the start, so the browser

@@ -853,7 +853,11 @@ impl Session {
                 routes.iter().filter_map(|r| r["cc_map"].as_array()).flatten()
                     .any(|binding| binding["scale"]["toggle"] == true)
             });
-            let version = if toggles { FORMAT_VERSION } else if setlist.has_instrument_layout() { 4 }
+            // Format 5 also introduces the CLAP note-effect node variant.
+            let clap_notes = self.graph.nodes.iter().any(|n| matches!(
+                n.kind, NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Clap { .. } }
+            ));
+            let version = if toggles || clap_notes { FORMAT_VERSION } else if setlist.has_instrument_layout() { 4 }
                 else if playback { 3 } else if extended { 2 } else { 1 };
             self.write_to_dir(staging, &setlist, version)
         })?;

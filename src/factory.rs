@@ -165,6 +165,19 @@ fn decode(flac: &[u8]) -> Option<(u32, Vec<f32>)> {
     Some((info.sample_rate, out))
 }
 
+/// Resample the recorded factory clave attack for short latency probes and
+/// sandbox fixtures. Called before stream startup, never by the render callback.
+pub(crate) fn recorded_attack(rate: u32) -> Vec<f32> {
+    let (source_rate, data) = decode(include_bytes!("../assets/factory/drums/claves.flac"))
+        .expect("bundled clave sample must decode");
+    let rate = rate.clamp(8_000, 384_000);
+    (0..rate / 160).map(|i| {
+        let at = i as f64 * source_rate as f64 / rate as f64;
+        let j = at as usize;
+        data[j] + (data[j + 1] - data[j]) * at.fract() as f32
+    }).collect()
+}
+
 fn build(kind: Kind) -> Bank {
     let mut regions = Vec::new();
     match kind {

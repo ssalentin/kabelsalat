@@ -662,8 +662,12 @@ fn rehearsal_keys_do_not_change_part_and_chart_follows_the_original_occurrence()
     let saved = app.setlist.clone();
     settle(&mut app, &ctx, WIDE);
     tap(&mut app, &ctx, Key::R, Modifiers::NONE);
-    for _ in 0..4 { tap(&mut app, &ctx, Key::ArrowLeft, Modifiers::NONE); }
-    for _ in 0..2 { tap(&mut app, &ctx, Key::ArrowUp, Modifiers::NONE); }
+    // A held arrow can deliver several repeats in a single frame.
+    let mut presses = Vec::new();
+    for k in [Key::ArrowLeft, Key::ArrowLeft, Key::ArrowLeft, Key::ArrowLeft, Key::ArrowUp, Key::ArrowUp] {
+        presses.extend([key(k, true, Modifiers::NONE), key(k, false, Modifiers::NONE)]);
+    }
+    frame(&mut app, &ctx, WIDE, presses);
     let settings = crate::player::Practice { speed_percent: 80, semitones: 2 };
     assert_eq!(app.show_mode.as_ref().unwrap().practice, Some((19, settings)));
     tap(&mut app, &ctx, Key::Escape, Modifiers::NONE);

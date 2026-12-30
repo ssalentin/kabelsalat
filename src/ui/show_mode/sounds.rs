@@ -101,6 +101,8 @@ impl DemoApp {
                                     .on_hover_text(&m.name);
                                 if let Some(at) = resp.interact_pointer_pos() {
                                     change = Some((m.id, ((at.x - area.left()) / area.width()).clamp(0.0, 1.0)));
+                                } else if let Some(value) = accessibility::adjust(&resp, &m.name, m.value, 0.0, 1.0, 0.01) {
+                                    change = Some((m.id, value));
                                 }
                                 p.rect_filled(area, 3.0, theme::HAIRLINE);
                                 let mut fill = area;
@@ -139,7 +141,9 @@ impl DemoApp {
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(format!("{} · {}", group.instrument, labels[i]));
                                 hover = resp.hovered();
-                                if !selected && resp.clicked() && resp.contains_pointer() {
+                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected,
+                                    format!("{} · {}", group.instrument, labels[i])));
+                                if !selected && accessibility::activated(&resp) {
                                     clicked = Some((pos.song, group.instrument.clone(), rig));
                                 }
                             }

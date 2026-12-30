@@ -637,9 +637,10 @@ pub fn clap_is_audio_insert(p: &ClapPluginInfo) -> bool {
 
 /// Can kabelsalat host this CLAP plugin? CLAP instruments and audio effects
 /// (including audio utilities/analyzers) run in `ClapVoice`; CLAP note
-/// effects are listed but not hosted yet.
+/// effects run in the MIDI strip worker when their note ports are compatible.
 pub fn clap_hostable(p: &ClapPluginInfo) -> bool {
     clap_is_instrument(p) || clap_is_audio_insert(p)
+        || (crate::host::is_note_effect(p) && crate::control::ClapId::new(&p.id).as_str() == p.id)
 }
 
 /// Is `id` a CLAP audio effect (or utility) rather than an instrument?
@@ -917,11 +918,10 @@ impl Entry<'_> {
         }
     }
 
-    /// Whether the app has an add action for it: hostable, and not a CLAP or
-    /// VST3 MIDI effect (only built-in and LV2 MIDI strips exist).
+    /// MIDI strips accept built-ins, LV2 and CLAP note effects.
     pub fn addable(&self) -> bool {
         self.hostable()
-            && !(self.ty() == PluginType::MidiFx && matches!(self.source, Source::Clap(_) | Source::Vst3(_)))
+            && !(self.ty() == PluginType::MidiFx && matches!(self.source, Source::Vst3(_)))
     }
 
     /// The format tag and the plugin's own id: together its identity.
@@ -1655,7 +1655,10 @@ mod tests {
         let all = entries(&c, &l, &v);
         let order = names(&quick_search(&all, "", &shelf, None, None));
         assert_eq!(&order[..4], ["Dexed", "Room Reverb", "Reverb", "Gain"], "{order:?}");
-        assert!(!order.contains(&"Note Shaper".to_string()), "a CLAP MIDI effect cannot be added: {order:?}");
+        assert_eq!(
+            order.iter().filter(|n| n.as_str() == "Note Shaper").count(), 1,
+            "a CLAP MIDI effect gets one Add MIDI strip entry: {order:?}"
+        );
         // Every other addable plugin follows, each once.
         let addable = all.iter().filter(|e| e.addable()).count();
         assert_eq!(order.len(), addable);
@@ -1778,8 +1781,10 @@ mod tests {
 
         let arp = clap("org.example.arp", "BlueArp", &["note-effect"]);
         assert_eq!(classify_clap(&arp), PluginSubtype::Arpeggiator);
-        assert!(!clap_hostable(&arp));
+        assert!(clap_hostable(&arp));
         assert!(!clap_is_audio_insert(&arp));
+        let long = clap(&"z".repeat(160), "Note Shaper", &["note-effect"]);
+        assert!(!clap_hostable(&long), "never silently truncate an effect id to fit a strip");
 
         let scope = clap("org.example.scope", "Oscilloscope", &["analyzer"]);
         assert_eq!(classify_clap(&scope), PluginSubtype::Analyzer);

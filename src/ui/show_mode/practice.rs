@@ -46,33 +46,50 @@ impl DemoApp {
         let mut apply = false;
         let mut cancel = false;
         ctx.input_mut(|i| {
-            let key = |i: &mut egui::InputState, key| i.consume_key(Modifiers::NONE, key);
-            let steps = i16::from(key(i, Key::ArrowRight)) - i16::from(key(i, Key::ArrowLeft));
-            let shift = i8::from(key(i, Key::ArrowUp)) - i8::from(key(i, Key::ArrowDown));
+            let mut count = |k| i.count_and_consume_key(Modifiers::NONE, k).min(24) as i16;
+            let steps = count(Key::ArrowRight) - count(Key::ArrowLeft);
+            let shift = count(Key::ArrowUp) - count(Key::ArrowDown);
             settings.speed_percent = settings.speed_percent.saturating_add_signed(5 * steps).clamp(50, 150);
-            settings.semitones = (settings.semitones + shift).clamp(-12, 12);
+            settings.semitones = (settings.semitones + shift as i8).clamp(-12, 12);
+            let key = |i: &mut egui::InputState, key| i.consume_key(Modifiers::NONE, key);
             if key(i, Key::Home) {
                 settings = Practice::default();
             }
             apply = key(i, Key::Enter);
         });
-        let modal = egui::Modal::new(egui::Id::unique("practice_dialog")).show(ctx, |ui| {
-            ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(220.0, 360.0));
-            ui.label(egui::RichText::new("Practice").font(theme::medium_font(21.0)).color(theme::INK));
+        let modal = egui::Modal::new(egui::Id::unique("practice_dialog"))
+            .frame(egui::Frame::window(&ctx.global_style()).inner_margin(18))
+            .show(ctx, |ui| {
+            ui.set_width((ui.ctx().content_rect().width() - 64.0).clamp(210.0, 400.0));
+            ui.label(egui::RichText::new("Practice").font(theme::medium_font(23.0)).color(theme::INK));
             ui.add_space(6.0);
-            ui.label("Change this backing and its chart until you load another track.");
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label("Speed");
-                ui.add(egui::Slider::new(&mut settings.speed_percent, Practice::SPEED).suffix("%"));
+            ui.label(egui::RichText::new("The chart follows the backing. Loading another track resets both controls.")
+                .size(14.0).color(theme::INK_2));
+            ui.add_space(14.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 140.).max(60.);
+                ui.spacing_mut().interact_size.y = 30.;
+                let v = ui.visuals_mut();
+                v.widgets.inactive.bg_fill = theme::CONTROL_EDGE;
+                v.widgets.inactive.fg_stroke = egui::Stroke::new(2.0, theme::CREAM);
+                v.widgets.hovered.fg_stroke = egui::Stroke::new(2.5, theme::CREAM);
+                v.widgets.active.fg_stroke = egui::Stroke::new(2.5, theme::CREAM);
+                v.selection.bg_fill = theme::MIDI_BLUE;
+                egui::Grid::new("practice_values").spacing(egui::vec2(12., 6.)).show(ui, |ui| {
+                    let speed = ui.label(egui::RichText::new("Speed").size(15.0));
+                    ui.add(egui::Slider::new(&mut settings.speed_percent, Practice::SPEED)
+                        .trailing_fill(true).suffix("%")).labelled_by(speed.id);
+                    ui.end_row();
+                    let key = ui.label(egui::RichText::new("Key").size(15.0));
+                    ui.add(egui::Slider::new(&mut settings.semitones, Practice::KEY)
+                        .trailing_fill(true).custom_formatter(|n, _| format!("{n:+.0}")).suffix(" st"))
+                        .labelled_by(key.id);
+                    ui.end_row();
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label("Key");
-                ui.add(egui::Slider::new(&mut settings.semitones, Practice::KEY).suffix(" st"));
-            });
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("← →  Speed      ↑ ↓  Key      Home  Reset").color(theme::INK_2));
             ui.add_space(10.0);
+            ui.label(egui::RichText::new("← →  Speed      ↑ ↓  Key      Home  Reset").size(13.0).color(theme::INK_2));
+            ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
                 apply |= theme::primary_button(ui, "Apply").clicked();
                 if theme::chip_button(ui, "Original", false).clicked() {

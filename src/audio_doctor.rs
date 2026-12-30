@@ -1486,7 +1486,7 @@ fn start_latency_capture(
 }
 
 /// Measure real audio output → input round-trip latency in milliseconds on a
-/// background thread. Plays 4 short chirp bursts while capturing the input.
+/// background thread. Plays 4 recorded transients while capturing the input.
 pub fn measure_round_trip(
     backend: AudioBackendChoice,
     target_output: Option<&str>,
@@ -1500,7 +1500,7 @@ pub fn measure_round_trip(
     }
     let rate = rate.max(8000);
     let buffer = buffer_frames.max(64);
-    let marker = audio_in::chirp_burst(rate);
+    let marker = audio_in::monitoring_marker(rate);
     let origin = Instant::now();
 
     let (cap_buf, cap_stop) = match start_latency_capture(target_input, rate, buffer, origin) {
@@ -1848,7 +1848,7 @@ update: id:0 key:'clock.force-rate' value:'0' type:''
     #[test]
     fn round_trip_analysis_recovers_known_delay_and_detects_missing_loopback() {
         let rate = 48_000u32;
-        let marker = audio_in::chirp_burst(rate);
+        let marker = audio_in::monitoring_marker(rate);
         let delay_samples = (0.0145 * rate as f64).round() as usize; // 14.5 ms = 696 samples
         let total_samples = rate as usize * 3;
         let mut rec = vec![0.0f32; total_samples];

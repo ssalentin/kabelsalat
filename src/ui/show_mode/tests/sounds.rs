@@ -361,6 +361,9 @@ fn show_pad_cycles_only_one_keyboard_and_absolute_cc_picks_up_the_active_macro()
     app.show_macro_cc(src, 0, 22, 112);
     assert_eq!(app.macros.last().unwrap().value, 112.0 / 127.0);
     let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    app.send_show_feedback();
+    assert_eq!(app.show_feedback, [None; 4], "no frame consumed while output is disabled");
+    assert!(rx.try_recv().is_err());
     app.show_output = Some(tx);
     app.send_show_feedback();
     app.send_show_feedback();
@@ -482,6 +485,7 @@ fn auto_balance_stage_window() {
                 let mut app = super::timed::timed(StageLayout::Musician);
                 app.setlist.songs[0].backing = Some("Soundcheck.flac".into());
                 app.player_request = Some((19, "Soundcheck.flac".into()));
+                app.player.gain = 0.8;
                 app.open_practice();
                 return Ok(Box::new(app));
             }

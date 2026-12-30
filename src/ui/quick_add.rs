@@ -214,6 +214,7 @@ impl DemoApp {
     /// Returns whether it was clicked.
     pub(super) fn favorite_star(ui: &mut egui::Ui, starred: bool) -> bool {
         let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+        accessibility::toggle_info(&resp, "Favorite plugin", starred);
         let col = match (starred, resp.hovered()) {
             (true, _) => theme::CABLE_AMBER,
             (false, true) => theme::CREAM,
@@ -280,7 +281,7 @@ impl DemoApp {
                     return;
                 }
             }
-            BrowserAction::AddMidiFx(uri, name) => self.add_midi_fx_to_active_rig(uri.as_deref(), &name),
+            BrowserAction::AddMidiFx(plugin, name) => self.add_midi_fx_to_active_rig(plugin, &name),
             BrowserAction::ShowType(_) | BrowserAction::ToggleFavorite(_) => {}
         }
         let failed = self.plugin_msg.starts_with("Add failed") || self.plugin_msg.starts_with("At most");
@@ -649,6 +650,7 @@ impl DemoApp {
                                 let row = rows[index];
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), egui::Sense::click());
                                 if resp.hovered() && moved { qa.sel = index; }
+                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, qa.sel == index, row.name()));
                                 if resp.clicked() {
                                     qa.sel = index;
                                     keys.alternate = ctx.input(|i| i.modifiers.shift);

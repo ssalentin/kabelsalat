@@ -18,6 +18,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::audio_out::OutputDevice;
 
+mod clock;
+
 /// User-selectable audio backend preference (persisted in `config.json` as
 /// `audio_backend` and overridable via `KABELSALAT_AUDIO_BACKEND`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -489,6 +491,7 @@ struct PwApi {
     pw_stream_dequeue_buffer: unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer,
     pw_stream_queue_buffer: unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int,
     pw_stream_destroy: unsafe extern "C" fn(*mut c_void),
+    pw_stream_get_time_n: Option<clock::GetTime>,
 }
 
 unsafe impl Send for PwApi {}
@@ -525,6 +528,7 @@ fn pw_api() -> Result<&'static PwApi, String> {
             pw_stream_dequeue_buffer: load_sym(handle, c"pw_stream_dequeue_buffer")?,
             pw_stream_queue_buffer: load_sym(handle, c"pw_stream_queue_buffer")?,
             pw_stream_destroy: load_sym(handle, c"pw_stream_destroy")?,
+            pw_stream_get_time_n: load_sym(handle, c"pw_stream_get_time_n").ok(),
         };
         (api.pw_init)(std::ptr::null_mut(), std::ptr::null_mut());
         Ok(api)
@@ -543,6 +547,7 @@ struct PwState {
     state: Arc<AtomicI32>,
     last_err: Arc<Mutex<Option<String>>>,
     pinned: bool,
+    clock: clock::Clock,
     /// Channels of the stream's format (#399).
     channels: usize,
 }
@@ -623,6 +628,9 @@ extern "C" fn pw_process_cb(data: *mut c_void) {
                 let req = (*pw_buf).requested as usize;
                 let frames = pw_callback_frames(req, st.default_frames, max_frames);
                 if frames > 0 {
+                    if let Some(get_time) = st.api.pw_stream_get_time_n {
+                        st.clock.read(st.stream, get_time, frames, st.sample_rate);
+                    }
                     let out = std::slice::from_raw_parts_mut(d.data as *mut f32, frames * ch);
                     let lat_ns = ((frames as f64 / st.sample_rate.max(1.0)) * 1e9) as u64;
                     (st.render)(out, ch, Some(lat_ns));
@@ -642,6 +650,7 @@ pub struct PipeWireStream {
     stream: *mut c_void,
     _events: Box<PwStreamEvents>,
     state: *mut PwState,
+    clock: Arc<clock::Counters>,
 }
 
 unsafe impl Send for PipeWireStream {}
@@ -717,6 +726,11 @@ pub(crate) fn open_pipewire(
         set_prop(c"node.latency", &format!("{buf_frames}/{rate_u32}"));
         if let Some(sink) = pw_target {
             set_prop(c"target.object", sink);
+            // The private monitoring probe must never move to the stage.
+            if sink.starts_with("ksalat-lat-") {
+                set_prop(c"node.dont-fallback", "true");
+                set_prop(c"node.dont-reconnect", "true");
+            }
         }
         if channels > 2 {
             // Channel n plays on output n and nowhere else: no up- or
@@ -741,7 +755,10 @@ pub(crate) fn open_pipewire(
 
         let state_flag = Arc::new(AtomicI32::new(0));
         let last_err = Arc::new(Mutex::new(None));
+        let graph_clock = clock::Clock::default();
+        let clock = graph_clock.counts.clone();
         let state_ptr = Box::into_raw(Box::new(PwState {
+            clock: graph_clock,
             api,
             stream: std::ptr::null_mut(),
             render,
@@ -799,6 +816,7 @@ pub(crate) fn open_pipewire(
         }
 
         let pw_stream = PipeWireStream {
+            clock,
             api,
             tloop,
             stream,

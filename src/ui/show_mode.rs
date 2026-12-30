@@ -386,6 +386,7 @@ impl DemoApp {
         }
         let editing = self.show_mode.as_ref().is_some_and(|s| s.practice.is_some());
         if !editing { self.show_shortcuts(&ctx); }
+        let navigating = accessibility::enabled(&ctx) && ctx.memory(|m| m.focused().is_some());
         // Shift variants are checked before NONE (rule 143), and plain/command
         // controls reject extra Alt/Shift modifiers so stray chords stay locked.
         let (step, toggle_play, tap_tempo, toggle_tuner, scroll_delta) = ctx.input_mut(|i| {
@@ -403,13 +404,15 @@ impl DemoApp {
                 (Modifiers::NONE, Key::ArrowRight, "next_part"),
             ]
             .into_iter()
-            .find(|&(m, k, _)| i.consume_key(m, k))
+            .find(|&(m, k, _)| (!navigating || matches!(k, Key::PageUp | Key::PageDown)) && i.consume_key(m, k))
             .filter(|_| self.show_mode.as_ref().is_none_or(|show| show.jump.is_none()))
             .map(|(_, _, a)| a);
-            let play = Self::consume_play_key(i);
+            let play = !navigating && Self::consume_play_key(i);
             let tap = i.consume_key(Modifiers::SHIFT, Key::T);
             let tuner = !i.modifiers.shift && i.consume_key(Modifiers::COMMAND, Key::T);
-            let scroll = if !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+            let scroll = if navigating {
+                0.0
+            } else if !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                 72.0
             } else if !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::ArrowUp) {
                 -72.0
@@ -835,6 +838,7 @@ impl DemoApp {
         let qsize = |v: f32| ((v * narrow) * 2.0).round() / 2.0;
         let panic_rect = Rect::from_min_size(bottom.left_top(), Vec2::new((bottom.width() * 0.34).clamp(180.0, 300.0), bottom.height()));
         let resp = ui.interact(panic_rect, egui::Id::unique("show_mode_panic"), egui::Sense::click());
+        accessibility::button(&resp, "Panic, release all notes");
         let (fill, edge) = if resp.hovered() {
             (mix(theme::DANGER_BG, theme::PAPER_SINK, 0.25), theme::CLIP_BRIGHT)
         } else {

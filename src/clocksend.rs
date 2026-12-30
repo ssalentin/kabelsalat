@@ -665,7 +665,6 @@ pub fn spawn_clock_thread(ctl: Arc<ClockControl>) {
         let mut seq = SeqClient::open().ok();
         if seq.is_none() {
             eprintln!("midi clock: ALSA sequencer unavailable — sending disabled (config still editable)");
-            if let Ok(mut s) = ctl.stats.lock() { s.alsa = "unavailable"; }
         }
         let (out_port, queue) = match &mut seq {
             Some(s) => {
@@ -677,6 +676,9 @@ pub fn spawn_clock_thread(ctl: Arc<ClockControl>) {
             }
             None => (None, None),
         };
+        if let Ok(mut stats) = ctl.stats.lock() {
+            stats.alsa = if out_port.is_some() && queue.is_some() { "ok" } else { "unavailable" };
+        }
         if let (Some(s), Some(port)) = (&seq, out_port) {
             let _ = ctl.clock_output.set((Addr { client: s.client_id(), port }, queue));
         }

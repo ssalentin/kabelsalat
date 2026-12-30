@@ -146,14 +146,12 @@ impl DemoApp {
         // Long return cables need room to hang clear of the last row.
         let cable_space = if back { 30.0 } else { 0.0 };
         let height = (rect.height() - ch.top - ch.hint - 2.0 * ch.pad - cable_space).clamp(310.0, 850.0);
-        let min_face = self
+        let column = self
             .units
             .iter()
             .filter(|u| !matches!(u.node_kind, UnitKind::Master | UnitKind::Keys))
-            .map(|u| u.knobs.iter().filter(|k| k.source == KnobSource::BuiltIn && !k.hidden).count())
-            .max()
-            .unwrap_or(0);
-        let column = (105.0 + min_face.saturating_sub(1) as f32 * KNOB_PITCH).max(170.0);
+            .map(Unit::knob_row_min_width)
+            .fold(170.0, f32::max);
         let master_width = (span * 0.168).clamp(188.0, 342.0);
         let input_width = if left_keys { (span * 0.205).clamp(201.0, 344.0) + GAP } else { 0.0 };
         let aux_width =

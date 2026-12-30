@@ -18,11 +18,9 @@ cpal = "0.18.2"
 # rtkit (D-Bus) realtime promotion of the audio callback thread: cpal skips
 # RT for pipewire-alsa (IOPLUG) devices, so the app promotes it itself.
 audio_thread_priority = { version = "0.35.1", features = ["with_dbus"] }
-# Default features minus `accesskit`, the screen-reader bridge (AT-SPI over
-# zbus). The rack is custom-painted and exposes nothing through it. Add
-# "accesskit" back here to restore it for the standard widgets.
+# AccessKit exposes standard widgets and the custom rack controls to AT-SPI.
 eframe = { version = "0.37.0", default-features = false, features = [
-    "clipboard", "default_fonts", "links", "system_fonts", "wayland", "wgpu", "x11",
+    "accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "wgpu", "x11",
 ] }
 egui = "0.37.0"
 # Keeps winit's default features (client-side window decorations on Wayland),

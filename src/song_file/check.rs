@@ -125,6 +125,7 @@ fn requirements(session: &Session) -> Vec<Value> {
                 }
                 ("CLAP", id)
             }
+            NodeKind::MidiFx { plugin: MidiFxPlugin::Clap { plugin_id } } => ("CLAP", plugin_id.as_str()),
             NodeKind::Vst3 { plugin_id } => ("VST3", plugin_id.as_str()),
             NodeKind::Lv2 { uri } | NodeKind::MidiFx { plugin: MidiFxPlugin::Lv2 { uri } } => ("LV2", uri.as_str()),
             _ => continue,

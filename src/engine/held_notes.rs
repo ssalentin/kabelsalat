@@ -1321,3 +1321,28 @@ fn held_notes_are_released_on_their_own_input_channels() {
     assert_eq!(offs, [[0x87, 65, 0], [0x8b, 65, 0]]);
     main.retire(engine.voices.pop().unwrap().into_voice());
 }
+
+/// Backpressure cannot discard the only note-off. Use a real voice probe
+/// downstream of a strip and overfill its fixed input queue in one block.
+#[test]
+fn held_notes_are_released_when_strip_input_overflows() {
+    let (voice, main, probe) = crate::host::probe::host_probe();
+    let (_bus, drain) = command_bus();
+    let mut engine = GraphEngine::new(start_graph_with_strip(), drain, 48_000., vec![(SURGE_A, voice)]);
+    let mut block = [0.; 128];
+    engine.apply(Command::NoteOn { source: SourceId::Keys, channel: 5, note: 65, velocity: 1. });
+    engine.render(&mut block, 2);
+    assert!(probe.midi.lock().unwrap().contains(&[0x95, 65, 127]));
+    probe.midi.lock().unwrap().clear();
+    let cap = engine.midi_fx[0].in_q.capacity();
+    for _ in 0..cap {
+        engine.midi_fx[0].queue(crate::matrix::MidiMsg::cc(5, 1, 0));
+    }
+    engine.apply(Command::NoteOff { source: SourceId::Keys, channel: 5, note: 65 });
+    assert!(engine.midi_fx[0].overflow);
+    engine.render(&mut block, 2);
+    assert_eq!(engine.midi_fx[0].in_q.capacity(), cap);
+    assert!(probe.midi.lock().unwrap().contains(&[0x85, 65, 0]));
+    assert_eq!(engine.voices[0].held_notes, [0; 16]);
+    main.retire(engine.voices.pop().unwrap().into_voice());
+}

@@ -86,9 +86,10 @@ fn is_note_on_cmd(cmd: VoiceCmd) -> bool {
     }
 }
 
-/// Consecutive deadline misses before the audio side stops waiting on a hung
-/// worker and lets the supervisor restart it.
-const DEAD_MISS_THRESHOLD: u32 = 3;
+/// Three missed 4 ms deadlines can be one scheduling hiccup. Keep the
+/// same audio deadline and count every miss, but give a live worker 100 ms
+/// without progress before discarding its process and instrument state.
+const WORKER_STALL: Duration = Duration::from_millis(100);
 
 /// Default per-block wait deadline on the audio thread (microseconds).
 /// Bounded below a 256-frame @ 48 kHz buffer (5333 µs) so a dying/hung plugin
@@ -381,7 +382,7 @@ impl ShmRegion<ShmBlock> {
 }
 
 const LV2_SHM_MAGIC: u32 = 0x4B53_4C32; // "KSL2"
-const LV2_SHM_VERSION: u32 = 2;
+const LV2_SHM_VERSION: u32 = 3;
 pub const MAX_LV2_SHM_FRAMES: usize = 512;
 const MAX_LV2_CONTROLS: usize = 512;
 const MAX_LV2_MIDI_EVENTS: usize = 256;
@@ -403,6 +404,10 @@ struct Lv2ShmPayload {
     control_count: u32,
     controls_dirty: u32,
     controls: [f32; MAX_LV2_CONTROLS],
+    // A discontinuity in a MIDI strip must release both its input
+    // state and every note already routed out of it.
+    reset_notes: u32,
+    release_notes: u32,
     midi_out_count: u32,
     midi_out: [Lv2ShmMidiEvent; MAX_LV2_MIDI_EVENTS],
     in_buf: [f32; MAX_LV2_SHM_FRAMES * 2],
@@ -770,21 +775,28 @@ fn wait_until_idle(
     }
 }
 
-#[inline]
-fn record_deadline_miss(
-    worker_seq: &AtomicU32,
-    worker_alive: &AtomicU32,
-    progress_seq: &mut u32,
-    consecutive_misses: &mut u32,
-) -> bool {
-    crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
-    let ws = worker_seq.load(Ordering::Acquire);
-    if ws != *progress_seq {
-        *progress_seq = ws;
-        *consecutive_misses = 0;
+#[derive(Default)]
+struct WorkerProgress {
+    stalled: Option<(u32, Instant)>,
+}
+
+impl WorkerProgress {
+    fn missed(&mut self, seq: u32, now: Instant) -> bool {
+        if let Some((previous, since)) = self.stalled {
+            if previous == seq {
+                return now.saturating_duration_since(since) >= WORKER_STALL;
+            }
+        }
+        self.stalled = Some((seq, now));
+        false
     }
-    *consecutive_misses += 1;
-    worker_alive.load(Ordering::Acquire) == 0 || *consecutive_misses >= DEAD_MISS_THRESHOLD
+
+    #[inline]
+    fn record_deadline_miss(&mut self, worker_seq: &AtomicU32, worker_alive: &AtomicU32) -> bool {
+        crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
+        worker_alive.load(Ordering::Acquire) == 0
+            || self.missed(worker_seq.load(Ordering::Acquire), Instant::now())
+    }
 }
 
 /// Give a worker's audio thread the realtime priority the host's render
@@ -865,6 +877,7 @@ enum CtrlReq {
         sample_rate: f64,
         state: Option<Vec<u8>>,
     },
+    InitNotes { plugin_id: String, sample_rate: f64 },
     InitLv2 {
         uri: String,
         sample_rate: f64,
@@ -928,6 +941,7 @@ enum CtrlResp {
         has_midi_in: bool,
         latency: u32,
         controls: Vec<Lv2ControlDesc>,
+        note_controls: Option<MainControls>,
     },
     Ok,
     Err(String),
@@ -979,8 +993,8 @@ fn recv_msg<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T> 
 // ---------------------------------------------------------------------------
 
 struct TestSynthState {
-    sample_rate: f64,
-    phase: f64,
+    attack: Vec<f32>,
+    cursor: usize,
     freq_hz: f64,
     gain: f32,
     held_note: Option<u16>,
@@ -994,8 +1008,8 @@ struct TestSynthState {
 impl TestSynthState {
     fn new(sample_rate: f64) -> Self {
         Self {
-            sample_rate,
-            phase: 0.0,
+            attack: crate::factory::recorded_attack(sample_rate as u32),
+            cursor: 0,
             freq_hz: 440.0,
             gain: 0.4,
             held_note: None,
@@ -1009,7 +1023,7 @@ impl TestSynthState {
         match cmd {
             VoiceCmd::NoteOn(note, vel, _) => {
                 self.held_note = Some(note);
-                self.freq_hz = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0);
+                self.cursor = 0;
                 if vel > 0.0 {
                     self.gain = (vel as f32).clamp(0.05, 1.0) * 0.5;
                 }
@@ -1053,12 +1067,15 @@ impl TestSynthState {
             return;
         }
         if self.held_note.is_some() {
-            let inc = std::f64::consts::TAU * self.freq_hz / self.sample_rate.max(1.0);
+            // Loop a short existing recording while the test key is held.
+            // Every block must contain a measurable signal, even across a
+            // worker restart. Keep the fixture's control/state ABI intact.
             for i in 0..frames {
-                let s = (self.phase.sin() as f32) * self.gain;
+                let s = self.attack[self.cursor] * self.gain;
                 out[i * 2] = s;
                 out[i * 2 + 1] = s;
-                self.phase = (self.phase + inc) % std::f64::consts::TAU;
+                self.cursor += 1;
+                if self.cursor == self.attack.len() { self.cursor = 0; }
             }
         } else {
             out.fill(0.0);
@@ -1174,6 +1191,9 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
     // and LV2 use distinct shared-memory layouts (`ShmBlock` vs `Lv2ShmBlock`).
     let (plugin_id, sample_rate, init_state) = match recv_msg::<CtrlReq>(&mut ctrl)? {
         CtrlReq::Init { plugin_id, sample_rate, state } => (plugin_id, sample_rate, state),
+        CtrlReq::InitNotes { plugin_id, sample_rate } => {
+            return notes::run(shm_fd, ctrl, plugin_id, sample_rate);
+        }
         CtrlReq::InitLv2 { uri, sample_rate, block, state, controls, bundle_path, purpose } => {
             return run_lv2_worker(shm_fd, ctrl, uri, sample_rate, block, state, controls, bundle_path, purpose);
         }
@@ -1528,7 +1548,7 @@ fn handle_worker_req(
                 CtrlResp::Ok
             }
             CtrlReq::DrainParamEdits => CtrlResp::ParamEdits(Vec::new()),
-            CtrlReq::Init { .. } | CtrlReq::InitLv2 { .. } | CtrlReq::Shutdown => CtrlResp::Ok,
+            CtrlReq::Init { .. } | CtrlReq::InitLv2 { .. } | CtrlReq::InitNotes { .. } | CtrlReq::Shutdown => CtrlResp::Ok,
             CtrlReq::Lv2SaveState { .. }
             | CtrlReq::Lv2OpenEditor { .. }
             | CtrlReq::Lv2CloseEditor
@@ -1563,6 +1583,7 @@ fn handle_worker_req(
                 | CtrlReq::Pump
                 | CtrlReq::Init { .. }
                 | CtrlReq::InitLv2 { .. }
+                | CtrlReq::InitNotes { .. }
                 | CtrlReq::Shutdown => CtrlResp::Ok,
                 CtrlReq::Lv2SaveState { .. }
                 | CtrlReq::Lv2OpenEditor { .. }
@@ -1576,6 +1597,8 @@ fn handle_worker_req(
         }
     }
 }
+
+mod notes;
 
 fn run_lv2_worker(
     shm_fd: RawFd,
@@ -1724,6 +1747,7 @@ fn run_lv2_worker(
             has_midi_in,
             latency,
             controls: controls.clone(),
+            note_controls: None,
         },
     )?;
 
@@ -2142,10 +2166,7 @@ pub(crate) struct SandboxVoice {
     deadline_ns: u64,
     first_block: bool,
     in_flight_seq: u32,
-    consecutive_misses: u32,
-    /// Worker seq seen at the last miss: a worker that still finishes blocks,
-    /// only late, is slow, not hung, and a restart would not make it faster.
-    progress_seq: u32,
+    progress: WorkerProgress,
     pending: PendingCmdQueue,
     crashed: Arc<AtomicBool>,
     latency: Arc<AtomicU32>,
@@ -2202,8 +2223,7 @@ impl SandboxVoice {
                 // Ring full (should never happen with cap 4); avoid munmap on RT thread.
                 std::mem::forget(old);
             }
-            self.consecutive_misses = 0;
-            self.progress_seq = 0;
+            self.progress = WorkerProgress::default();
             self.in_flight_seq = 0;
             self.first_block = true;
             self.pending.clear();
@@ -2299,16 +2319,10 @@ impl SandboxVoice {
             if blk.param_edits_pending.swap(0, Ordering::AcqRel) != 0 {
                 self.param_edits_pending.store(true, Ordering::Release);
             }
-            self.progress_seq = self.in_flight_seq;
-            self.consecutive_misses = 0;
+            self.progress = WorkerProgress::default();
         } else {
             out[..n2].fill(0.0);
-            if record_deadline_miss(
-                &blk.worker_seq,
-                &blk.worker_alive,
-                &mut self.progress_seq,
-                &mut self.consecutive_misses,
-            ) {
+            if self.progress.record_deadline_miss(&blk.worker_seq, &blk.worker_alive) {
                 self.crashed.store(true, Ordering::Release);
             }
         }
@@ -2481,8 +2495,7 @@ pub fn spawn_sandboxed_clap(
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
         in_flight_seq: 0,
-        consecutive_misses: 0,
-        progress_seq: 0,
+        progress: WorkerProgress::default(),
         pending: PendingCmdQueue::new(),
         crashed: crashed.clone(),
         latency: latency_atom.clone(),
@@ -2872,6 +2885,14 @@ fn detect_worker_death(
 
 static NEXT_LV2_SLOT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Both kinds of MIDI strip use the same fixed-size shared memory and
+/// supervisory loader. CLAP effects have their own process entry point.
+#[derive(Clone, Copy)]
+enum StripWorker {
+    Lv2(LoadPurpose),
+    ClapNote,
+}
+
 struct SpawnedLv2Worker {
     child: Child,
     ctrl: UnixStream,
@@ -2883,6 +2904,7 @@ struct SpawnedLv2Worker {
     has_midi_in: bool,
     latency: u32,
     controls: Vec<Lv2ControlDesc>,
+    stepped_notes: [bool; crate::main_controls::MAX_MAIN_CONTROLS],
     pid: u32,
 }
 
@@ -2892,7 +2914,7 @@ fn spawn_lv2_worker(
     block: usize,
     state: Option<(String, String, Vec<u8>)>,
     controls: Vec<(usize, f32)>,
-    purpose: LoadPurpose,
+    kind: StripWorker,
 ) -> Result<SpawnedLv2Worker> {
     let shm = Lv2ShmRegion::create(sample_rate, false)?;
     let (mut parent_sock, child_sock) = UnixStream::pair().context("UnixStream::pair")?;
@@ -2903,18 +2925,14 @@ fn spawn_lv2_worker(
     parent_sock.set_read_timeout(Some(Duration::from_secs(15)))?;
     parent_sock.set_write_timeout(Some(Duration::from_secs(5)))?;
 
-    send_msg(
-        &mut parent_sock,
-        &CtrlReq::InitLv2 {
-            uri: uri.to_string(),
-            sample_rate,
-            block,
-            state,
-            controls,
-            bundle_path: crate::lv2::bundle_path_for_uri(uri),
-            purpose,
-        },
-    )?;
+    let init = match kind {
+        StripWorker::ClapNote => CtrlReq::InitNotes { plugin_id: uri.into(), sample_rate },
+        StripWorker::Lv2(purpose) => CtrlReq::InitLv2 {
+            uri: uri.to_string(), sample_rate, block, state, controls,
+            bundle_path: crate::lv2::bundle_path_for_uri(uri), purpose,
+        }
+    };
+    send_msg(&mut parent_sock, &init)?;
 
     match recv_msg::<CtrlResp>(&mut parent_sock) {
         Ok(CtrlResp::InitLv2Ok {
@@ -2925,7 +2943,15 @@ fn spawn_lv2_worker(
             has_midi_in,
             latency,
             controls,
+            note_controls,
         }) => {
+            let mut stepped_notes = [false; crate::main_controls::MAX_MAIN_CONTROLS];
+            if let Some(main) = note_controls {
+                for (stepped, control) in stepped_notes.iter_mut().zip(&main.controls) {
+                    *stepped = control.stepped;
+                }
+                super::note_fx::remember(uri, main);
+            }
             parent_sock.set_read_timeout(Some(Duration::from_secs(3)))?;
             Ok(SpawnedLv2Worker {
                 child,
@@ -2938,23 +2964,24 @@ fn spawn_lv2_worker(
                 has_midi_in,
                 latency,
                 controls,
+                stepped_notes,
                 pid,
             })
         }
         Ok(CtrlResp::Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("lv2 worker init failed for {uri}: {e}");
+            bail!("plugin worker init failed for {uri}: {e}");
         }
         Ok(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("unexpected lv2 worker init reply for {uri}");
+            bail!("unexpected plugin worker init reply for {uri}");
         }
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            Err(e).with_context(|| format!("lv2 worker handshake failed for {uri}"))
+            Err(e).with_context(|| format!("plugin worker handshake failed for {uri}"))
         }
     }
 }
@@ -2978,6 +3005,10 @@ pub struct SandboxLv2Audio {
     controls_shadow: Arc<Vec<AtomicU32>>,
     controls_dirty: bool,
     midi_in_q: PendingLv2MidiQueue,
+    clap_notes: bool,
+    stepped_notes: [bool; crate::main_controls::MAX_MAIN_CONTROLS],
+    reset_notes: bool,
+    release_notes: bool,
     midi_out_q: Vec<Lv2ShmMidiEvent>,
     last_event: Option<[u8; 3]>,
     latency: u32,
@@ -2985,10 +3016,7 @@ pub struct SandboxLv2Audio {
     deadline_ns: u64,
     first_block: bool,
     in_flight_seq: u32,
-    consecutive_misses: u32,
-    /// Worker seq seen at the last miss: a worker that still finishes blocks,
-    /// only late, is slow, not hung, and a restart would not make it faster.
-    progress_seq: u32,
+    progress: WorkerProgress,
     crashed_gen: Arc<AtomicU64>,
 }
 
@@ -3030,8 +3058,9 @@ impl SandboxLv2Audio {
                 std::mem::forget(old);
             }
             self.current_gen = new_gen;
-            self.consecutive_misses = 0;
-            self.progress_seq = 0;
+            self.release_notes |= self.is_midi_fx;
+            self.reset_notes |= self.clap_notes;
+            self.progress = WorkerProgress::default();
             self.in_flight_seq = 0;
             self.first_block = true;
             self.midi_in_q.clear();
@@ -3083,15 +3112,26 @@ impl SandboxLv2Audio {
         self.controls_meta.len()
     }
 
+    fn control_slot(&self, id:usize) -> Option<usize> {
+        // CLAP parameters have stable, sparse 32-bit ids. The fixed IPC
+        // array from the worker carries only the eight selected controls.
+        if self.clap_notes { self.controls_meta.iter().position(|c| c.index == id) } else { Some(id) }
+    }
+
     pub fn set_control_normalized(&mut self, nth: usize, value: f32) {
+        let Some(nth) = self.control_slot(nth) else { return };
         let Some(meta) = self.controls_meta.get(nth) else { return };
         let Some(atom) = self.controls_shadow.get(nth) else { return };
         let v = meta.min + (meta.max - meta.min) * value.clamp(0.0, 1.0);
+        let v = if self.clap_notes && self.stepped_notes.get(nth) == Some(&true) {
+            v.round().clamp(meta.min, meta.max)
+        } else { v };
         atom.store(v.to_bits(), Ordering::Release);
         self.controls_dirty = true;
     }
 
     pub fn control_normalized(&self, nth: usize) -> Option<f32> {
+        let nth = self.control_slot(nth)?;
         let meta = self.controls_meta.get(nth)?;
         let atom = self.controls_shadow.get(nth)?;
         let v = f32::from_bits(atom.load(Ordering::Relaxed));
@@ -3200,6 +3240,7 @@ impl SandboxLv2Audio {
         self.midi_out_q.clear();
         let out_total = (frames * 2).min(output.len());
         if self.is_crashed_now() {
+            self.release_notes |= self.is_midi_fx && !self.reset_notes;
             if out_total > 0 {
                 output[..out_total].fill(0.0);
             }
@@ -3242,6 +3283,8 @@ impl SandboxLv2Audio {
                     let p = unsafe { &mut *blk.payload.get() };
                     p.frames = chunk as u32;
                     p.is_midi_fx = u32::from(self.is_midi_fx);
+                    p.reset_notes = u32::from(std::mem::take(&mut self.reset_notes));
+                    p.release_notes = 0;
                     if sent_controls {
                         let cc = self.controls_shadow.len().min(MAX_LV2_CONTROLS);
                         p.control_count = cc as u32;
@@ -3299,7 +3342,9 @@ impl SandboxLv2Audio {
                             output[dst_start..dst_start + avail].copy_from_slice(&p.out_buf[..avail]);
                         }
                     }
+                    self.release_notes |= p.release_notes != 0;
                     let moc = (p.midi_out_count as usize).min(MAX_LV2_MIDI_EVENTS);
+                    self.release_notes |= self.midi_out_q.len() + moc > self.midi_out_q.capacity();
                     for ev in &p.midi_out[..moc] {
                         if self.midi_out_q.len() < self.midi_out_q.capacity() {
                             self.midi_out_q.push(*ev);
@@ -3308,9 +3353,11 @@ impl SandboxLv2Audio {
                 }
                 self.latency = blk.latency_frames.load(Ordering::Acquire);
                 self.pending_worker_resp = blk.pending_worker_resp.load(Ordering::Acquire) != 0;
-                self.progress_seq = self.in_flight_seq;
-                self.consecutive_misses = 0;
+                self.progress = WorkerProgress::default();
             } else {
+                // A late worker may have consumed the only note-off for
+                // this block. Do not let a discarded reply strand a voice.
+                self.release_notes |= self.is_midi_fx;
                 if !self.is_midi_fx {
                     let dst_start = offset * 2;
                     if dst_start < output.len() {
@@ -3319,12 +3366,7 @@ impl SandboxLv2Audio {
                     }
                 }
                 self.pending_worker_resp = false;
-                if record_deadline_miss(
-                    &blk.worker_seq,
-                    &blk.worker_alive,
-                    &mut self.progress_seq,
-                    &mut self.consecutive_misses,
-                ) {
+                if self.progress.record_deadline_miss(&blk.worker_seq, &blk.worker_alive) {
                     self.mark_crashed_now();
                 }
                 break;
@@ -3341,6 +3383,7 @@ impl SandboxLv2Audio {
 
 /// Off-RT supervisor for a sandboxed LV2 worker (#413).
 pub struct SandboxLv2Main {
+    kind: StripWorker,
     slot_id: u64,
     uri: String,
     sample_rate: f64,
@@ -3550,7 +3593,7 @@ impl SandboxLv2Main {
             .collect();
 
         match spawn_lv2_worker(
-            &self.uri, self.sample_rate, self.block, self.last_state.clone(), controls, LoadPurpose::Rack,
+            &self.uri, self.sample_rate, self.block, self.last_state.clone(), controls, self.kind,
         ) {
             Ok(w) => {
                 self.child = Some(w.child);
@@ -3600,11 +3643,15 @@ pub fn spawn_sandboxed_lv2(
     block: usize,
     initial_state: Option<(String, String, Vec<u8>)>,
 ) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
-    spawn_lv2(uri, sample_rate, block, initial_state, LoadPurpose::Rack)
+    spawn_strip(uri, sample_rate, block, initial_state, StripWorker::Lv2(LoadPurpose::Rack))
+}
+
+pub(crate) fn spawn_note_effect(id: &str, sample_rate: f64) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
+    spawn_strip(id, sample_rate, MAX_LV2_SHM_FRAMES, None, StripWorker::ClapNote)
 }
 
 pub(crate) fn check_lv2_editor(uri: &str) -> Result<()> {
-    let (_audio, mut main) = spawn_lv2(uri, 48_000.0, 256, None, LoadPurpose::EditorTest)?;
+    let (_audio, mut main) = spawn_strip(uri, 48_000.0, 256, None, StripWorker::Lv2(LoadPurpose::EditorTest))?;
     main.open_editor(&format!("{uri} · kabelsalat"))?;
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(15));
@@ -3614,14 +3661,14 @@ pub(crate) fn check_lv2_editor(uri: &str) -> Result<()> {
     Ok(())
 }
 
-fn spawn_lv2(
+fn spawn_strip(
     uri: &str,
     sample_rate: f64,
     block: usize,
     initial_state: Option<(String, String, Vec<u8>)>,
-    purpose: LoadPurpose,
+    kind: StripWorker,
 ) -> Result<(SandboxLv2Audio, SandboxLv2Main)> {
-    let w = spawn_lv2_worker(uri, sample_rate, block, initial_state.clone(), Vec::new(), purpose)?;
+    let w = spawn_lv2_worker(uri, sample_rate, block, initial_state.clone(), Vec::new(), kind)?;
     let slot_id = NEXT_LV2_SLOT_ID.fetch_add(1, Ordering::Relaxed);
     let (swap_tx, swap_rx) = rtrb::RingBuffer::<(u64, Lv2ShmRegion)>::new(4);
     let (retire_tx, retire_rx) = rtrb::RingBuffer::<Lv2ShmRegion>::new(4);
@@ -3652,6 +3699,10 @@ fn spawn_lv2(
         controls_shadow: controls_shadow.clone(),
         controls_dirty: false,
         midi_in_q: PendingLv2MidiQueue::new(),
+        clap_notes: matches!(kind, StripWorker::ClapNote),
+        stepped_notes: w.stepped_notes,
+        release_notes: false,
+        reset_notes: false,
         midi_out_q: Vec::with_capacity(MAX_LV2_MIDI_EVENTS),
         last_event: None,
         latency: w.latency,
@@ -3659,12 +3710,12 @@ fn spawn_lv2(
         deadline_ns: DEFAULT_DEADLINE_US * 1_000,
         first_block: true,
         in_flight_seq: 0,
-        consecutive_misses: 0,
-        progress_seq: 0,
+        progress: WorkerProgress::default(),
         crashed_gen: crashed_gen.clone(),
     };
 
     let main = SandboxLv2Main {
+        kind,
         slot_id,
         uri: w.uri,
         sample_rate,
@@ -3878,6 +3929,24 @@ impl HostedLv2 {
         match self {
             Self::InProcess(p) => p.has_pending_worker_response(),
             Self::Sandbox(s) => s.has_pending_worker_response(),
+        }
+    }
+
+    pub(crate) fn reset_notes(&mut self) -> bool {
+        if let Self::Sandbox(s) = self {
+            if s.clap_notes {
+                s.midi_in_q.clear();
+                s.reset_notes = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn take_note_release(&mut self) -> bool {
+        match self {
+            Self::Sandbox(s) => std::mem::take(&mut s.release_notes),
+            Self::InProcess(_) => false,
         }
     }
 
@@ -4206,6 +4275,20 @@ mod tests {
         assert!(!ready);
         assert!(wall.elapsed() >= Duration::from_millis(39), "waited the whole deadline");
         assert!(cpu < 10_000_000, "the wait burned {} ms of CPU in 40 ms", cpu / 1_000_000);
+    }
+
+    #[test]
+    fn deadline_misses_require_a_sustained_stall_before_restarting_a_live_worker() {
+        let start = Instant::now();
+        let mut progress = WorkerProgress::default();
+        for ms in [0, 4, 8, 12, 16, 20, 99] {
+            assert!(!progress.missed(7, start + Duration::from_millis(ms)));
+        }
+        assert!(!progress.missed(8, start + WORKER_STALL), "a completion resets the timer");
+        assert!(progress.missed(8, start + WORKER_STALL * 2));
+        let mut wrap = WorkerProgress::default();
+        assert!(!wrap.missed(u32::MAX, start));
+        assert!(!wrap.missed(0, start + WORKER_STALL));
     }
 
     /// A plugin slower than the deadline still finishes every block, late:

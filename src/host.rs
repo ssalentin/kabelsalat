@@ -62,6 +62,7 @@ use crate::transport::Transport;
 
 pub mod exit;
 mod loader;
+pub(crate) mod note_fx;
 pub mod sandbox;
 pub use loader::{ClapLoader, ClapLoaderResp, HostedClapMain};
 pub(crate) use loader::trim_heap;
@@ -89,6 +90,7 @@ struct HostShared {
     state: OnceLock<Option<PluginState>>,
     latency: OnceLock<Option<PluginLatency>>,
     audio_ports: OnceLock<Option<PluginAudioPorts>>,
+    note_ports: OnceLock<Option<clack_extensions::note_ports::PluginNotePorts>>,
     remote_controls: OnceLock<Option<PluginRemoteControls>>,
     gui: OnceLock<Option<PluginGui>>,
     timer: OnceLock<Option<PluginTimer>>,
@@ -115,6 +117,7 @@ impl<'a> SharedHandler<'a> for HostShared {
         let _ = self.state.set(instance.get_extension());
         let _ = self.latency.set(instance.get_extension());
         let _ = self.audio_ports.set(instance.get_extension());
+        let _ = self.note_ports.set(instance.get_extension());
         let _ = self.remote_controls.set(instance.get_extension());
         let _ = self.gui.set(instance.get_extension());
         let _ = self.timer.set(instance.get_extension());
@@ -293,7 +296,8 @@ impl HostHandlers for TestHost {
             .register::<HostGui>()
             .register::<HostTimer>()
             .register::<HostPosixFd>()
-            .register::<HostTail>();
+            .register::<HostTail>()
+            .register::<clack_extensions::note_ports::HostNotePorts>();
     }
 }
 
@@ -2692,16 +2696,16 @@ impl ClapMainInner {
     }
 
     fn refresh_main_controls(&mut self) {
-        let pages = self.remote_pages();
-        let params = self.param_candidates();
+        let pages = Self::remote_pages(&mut self.instance, self.exts.remote_controls);
+        let params = Self::param_candidates(&mut self.instance, self.exts.params);
         self.main_controls = main_controls::resolve(&pages, &params);
     }
 
-    fn remote_pages(&mut self) -> Vec<RemotePage> {
-        let Some(rc) = self.exts.remote_controls else {
+    fn remote_pages(instance: &mut PluginInstance<TestHost>, remote: Option<PluginRemoteControls>) -> Vec<RemotePage> {
+        let Some(rc) = remote else {
             return Vec::new();
         };
-        let handle = self.instance.plugin_handle();
+        let handle = instance.plugin_handle();
         let mut buf = RemoteControlsPageBuffer::new();
         (0..rc.count(&handle))
             .filter_map(|i| {
@@ -2714,11 +2718,11 @@ impl ClapMainInner {
             .collect()
     }
 
-    fn param_candidates(&mut self) -> Vec<Candidate> {
-        let Some(params) = self.exts.params else {
+    fn param_candidates(instance: &mut PluginInstance<TestHost>, params: Option<PluginParams>) -> Vec<Candidate> {
+        let Some(params) = params else {
             return Vec::new();
         };
-        let handle = self.instance.plugin_handle();
+        let handle = instance.plugin_handle();
         let mut info_buf = ParamInfoBuffer::new();
         (0..params.count(&handle))
             .filter_map(|i| {
@@ -3420,7 +3424,7 @@ pub struct ClapPluginInfo {
 
 /// Is a scanned CLAP plugin a MIDI effect — one that declares the
 /// `note-effect` feature (what an arpeggiator or chord tool declares)?
-/// Such plugins are listed; hosting them is not implemented yet.
+/// The note worker checks the actual ports and dialects before attaching.
 pub fn is_note_effect(p: &ClapPluginInfo) -> bool {
     p.features.iter().any(|f| f == "note-effect")
 }

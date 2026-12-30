@@ -95,6 +95,13 @@ const KNOB_LABEL_H: f32 = 12.0;
 /// (wide labels like VOLUME stay clear of the border).
 const KNOB_PITCH: f32 = 56.0;
 const KNOB_SLOT_HALF: f32 = 26.0;
+const KNOB_HIT_RADIUS: f32 = 23.0;
+// The Delay face can use its short labels and the narrower PING switch to
+// keep the two dials and switch in the original two-dial column. The centres
+// clear the left hardware and right edge, even with all three 46pt targets.
+const DELAY_LEFT: f32 = 40.0;
+const DELAY_RIGHT: f32 = 29.0;
+const DELAY_ROW_W: f32 = DELAY_LEFT + 4.0 * KNOB_HIT_RADIUS + DELAY_RIGHT;
 const WHITE: Color32 = theme::ON_ACCENT; // #FFFBFA
 const BLACK: Color32 = theme::DARK_PANEL; // true dark for glyphs on teal/lit fills
 
@@ -177,6 +184,7 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 // alpha/mix live in the theme module (single source for the Signal palette).
 use crate::theme::{alpha, mix};
 
+mod accessibility;
 mod show_controls;
 mod sound_switches;
 mod show_feedback;
@@ -885,6 +893,20 @@ struct Unit {
 }
 
 impl Unit {
+    fn has_ping_row(&self) -> bool {
+        matches!(self.node_kind, UnitKind::Dsp(DspKind::Delay))
+            && self.knobs.len() == 3 && self.knobs[2].is_switch()
+    }
+
+    /// The common workspace and the individual rack share the same floor.
+    /// Plugin controls give way first. Every built-in control remains exposed.
+    fn knob_row_min_width(&self) -> f32 {
+        if self.has_ping_row() { return DELAY_ROW_W; }
+        let own = self.knobs.iter().filter(|k| k.source == KnobSource::BuiltIn && !k.hidden).count();
+        if own == 0 { return 0.0; }
+        FACE_X + KNOB_LABEL_W / 2.0 + KNOB_SLOT_HALF + (own - 1) as f32 * KNOB_PITCH + FACE_PAD_R
+    }
+
     /// Index of the knob with this face label. Knob positions shift with
     /// the plugin knobs in front of them, labels do not.
     fn knob_index(&self, label: &str) -> Option<usize> {
@@ -1570,7 +1592,7 @@ struct JackTooltip {
     signal_live: bool,
 }
 
-/// Flat Hurricane horizontal slider (never takes keyboard focus — rule 12).
+/// Flat Hurricane horizontal slider. Arrow edits commit on each step.
 /// Double-click resets to `default`. Returns `(changed, committed)` where
 /// `committed` fires once on drag end, discrete click, or reset so callers
 /// persist to config without spamming disk writes.
@@ -1595,7 +1617,12 @@ fn hurricane_slider(
         let track_r = (rect.right() - pad).max(track_l + 1.0);
         let track_w = track_r - track_l;
 
-        if resp.double_clicked() {
+        let label = if id.ends_with("opacity") { "Cable opacity" } else { "Cable tension" };
+        if let Some(next) = accessibility::adjust(&resp, label, *value, lo, hi, 0.01) {
+            *value = next;
+            changed = true;
+            committed = true;
+        } else if resp.double_clicked() || accessibility::key_click(&resp) {
             if (*value - default).abs() > 1e-4 {
                 *value = default;
                 changed = true;
@@ -1664,6 +1691,7 @@ enum UnitCompatKey {
     Lv2(String),
     MidiFxBuiltin,
     MidiFxLv2(String),
+    MidiFxClap(String),
 }
 
 /// Copied unit parameter & plugin state clipboard (#305).
@@ -1830,6 +1858,7 @@ fn paint_toolbar_icon_shell(ui: &egui::Ui, rect: Rect, hov: bool, active: bool) 
 /// Top-bar Left Rail toggle icon (key Q): vector-drawn so it never depends on OS font glyphs.
 fn rail_toggle_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, theme::CONTROL_H), egui::Sense::click());
+    accessibility::toggle_info(&resp, "Left rail", open);
     if ui.is_rect_visible(rect) {
         let fg = paint_toolbar_icon_shell(ui, rect, resp.hovered(), open);
         let p = ui.painter();
@@ -1852,6 +1881,7 @@ fn rail_toggle_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
 /// matches Hurricane's flat chrome on every platform.
 fn settings_icon_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, theme::CONTROL_H), egui::Sense::click());
+    accessibility::button(&resp, "Settings");
     if ui.is_rect_visible(rect) {
         let fg = paint_toolbar_icon_shell(ui, rect, resp.hovered(), active);
         let p = ui.painter();
@@ -1871,6 +1901,7 @@ fn settings_icon_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
 /// at rest, warm amber caution surface with closed shackle when locked.
 fn rack_lock_button(ui: &mut egui::Ui, locked: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, theme::CONTROL_H), egui::Sense::click());
+    accessibility::toggle_info(&resp, "Lock rack for editing", locked);
     if ui.is_rect_visible(rect) {
         let hov = resp.hovered();
         let fg = if locked {
@@ -1929,6 +1960,7 @@ fn session_pill_button(
     let galley = DemoApp::ellipsized(ui.painter(), name, font, theme::CREAM, label_max);
     let w = (galley.size().x + 36.0).clamp(62.0, max_w.max(62.0));
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, theme::CONTROL_H), egui::Sense::click());
+    accessibility::button(&resp, format!("Session {name}, save or open"));
     if ui.is_rect_visible(rect) {
         let hov = resp.hovered();
         let p = ui.painter();
@@ -1974,6 +2006,7 @@ fn paint_nav_more(ui: &egui::Ui, rect: Rect, active: bool, hov: bool) {
 #[allow(dead_code)]
 fn nav_more_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, active: bool) -> egui::Response {
     let resp = ui.interact(rect, id, egui::Sense::click());
+    accessibility::button(&resp, "More options");
     paint_nav_more(ui, rect, active, resp.hovered());
     if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
     resp
@@ -2098,6 +2131,8 @@ fn engine_info_buffer_row(ui: &mut egui::Ui, w: f32, shown_frames: u32, configur
         plus_id,
         if larger.is_some() { egui::Sense::click() } else { egui::Sense::hover() },
     );
+    accessibility::button(&minus_resp, "Decrease buffer size");
+    accessibility::button(&plus_resp, "Increase buffer size");
 
     let p = ui.painter();
     p.text(rect.left_center(), egui::Align2::LEFT_CENTER, "Buffer size", FontId::proportional(12.5), theme::CREAM_META);
@@ -2284,6 +2319,7 @@ fn make_unit(node: &Node) -> Unit {
             match plugin {
                 crate::control::MidiFxPlugin::Builtin { .. } => "midi fx · transpose".into(),
                 crate::control::MidiFxPlugin::Lv2 { .. } => "midi fx · lv2".into(),
+                crate::control::MidiFxPlugin::Clap { .. } => "midi fx · clap".into(),
             },
             vec![PortKind::Midi], vec![PortKind::Midi],
             vec![(Dir::In, 0, 0.30, "MIDI IN"), (Dir::Out, 0, 0.70, "MIDI OUT")],
@@ -2827,7 +2863,7 @@ enum BrowserAction {
     AddArp,
     AddMetronome,
     AddSystemAudio,
-    AddMidiFx(Option<String>, String),
+    AddMidiFx(crate::control::MidiFxPlugin, String),
     ShowType(PluginType),
     /// Star or unstar the plugin with this shelf key (#307).
     ToggleFavorite(String),
@@ -2869,7 +2905,7 @@ impl BrowserCard {
                     BuiltinAction::Dsp(kind) => effect(NodeKind::Dsp(kind.clone())),
                     BuiltinAction::Arp => vec![("Add MIDI strip", STRIP, BrowserAction::AddArp)],
                     BuiltinAction::MidiTranspose => {
-                        vec![("Add MIDI strip", STRIP, BrowserAction::AddMidiFx(None, "Transpose".into()))]
+                        vec![("Add MIDI strip", STRIP, BrowserAction::AddMidiFx(crate::control::MidiFxPlugin::Builtin { semis: 0 }, "Transpose".into()))]
                     }
                     BuiltinAction::SystemAudio => {
                         vec![("Add to rack", "capture other apps' PipeWire audio into Master out", BrowserAction::AddSystemAudio)]
@@ -2885,13 +2921,16 @@ impl BrowserCard {
                         ("Layer in rack", RIG, BrowserAction::AddInstrument(kind, name.clone())),
                     ],
                     PluginType::Effect | PluginType::Utility => effect(kind),
-                    PluginType::MidiFx => Vec::new(),
+                    PluginType::MidiFx => vec![("Add MIDI strip", STRIP, BrowserAction::AddMidiFx(
+                        crate::control::MidiFxPlugin::Clap { plugin_id: crate::control::ClapId::new(&p.id) },
+                        name.clone(),
+                    ))],
                 };
                 (clap_subtitle(p), p.id.clone(), None, actions)
             }
             Source::Clap(p) => {
                 let note = if e.ty() == PluginType::MidiFx {
-                    "CLAP MIDI effects not hostable yet"
+                    "Unsupported CLAP note effect identifier"
                 } else {
                     "CLAP audio effects not hostable yet"
                 };
@@ -2915,7 +2954,7 @@ impl BrowserCard {
             Source::Lv2(p) => {
                 let kind = NodeKind::Lv2 { uri: Lv2Uri::new(&p.uri) };
                 let actions = match e.ty() {
-                    PluginType::MidiFx => vec![("Add MIDI strip", STRIP, BrowserAction::AddMidiFx(Some(p.uri.clone()), name.clone()))],
+                    PluginType::MidiFx => vec![("Add MIDI strip", STRIP, BrowserAction::AddMidiFx(crate::control::MidiFxPlugin::Lv2 { uri: Lv2Uri::new(&p.uri) }, name.clone()))],
                     PluginType::Instrument => vec![
                         ("New rack", NEW_RIG, BrowserAction::NewLv2Rig(p.uri.clone(), name.clone())),
                         ("Layer in rack", RIG, BrowserAction::AddInstrument(kind, name.clone())),
@@ -5344,6 +5383,10 @@ impl DemoApp {
     /// every unit in its stacks and joint row.
     fn drop_unit(&mut self, unit: usize, drop: Vec2) {
         let Some(t) = self.drop_target(unit, drop) else { return };
+        self.place_unit(unit, t);
+    }
+
+    fn place_unit(&mut self, unit: usize, t: DropAt) {
         let (mut cols, joint) = self.cols_after(unit, t);
         cols.retain(|c| !c.is_empty());
         if cols == self.stack_cols && joint == self.joint_units { return; }
@@ -5559,6 +5602,7 @@ impl DemoApp {
         self.help_cols = vec![
             col("Play", &[
                 (&["Tab"], "flip the rack · front plays, back patches"),
+                (&["Ctrl", "K"], "keyboard navigation · Tab moves, Ctrl+1–9 views"),
                 (&["Space"], "start / stop song playback, or master when no track is assigned"),
                 (&["Shift", "T"], "tap tempo (or TAP on a metronome)"),
                 (&["Ctrl", "T"], "tuner overlay"),
@@ -7426,6 +7470,7 @@ impl DemoApp {
             NodeKind::Lv2 { uri } => UnitCompatKey::Lv2(uri.as_str().to_string()),
             NodeKind::MidiFx { plugin } => match plugin {
                 crate::control::MidiFxPlugin::Builtin { .. } => UnitCompatKey::MidiFxBuiltin,
+                crate::control::MidiFxPlugin::Clap { plugin_id } => UnitCompatKey::MidiFxClap(plugin_id.as_str().into()),
                 crate::control::MidiFxPlugin::Lv2 { uri } => UnitCompatKey::MidiFxLv2(uri.as_str().to_string()),
             },
         })
@@ -7467,6 +7512,13 @@ impl DemoApp {
                         if span > 1e-9 {
                             return ((c.default - c.min) / (c.max - c.min)).clamp(0.0, 1.0);
                         }
+                    }
+                }
+                if let NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Clap { plugin_id } } = &node.kind {
+                    if let Some(c) = crate::host::note_fx::cached(plugin_id.as_str())
+                        .and_then(|m| m.controls.into_iter().find(|c| c.id == p))
+                    {
+                        return c.normalized(c.default);
                     }
                 }
                 if let NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } } = &node.kind {
@@ -8284,7 +8336,9 @@ impl DemoApp {
         // stage scrolls instead of painting into a dock).
         let tight = rect.width() < 1000.0 || rect.height() < 560.0;
         let (margin, inner) = if tight { (8.0, Vec2::new(18.0, 14.0)) } else { (20.0, Vec2::new(32.0, 26.0)) };
-        let top = self.toolbar_top + margin;
+        // The rail and keyboard-navigation hint can change above a sheet
+        // while the rack layout (including toolbar_top) is intentionally idle.
+        let top = rect.top() + margin;
         let w = (rect.width() - 3.0 * margin).clamp(560.0, 1240.0).min((rect.width() - 2.0 * margin).max(200.0));
         let sheet = Rect::from_min_max(
             Pos2::new(rect.center().x - w / 2.0, top),
@@ -11051,8 +11105,7 @@ impl DemoApp {
                     }
                 } else {
                     // Palette word → the nearest of the strip palette.
-                    let names = ["teal", "amber", "rose", "sand", "violet", "cyan"];
-                    match names.iter().position(|n| raw.starts_with(n)) {
+                    match STRIP_COLOUR_NAMES.iter().position(|n| raw.starts_with(n)) {
                         Some(i) => Some(STRIP_PALETTE[i]),
                         None => return format!("set_strip_color: '{raw}' — use 0xRRGGBB, a palette name (teal, amber, rose, sand, violet, cyan) or none"),
                     }
@@ -11468,14 +11521,13 @@ impl DemoApp {
                     }),
                     "system_audio" => Some(NodeKind::SystemAudio),
                     "master_out" => Some(NodeKind::MasterOut),
-                    "midi_fx" | "midi-fx" => match (args.get("uri").and_then(|v| v.as_str()), args.get("plugin_id").and_then(|v| v.as_str())) {
-                        (Some(uri), _) => Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri: Lv2Uri::new(uri) } }),
-                        (None, Some(_)) => return "CLAP note effects are listed by list_midi_fx but cannot be hosted yet: use an LV2 MIDI plugin (uri) or the built-in transposer (no uri)".into(),
-                        (None, None) => {
-                            let semis = args.get("semis").and_then(|v| v.as_i64()).unwrap_or(0)
-                                .clamp(-(crate::engine::MIDIFX_SEMI_MAX as i64), crate::engine::MIDIFX_SEMI_MAX as i64) as i8;
-                            Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Builtin { semis } })
-                        }
+                    "midi_fx" | "midi-fx" => match crate::control::MidiFxPlugin::from_args(
+                        args.get("uri").and_then(|v| v.as_str()),
+                        args.get("plugin_id").and_then(|v| v.as_str()),
+                        args.get("semis").and_then(|v| v.as_i64()).unwrap_or(0),
+                    ) {
+                        Ok(plugin) => Some(NodeKind::MidiFx { plugin }),
+                        Err(e) => return e,
                     },
                     _ => None,
                 };
@@ -11509,6 +11561,15 @@ impl DemoApp {
                         }
                         if !self.plugins_lv2.iter().any(|p| p.uri == uri.as_str() && p.is_midi_fx) {
                             return format!("'{}' is not an installed LV2 MIDI plugin (see list_midi_fx)", uri.as_str());
+                        }
+                        true
+                    }
+                    Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Clap { plugin_id } }) => {
+                        if !self.plugin_lists_ready() {
+                            return "Waiting for the plugin catalogue. Try adding the MIDI effect again shortly.".into();
+                        }
+                        if !self.plugins_clap.iter().any(|p| p.id == plugin_id.as_str() && crate::host::is_note_effect(p)) {
+                            return format!("'{}' is not an installed CLAP note effect (see list_midi_fx)", plugin_id.as_str());
                         }
                         true
                     }
@@ -11552,7 +11613,7 @@ impl DemoApp {
                 serde_json::json!({
                     "builtin": [{"name": "Transpose", "add_with": "add_node kind=midi_fx (optionally semis)"}],
                     "lv2": lv2,
-                    "clap_not_hostable_yet": clap,
+                    "clap": clap,
                 }).to_string()
             }
             "list_channels" => {
@@ -11930,7 +11991,7 @@ impl DemoApp {
                             toggle_native_gui = true;
                         }
                         if let Some(err) = &self.plugin_window_error {
-                            ui.label(egui::RichText::new(err).size(11.5).color(theme::ACCENT));
+                            ui.label(egui::RichText::new(err).size(11.5).color(theme::ACCENT_BRIGHT));
                         }
                         ui.separator();
                     }
@@ -12628,7 +12689,8 @@ impl DemoApp {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            dbl_clicked = resp.double_clicked();
+            accessibility::button(&resp, format!("Rename MIDI input {}", src.name));
+            dbl_clicked = resp.double_clicked() || accessibility::key_click(&resp);
             resp.on_hover_text(tip);
         }
         let p = ui.painter();
@@ -12822,7 +12884,9 @@ impl DemoApp {
                 }
                 for &s in &sinks {
                     let on = self.matrix_cell_on(s, *row);
+                    let label = format!("{} to {}", src.name, self.units[s].name);
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(68.0, 32.0), egui::Sense::click());
+                    accessibility::toggle_info(&resp, &label, on);
                     let p = ui.painter();
                     let cell = rect.shrink(3.0);
                     let node = self.units[s].node_id;
@@ -12865,7 +12929,7 @@ impl DemoApp {
                         }
                     }
                     if resp.clicked() { toggles.push((s, *row, !on)); }
-                    if resp.secondary_clicked() && row.source().is_some() {
+                    if (resp.secondary_clicked() || accessibility::context_menu(&resp)) && row.source().is_some() {
                         edit_requests.push((s, *row));
                     }
                 }
@@ -13038,6 +13102,7 @@ impl DemoApp {
             for (key, _) in &ports {
                 let on = wired.contains(key);
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(68.0, 32.0), egui::Sense::click());
+                accessibility::toggle_info(&resp, &format!("Send MIDI clock to {key}"), on);
                 let cell = rect.shrink(3.0);
                 if on {
                     let (fill, txt) = if cfg.enabled {
@@ -13157,6 +13222,11 @@ impl DemoApp {
                         .into_iter()
                         .map(|c| (c.index as u32, c.name))
                         .collect()
+                }
+                Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Clap { plugin_id } }) => {
+                    crate::host::note_fx::cached(plugin_id.as_str()).map(|m|
+                        m.controls.into_iter().map(|c| (c.id, c.name)).collect()
+                    ).unwrap_or_default()
                 }
                 Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Builtin { .. } }) => {
                     vec![(crate::engine::P_MIDIFX_SEMI, "Transpose".into())]
@@ -13327,6 +13397,14 @@ impl DemoApp {
                 "summary": "Tempo-synced arpeggiator and chord generator (also configurable via set_arp).",
             }),
             NodeKind::MidiFx { plugin } => match plugin {
+                crate::control::MidiFxPlugin::Clap { plugin_id } => {
+                    let info = self.plugins_clap.iter().find(|p| p.id == plugin_id.as_str());
+                    serde_json::json!({
+                        "name": info.map(|p| p.name.as_str()).unwrap_or(unit_name.as_str()),
+                        "unit": unit_name, "format": "clap", "kind": "midi_fx",
+                        "plugin_id": plugin_id.as_str(), "vendor": info.map(|p| p.vendor.as_str()),
+                    })
+                }
                 crate::control::MidiFxPlugin::Builtin { .. } => serde_json::json!({
                     "name": "MIDI Transpose",
                     "unit": unit_name,
@@ -13534,28 +13612,8 @@ impl DemoApp {
                 }
             }
 
-            Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
-                let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_else(|| {
-                    crate::lv2::control_descs_cached(uri.as_str())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|c| crate::lv2::Lv2ControlInfo {
-                            index: c.index,
-                            port_index: c.index,
-                            symbol: c.symbol,
-                            name: c.name,
-                            min: c.min,
-                            max: c.max,
-                            default: c.default,
-                            unit: String::new(),
-                            toggled: false,
-                            integer: false,
-                            logarithmic: false,
-                            enumeration: false,
-                            scale_points: Vec::new(),
-                        })
-                        .collect()
-                });
+            Some(ref kind) if let Some(ports) = kind.knob_ports() => {
+                let infos = ports.infos_cached();
                 total = infos.len();
                 for info in &infos {
                     let def_norm = crate::lv2::lv2_native_to_norm(info, info.default);
@@ -14131,8 +14189,8 @@ impl DemoApp {
                 }).to_string()
             }
 
-            Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
-                let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_default();
+            Some(ref kind) if let Some(ports) = kind.knob_ports() => {
+                let infos = ports.infos_cached();
                 let found = if let Some(pid) = param_id {
                     infos.iter().find(|i| i.index as u32 == pid).cloned()
                 } else if let Some(name) = param_name {
@@ -14150,7 +14208,7 @@ impl DemoApp {
                     let before_text = crate::lv2::format_lv2_control_value(&info, before_native);
                     let new_native = if let Some(txt) = text_arg {
                         let Some(v) = crate::lv2::parse_lv2_control_text(&info, txt) else {
-                            return format!("error: could not parse '{txt}' for LV2 control '{}' ({}..{} {})", info.name, info.min, info.max, info.unit);
+                            return format!("error: could not parse '{txt}' for control '{}' ({}..{} {})", info.name, info.min, info.max, info.unit);
                         };
                         v
                     } else if let Some(n) = norm_arg {
@@ -14258,7 +14316,7 @@ impl DemoApp {
                             "target": "knob",
                         }).to_string()
                     } else {
-                        format!("error: LV2 parameter '{}' not found on {unit_name} (call list_params to inspect)", param_name.unwrap_or(""))
+                        format!("error: parameter '{}' not found on {unit_name} (call list_params to inspect)", param_name.unwrap_or(""))
                     }
                 }
             }
@@ -14454,8 +14512,8 @@ impl DemoApp {
                 }
             }
 
-            Some(NodeKind::Lv2 { uri }) | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
-                let infos = crate::lv2::control_infos_cached(uri.as_str()).unwrap_or_default();
+            Some(ref kind) if let Some(ports) = kind.knob_ports() => {
+                let infos = ports.infos_cached();
                 for info in &infos {
                     if !words.is_empty() {
                         let hay = format!("{} {}", info.name, info.symbol).to_lowercase();
@@ -14646,7 +14704,7 @@ impl DemoApp {
     pub(super) fn instrument_learn_ui(&mut self, ui: &egui::Ui, resp: &egui::Response, mark: Rect, dest: Option<CcDest>) {
         let Some(dest) = dest else { return };
         self.kb_learn_rects.push((dest, resp.rect));
-        if resp.secondary_clicked() {
+        if resp.secondary_clicked() || accessibility::context_menu(resp) {
             self.cc_right_click_from(dest, resp.interact_pointer_pos().unwrap_or(mark.center()), true);
         }
         self.paint_instrument_learn(ui, mark, dest);
@@ -14659,7 +14717,7 @@ impl DemoApp {
         let Some(dest) = dest else { return };
         self.kb_learn_rects.push((dest, mark));
         for r in resps {
-            if r.secondary_clicked() {
+            if r.secondary_clicked() || accessibility::context_menu(r) {
                 self.cc_right_click_from(dest, r.interact_pointer_pos().unwrap_or(mark.center()), true);
                 break;
             }
@@ -14674,7 +14732,7 @@ impl DemoApp {
     fn mixer_learn_ui(&mut self, ui: &egui::Ui, resp: &egui::Response, mark: Rect, dest: Option<CcDest>) {
         let Some(dest) = dest else { return };
         self.mixer_learn_rects.push((dest, resp.rect));
-        if resp.secondary_clicked() {
+        if resp.secondary_clicked() || accessibility::context_menu(resp) {
             self.cc_right_click(dest, resp.interact_pointer_pos().unwrap_or(mark.center()));
         }
         let (node, param, target) = dest;
@@ -15383,7 +15441,7 @@ impl DemoApp {
                         ui.add(egui::Label::new(egui::RichText::new(pname).size(12.0).color(theme::INK)).truncate());
                     },
                 );
-                if theme::chip_button(ui, "×", false).on_hover_text("remove this CC binding").clicked() {
+                if theme::chip_button(ui, "×", false).accessible_name("Remove this MIDI binding").on_hover_text("remove this CC binding").clicked() {
                     remove_ccs.push((m.cc, m.target));
                 }
             });
@@ -15815,7 +15873,11 @@ impl DemoApp {
             NodeKind::Dsp(_) | NodeKind::Arp | NodeKind::SystemAudio => Some((sentence_case(&u.name), "built-in")),
             NodeKind::MidiFx { plugin } => Some((
                 sentence_case(&u.name),
-                if matches!(plugin, crate::control::MidiFxPlugin::Lv2 { .. }) { "LV2" } else { "built-in" },
+                match plugin {
+                    crate::control::MidiFxPlugin::Clap { .. } => "CLAP",
+                    crate::control::MidiFxPlugin::Lv2 { .. } => "LV2",
+                    crate::control::MidiFxPlugin::Builtin { .. } => "built-in",
+                },
             )),
             NodeKind::AudioIn { .. } | NodeKind::Keys | NodeKind::MasterOut => None,
         }
@@ -16067,6 +16129,7 @@ impl DemoApp {
                                         let add_w = (body_w - presets_w - 6.0).max(56.0);
                                         if rig_count < Self::MAX_RIGS {
                                             let (ar, aresp) = ui.allocate_exact_size(egui::vec2(add_w, 26.0), egui::Sense::click());
+                                            accessibility::button(&aresp, "Add rack");
                                             let hov = aresp.hovered();
                                             let fill = if hov { theme::alpha(theme::ACCENT, 0.16) } else { theme::DARK_PANEL_HI };
                                             let stroke = if hov { theme::ACCENT } else { theme::mix(theme::HAIRLINE, theme::ACCENT, 0.45) };
@@ -16165,6 +16228,8 @@ impl DemoApp {
                                                     let body_resp = ui.interact(body_rect, egui::Id::unique(("nav_rig", r_idx)), egui::Sense::click());
                                                     let menu_open_here = self.nav_rig_menu.is_some_and(|(mr, _)| mr == r_idx);
                                                     let more_resp = ui.interact(more_rect, egui::Id::unique(("nav_rig_more", r_idx)), egui::Sense::click());
+                                                    accessibility::button(&body_resp, name);
+                                                    accessibility::button(&more_resp, format!("{name} options"));
                                                     if more_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                                                     let hov = body_resp.hovered() || more_resp.hovered();
                                                     if body_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
@@ -16240,7 +16305,7 @@ impl DemoApp {
                                                         }
                                                     } else if body_resp.double_clicked() {
                                                         rename_rig = Some((r_idx, name.clone()));
-                                                    } else if body_resp.secondary_clicked() {
+                                                    } else if body_resp.secondary_clicked() || accessibility::context_menu(&body_resp) {
                                                         open_rig_menu = Some((r_idx, Pos2::new(more_rect.right() + 4.0, more_rect.top())));
                                                     } else if body_resp.clicked() {
                                                         jump = Some(row.clone());
@@ -16260,6 +16325,8 @@ impl DemoApp {
                                                     };
                                                     let chev_resp = chev_rect.map(|cr| ui.interact(cr, egui::Id::unique(("nav_chev", *node)), egui::Sense::click()));
                                                     let body_resp = ui.interact(body_rect, egui::Id::unique(("nav_chan", *node)), egui::Sense::click());
+                                                    accessibility::button(&body_resp, label);
+                                                    if let Some(r) = &chev_resp { accessibility::button(r, format!("Toggle {label} plugins")); }
                                                     let chev_hov = chev_resp.as_ref().is_some_and(|r| r.hovered());
                                                     let row_hov = body_resp.hovered() || chev_hov;
                                                     if row_hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
@@ -16318,6 +16385,7 @@ impl DemoApp {
                                                     );
                                                     let rect = Rect::from_min_max(Pos2::new(slot.left() + 18.0, slot.top()), slot.max);
                                                     let resp = ui.interact(rect, egui::Id::unique(("nav_plug", *owner, *node)), egui::Sense::click());
+                                                    accessibility::button(&resp, label);
                                                     let hov = resp.hovered();
                                                     if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                                                     let fill = if hov { theme::DARK_PANEL_HI } else { theme::PAPER_SINK };
@@ -16369,6 +16437,7 @@ impl DemoApp {
                                                     self.channel_plugins(bu)
                                                 };
                                                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 25.0), egui::Sense::click());
+                                                accessibility::button(&resp, &blabel);
                                                 let hov = resp.hovered();
                                                 if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                                                 let fill = if hov { theme::mix(theme::DARK_PANEL_HI, theme::CREAM, 0.06) } else { theme::DARK_PANEL_HI };
@@ -16385,6 +16454,7 @@ impl DemoApp {
                                                     let (slot, _) = ui.allocate_exact_size(egui::vec2(row_w, 21.0), egui::Sense::hover());
                                                     let prect = Rect::from_min_max(Pos2::new(slot.left() + 12.0, slot.top()), slot.max);
                                                     let presp = ui.interact(prect, egui::Id::unique(("nav_aux_plug", bnode, pnode)), egui::Sense::click());
+                                                    accessibility::button(&presp, &plabel);
                                                     if presp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                                                     ui.painter().rect_filled(prect, theme::RADIUS_CONTROL, if presp.hovered() { theme::DARK_PANEL_HI } else { theme::PAPER_SINK });
                                                     ui.painter().rect_stroke(prect, theme::RADIUS_CONTROL, Stroke::new(1.0, theme::HAIRLINE), egui::StrokeKind::Inside);
@@ -16495,11 +16565,11 @@ impl DemoApp {
                                                             ui.spacing_mut().item_spacing.x = 4.0;
                                                             match confirm_match.as_ref() {
                                                                 Some(SessionConfirm::Delete(n)) if n == name => {
-                                                                    if theme::chip_button(ui, "×", false).clicked() { self.confirm_session = None; }
+                                                                    if theme::chip_button(ui, "×", false).accessible_name("Cancel").clicked() { self.confirm_session = None; }
                                                                     if theme::danger_button(ui, "Delete", true).clicked() { delete_session = Some(name.clone()); }
                                                                 }
                                                                 Some(SessionConfirm::Overwrite(n)) if n == name => {
-                                                                    if theme::chip_button(ui, "×", false).clicked() { self.confirm_session = None; }
+                                                                    if theme::chip_button(ui, "×", false).accessible_name("Cancel").clicked() { self.confirm_session = None; }
                                                                     if theme::danger_button(ui, "Replace", true).clicked() { overwrite_session = Some(name.clone()); }
                                                                 }
                                                                 _ => {
@@ -16551,6 +16621,7 @@ impl DemoApp {
                                                 ui.painter().rect_filled(sr, theme::RADIUS_CONTROL, if hov { theme::alpha(theme::ACCENT, 0.16) } else { theme::DARK_PANEL_HI });
                                                 ui.painter().rect_stroke(sr, theme::RADIUS_CONTROL, Stroke::new(1.0, if hov { theme::ACCENT } else { theme::mix(theme::HAIRLINE, theme::ACCENT, 0.48) }), egui::StrokeKind::Inside);
                                                 let save_lbl = format!("Save rack {} · {}…", active_rig + 1, active_rig_name);
+                                                accessibility::button(&sresp, &save_lbl);
                                                 let g = Self::ellipsized(ui.painter(), &save_lbl, theme::medium_font(11.0), theme::CREAM, (sr.width() - 10.0).max(16.0));
                                                 ui.painter().galley(sr.center() - g.size() * 0.5, g, theme::CREAM);
                                                 if hov { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
@@ -16787,6 +16858,7 @@ impl DemoApp {
                     let mut menu_row = |ui: &mut egui::Ui, label: &str, danger: bool, enabled: bool| -> bool {
                         let w = ui.available_width();
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, label));
                         let hov = enabled && resp.hovered();
                         if hov {
                             ui.painter().rect_filled(r, 2.0, if danger { theme::DANGER_BG } else { theme::DARK_PANEL_HI });
@@ -17000,7 +17072,7 @@ impl DemoApp {
                                                         if theme::danger_button(ui, "Overwrite", true).clicked() { overwrite_session = Some(name.clone()); }
                                                     }
                                                     _ => {
-                                                        if theme::danger_button(ui, "×", false).on_hover_text(format!("delete '{name}'")).clicked() {
+                                                        if theme::danger_button(ui, "×", false).accessible_name(format!("Delete {name}")).on_hover_text(format!("delete '{name}'")).clicked() {
                                                             self.confirm_session = Some(SessionConfirm::Delete(name.clone()));
                                                         }
                                                         if theme::chip_button(ui, if is_open { "Open" } else { "Load" }, false).clicked() {
@@ -17595,7 +17667,7 @@ impl DemoApp {
             ui.label(egui::RichText::new("Rename rack").font(theme::medium_font(16.0)).color(theme::INK));
             ui.add_space(8.0);
             let edit = Self::recessed_input_with(ui, &mut text, 284.0, "Rack name…", Some("rename_rig_text"), Some(24));
-            if !edit.has_focus() && !edit.lost_focus() { edit.request_focus(); }
+            accessibility::focus_on_open(&edit);
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { decision = Some(true); }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -17893,7 +17965,7 @@ impl DemoApp {
             ui.label(egui::RichText::new("Saves its units, cables, knobs, sounds, MIDI routes and mix. Load it again with Load rack….").size(12.5).color(theme::INK_2));
             ui.add_space(8.0);
             let edit = Self::recessed_input_with(ui, &mut text, 304.0, "Name of the saved rack…", Some("save_rig_text"), Some(48));
-            if !edit.has_focus() && !edit.lost_focus() { edit.request_focus(); }
+            accessibility::focus_on_open(&edit);
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { decision = Some(true); }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -18056,6 +18128,7 @@ impl DemoApp {
     ) -> CardAction {
         const H: f32 = 96.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, H), egui::Sense::click());
+        accessibility::button(&resp, format!("Load rack {}", r.name));
         let hot = resp.hovered();
         let p = ui.painter().clone();
         p.rect(
@@ -18103,7 +18176,7 @@ impl DemoApp {
                 act = CardAction::Load;
             }
         }
-        if act == CardAction::None && resp.double_clicked() {
+        if act == CardAction::None && (resp.double_clicked() || accessibility::key_click(&resp)) {
             act = CardAction::Load;
         }
         act
@@ -18114,6 +18187,7 @@ impl DemoApp {
     fn load_target_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
         let w = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
         let hot = resp.hovered();
         let fill = if selected || hot { theme::DARK_PANEL_HI } else { theme::DARK_PANEL };
         let stroke = if selected { theme::MUTED } else { theme::HAIRLINE };
@@ -18216,6 +18290,10 @@ impl DemoApp {
                 };
                 let right_w = 26.0 /* settings */ + gap + dsp.width + gap
                     + agent_w + right_sep_w + dock_w + 8.0;
+                // At high display scales keep the six workspace tabs at
+                // their normal hit size and wrap the device/status group.
+                let wrap_status = ui.available_width() < view_w + right_w + 140.0;
+                let right_w = if wrap_status { 0.0 } else { right_w };
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), ROW_H),
@@ -18242,7 +18320,7 @@ impl DemoApp {
                         nav_separator(ui);
 
                         let rt = rail_toggle_button(ui, self.nav_open)
-                            .on_hover_text("Left rail: racks, channels & session library · key Q");
+                            .on_hover_text("Left rail · Q   Keyboard navigation · Ctrl+K");
                         self.rail_toggle_rect = rt.rect;
                         if rt.clicked() {
                             self.nav_open = !self.nav_open;
@@ -18349,6 +18427,9 @@ impl DemoApp {
                             let prev_resp = ui.interact(prev_rect, ui.scope_id().with("sl_prev"), egui::Sense::click());
                             let mid_resp = ui.interact(mid_rect, ui.scope_id().with("sl_mid"), egui::Sense::click());
                             let next_resp = ui.interact(next_rect, ui.scope_id().with("sl_next"), egui::Sense::click());
+                            accessibility::button(&prev_resp, "Previous part");
+                            accessibility::button(&mid_resp, format!("Open setlist, {label}"));
+                            accessibility::button(&next_resp, "Next part");
 
                             if ui.is_rect_visible(tray_rect) {
                                 let p = ui.painter();
@@ -18403,6 +18484,16 @@ impl DemoApp {
                             }
                         }
 
+                        let nav_label = "Navigate  Ctrl+K";
+                        if ui.available_width() - right_w > theme::chip_button_width(ui, nav_label) + 16.0 {
+                            if theme::chip_button(ui, nav_label, accessibility::enabled(ui.ctx()))
+                                .on_hover_text("Keyboard navigation · Tab or Shift+Tab moves focus, Enter activates")
+                                .clicked()
+                            {
+                                accessibility::toggle(ui.ctx());
+                            }
+                        }
+
                         // Info line (I toggles): fits in the middle slack, else moves to hint footer
                         let slack = ui.available_width() - right_w;
                         self.info_in_hint = self.show_stats && slack < 140.0;
@@ -18417,7 +18508,13 @@ impl DemoApp {
                         }
 
                         // ── Zone 3 (Right): Settings ⚙ ← DSP | Demo/Agent | Dock ──
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut status = egui::UiBuilder::new().layout(egui::Layout::right_to_left(egui::Align::Center));
+                        if wrap_status {
+                            let bar = ui.max_rect();
+                            status = status.max_rect(Rect::from_min_size(bar.left_bottom() + egui::vec2(0.0, gap),
+                                egui::vec2(bar.width(), ROW_H)));
+                        }
+                        ui.scope_builder(status, |ui| {
                             ui.spacing_mut().item_spacing.x = gap;
 
                             let gear = settings_icon_button(ui, self.stage_view == StageView::Settings)
@@ -18506,7 +18603,7 @@ impl DemoApp {
                 if let Some(limit) = char_limit {
                     ed = ed.char_limit(limit);
                 }
-                ui.add(ed)
+                ui.add(ed).accessible_name(hint)
             })
             .inner
     }
@@ -18973,16 +19070,16 @@ impl DemoApp {
                                                     *remove_song = Some(si);
                                                     *confirm_remove_song = None;
                                                 }
-                                            } else if theme::ghost_icon_chip(ui, "×", false).on_hover_text("Remove song").clicked() {
+                                            } else if theme::ghost_icon_chip(ui, "×", false).accessible_name("Remove song").on_hover_text("Remove song").clicked() {
                                                 *confirm_remove_song = Some(si);
                                             }
-                                            if si + 1 < count && theme::ghost_icon_chip(ui, "↓", false).on_hover_text("Move down").clicked() {
+                                            if si + 1 < count && theme::ghost_icon_chip(ui, "↓", false).accessible_name("Move song down").on_hover_text("Move down").clicked() {
                                                 *move_song = Some((si, si + 1));
                                             }
-                                            if si > 0 && theme::ghost_icon_chip(ui, "↑", false).on_hover_text("Move up").clicked() {
+                                            if si > 0 && theme::ghost_icon_chip(ui, "↑", false).accessible_name("Move song up").on_hover_text("Move up").clicked() {
                                                 *move_song = Some((si, si - 1));
                                             }
-                                            if theme::live_toggle_chip(ui, "▶", is_live).on_hover_text("Play song (part 1)").clicked() {
+                                            if theme::live_toggle_chip(ui, "▶", is_live).accessible_name("Play song from part one").on_hover_text("Play song (part 1)").clicked() {
                                                 *jump_to = Some((si, 0));
                                             }
                                             let meta = {
@@ -19017,6 +19114,7 @@ impl DemoApp {
                                                     );
                                                 },
                                             ).response.interact(egui::Sense::click());
+                                        accessibility::button(&r, format!("Edit song {title}"));
                                             if r.clicked() {
                                                 *edit_song = Some(si);
                                                 *confirm_remove_song = None;
@@ -19309,14 +19407,14 @@ impl DemoApp {
                                                             *remove_part = Some((si, pi));
                                                             *confirm_remove_part = None;
                                                         }
-                                                    } else if theme::ghost_icon_chip(ui, "×", false).on_hover_text("Remove part").clicked() {
+                                                    } else if theme::ghost_icon_chip(ui, "×", false).accessible_name("Remove part").on_hover_text("Remove part").clicked() {
                                                         *confirm_remove_part = Some((si, pi));
                                                     }
                                                 }
-                                                if pi + 1 < part_count && theme::ghost_icon_chip(ui, "↓", false).on_hover_text("Move part down").clicked() {
+                                                if pi + 1 < part_count && theme::ghost_icon_chip(ui, "↓", false).accessible_name("Move part down").on_hover_text("Move part down").clicked() {
                                                     *move_part = Some((si, pi, pi + 1));
                                                 }
-                                                if pi > 0 && theme::ghost_icon_chip(ui, "↑", false).on_hover_text("Move part up").clicked() {
+                                                if pi > 0 && theme::ghost_icon_chip(ui, "↑", false).accessible_name("Move part up").on_hover_text("Move part up").clicked() {
                                                     *move_part = Some((si, pi, pi - 1));
                                                 }
                                                 if theme::chip_button(ui, "Dup", false).on_hover_text("Duplicate part").clicked() {
@@ -20372,14 +20470,8 @@ impl DemoApp {
         }
     }
 
-    /// Add a MIDI strip (LV2 MIDI plugin, or the built-in transposer when
-    /// `uri` is None) to the active rig: inserts it between the rig's Keys and
-    /// its instruments (`Graph::wire_midi_fx`).
-    fn add_midi_fx_to_active_rig(&mut self, uri: Option<&str>, name: &str) {
-        let plugin = match uri {
-            Some(u) => crate::control::MidiFxPlugin::Lv2 { uri: Lv2Uri::new(u) },
-            None => crate::control::MidiFxPlugin::Builtin { semis: 0 },
-        };
+    /// Insert a MIDI strip between the active rack's Keys and instruments.
+    fn add_midi_fx_to_active_rig(&mut self, plugin: crate::control::MidiFxPlugin, name: &str) {
         if let Some(bus) = &self.bus {
             let _ = bus.lock().unwrap().send(Command::AddNode {
                 kind: NodeKind::MidiFx { plugin },
@@ -21234,6 +21326,7 @@ impl DemoApp {
             for &p in pages {
                 let on = self.settings_page == p;
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 44.0), egui::Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, p.label()));
                 let hov = resp.hovered();
                 let fill = if on {
                     theme::DARK_PANEL_HI
@@ -21286,6 +21379,7 @@ impl DemoApp {
             for &p in pages {
                 let on = self.settings_page == p;
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(seg_w(ui, p), 26.0), egui::Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, p.label()));
                 let hov = resp.hovered();
                 let (fill, stroke, txt) = if on {
                     (theme::DARK_PANEL_HI, Some(theme::HAIRLINE), theme::INK)
@@ -21327,7 +21421,7 @@ impl DemoApp {
                 group(ui, &SettingsPage::AGENT, true);
             });
         } else {
-            ui.horizontal(|ui| group(ui, &SettingsPage::APP, false));
+            ui.horizontal_wrapped(|ui| group(ui, &SettingsPage::APP, false));
             ui.add_space(4.0);
             ui.horizontal(|ui| group(ui, &SettingsPage::AGENT, true));
         }
@@ -22268,16 +22362,20 @@ impl DemoApp {
                 self.kb_header(ui, surface, target);
                 ui.add_space(4.0);
                 // --- the surface's control deck ------------------------------
-                deck_rect = ui.allocate_ui_with_layout(
+                let mut deck = |ui: &mut egui::Ui| ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), deck_h),
                     egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        match surface {
-                            Surface::Keys => self.kb_deck_keys(ui, target, deck_h, &mut strip),
-                            Surface::Pads => self.kb_deck_drums(ui, target, deck_h, &mut strip),
-                        }
+                    |ui| match surface {
+                        Surface::Keys => self.kb_deck_keys(ui, target, deck_h, &mut strip),
+                        Surface::Pads => self.kb_deck_drums(ui, target, deck_h, &mut strip),
                     },
                 ).response.rect;
+                deck_rect = if ui.available_width() < 740.0 {
+                    egui::ScrollArea::horizontal().id_salt("keyboard_controls")
+                        .auto_shrink([false, true]).show(ui, &mut deck).inner_rect
+                } else {
+                    deck(ui)
+                };
                 ui.add_space(4.0);
                 // --- cheekblock + keybed / pads ------------------------------
                 let bed_h = ui.available_height().max(48.0);
@@ -22342,7 +22440,7 @@ impl DemoApp {
                     self.set_rig_mark(rig, next_mark);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::chip_button(ui, "×", false).on_hover_text("hide the keyboard (V)").clicked() {
+                    if theme::chip_button(ui, "×", false).accessible_name("Hide the keyboard").on_hover_text("hide the keyboard (V)").clicked() {
                         self.release_kb_drag_note();
                         self.dock = DockView::None;
                     }
@@ -22352,11 +22450,11 @@ impl DemoApp {
                         .font(theme::medium_font(12.5))
                         .color(if chord.is_some() { theme::LIVE_TEAL } else { theme::MUTED }));
                     ui.add_space(8.0);
-                    if theme::chip_button(ui, "+", false).on_hover_text("octave up").clicked() {
+                    if theme::chip_button(ui, "+", false).accessible_name("Octave up").on_hover_text("octave up").clicked() {
                         self.octave = (self.octave + 1).min(7);
                     }
                     ui.label(egui::RichText::new(format!("C{octave}")).size(11.5).color(theme::INK_2));
-                    if theme::chip_button(ui, "−", false).on_hover_text("octave down").clicked() {
+                    if theme::chip_button(ui, "−", false).accessible_name("Octave down").on_hover_text("octave down").clicked() {
                         self.octave = self.octave.saturating_sub(1).max(1);
                     }
                     if ui.available_width() > 130.0 {
@@ -22382,6 +22480,7 @@ impl DemoApp {
         let base = 12 * (self.octave as usize + 1); // the laptop keys' lowest note
         let scale = self.keys_unit.and_then(|k| self.keys_scale(k));
         let bed_resp = ui.interact(area, egui::Id::NULL.with("kb_bed"), egui::Sense::click_and_drag());
+        bed_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, "Piano, play with the letter keys"));
         let bed = area;
         let folded = self.kb_scale_fold && scale.is_some();
         let fold_keys: Vec<crate::keyboard::FoldedKey> = if folded {
@@ -22416,13 +22515,13 @@ impl DemoApp {
                     else { Self::KB_KEY };
                 painter.rect_filled(kr, 2.0, fill);
                 painter.rect_stroke(kr, 2.0, Stroke::new(1.0, BLACK), egui::StrokeKind::Inside);
-                let ink = if is_lit { BLACK } else { theme::MUTED };
+                let ink = if is_lit { BLACK } else { theme::KEY_INK };
                 if kr.width() >= 34.0 {
                     painter.text(Pos2::new(kr.center().x, kr.top() + 10.0), egui::Align2::CENTER_TOP,
                         &k.note_label, FontId::proportional(8.5), ink);
                 }
                 painter.text(Pos2::new(kr.center().x, kr.bottom() - 9.0), egui::Align2::CENTER_CENTER,
-                    k.degree, theme::medium_font(10.5), if is_lit { BLACK } else if k.is_root { theme::LIVE_TEAL_DEEP } else { theme::INK_2 });
+                    k.degree, theme::medium_font(10.5), ink);
             }
         } else {
             let dim = |semi: usize| -> bool {
@@ -22436,7 +22535,7 @@ impl DemoApp {
                 let semi = Self::dock_white_semi(wi);
                 let fill = if lit(semi) { theme::ACCENT }
                     else if sus(semi) { theme::LIVE_TEAL }
-                    else if dim(semi) { mix(key_fill, theme::PAPER, 0.62) }
+                    else if dim(semi) { mix(key_fill, theme::PAPER, 0.44) }
                     else { key_fill };
                 painter.rect_filled(kr, radius, fill);
                 if kr.height() >= Self::KB_SHADED_KEY_H {
@@ -22454,7 +22553,7 @@ impl DemoApp {
                 if semi % 12 == 0 && kr.width() >= 28.0 && kr.height() >= 54.0 {
                     let oct = (base + semi) as i32 / 12 - 1;
                     painter.text(Pos2::new(kr.center().x, kr.bottom() - 8.0), egui::Align2::CENTER_CENTER,
-                        format!("C{oct}"), FontId::proportional(9.0), if lit(semi) { BLACK } else { theme::MUTED });
+                        format!("C{oct}"), FontId::proportional(9.0), if lit(semi) || dim(semi) || sus(semi) { theme::PAPER_SINK } else { theme::KEY_INK });
                 }
             }
             for oct in 0..Self::dock_octaves(bed) {
@@ -22584,7 +22683,7 @@ impl DemoApp {
     }
 
     /// Matte white key fill for the docked keyboard.
-    const KB_KEY: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xE6);
+    const KB_KEY: Color32 = theme::KEY_IVORY;
     /// White keys at least this tall are shaded as solid keys; short keys stay flat.
     const KB_SHADED_KEY_H: f32 = 84.0;
 
@@ -22769,7 +22868,7 @@ impl DemoApp {
         let vel = self.kb_vel();
         let (track, resp) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::click_and_drag());
         let resp = resp.on_hover_text("note velocity of the on-screen keys and laptop keys");
-        let mut vel_new = vel;
+        let mut vel_new = accessibility::adjust(&resp, "Key velocity", vel, 0.0, 1.0, 0.01).unwrap_or(vel);
         if resp.dragged() || resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 vel_new = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
@@ -22848,7 +22947,7 @@ impl DemoApp {
         let out = if resp.dragged() {
             Some((value - resp.drag_delta().y / 120.0).clamp(0.0, 1.0))
         } else {
-            None
+            accessibility::adjust(&resp, label, value, 0.0, 1.0, 0.01)
         };
         let p = ui.painter();
         let c = Pos2::new(rect.center().x, rect.top() + (h - 14.0) * 0.5);
@@ -22916,8 +23015,12 @@ impl DemoApp {
             );
             let resp = ui.interact(rect, egui::Id::NULL.with(("kb_drum_pad", pad.note)), egui::Sense::click_and_drag())
                 .on_hover_text(format!("{} (MIDI {}): click to trigger; center = loud, rim = soft", pad.label, pad.note));
-            // A drum sounds when it is struck: on the press, not the release.
-            if Self::struck(ui, &resp) {
+            accessibility::button(&resp, pad.label);
+            // A pointer hit fires on press. Space, Enter and the accessible
+            // action use a fixed velocity and never look at the cursor.
+            if accessibility::key_click(&resp) {
+                self.kb_hit_drum(pad.note, self.kb_vel());
+            } else if Self::struck(ui, &resp) {
                 let vel = if self.kb_pad_vel {
                     ui.input(|i| i.pointer.interact_pos()).map_or(0.9, |pos| {
                         let nx = (pos.x - rect.left()) / rect.width().max(1.0);
@@ -22992,6 +23095,7 @@ impl DemoApp {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(size * if deck_h > 120.0 { 1.6 } else { 1.0 }, size), egui::Sense::click_and_drag());
             let resp = resp.on_hover_text(format!("X: {} · Y: {}", mains[0].0, mains[1].0));
             let (mut nx, mut ny) = (mains[0].1, mains[1].1);
+            accessibility::xy_pad(&resp, &mains[0].0, &mains[1].0, &mut nx, &mut ny);
             if resp.dragged() || resp.clicked() {
                 if let Some(p) = resp.interact_pointer_pos() {
                     nx = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -23235,6 +23339,14 @@ impl DemoApp {
     /// quantized MIDI value moves. Returns the value to draw.
     fn kb_wheel_drive(&mut self, resp: &egui::Response, track: Rect, spring: bool) -> f32 {
         let mut value = if spring { self.kb_bend } else { self.kb_mod };
+        let (name, min) = if spring { ("Pitch bend", -1.0) } else { ("Modulation", 0.0) };
+        if let Some(next) = accessibility::adjust(resp, name, value, min, 1.0, 0.05) {
+            value = next;
+        } else if spring && (resp.lost_focus() || (resp.has_focus() && resp.ctx.input(|i|
+            [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End]
+                .iter().any(|&k| i.key_released(k))))) {
+            value = 0.0;
+        }
         if resp.dragged() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let t = ((track.bottom() - pos.y) / track.height()).clamp(0.0, 1.0);
@@ -23487,6 +23599,9 @@ impl DemoApp {
                 Some(NodeKind::Lv2 { uri })
                 | Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => {
                     crate::lv2::main_controls_cached(uri.as_str())
+                }
+                Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Clap { plugin_id } }) => {
+                    crate::host::note_fx::cached(plugin_id.as_str())
                 }
                 _ => None,
             },
@@ -23763,7 +23878,7 @@ impl DemoApp {
                 _ => None,
             }
         };
-        if !is_clap && lv2_uri.is_none() {
+        if !is_clap && self.base_graph.node(node_id).and_then(|n| n.kind.knob_ports()).is_none() {
             return;
         }
         let bound = self.midi_bound_plugin_params(node_id, is_clap);
@@ -24537,6 +24652,110 @@ impl DemoApp {
         Some(MetroActionRects { tap, count_in, sig, compact })
     }
 
+    /// Handle a face control at its rack-local point. Pointer releases and
+    /// keyboard/AT activation share all graph edits and update guards.
+    /// Caller is responsible for respecting the rack edit lock.
+    fn activate_face_control(&mut self, ui: usize, l: Vec2) -> bool {
+        match self.side {
+            Side::Front if self.split_rects(ui).map_or(false, |(chip, field)| chip.contains(l.to_pos2())
+                    // Unsplit, "SPLIT · OFF" is ONE control: the OFF part toggles too.
+                    || (self.shown_split(ui).is_none() && field.contains(l.to_pos2()))) => {
+                // Keys-face SPLIT chip: split at C4 / unsplit.
+                let next = if self.units[ui].split.is_some() { None } else { Some(DEFAULT_SPLIT) };
+                let nid = self.units[ui].node_id;
+                self.ui_node_grace.insert(nid, self.ui_time + 0.6);
+                self.set_keys_split(ui, next);
+            }
+            Side::Front if self.zone_rects(ui).map_or(false, |z| z.iter().any(|z| z.minus.contains(l.to_pos2()) || z.plus.contains(l.to_pos2()))) => {
+                // Keys-face zone octave − / +.
+                let p = l.to_pos2();
+                let zones = self.zone_rects(ui).unwrap();
+                let oct = self.zone_octaves(ui);
+                for (zi, z) in zones.iter().enumerate() {
+                    let step = if z.minus.contains(p) { -1 } else if z.plus.contains(p) { 1 } else { continue };
+                    let nid = self.units[ui].node_id;
+                    self.ui_node_grace.insert(nid, self.ui_time + 0.6);
+                    self.set_zone_octave(ui, zi as u8, oct[zi] + step);
+                }
+            }
+            Side::Front if self.zone_rects(ui).map_or(false, |z| z.iter().any(|z| z.value.contains(l.to_pos2()))) => {
+                // A click on a zone readout is not a ping.
+            }
+            Side::Front if self.scale_rects(ui).map_or(false, |(chip, readout)|
+                    chip.contains(l.to_pos2()) || readout.contains(l.to_pos2())) => {
+                // Keys-face SCALE (issue #90): the lit chip snaps off,
+                // the readout (or the whole OFF control) opens the picker.
+                let (chip, _) = self.scale_rects(ui).unwrap();
+                if self.keys_scale(ui).is_some() && chip.contains(l.to_pos2()) {
+                    let nid = self.units[ui].node_id;
+                    self.ui_node_grace.insert(nid, self.ui_time + 0.6);
+                    self.set_keys_scale(ui, None);
+                } else {
+                    self.scale_menu = Some(ScaleMenu { unit: ui, pos: self.xf.screen(l) });
+                }
+            }
+            Side::Front if self.on_face_field(ui, l.to_pos2()) => {
+                // A click on a drag readout (split point / BPM) is not a ping.
+            }
+            Side::Front if self.bpm_rects(ui).map_or(false, |b| b.minus.map_or(false, |r| r.contains(l.to_pos2()))) => {
+                self.ui_transport_grace = self.ui_time + 0.6;
+                self.set_bpm(self.bpm.round() - 1.0);
+            }
+            Side::Front if self.bpm_rects(ui).map_or(false, |b| b.plus.map_or(false, |r| r.contains(l.to_pos2()))) => {
+                self.ui_transport_grace = self.ui_time + 0.6;
+                self.set_bpm(self.bpm.round() + 1.0);
+            }
+            Side::Front if self.metro_action_rects(ui).map_or(false, |m| m.tap.contains(l.to_pos2())) => {
+                self.ui_transport_grace = self.ui_time + 0.6;
+                self.tap_tempo_at(self.tap_origin.elapsed().as_secs_f64());
+            }
+            Side::Front if self.metro_action_rects(ui).map_or(false, |m| m.count_in.contains(l.to_pos2())) => {
+                self.ui_transport_grace = self.ui_time + 0.6;
+                self.set_count_in(!self.count_in_enabled, self.count_in_bars);
+            }
+            Side::Front if self.metro_action_rects(ui).and_then(|m| m.sig).map_or(false, |r| r.contains(l.to_pos2())) => {
+                self.ui_transport_grace = self.ui_time + 0.6;
+                self.set_time_sig(self.time_sig.next_common());
+            }
+            Side::Front if self.transport_chip_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
+                // Per-instrument Play/Stop chip on the unit face.
+                let (node, playing) = (self.units[ui].node_id, self.units[ui].playing);
+                self.ui_node_grace.insert(node, self.ui_time + 0.6);
+                self.set_node_playing(node, !playing);
+            }
+            Side::Front if self.audio_in_tuner_rect(ui).is_some_and(|c| c.contains(l.to_pos2())) => {
+                self.tuner_on = !self.tuner_on;
+            }
+            Side::Front if self.audio_in_monitor_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
+                let on = self.units[ui].knobs.iter().find(|k| k.param == Some(P_AUDIO_IN_MONITOR))
+                    .map_or(false, |k| k.value < 0.5);
+                self.set_audio_in_monitor(ui, on);
+            }
+            Side::Front if self.audio_in_channel_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
+                self.cycle_audio_in_channel(ui);
+            }
+            Side::Front if self.audio_in_device_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
+                self.cycle_audio_in_device(ui);
+            }
+            Side::Front if self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
+                self.dismiss_strip_notice(ui);
+            }
+            Side::Front if self.bypass_badge_rect(ui).is_some_and(|b| b.contains(l.to_pos2())) => {
+                // Clicking the BYPASSED chip re-enables the unit immediately.
+                let node = self.units[ui].node_id;
+                self.selected_unit = Some(node);
+                let _ = self.toggle_unit_bypass(node, true);
+            }
+            Side::Back if self.back_bypass_badge_rect(ui).is_some_and(|b| b.contains(l.to_pos2())) => {
+                let node = self.units[ui].node_id;
+                self.selected_unit = Some(node);
+                let _ = self.toggle_unit_bypass(node, true);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Is rack-local `lp` on one of a unit's face drag readouts (the split
     /// point while split, or the BPM value)?
     fn on_face_field(&self, unit: usize, lp: Pos2) -> bool {
@@ -25147,13 +25366,10 @@ impl DemoApp {
     /// (plugin knobs give way first, `fit_plugin_knobs`).
     fn face_min_w(&self, unit: usize) -> f32 {
         let Some(u) = self.units.get(unit) else { return FACE_MIN_W };
-        let own = u.knobs.iter().filter(|k| k.source == KnobSource::BuiltIn && !k.hidden).count();
         // Left of the knob row: Master's meter segments (a display just hides;
         // the meter's caption sits above the knob row and may run over it).
         let meter = if matches!(u.node_kind, UnitKind::Master) { METER_SEG_W + 8.0 } else { 0.0 };
-        let knobs = if own == 0 { 0.0 } else {
-            FACE_X + meter + KNOB_LABEL_W / 2.0 + KNOB_SLOT_HALF + (own - 1) as f32 * KNOB_PITCH + FACE_PAD_R
-        };
+        let knobs = u.knob_row_min_width() + meter;
         // The title clears the LED (top right); the subtitle row runs under it.
         // Keys: the SCALE control (chip + readout) on its own row when narrow.
         let keys_ctl = if matches!(u.node_kind, UnitKind::Keys) { FACE_X + SPLIT_CHIP_W + 1.0 + SCALE_READOUT_W + FACE_PAD_R } else { 0.0 };
@@ -25172,7 +25388,15 @@ impl DemoApp {
         let n = u.knobs.iter().filter(|k| !k.hidden).count();
         let ordinal = u.knobs[..idx].iter().filter(|k| !k.hidden).count();
         let slot = Self::knob_slot(n, ordinal);
-        Vec2::new(r.right() - FACE_PAD_R - KNOB_SLOT_HALF - slot as f32 * KNOB_PITCH, self.knob_row_y(unit))
+        let mut pitch = KNOB_PITCH;
+        let mut inset = FACE_PAD_R + KNOB_SLOT_HALF;
+        if u.has_ping_row() {
+            let standard = FACE_X + KNOB_LABEL_W / 2.0 + 2.0 * pitch + inset;
+            let room = ((r.width() - DELAY_ROW_W) / (standard - DELAY_ROW_W)).clamp(0.0, 1.0);
+            pitch = egui::lerp(2.0 * KNOB_HIT_RADIUS..=pitch, room);
+            inset = egui::lerp(DELAY_RIGHT..=inset, room);
+        }
+        Vec2::new(r.right() - inset - slot as f32 * pitch, self.knob_row_y(unit))
     }
 
     /// Display space left of the knob row (rack-local x start, width).
@@ -25203,7 +25427,7 @@ impl DemoApp {
                     if let Some(idx) = self.curve_control(ui, lp) { return Hit::Knob { unit: ui, idx }; }
                     for ki in 0..u.knobs.len() {
                         if u.knobs[ki].hidden { continue; }
-                        if (l - self.knob_center(ui, ki)).length() < 23.0 {
+                        if (l - self.knob_center(ui, ki)).length() < KNOB_HIT_RADIUS {
                             return Hit::Knob { unit: ui, idx: ki };
                         }
                     }
@@ -25248,10 +25472,8 @@ impl DemoApp {
 
     // -- input ----------------------------------------------------------
 
-    fn handle_input(&mut self, ctx: &egui::Context, rect: Rect) {
-        // The "Delete rig?" / preset / rename modals own all input (Esc/Del
-        // must reach them, not the rack's cable shortcuts).
-        if self.songs.editor.is_some()
+    fn edit_dialog_open(&self) -> bool {
+        self.songs.editor.is_some()
             || self.workspace_ui.dialog.is_some()
             || self.confirm_delete_rig.is_some()
             || self.save_rig_dialog.is_some()
@@ -25262,9 +25484,11 @@ impl DemoApp {
             || self.strip_rename.is_some()
             // The quick-add picker owns keys and clicks while it is open (#307).
             || self.quick_add.is_some()
-        {
-            return;
-        }
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context, rect: Rect) {
+        if self.edit_dialog_open() { return; }
+        let navigating = accessibility::enabled(ctx);
         let mut toggle_play = false;
         let mut tap_tempo = false;
         let mut flip = false;
@@ -25308,7 +25532,7 @@ impl DemoApp {
                 key: Key::PageUp | Key::PageDown | Key::ArrowLeft | Key::ArrowRight | Key::T,
                 ..
             }));
-            toggle_play = Self::consume_play_key(i);
+            if !navigating { toggle_play = Self::consume_play_key(i); }
             if i.consume_key(Modifiers::SHIFT, Key::T) { tap_tempo = true; }
             if i.consume_key(Modifiers::COMMAND, Key::T) { toggle_tuner = true; }
             if i.consume_key(Modifiers::NONE, Key::F2) { enter_show_mode = true; }
@@ -25321,7 +25545,8 @@ impl DemoApp {
             if i.consume_key(Modifiers::NONE, Key::Questionmark) || i.consume_key(Modifiers::NONE, Key::F1) {
                 self.show_help = !self.show_help;
             }
-            if i.consume_key(Modifiers::NONE, Key::Tab) { flip = true; }
+            let flip_mod = if navigating { Modifiers::COMMAND } else { Modifiers::NONE };
+            if i.consume_key(flip_mod, Key::Tab) { flip = true; }
             // Rack viewport zoom (#309). Ctrl+Shift+F before any later
             // Ctrl+F: egui matches the pattern's Shift loosely (rule 143).
             if self.stage_view.is_rack() && !self.show_help {
@@ -25362,8 +25587,10 @@ impl DemoApp {
                 for (d, k) in digits.iter().enumerate() {
                     if i.consume_key(Modifiers::NONE, *k) { rig_switch = Some(d); }
                 }
-                if i.consume_key(Modifiers::NONE, Key::ArrowLeft) { rig_cycle = -1; }
-                if i.consume_key(Modifiers::NONE, Key::ArrowRight) { rig_cycle = 1; }
+                if !navigating {
+                    if i.consume_key(Modifiers::NONE, Key::ArrowLeft) { rig_cycle = -1; }
+                    if i.consume_key(Modifiers::NONE, Key::ArrowRight) { rig_cycle = 1; }
+                }
             }
             // Per-unit live CPU meter overlay on the rack (issue #302).
             if i.consume_key(Modifiers::NONE, Key::F3) { toggle_cpu_overlay = true; }
@@ -25422,7 +25649,7 @@ impl DemoApp {
             if i.consume_key(Modifiers::COMMAND, Key::S) {
                 quick_save = true;
             }
-            if i.consume_key(Modifiers::NONE, Key::F10) {
+            if !(navigating && i.modifiers.shift) && i.consume_key(Modifiers::NONE, Key::F10) {
                 self.toggle_stage(StageView::Mixer);
             }
             if i.consume_key(Modifiers::NONE, Key::Comma) {
@@ -25437,6 +25664,7 @@ impl DemoApp {
             if matches!(self.stage_view, StageView::Rack | StageView::Instruments)
                 && !self.show_help
                 && !self.popup_open_at_start
+                && !navigating
                 && i.consume_key(Modifiers::NONE, Key::Enter)
             {
                 open_quick_add = Some(None);
@@ -26110,117 +26338,7 @@ impl DemoApp {
                             self.selected = if self.selected == Some(id) { None } else { Some(id) };
                         }
                     }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.split_rects(ui).map_or(false, |(chip, field)| chip.contains(l.to_pos2())
-                            // Unsplit, "SPLIT · OFF" is ONE control: the OFF part toggles too.
-                            || (self.shown_split(ui).is_none() && field.contains(l.to_pos2()))) => {
-                        // Keys-face SPLIT chip: split at C4 / unsplit.
-                        let next = if self.units[ui].split.is_some() { None } else { Some(DEFAULT_SPLIT) };
-                        let nid = self.units[ui].node_id;
-                        self.ui_node_grace.insert(nid, self.ui_time + 0.6);
-                        self.set_keys_split(ui, next);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.zone_rects(ui).map_or(false, |z| z.iter().any(|z| z.minus.contains(l.to_pos2()) || z.plus.contains(l.to_pos2()))) => {
-                        // Keys-face zone octave − / +.
-                        let p = l.to_pos2();
-                        let zones = self.zone_rects(ui).unwrap();
-                        let oct = self.zone_octaves(ui);
-                        for (zi, z) in zones.iter().enumerate() {
-                            let step = if z.minus.contains(p) { -1 } else if z.plus.contains(p) { 1 } else { continue };
-                            let nid = self.units[ui].node_id;
-                            self.ui_node_grace.insert(nid, self.ui_time + 0.6);
-                            self.set_zone_octave(ui, zi as u8, oct[zi] + step);
-                        }
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.zone_rects(ui).map_or(false, |z| z.iter().any(|z| z.value.contains(l.to_pos2()))) => {
-                        // A click on a zone readout is not a ping.
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.scale_rects(ui).map_or(false, |(chip, readout)|
-                            chip.contains(l.to_pos2()) || readout.contains(l.to_pos2())) => {
-                        // Keys-face SCALE (issue #90): the lit chip snaps off,
-                        // the readout (or the whole OFF control) opens the picker.
-                        let (chip, _) = self.scale_rects(ui).unwrap();
-                        if self.keys_scale(ui).is_some() && chip.contains(l.to_pos2()) {
-                            let nid = self.units[ui].node_id;
-                            self.ui_node_grace.insert(nid, self.ui_time + 0.6);
-                            self.set_keys_scale(ui, None);
-                        } else {
-                            self.scale_menu = Some(ScaleMenu { unit: ui, pos: s });
-                        }
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front && self.on_face_field(ui, l.to_pos2()) => {
-                        // A click on a drag readout (split point / BPM) is not a ping.
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.bpm_rects(ui).map_or(false, |b| b.minus.map_or(false, |r| r.contains(l.to_pos2()))) => {
-                        self.ui_transport_grace = self.ui_time + 0.6;
-                        self.set_bpm(self.bpm.round() - 1.0);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.bpm_rects(ui).map_or(false, |b| b.plus.map_or(false, |r| r.contains(l.to_pos2()))) => {
-                        self.ui_transport_grace = self.ui_time + 0.6;
-                        self.set_bpm(self.bpm.round() + 1.0);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.metro_action_rects(ui).map_or(false, |m| m.tap.contains(l.to_pos2())) => {
-                        self.ui_transport_grace = self.ui_time + 0.6;
-                        self.tap_tempo_at(self.tap_origin.elapsed().as_secs_f64());
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.metro_action_rects(ui).map_or(false, |m| m.count_in.contains(l.to_pos2())) => {
-                        self.ui_transport_grace = self.ui_time + 0.6;
-                        self.set_count_in(!self.count_in_enabled, self.count_in_bars);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.metro_action_rects(ui).and_then(|m| m.sig).map_or(false, |r| r.contains(l.to_pos2())) => {
-                        self.ui_transport_grace = self.ui_time + 0.6;
-                        self.set_time_sig(self.time_sig.next_common());
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.transport_chip_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
-                        // Per-instrument Play/Stop chip on the unit face.
-                        let (node, playing) = (self.units[ui].node_id, self.units[ui].playing);
-                        self.ui_node_grace.insert(node, self.ui_time + 0.6);
-                        self.set_node_playing(node, !playing);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.audio_in_tuner_rect(ui).is_some_and(|c| c.contains(l.to_pos2())) => {
-                        self.tuner_on = !self.tuner_on;
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.audio_in_monitor_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
-                        let on = self.units[ui].knobs.iter().find(|k| k.param == Some(P_AUDIO_IN_MONITOR))
-                            .map_or(false, |k| k.value < 0.5);
-                        self.set_audio_in_monitor(ui, on);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.audio_in_channel_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
-                        self.cycle_audio_in_channel(ui);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.audio_in_device_rect(ui).map_or(false, |c| c.contains(l.to_pos2())) => {
-                        self.cycle_audio_in_device(ui);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.notice_badge_rect(ui).is_some_and(|(b, _)| b.contains(l.to_pos2())) => {
-                        self.dismiss_strip_notice(ui);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Front
-                        && self.bypass_badge_rect(ui).is_some_and(|b| b.contains(l.to_pos2())) => {
-                        // Clicking the BYPASSED chip re-enables the unit immediately.
-                        let node = self.units[ui].node_id;
-                        self.selected_unit = Some(node);
-                        let _ = self.toggle_unit_bypass(node, true);
-                    }
-                    Some(Hit::Unit(ui)) if self.side == Side::Back
-                        && self.back_bypass_badge_rect(ui).is_some_and(|b| b.contains(l.to_pos2())) => {
-                        let node = self.units[ui].node_id;
-                        self.selected_unit = Some(node);
-                        let _ = self.toggle_unit_bypass(node, true);
-                    }
+                    Some(Hit::Unit(ui)) if self.activate_face_control(ui, l) => {}
                     Some(Hit::Unit(ui)) => {
                         // Selecting a unit enables Ctrl+E/D/R shortcuts on it;
                         // double-click a CLAP or LV2 plugin unit → toggle editor.
@@ -26474,18 +26592,21 @@ impl DemoApp {
                     ui.add_space(gap);
                 }
                 save = theme::chip_button(ui, SAVE, false)
-                    .on_hover_text("save this rack (its units, cables, knobs, sounds and mix) under a name")
+                    .on_hover_text("Save this rack, its cables, sounds and mix under a name · Ctrl+Shift+S")
                     .clicked();
                 load = theme::chip_button(ui, LOAD, false)
-                    .on_hover_text("replace this rack with one of your saved racks, or add one beside it")
+                    .on_hover_text("Replace this rack with a saved rack, or add one beside it · Ctrl+Shift+O")
                     .clicked();
             });
         });
         self.rack_file_rect = r;
+        if save || load { self.open_rack_file_dialog(rig, save); }
+    }
+
+    fn open_rack_file_dialog(&mut self, rig: usize, save: bool) {
         if save {
             self.save_rig_dialog = Some((rig, self.rig_name(rig)));
-        }
-        if load {
+        } else {
             self.saved_racks = None;
             self.load_rig_dialog = Some(Some(rig));
         }
@@ -27034,6 +27155,7 @@ impl DemoApp {
                 let inner_r = nr.right() - SLOT_PAD_R;
                 let dr = Rect::from_center_size(Pos2::new(inner_l + 6.0, nr.center().y), egui::vec2(12.0, 12.0));
                 let dresp = ui.interact(dr, egui::Id::new(("strip_color_dot", node)), egui::Sense::click());
+                accessibility::button(&dresp, "Choose strip colour");
                 if let Some(c) = row.color {
                     ui.painter().circle_filled(dr.center(), 4.0, c);
                 } else {
@@ -27056,6 +27178,18 @@ impl DemoApp {
                 between
             };
             let name_resp = ui.interact(name_rect, egui::Id::new(("strip_name", node)), egui::Sense::click_and_drag());
+            accessibility::button(&name_resp, format!("Rename {name}"));
+            if let Some(step) = accessibility::reorder_step(&name_resp) {
+                if self.rack_locked { self.notify_rack_locked(); }
+                else {
+                    let sources = self.rig_strip_sources(rig);
+                    if let Some(index) = sources.iter().position(|&i| self.units[i].node_id == node) {
+                        if let Some(&next) = sources.get(index.saturating_add_signed(step)) {
+                            self.reorder_strip(rig, node, self.units[next].node_id);
+                        }
+                    }
+                }
+            }
             if name_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::Grab); }
             if name_resp.clicked() {
                 if self.rack_locked { self.notify_rack_locked(); }
@@ -27099,7 +27233,7 @@ impl DemoApp {
                     }
                 });
                 ui.add_space(2.0);
-                if theme::chip_button(ui, "▸", false).on_hover_text("expand this strip").clicked() {
+                if theme::chip_button(ui, "▸", false).accessible_name("Expand this strip").on_hover_text("expand this strip").clicked() {
                     self.with_strip_row(node, |r| r.collapsed = false);
                 }
             } else {
@@ -27112,6 +27246,7 @@ impl DemoApp {
                 let plate_label = if confirming { "Remove?".to_string() } else if is_bus { "Aux bus".to_string() } else { source_patch.clone().unwrap_or_else(|| sentence_case(&sub)) };
                 // A bus's plate removes it (2-step confirm, × on hover), like a destructive action.
                 let plate = ui.interact(plate_rect, egui::Id::new(("strip_src_plate", node)), egui::Sense::click());
+                accessibility::button(&plate, &plate_label);
                 let removing = is_bus && (plate.hovered() || confirming);
                 let caption = if removing { None } else { self.quick_knob_caption(unit) };
                 paint_slot_texts(ui.painter(), plate_rect, plate_rect.left() + PLATE_PAD_X + 2.0, &plate_label,
@@ -27170,6 +27305,7 @@ impl DemoApp {
                     let r = drag_only(ui.add(egui::DragValue::new(&mut p).range(-1.0..=1.0).speed(0.02)
                         .custom_formatter(|v, _| pan_text(v as f32))
                         .custom_parser(parse_pan)));
+                    let r = r.accessible_name(format!("{} pan", self.unit_display_name(node)));
                     self.mixer_learn_ui(ui, &r, r.rect, Some(pan_dest));
                     let dbl = r.double_clicked();
                     let chg = r.on_hover_text("source pan (L −1 … +1 R) · drag · double-click: center · right-click: MIDI learn").changed();
@@ -27266,6 +27402,7 @@ impl DemoApp {
                 let r = drag_only(ui.add(egui::DragValue::new(&mut p).range(-1.0..=1.0).speed(0.02)
                     .custom_formatter(|v, _| pan_text(v as f32))
                     .custom_parser(parse_pan)));
+                let r = r.accessible_name(format!("{} pan", self.rig_name(rig)));
                 self.mixer_learn_ui(ui, &r, r.rect, pan_dest);
                 let dbl = r.double_clicked();
                 if r.on_hover_text("rack pan (L −1 … +1 R) · drag · double-click: center · right-click: MIDI learn").changed() { m.pan = p; }
@@ -27281,6 +27418,7 @@ impl DemoApp {
                     .fill(if m.mute { theme::CABLE_AMBER } else { theme::DARK_PANEL_HI })
                     .corner_radius(2.0).min_size(egui::vec2(36.0, 26.0));
                 let mr = ui.add(mb);
+                accessibility::toggle_info(&mr, &format!("Mute {}", self.rig_name(rig)), m.mute);
                 self.mixer_learn_ui(ui, &mr, mr.rect, mute_dest);
                 if mr.on_hover_text("mute this rack · right-click: MIDI learn").clicked() { m.mute = !m.mute; }
                 let sb = egui::Button::new(egui::RichText::new("S").size(13.0)
@@ -27288,6 +27426,7 @@ impl DemoApp {
                     .fill(if m.solo { theme::LIVE_TEAL } else { theme::DARK_PANEL_HI })
                     .corner_radius(2.0).min_size(egui::vec2(36.0, 26.0));
                 let sr = ui.add(sb);
+                accessibility::toggle_info(&sr, &format!("Solo {}", self.rig_name(rig)), m.solo);
                 self.mixer_learn_ui(ui, &sr, sr.rect, solo_dest);
                 if sr.on_hover_text("solo this rack (un-solos the others) · right-click: MIDI learn").clicked() { m.solo = !m.solo; }
             });
@@ -27490,7 +27629,9 @@ impl DemoApp {
             let clip = Rect::from_min_size(Pos2::new(mr.left() - 1.0, r.top()), egui::vec2(12.0, 6.0));
             // Id::unique hashes its salt with a fixed seed: key the light by
             // the strip or every strip's clip light would share ONE id.
-            let cresp = ui.interact(clip, egui::Id::unique(("strip_clip", key)), egui::Sense::click());
+            let sense = if ph.clip { egui::Sense::click() } else { egui::Sense::hover() };
+            let cresp = ui.interact(clip, egui::Id::unique(("strip_clip", key)), sense);
+            if ph.clip { accessibility::button(&cresp, "Clear clipping light"); }
             ui.painter().rect_filled(clip, 1.0, if ph.clip { theme::CLIP_RED } else { theme::METER_TRACK });
             if ph.clip {
                 if cresp.clicked() { clip_clicked = true; }
@@ -27528,7 +27669,13 @@ impl DemoApp {
             if pos > UNITY_DETENT_POS { pos = 1.0; }
             *gain = fader_gain(pos);
         }
-        if resp.double_clicked() { *gain = 1.0; }
+        let label = if key == MASTER_STRIP_KEY { "Master level".to_owned() }
+            else if key > MASTER_STRIP_KEY { format!("{} level", self.rig_name((u32::MAX - key) as usize)) }
+            else { format!("{} level", self.unit_display_name(key)) };
+        if let Some(pos) = accessibility::adjust(&resp, &label, fader_pos(*gain), 0.0, 1.0, 0.01) {
+            *gain = fader_gain(pos);
+        }
+        if resp.double_clicked() || accessibility::key_click(&resp) { *gain = 1.0; }
         let y = y0 + (y1 - y0) * fader_pos(*gain);
         ui.painter().line_segment([Pos2::new(fr.center().x, y0), Pos2::new(fr.center().x, y)], Stroke::new(3.0, tint));
         let cap = Rect::from_center_size(Pos2::new(fr.center().x, y), egui::vec2(if geo.width >= 160.0 { 40.0 } else { 32.0 }, cap_h));
@@ -27553,7 +27700,9 @@ impl DemoApp {
             let ph = self.mixer_peaks.entry(key).or_insert_with(PeakHold::new);
             peak_hold_update(ph, level, now, dt);
             let clip = Rect::from_min_size(Pos2::new(r.left(), r.top()), egui::vec2(r.width(), 4.0));
-            let cresp = ui.interact(clip, egui::Id::unique(("mini_clip", key)), egui::Sense::click());
+            let sense = if ph.clip { egui::Sense::click() } else { egui::Sense::hover() };
+            let cresp = ui.interact(clip, egui::Id::unique(("mini_clip", key)), sense);
+            if ph.clip { accessibility::button(&cresp, "Clear clipping light"); }
             ui.painter().rect_filled(clip, 1.0, if ph.clip { theme::CLIP_RED } else { theme::METER_TRACK });
             if ph.clip && cresp.clicked() { clear_clip = true; }
             let body = Rect::from_min_size(Pos2::new(r.left(), r.top() + 6.0), egui::vec2(r.width(), h - 6.0));
@@ -27587,6 +27736,10 @@ impl DemoApp {
         };
         let resp = ui.interact(knob_rect, egui::Id::new(("strip_quick_knob", node_id)), egui::Sense::click_and_drag());
         self.mixer_quick_knob_rects.push((node_id, knob_rect));
+        let step = accessibility::knob_step(&self.units[unit].knobs[ki]);
+        if let Some(next) = accessibility::adjust(&resp, &label, val, 0.0, 1.0, step) {
+            self.edit_knob_once(unit, ki, next);
+        }
 
         if resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical); }
         if resp.drag_started() {
@@ -27609,7 +27762,7 @@ impl DemoApp {
             self.mixer_knob_drag = None;
             self.remember_gesture(unit, ki, self.mixer_knob_start);
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() || accessibility::key_click(&resp) {
             self.mixer_knob_drag = None;
             self.edit_knob_once(unit, ki, default);
         }
@@ -27709,7 +27862,9 @@ impl DemoApp {
             paint_slot_texts(ui.painter(), plate_rect, tag.right() + 2.0, &name, Some(&caption),
                 if on { theme::CREAM } else { theme::CREAM_DIM },
                 if cc_tag.as_deref() == Some("LEARN") { theme::MIDI_BLUE } else { theme::CREAM_MID });
-            let mut level = None;
+            accessibility::toggle_info(&tresp, "Pre-fader send", x.pre);
+            let mut level = accessibility::adjust(&kresp, &format!("Send to {name}"), fader_pos(x.level), 0.0, 1.0, 0.01)
+                .map(fader_gain);
             if kresp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical); }
             if kresp.dragged() {
                 let pos = match self.send_drag {
@@ -27723,7 +27878,7 @@ impl DemoApp {
             if kresp.drag_stopped() && self.send_drag.is_some_and(|(k, _)| k == key) {
                 self.send_drag = None;
             }
-            if kresp.double_clicked() {
+            if kresp.double_clicked() || accessibility::key_click(&kresp) {
                 self.send_drag = None;
                 level = Some(if on { 0.0 } else { 1.0 });
             }
@@ -27780,12 +27935,19 @@ impl DemoApp {
             let resp = ui.interact(plate_rect, egui::Id::new(("insert_slot", node)), egui::Sense::click_and_drag());
             let x = Rect::from_min_size(Pos2::new(plate_rect.right() - 17.0, plate_rect.center().y - 8.0), egui::vec2(16.0, 16.0));
             let xresp = ui.interact(x, egui::Id::new(("insert_remove", node)), egui::Sense::click());
-            let row_hovered = resp.hovered() || xresp.hovered();
+            accessibility::button(&resp, format!("Move {name}, Alt with up or down"));
+            accessibility::button(&xresp, format!("Remove {name}"));
+            let row_hovered = resp.hovered() || xresp.hovered() || xresp.has_focus();
+            if let Some(step) = accessibility::reorder_step(&resp) {
+                let to = slot.saturating_add_signed(step).min(chain.len() - 1);
+                if to != slot { edits.push(PendingInsertEdit { source, edit: StripInsertEdit::Move { fx: node, to: to + 1 } }); }
+            }
             let fill = if row.bypass { theme::MUTED } else { theme::DARK_PANEL_HI };
             ui.painter().rect_filled(plate_rect, 2.0, fill);
             // Bypass dot (#74): a click toggles pass-through.
             let dot = Rect::from_min_size(Pos2::new(plate_rect.left() + 4.0, plate_rect.center().y - 4.0), egui::vec2(8.0, 8.0));
             let dresp = ui.interact(dot, egui::Id::new(("insert_bypass", node)), egui::Sense::click());
+            accessibility::toggle_info(&dresp, &format!("Bypass {name}"), row.bypass);
             let dot_col = if row.bypass { theme::MUTED } else { theme::LIVE_TEAL };
             if row.bypass {
                 ui.painter().circle_stroke(dot.center(), 3.5, Stroke::new(1.6, dot_col));
@@ -27818,7 +27980,7 @@ impl DemoApp {
                 }
             }
             // Remove (shown on hover).
-            if row_hovered {
+            if row_hovered || xresp.clicked() {
                 ui.painter().text(x.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(13.0), theme::CREAM_DIM);
                 if xresp.clicked() {
                     edits.push(PendingInsertEdit { source, edit: StripInsertEdit::Remove { fx: node } });
@@ -27862,7 +28024,7 @@ impl DemoApp {
             ui.label(egui::RichText::new("Rename strip").font(theme::medium_font(16.0)).color(theme::INK));
             ui.add_space(8.0);
             let edit = Self::recessed_input_with(ui, &mut text, 284.0, "Strip name…", Some("strip_rename_text"), Some(24));
-            if !edit.has_focus() && !edit.lost_focus() { edit.request_focus(); }
+            accessibility::focus_on_open(&edit);
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { decided = Some(Some(text.clone())); }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -27903,8 +28065,9 @@ impl DemoApp {
                         ui.label(egui::RichText::new("Strip colour").font(theme::medium_font(12.5)).color(theme::INK));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            for &c in STRIP_PALETTE.iter() {
+                            for (&c, name) in STRIP_PALETTE.iter().zip(STRIP_COLOUR_NAMES) {
                                 let (r, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                                accessibility::button(&resp, format!("Strip colour {name}"));
                                 ui.painter().circle_filled(r.center(), 8.0, c);
                                 if resp.clicked() { chosen = Some(Some(c)); }
                             }
@@ -28198,22 +28361,33 @@ impl DemoApp {
         let RackChrome { pad, rail: w, .. } = self.rack_chrome;
         let ppp = painter.pixels_per_point();
         let edge = Stroke::new(1.0 / ppp, theme::RAIL_EDGE);
-        let tick_stroke = Stroke::new(1.0 / ppp, theme::HAIRLINE);
+        // The rails share one tick per row boundary, even when multiple
+        // units occupy that row. Draw one physical pixel on either side.
+        let mut ticks = egui::Mesh::default();
+        let mut rows = Vec::with_capacity(self.units.len() * 2);
+        for (ui, rect) in self.unit_rects.iter().enumerate() {
+            if !self.visible(ui) { continue; }
+            for y in [rect.top(), rect.bottom()] {
+                let px = (self.xf.p(Vec2::new(0.0, y)).y * ppp).round() as i32;
+                rows.push(px);
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        ticks.reserve_vertices(rows.len() * 8);
+        ticks.reserve_triangles(rows.len() * 4);
         let inset = pad * 0.4;
         for side_x in [inset, self.rack_w - inset - w] {
             let local = Rect::from_x_y_ranges(side_x..=side_x + w, pad..=self.rack_h - pad);
             let slot = egui::emath::GuiRounding::round_to_pixels(self.xf.rect(local), ppp);
             painter.rect(slot, 2.0, theme::RAIL_SLOT, edge, egui::StrokeKind::Inside);
-            for (ui, _) in self.units.iter().enumerate() {
-                if !self.visible(ui) { continue; }
-                let ur = self.unit_rects[ui];
-                for y in [ur.top(), ur.bottom()] {
-                    let a = self.xf.p(Vec2::new(side_x + 2.0, y));
-                    let b = self.xf.p(Vec2::new(side_x + w - 2.0, y));
-                    painter.line_segment([a, b], tick_stroke);
-                }
+            let x = slot.shrink(2.0 * self.xf.sx).x_range();
+            for &row in &rows {
+                let tick = Rect::from_x_y_ranges(x, row as f32 / ppp..=(row + 1) as f32 / ppp);
+                ticks.add_colored_rect(tick, theme::HAIRLINE);
             }
         }
+        if !ticks.is_empty() { painter.add(Shape::mesh(ticks)); }
     }
 
     /// Text through the flip transform (fades while squashed).
@@ -28470,7 +28644,7 @@ impl DemoApp {
                     self.draw_scale_face(painter, ui);
                     self.draw_zone_octaves(painter, ui);
                 }
-                UnitKind::Clap | UnitKind::Master | UnitKind::Dsp(_) if panel => {}
+                UnitKind::Clap | UnitKind::Master | UnitKind::Dsp(_) | UnitKind::MidiFx if panel => {}
                 UnitKind::Clap => self.draw_dsp_display(painter, ui),
                 UnitKind::Dsp(DspKind::Delay) => self.draw_delay_display(painter, ui),
                 UnitKind::Dsp(_) if u.transport => self.draw_transport_face(painter, ui),
@@ -29662,6 +29836,7 @@ impl DemoApp {
     /// The DSP readout: a recessed telemetry well; clicking opens Engine Info.
     fn dsp_chip(&mut self, ui: &mut egui::Ui, chip: DspChip) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(chip.width, theme::CONTROL_H), egui::Sense::click());
+        accessibility::button(&resp, "Engine information");
         self.dsp_chip_rect = rect;
         if ui.is_rect_visible(rect) {
             let open = self.engine_info_open;
@@ -30295,6 +30470,15 @@ impl DemoApp {
                 }
             }
         }
+        if let Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Clap { plugin_id } }) =
+            self.base_graph.node(u.node_id).map(|n| &n.kind)
+        {
+            if let Some(c) = crate::host::note_fx::cached(plugin_id.as_str())
+                .and_then(|m| m.controls.into_iter().find(|c| Some(c.id) == k.param))
+            {
+                return KnobFormat::PlainRange { min: c.min, max: c.max };
+            }
+        }
         if let Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) =
             self.base_graph.node(u.node_id).map(|n| &n.kind)
         {
@@ -30375,19 +30559,13 @@ impl DemoApp {
         }
     }
 
-    /// Resolve cached LV2 control metadata (including units and scale points) for
-    /// LV2 knobs without touching lilv on the UI thread (rule 127).
+    /// Native ranges, units and scale points for LV2 and CLAP note controls.
+    /// No plugin code or lilv calls on the UI thread (rule 127).
     fn knob_lv2_info(&self, unit: usize, ki: usize) -> Option<crate::lv2::Lv2ControlInfo> {
         let u = self.units.get(unit)?;
         let p = u.knobs.get(ki)?.param?;
-        let uri = match self.base_graph.node(u.node_id).map(|n| &n.kind) {
-            Some(NodeKind::Lv2 { uri }) => uri.as_str(),
-            Some(NodeKind::MidiFx { plugin: crate::control::MidiFxPlugin::Lv2 { uri } }) => uri.as_str(),
-            _ => return None,
-        };
-        crate::lv2::control_infos_cached(uri)?
-            .into_iter()
-            .find(|info| info.index as u32 == p)
+        let ports = self.base_graph.node(u.node_id)?.kind.knob_ports()?;
+        ports.infos_cached().into_iter().find(|info| info.index as u32 == p)
     }
 
     /// Human-readable formatted value for knob `(unit, ki)`: uses CLAP
@@ -31039,6 +31217,7 @@ impl DemoApp {
                             let w = ui.available_width();
                             let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
                             let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), sense);
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, label));
                             row_rects.push((key.to_string(), r));
                             let hov = enabled && resp.hovered();
                             if hov {
@@ -31498,6 +31677,22 @@ impl DemoApp {
                 painter.add(Shape::line(pts.clone(), Stroke::new(width + 2.4, alpha(theme::PAPER_SINK, a * 0.92))));
             }
             painter.add(Shape::line(std::mem::take(&mut pts), Stroke::new(width, alpha(col, a))));
+            // Audio stays smooth. MIDI gets short transverse bands even
+            // when selection makes every jacket the same tomato colour.
+            // Sample the existing arc table so marks follow a moving cord.
+            if c.kind == PortKind::Midi && c.total_len > 0.0 {
+                let bands = ((c.total_len * xf.sx.abs() / 36.0).round() as usize).clamp(1, 64);
+                for i in 0..bands {
+                    let t = (i as f32 + 0.5) / bands as f32;
+                    if t >= draw_t { break; }
+                    let (j, _) = c.arc_seg(t);
+                    let dir = xf.p(c.pts[j + 1].to_vec2()) - xf.p(c.pts[j].to_vec2());
+                    let normal = dir.normalized().rot90() * (width * 0.5);
+                    let center = xf.p(c.point_at_arc(t).to_vec2());
+                    painter.line_segment([center-normal, center+normal],
+                        Stroke::new(2.2, alpha(theme::PAPER_SINK, a)));
+                }
+            }
         }
         for f in &self.fading_cables {
             let a = f.alpha.clamp(0.0, 1.0);
@@ -31694,6 +31889,21 @@ impl DemoApp {
                 painter.with_clip_rect(hint_clip).galley(pos, ng, theme::ACCENT_BRIGHT);
                 return;
             }
+        }
+        // Performance Tab and Space shortcuts are suspended while navigating.
+        if accessibility::enabled(painter.ctx()) && self.rack_zoom == 1.0 {
+            let hint = if self.rack_locked {
+                "Rack locked · Ctrl+L unlocks · Ctrl+Tab flips the rack"
+            } else if self.pending.is_some() {
+                "Tab to a highlighted jack · Enter connects · Esc cancels"
+            } else if self.side == Side::Back {
+                "Enter on two jacks to patch · Shift+F10 for cable options · Ctrl+Tab flips the rack"
+            } else {
+                "Arrow keys adjust a knob · Enter toggles a switch · Ctrl+Tab shows cables"
+            };
+            let ng = painter.layout_no_wrap(hint.into(), FontId::proportional(12.5), col);
+            painter.with_clip_rect(hint_clip).galley(pos, ng, col);
+            return;
         }
         // A zoomed rack says so, and how to get back (#309).
         if self.rack_zoom != 1.0 {
@@ -31970,6 +32180,11 @@ impl DemoApp {
                             for &swatch in palette {
                                 let (r, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
                                 let active = swatch == current_color;
+                                let colour = STRIP_PALETTE.iter().position(|c| *c == swatch)
+                                    .map(|i| STRIP_COLOUR_NAMES[i])
+                                    .unwrap_or(if swatch == theme::MIDI_BLUE { "blue" } else { "cream" });
+                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true,
+                                    active, format!("Cable colour {colour}")));
                                 match kind {
                                     PortKind::Audio => {
                                         ui.painter().circle_filled(r.center(), 7.5, swatch);
@@ -32752,16 +32967,15 @@ fn switch_button_rect(center: Vec2) -> Rect {
 fn paint_switch_button(painter: &egui::Painter, rect: Rect, on: bool, hovered: bool, held: bool, border_col: Color32) {
     let rounding = 4.0;
     let fill = if held { theme::PAPER_SINK } else if hovered { theme::mix(theme::DARK_PANEL_HI, theme::HAIRLINE, 0.35) } else { theme::DARK_PANEL_HI };
-    painter.rect_filled(rect, rounding, fill);
-    painter.rect_stroke(rect, rounding, Stroke::new(1.25, border_col), egui::StrokeKind::Inside);
+    painter.rect(rect, rounding, fill, Stroke::new(1.25, border_col), egui::StrokeKind::Inside);
     let led_r = (rect.height() * 0.16).clamp(2.0, 4.0);
     let led = rect.center();
     if on {
         painter.circle_filled(led, led_r * 2.2, alpha(theme::ACCENT, 0.22));
         painter.circle_filled(led, led_r, theme::ACCENT);
     } else {
-        painter.circle_filled(led, led_r, theme::METER_TRACK);
-        painter.circle_stroke(led, led_r, Stroke::new(1.0, theme::HAIRLINE));
+        // A hollow LED and a filled one remain distinct in greyscale.
+        painter.circle_stroke(led, led_r, Stroke::new(1.2, theme::CONTROL_EDGE));
     }
 }
 
@@ -32831,7 +33045,9 @@ fn paint_knob_dial(
     let inner = map(center + dir * (r * 0.26));
     let tip = map(center + dir * (r * 0.78));
     painter.line_segment([inner, tip], Stroke::new(if r < 12.0 { 1.6 } else { 2.0 }, TEXT));
-    if (radii.x - radii.y).abs() < 0.05 && r >= 12.0 {
+    // A sub-three-pixel centre recess is indistinguishable from the
+    // cap at rack scale. Keep it on large dials only.
+    if (radii.x - radii.y).abs() < 0.05 && r * 0.14 >= 3.0 {
         painter.circle_filled(sc, r * 0.14, theme::KNOB_WELL);
     }
 }
@@ -33204,6 +33420,7 @@ fn truncate_chars(s: &str, n: usize) -> String {
 /// 18 px so it fits the 20 px name row; the chevron is drawn, not a glyph.
 fn strip_collapse_chip(ui: &mut egui::Ui, rect: Rect, id: egui::Id) -> egui::Response {
     let resp = ui.interact(rect, id, egui::Sense::click());
+    accessibility::button(&resp, "Collapse channel strip");
     let hot = resp.hovered();
     let fill = if hot { mix(theme::DARK_PANEL_HI, theme::CREAM, 0.07) } else { theme::DARK_PANEL_HI };
     let p = ui.painter();
@@ -33232,6 +33449,7 @@ fn strip_ms_button(ui: &mut egui::Ui, row: &mut StripUiRow, which: char) -> egui
         .fill(fill)
         .corner_radius(2.0)
         .min_size(if small { egui::vec2(24.0, 20.0) } else { egui::vec2(36.0, 26.0) }));
+    accessibility::toggle_info(&resp, if which == 'M' { "Mute source" } else { "Solo source" }, on);
     if resp.clicked() {
         if which == 'M' { row.mute = !on; } else { row.solo = !on; }
     }
@@ -33248,6 +33466,7 @@ const STRIP_PALETTE: [egui::Color32; 6] = [
     theme::CABLE_VIOLET,
     theme::CABLE_CYAN,
 ];
+const STRIP_COLOUR_NAMES: [&str; 6] = ["teal", "amber", "rose", "sand", "violet", "cyan"];
 
 /// Lit segments of an n-segment meter. Below the -60 dBFS floor (0.001)
 /// nothing lights: the smoothed meter decays toward zero without reaching
@@ -33285,7 +33504,7 @@ fn paint_meter(p: &egui::Painter, r: Rect, level: f32, peak: f32) {
 }
 
 fn drag_only(r: egui::Response) -> egui::Response {
-    if r.has_focus() { r.surrender_focus(); }
+    if r.has_focus() && !accessibility::enabled(&r.ctx) { r.surrender_focus(); }
     r
 }
 
@@ -33334,6 +33553,7 @@ impl DemoApp {
             eprintln!("ui scale: first-frame ppp={:.2} native={native:?}", ctx.pixels_per_point());
         }
 
+        self.navigation_keys(&ctx);
         // Show mode (#210) locks the screen: no key, click or drop below this
         // line reaches the patch, the mix or the setlist.
         if self.show_mode.is_some() {
@@ -33380,6 +33600,7 @@ impl DemoApp {
 
         // Single adaptive top bar, then bottom dock, then unified Left Rail.
         self.rig_inputs_panel(ui);
+        self.navigation_hint(ui);
         self.dock_panel_ui(ui);
         self.navigator_panel_ui(ui);
 
@@ -33486,6 +33707,9 @@ impl DemoApp {
             StageView::Sessions => self.sessions_stage(ui),
             StageView::Plugins => self.plugins_stage(ui),
             StageView::Settings => self.settings_stage(ui),
+        }
+        if self.stage_view.is_rack() {
+            self.rack_accessibility(ui);
         }
         self.songs.group_dialog(&ctx);
         self.workspace_dialog(&ctx);
@@ -33653,6 +33877,7 @@ impl DemoApp {
 
     /// Repaint pacing and the input method, last in every frame.
     fn frame_end(&mut self, ctx: &egui::Context) {
+        accessibility::paint_focus(ctx);
         // After every view and dialog of the frame, so their setlist edits
         // reach the engine before the next foot-switch press can.
         self.publish_show();
@@ -33712,7 +33937,8 @@ impl DemoApp {
 }
 
 impl eframe::App for DemoApp {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if accessibility::prepare(ctx, raw_input) { return; }
         // The group editor needs normal keyboard traversal. Quick-add uses
         // Tab / Shift+Tab to cycle its filter chips.
         if self.quick_add.is_some() || self.songs.editor.is_some() {
@@ -45973,6 +46199,7 @@ mod voice_host_tests {
 mod bench;
 pub use bench::{run as run_ui_bench, run_session_load as run_session_load_bench, run_startup as run_startup_bench};
 mod headless;
+pub(crate) mod live_input;
 pub use headless::run as run_headless;
 #[cfg(test)]
 mod hw_ports_tests;
@@ -48454,6 +48681,8 @@ mod navigator_tests {
         let di = app.units.iter().position(|u| u.node_id == delay_id).unwrap();
         app.set_unit_knob(di, 0, 0.77);
         app.set_unit_knob(di, 1, 0.23);
+        let ping = app.units[di].knob_index("PING").unwrap();
+        app.set_unit_knob(di, ping, 1.0);
         let dup_out: serde_json::Value = serde_json::from_str(
             &app.exec_tool("duplicate_node", &serde_json::json!({"node": delay_id}))
         ).unwrap();
@@ -48462,15 +48691,17 @@ mod navigator_tests {
         let dup_ui = app.units.iter().position(|u| u.node_id == dup_id).unwrap();
         assert!((app.units[dup_ui].knobs[0].value - 0.77).abs() < 1e-5, "duplicate copied TIME knob");
         assert!((app.units[dup_ui].knobs[1].value - 0.23).abs() < 1e-5, "duplicate copied MIX knob");
+        assert_eq!(app.units[dup_ui].knobs[ping].value, 1.0, "duplicate copied PING");
 
-        // Reset duplicate back to true factory defaults (0.4, 0.5 — NOT the copied 0.77/0.23!).
+        // Reset the duplicate to factory settings, including the PING switch.
         let rst_out: serde_json::Value = serde_json::from_str(
             &app.exec_tool("reset_node_params", &serde_json::json!({"node": dup_id}))
         ).unwrap();
-        assert_eq!(rst_out["reset_count"], serde_json::json!(2));
+        assert_eq!(rst_out["reset_count"], serde_json::json!(3));
         let dup_ui = app.units.iter().position(|u| u.node_id == dup_id).unwrap();
         assert!((app.units[dup_ui].knobs[0].value - 0.4).abs() < 1e-5, "reset restored factory default TIME");
         assert!((app.units[dup_ui].knobs[1].value - 0.5).abs() < 1e-5, "reset restored factory default MIX");
+        assert_eq!(app.units[dup_ui].knobs[ping].value, 0.0, "reset turned PING off");
 
         // Copy from Delay A → Paste into Delay duplicate works; Paste into Master fails.
         app.copy_unit_settings(delay_id).unwrap();
@@ -48481,6 +48712,7 @@ mod navigator_tests {
         let dup_ui = app.units.iter().position(|u| u.node_id == dup_id).unwrap();
         assert!((app.units[dup_ui].knobs[0].value - 0.77).abs() < 1e-5, "paste restored TIME");
         assert!((app.units[dup_ui].knobs[1].value - 0.23).abs() < 1e-5, "paste restored MIX");
+        assert_eq!(app.units[dup_ui].knobs[ping].value, 1.0, "paste restored PING");
 
         // Unplug all cables on Delay A, then undo restores them.
         let cables_before = app.cables.iter().filter(|c| c.dying < 0.0).count();

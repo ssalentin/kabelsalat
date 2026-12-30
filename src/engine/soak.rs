@@ -173,7 +173,12 @@ impl Stream {
                 o.device.as_deref(),
                 Some(SR),
                 QUANTUM as u32,
-                render,
+                Box::new(move |buf, channels, latency| {
+                    render(buf, channels, latency);
+                    // Meter the entire graph, then keep the unattended check
+                    // silent on the physical stage outputs.
+                    buf.fill(0.);
+                }),
                 Box::new(move |fault| match fault {
                     StreamFault::Xrun(_) => {
                         faults.xruns.fetch_add(1, Relaxed);
@@ -243,6 +248,8 @@ struct Stats {
     memory_peak_kib: u64,
     plugin_late_blocks: u32,
     xruns: Option<u64>,
+    pipewire_clock_samples: Option<u64>,
+    last_quantum: Option<usize>,
     observations_lost: u64,
     elapsed_seconds: f64,
 }
@@ -252,6 +259,7 @@ impl Stats {
         ensure!(b.master.is_finite(), "Nonfinite audio at block {}", self.blocks);
         self.blocks += 1;
         self.frames += b.frames as u64;
+        self.last_quantum = Some(b.frames);
         self.render_max_us = self.render_max_us.max(b.render_us);
         let budget = b.frames as f64 * 1_000_000.0 / SR;
         self.budget_overruns += u64::from(b.render_us as f64 > budget);
@@ -261,11 +269,13 @@ impl Stats {
         Ok(())
     }
 
-    fn sample(&mut self, start: Instant, workers: &[sandbox::SandboxMain], faults: &Faults) {
+    fn sample(&mut self, start: Instant, workers: &[sandbox::SandboxMain], faults: &Faults, stream: &Stream) {
         self.elapsed_seconds = start.elapsed().as_secs_f64();
         self.observations_lost = faults.lost.load(Relaxed);
-        if self.xruns.is_some() {
-            self.xruns = Some(faults.xruns.load(Relaxed));
+        if let Some(device) = &stream.device {
+            let clock = device.pipewire_clock();
+            self.pipewire_clock_samples = clock.map(|c| c.samples);
+            self.xruns = Some(faults.xruns.load(Relaxed) + clock.map_or(0, |c| c.gaps));
         }
         self.plugin_late_blocks = crate::bridge::PLUGIN_LATE.load(Relaxed);
         self.worker_crashes = workers.iter().map(|m| m.crash_count()).sum();
@@ -297,9 +307,17 @@ impl Stats {
         ensure!(self.worker_crashes == 0 && self.observations_lost == 0, "Worker failed or observations lost");
         ensure!(self.xruns.unwrap_or(0) == 0, "Audio device reported xruns");
         if self.xruns.is_some() {
+            if let Some(samples) = self.pipewire_clock_samples {
+                ensure!(samples >= 2 && samples >= self.blocks * 99 / 100, "Incomplete PipeWire clock data");
+            }
             ensure!(self.plugin_late_blocks == 0, "Plugin blocks late on the audio device");
+            ensure!(self.budget_overruns == 0, "Render exceeded the audio buffer duration");
         }
-        ensure!(self.memory_start_kib.is_some() && self.memory_end_kib.is_some(), "Cannot measure resident memory");
+        let start = self.memory_start_kib.context("Cannot measure starting resident memory")?;
+        let end = self.memory_end_kib.context("Cannot measure final resident memory")?;
+        // Bound allocator churn across the host and both processes after
+        // every song and plugin has already run at least once.
+        ensure!(end <= start + 16 * 1024, "RSS grew by more than 16 MiB after warmup");
         Ok(())
     }
 }
@@ -410,8 +428,7 @@ impl SongCheck {
     }
 }
 
-fn start_song(set: &Session, n: usize, bus: &mut CommandBus, ctl: &crate::player::PlayerControl) -> Result<u64> {
-    let path = set.setlist.songs[n].backing_file()?.context("No backing")?;
+fn select_song(set: &Session, n: usize, bus: &mut CommandBus) -> Result<()> {
     if n == 0 {
         send(bus, Command::SetShowPart { part: Some(0) })?;
         send(bus, Command::SetRigZones { zones: set.setlist.active_zones() })?;
@@ -420,9 +437,18 @@ fn start_song(set: &Session, n: usize, bus: &mut CommandBus, ctl: &crate::player
             send(bus, Command::Cc { source: SourceId::Hardware(0), channel: 0, cc: CC, value })?;
         }
     }
-    let file = ctl.play(path);
-    send(bus, Command::SetShowTrack { track: Some((n, file)) })?;
-    Ok(file)
+    Ok(())
+}
+
+// The decoder and control bus have independent queues. Like the UI, start
+// the backing only when the engine has acknowledged the pedal. A decoder
+// can otherwise publish in fill_player *after* that block drained commands.
+fn selected_song(n: usize, part: Option<usize>, waiting: Duration) -> Result<bool> {
+    if part == Some(2 * n) {
+        return Ok(true);
+    }
+    ensure!(waiting < Duration::from_secs(1), "Pedal did not select song {}, still at part {:?}", n + 1, part);
+    Ok(false)
 }
 
 fn write_report(
@@ -504,17 +530,25 @@ fn exercise(o: &Options, meta: &mut serde_json::Value, stats: &mut Stats) -> Res
     let run = (|| -> Result<()> {
         for step in 0..count {
             let n = step % SONGS;
-            let file = start_song(&set, n, &mut bus, &ctl)?;
+            let path = set.setlist.songs[n].backing_file()?.context("No backing")?;
+            let requested = Instant::now();
+            select_song(&set, n, &mut bus)?;
+            let mut file = None;
             let finish = start + Duration::from_secs_f64(interval * (step + 1) as f64);
             let mut check = SongCheck::default();
             while Instant::now() < finish {
                 ensure!(last_block.elapsed() < Duration::from_secs(3), "Audio stopped");
                 ensure!(!faults.disconnected.load(Relaxed), "Audio device lost");
-                ensure!(!ctl.failed(file), "Cannot decode song {}", n + 1);
+                ensure!(!file.is_some_and(|id| ctl.failed(id)), "Cannot decode song {}", n + 1);
                 while let Ok(block) = rx.pop() {
                     last_block = Instant::now();
                     stats.observe(block)?;
-                    if block.player.file == file {
+                    if file.is_none() && selected_song(n, block.part, requested.elapsed())? {
+                        let id = ctl.play(&path);
+                        send(&mut bus, Command::SetShowTrack { track: Some((n, id)) })?;
+                        file = Some(id);
+                    }
+                    if Some(block.player.file) == file {
                         check.block(
                             &mut bus,
                             &set.setlist.songs[n],
@@ -529,9 +563,11 @@ fn exercise(o: &Options, meta: &mut serde_json::Value, stats: &mut Stats) -> Res
                 while retire.pop().is_ok() {}
                 if sample.elapsed() >= Duration::from_secs(1) {
                     for worker in &mut workers {
-                        worker.poll_recovery();
+                        if let Some(message) = worker.poll_recovery() {
+                            anyhow::bail!("Song {} at {:.1}s. {message}", n + 1, start.elapsed().as_secs_f64());
+                        }
                     }
-                    stats.sample(start, &workers, &faults);
+                    stats.sample(start, &workers, &faults, &stream);
                     ensure!(stats.worker_crashes == 0, "A plugin worker crashed");
                     ensure!(stats.observations_lost == 0, "Render observations lost");
                     sample = Instant::now();
@@ -539,7 +575,7 @@ fn exercise(o: &Options, meta: &mut serde_json::Value, stats: &mut Stats) -> Res
                 std::thread::sleep(Duration::from_millis(4));
             }
             check.finish(n, stats)?;
-            stats.sample(start, &workers, &faults);
+            stats.sample(start, &workers, &faults, &stream);
             write_report(&o.dir, meta, stats, "running", None)?;
             println!(
                 "stage-soak: {}/{} · {} blocks · {} held · {} late · {} KiB",
@@ -554,9 +590,11 @@ fn exercise(o: &Options, meta: &mut serde_json::Value, stats: &mut Stats) -> Res
         Ok(())
     })();
     for worker in &mut workers {
-        worker.poll_recovery();
+        if let Some(message) = worker.poll_recovery() {
+            eprintln!("stage-soak: {message}");
+        }
     }
-    stats.sample(start, &workers, &faults);
+    stats.sample(start, &workers, &faults, &stream);
     drop(stream);
     run?;
     stats.validate(o.seconds)
@@ -572,6 +610,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
         "backend":"offline", "quantum":QUANTUM, "requested_seconds":o.seconds,
         "requested_device":o.device, "requested_backend":o.backend.map(|b|b.as_str()),
         "application_version":env!("CARGO_PKG_VERSION"),
+        "source_commit":env!("KABELSALAT_COMMIT"),
     });
     let mut stats = Stats::default();
     write_report(&o.dir, &meta, &stats, "starting", None)?;
@@ -586,6 +625,17 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pedal_must_reach_the_new_song_before_its_decoder_starts() {
+        let block = Duration::from_millis(11);
+        assert!(!selected_song(6, Some(10), block).unwrap());
+        assert!(!selected_song(6, Some(11), block * 2).unwrap());
+        assert!(selected_song(6, Some(12), block * 3).unwrap());
+        assert!(selected_song(6, Some(10), Duration::from_secs(1)).is_err());
+        assert!(selected_song(0, None, Duration::from_secs(1)).is_err());
+        assert!(selected_song(0, Some(0), block).unwrap());
+    }
+
     #[test]
     fn offline_is_explicitly_unmeasured_and_a_short_or_disconnected_run_fails() {
         let options = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
@@ -614,6 +664,17 @@ mod tests {
         s.xruns = Some(1);
         assert!(s.validate(40).is_err());
         s.xruns = Some(0);
+        s.blocks = 100;
+        s.pipewire_clock_samples = Some(0);
+        assert!(s.validate(40).is_err());
+        s.pipewire_clock_samples = Some(100);
+        s.validate(40).unwrap();
+        s.budget_overruns = 1;
+        assert!(s.validate(40).is_err());
+        s.budget_overruns = 0;
+        s.memory_end_kib = Some(16 * 1024 + 2);
+        assert!(s.validate(40).is_err());
+        s.memory_end_kib = Some(1);
         s.stuck_notes = 1;
         assert!(s.validate(40).is_err());
     }

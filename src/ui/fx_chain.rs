@@ -265,7 +265,7 @@ impl DemoApp {
             ui.add_space(8.0);
             let w = ui.available_width() - 2.0;
             let edit = Self::recessed_input_with(ui, &mut text, w, "Chain name…", Some("save_chain_text"), Some(NAME_MAX));
-            if !edit.has_focus() && !edit.lost_focus() { edit.request_focus(); }
+            accessibility::focus_on_open(&edit);
             if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { decision = Some(true); }
             ui.add_space(14.0);
             ui.horizontal(|ui| {

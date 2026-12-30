@@ -353,9 +353,10 @@ impl Chart {
                         if !rect.is_positive() { continue; }
                         let id = ui.scope_id().with(("measure", at.file, index, cue.seconds.to_bits()));
                         let label = cue.bar.map_or_else(|| cue.chord.clone(), |n| format!("bar {n}"));
-                        if ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!("{action} {label} · {:.3} s", cue.seconds)).clicked()
-                        {
+                        let response = ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!("{action} {label} · {:.3} s", cue.seconds));
+                        accessibility::button(&response, format!("{action} {label}"));
+                        if response.clicked() {
                             clicked = Some(event);
                         }
                     }
@@ -371,7 +372,8 @@ impl Chart {
                             let response = ui.interact(target, id, egui::Sense::click())
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_text(format!("{action} {} · {:.3} s", cue.chord, cue.seconds));
-                            if response.clicked() && response.contains_pointer() {
+                            accessibility::button(&response, format!("{action} {}", cue.chord));
+                            if accessibility::activated(&response) {
                                 clicked = Some(event);
                             }
                             hovered = response.hovered();

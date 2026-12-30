@@ -469,6 +469,7 @@ fn button(ui: &mut egui::Ui, rect: Rect, key: &str, text: &str, state: State, he
         )
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(help);
+    accessibility::button(&response, help);
     let p = ui.painter();
     let (fill, ink) = match state {
         State::Primary => (
@@ -494,7 +495,7 @@ fn button(ui: &mut egui::Ui, rect: Rect, key: &str, text: &str, state: State, he
         let line = if state == State::Selected {
             Stroke::new(1.8, theme::ACCENT)
         } else {
-            Stroke::new(1.0, theme::HAIRLINE)
+            Stroke::new(1.0, theme::CONTROL_EDGE)
         };
         p.rect_stroke(rect, 5.0, line, egui::StrokeKind::Inside);
     }
@@ -526,7 +527,8 @@ fn volume(ui: &mut egui::Ui, rect: Rect, value: f32) -> Option<f32> {
     let new = response
         .interact_pointer_pos()
         .filter(|_| response.clicked() || response.dragged())
-        .map(|pos| ((pos.x - r.left()) / r.width()).clamp(0.0, 1.0));
+        .map(|pos| ((pos.x - r.left()) / r.width()).clamp(0.0, 1.0))
+        .or_else(|| accessibility::adjust(&response, "Backing volume", value, 0.0, 1.0, 0.01));
     let gain = new.unwrap_or(value);
     let p = ui.painter();
     let label = format!("Vol  {:.0}%", gain * 100.0);
@@ -534,7 +536,7 @@ fn volume(ui: &mut egui::Ui, rect: Rect, value: f32) -> Option<f32> {
     p.galley(r.left_top(), g, theme::CREAM_META);
     let track = r.with_min_y(r.bottom() - 9.0).with_max_y(r.bottom() - 5.0);
     let end = track.left() + track.width() * gain;
-    p.rect_filled(track, 2.0, theme::METER_TRACK);
+    p.rect_filled(track, 2.0, theme::CONTROL_EDGE);
     p.rect_filled(track.with_max_x(end), 2.0, theme::CREAM_MID);
     p.circle_filled(Pos2::new(end, track.center().y), 5.5, theme::CREAM);
     new
@@ -599,7 +601,7 @@ fn paint_position(p: &egui::Painter, rect: Rect, name: &str, player: PlayerPub, 
     let point = |s: f64| {
         track.left() + track.width() * (s / player.duration.max(0.001)).clamp(0.0, 1.0) as f32
     };
-    p.rect_filled(track, 2.0, theme::METER_TRACK);
+    p.rect_filled(track, 2.0, theme::CONTROL_EDGE);
     p.rect_filled(track.with_max_x(point(player.pos)), 2.0, theme::LIVE_TEAL);
     if let Some((a, b)) = player.ab {
         let range = track.with_min_x(point(a)).with_max_x(point(b));

@@ -155,6 +155,19 @@ fn feed_stereo(bytes: &[u8], engine: &mut rtrb::Producer<f32>, tuner: &mut rtrb:
     let _ = tuner.push_partial_slice(&mono[..frames]);
 }
 
+/// PulseAudio calls the monitor "sink.monitor". Native PipeWire expects
+/// the sink node itself plus stream.capture.sink. Passing the Pulse name
+/// can silently route to a microphone or the default monitor instead.
+fn capture_target(device: Option<&str>) -> (Option<&str>, &'static str) {
+    match device {
+        Some(name) => match name.strip_suffix(".monitor") {
+            Some(sink) => (Some(sink), "{ node.name = kabelsalat-audio-in stream.capture.sink = true node.dont-fallback = true }"),
+            None => (Some(name), "{ node.name = kabelsalat-audio-in node.dont-fallback = true }"),
+        },
+        None => (None, "{ node.name = kabelsalat-audio-in }"),
+    }
+}
+
 /// Open a capture of PipeWire source `device` (None = the default source) at
 /// `rate`, stereo f32, asking PipeWire for a node latency of `buffer` frames.
 /// PipeWire-native (`pw-record`): no busy ALSA card, any source by name, and
@@ -182,11 +195,12 @@ pub fn open_capture(device: Option<&str>, rate: u32, buffer: u32) -> Option<Inpu
         } else {
             std::process::Command::new("pw-record")
         };
+        let (target, properties) = capture_target(device);
         cmd.args(["--raw", "--format", "f32", "--channels", "2"])
             .args(["--rate", &rate.to_string()])
             .args(["--latency", &buffer.max(64).to_string()])
-            .args(["-P", "{ node.name = kabelsalat-audio-in }"]);
-        if let Some(d) = device { cmd.args(["--target", d]); }
+            .args(["-P", properties]);
+        if let Some(d) = target { cmd.args(["--target", d]); }
         cmd.arg("-")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -557,21 +571,11 @@ pub(crate) fn best_marker_correlation(rec: &[f32], marker: &[f32]) -> Option<(us
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// 6 ms Hann-windowed 1 kHz → 3 kHz linear chirp at peak 0.35 (sharp single
-/// autocorrelation peak for acoustic or cabled round-trip latency probes).
-pub(crate) fn chirp_burst(rate: u32) -> Vec<f32> {
-    let rate = rate.max(8000);
-    let len = ((rate as usize) / 160).max(32);
-    let (f0, f1) = (1000.0f32, 3000.0f32);
-    let dur = len as f32 / rate as f32;
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let t = i as f32 / rate as f32;
-        let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / len as f32).cos();
-        let phase = 2.0 * std::f32::consts::PI * (f0 * t + 0.5 * (f1 - f0) * t * t / dur);
-        out.push(phase.sin() * 0.35 * w);
-    }
-    out
+/// A short recorded transient at the same peak as the original probe.
+pub(crate) fn monitoring_marker(rate: u32) -> Vec<f32> {
+    let mut marker = crate::factory::recorded_attack(rate);
+    for v in &mut marker { *v *= 0.35; }
+    marker
 }
 
 /// Normalized cross-correlation of `marker` against `rec` at every offset
@@ -585,14 +589,18 @@ pub(crate) fn marker_arrivals(rec: &[f32], marker: &[f32], threshold: f32, min_g
     // A silent capture has a flat zero correlation and would otherwise
     // "pass" with one arrival every min_gap samples. Reject noise too.
     let cut = threshold.max(f32::EPSILON);
-    let mut arrivals = Vec::new();
-    let mut last = usize::MAX;
-    for i in 1..vals.len() - 1 {
-        if vals[i] >= cut && vals[i] >= vals[i - 1] && vals[i] >= vals[i + 1] {
-            if last == usize::MAX || i - last >= min_gap {
-                arrivals.push(i);
-                last = i;
-            }
+    let mut arrivals: Vec<usize> = Vec::new();
+    for (i, &v) in vals.iter().enumerate() {
+        let v = v.abs();
+        if v < cut || (i > 0 && v < vals[i - 1].abs()) || (i + 1 < vals.len() && v < vals[i + 1].abs()) {
+            continue;
+        }
+        // A recorded attack has smaller autocorrelation peaks either
+        // side of its onset. Keep the strongest peak within one pass.
+        if let Some(last) = arrivals.last_mut().filter(|last| i - **last < min_gap) {
+            if v > vals[*last].abs() { *last = i; }
+        } else {
+            arrivals.push(i);
         }
     }
     arrivals
@@ -604,7 +612,7 @@ pub(crate) fn marker_arrivals(rec: &[f32], marker: &[f32], threshold: f32, min_g
 ///
 /// 1. a null sink + its monitor stand in for the interface (nothing is
 ///    audible: our output stream is moved onto the null sink);
-/// 2. one short chirp is mixed into the stream on that sink;
+/// 2. one recorded transient is mixed into the stream on that sink;
 /// 3. it travels monitor → pw-record (the app's real capture path) → engine
 ///    ring → MON (post-gain into the master) → native PipeWire output → back into
 ///    the null sink — and comes around again;
@@ -688,7 +696,7 @@ fn monitor_latency_attempt() -> anyhow::Result<Option<Measure>> {
     let (mut rec_tx, mut rec_rx) = rtrb::RingBuffer::<f32>::new((rate as usize) * ch * 8);
     let stats = Arc::new([const { AtomicU64::new(0) }; 3]);
     let stats_cb = stats.clone();
-    let burst = Arc::new(chirp_burst(rate));
+    let burst = Arc::new(monitoring_marker(rate));
     let marker = burst.clone();
     let inject = Arc::new(AtomicBool::new(false));
     let armed = inject.clone();
@@ -1078,7 +1086,7 @@ mod tests {
 
     #[test]
     fn silence_and_dc_are_not_monitor_loopbacks() {
-        let marker = chirp_burst(48_000);
+        let marker = monitoring_marker(48_000);
         for value in [0.0, 0.25] {
             assert!(marker_arrivals(&vec![value; 4000], &marker, 0.55, 480).is_empty());
         }
@@ -1086,14 +1094,10 @@ mod tests {
 
     #[test]
     fn marker_arrivals_reads_the_passes_of_a_recirculated_burst() {
-        // A burst in a silent recording at 0, 720 and 1440 samples (two
+        // A burst in a silent recording at 100, 820 and 1540 samples (two
         // passes of 720): the interval between arrivals is the round trip.
         let sr = 48_000.0;
-        let mut burst = Vec::new();
-        for i in 0..300 {
-            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / 300.0).cos();
-            burst.push((2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr).sin() * 0.3 * w);
-        }
+        let burst = monitoring_marker(sr as u32);
         let mut rec = vec![0.0f32; 4000];
         for at in [100usize, 820, 1540] {
             for (i, s) in burst.iter().enumerate() {
@@ -1101,14 +1105,28 @@ mod tests {
             }
         }
         let found = marker_arrivals(&rec, &burst, 0.55, 480);
-        assert_eq!(found.len(), 3, "each pass is found: {found:?}");
-        // The correlation peak sits at a fixed offset from the true start
-        // (a windowed sinusoid is not a matched filter) — what the interval
-        // measures is unaffected, and the interval IS the round trip.
+        assert_eq!(found, [100, 820, 1540]);
+        for s in &mut rec[820..820 + burst.len()] { *s *= -0.5; }
+        assert_eq!(marker_arrivals(&rec, &burst, 0.55, 480), found, "inverted and attenuated return");
+        // A fixed delay of the correlation peak cancels between passes.
         let ms = |a: usize, b: usize| (b - a) as f32 / sr * 1000.0;
         assert!((ms(found[0], found[1]) - 15.0).abs() < 0.01, "720 samples = 15 ms, got {:.3}", ms(found[0], found[1]));
         assert!((ms(found[1], found[2]) - 15.0).abs() < 0.01, "got {:.3}", ms(found[1], found[2]));
         assert!(marker_arrivals(&rec, &vec![0.0f32; 300], 0.55, 480).is_empty(), "a silent marker finds nothing");
+    }
+
+    #[test]
+    fn capture_targets_native_nodes_without_monitor_or_device_fallback() {
+        let (sink, props) = capture_target(Some("ksalat-lat-42.monitor"));
+        assert_eq!(sink, Some("ksalat-lat-42"));
+        assert!(props.contains("stream.capture.sink = true"));
+        assert!(props.contains("node.dont-fallback = true"));
+        let (source, props) = capture_target(Some("alsa_input.monitor.channel-1"));
+        assert_eq!(source, Some("alsa_input.monitor.channel-1"));
+        assert!(!props.contains("capture.sink"));
+        assert!(props.contains("node.dont-fallback = true"));
+        let (none, props) = capture_target(None);
+        assert!(none.is_none() && !props.contains("dont-fallback"));
     }
 
     #[test]

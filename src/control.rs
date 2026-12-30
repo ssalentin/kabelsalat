@@ -309,12 +309,35 @@ impl AudioInChannel {
 /// chord tools, MIDI filters, transposers). `NodeKind::MidiFx` carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidiFxPlugin {
+    /// A CLAP note effect with a compatible note input and output.
+    Clap { plugin_id: ClapId },
     /// LV2 MIDI plugin, by URI: MIDI in, MIDI out, no audio port (a plugin
     /// that is no instrument, rule 72, and could never be an audio effect).
     Lv2 { uri: Lv2Uri },
     /// Built-in transposer — always available, no plugin to load. Also the
     /// portable engine-test path (rule 37: unit tests never host a plugin).
     Builtin { semis: i8 },
+}
+
+impl MidiFxPlugin {
+    /// Shared by the UI bridge and the headless MCP server. A truncated
+    /// plugin identity could silently select a different plugin.
+    pub fn from_args(uri: Option<&str>, id: Option<&str>, semis: i64) -> Result<Self, String> {
+        match (uri, id) {
+            (Some(_), Some(_)) => Err("Choose one MIDI effect by LV2 uri or CLAP plugin_id".into()),
+            (None, Some(s)) if !s.trim().is_empty() && ClapId::new(s).as_str() == s => {
+                Ok(Self::Clap { plugin_id: ClapId::new(s) })
+            }
+            (Some(s), None) if !s.trim().is_empty() && Lv2Uri::new(s).as_str() == s => {
+                Ok(Self::Lv2 { uri: Lv2Uri::new(s) })
+            }
+            (None, None) => {
+                let max = crate::engine::MIDIFX_SEMI_MAX as i64;
+                Ok(Self::Builtin { semis: semis.clamp(-max, max) as i8 })
+            }
+            _ => Err("A MIDI effect needs a non-empty plugin id or URI of at most 127 bytes".into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

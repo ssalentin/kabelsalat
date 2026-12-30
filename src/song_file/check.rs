@@ -57,7 +57,7 @@ fn report(path: &Path, portable: bool) -> Value {
         for part in &song.parts {
             for rack in &part.rigs {
                 if !session.graph.nodes.iter().any(|node| node.rig == rack.rig) {
-                    issues.push(format!("'{}' uses missing rack {}.", part.name, rack.rig + 1));
+                    issues.push(format!("'{}' uses missing rack {}.", part.name, usize::from(rack.rig) + 1));
                 }
             }
         }
@@ -263,6 +263,23 @@ mod tests {
                 {"format":"VST3","id":"0123456789ABCDEF0123456789ABCDEF"}
             ])
         );
+    }
+
+    #[test]
+    fn out_of_range_rack_is_reported_even_at_the_maximum_stored_index() {
+        let dir = Folder::new();
+        let path = dir.0.join("Tour.ksalat");
+        let mut s = Session::new("Tour", Graph::default());
+        s.setlist.songs.push(song("Finale", None));
+        s.save(&path).unwrap();
+        let manifest = path.join(SESSION_FILE);
+        let mut data: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        data["setlist"]["songs"][0]["parts"][0]["rigs"] = json!([{"rig":255}]);
+        fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
+        let r = report(&path, true);
+        assert_eq!(r["ok"], false);
+        let message = r["error"].as_str().unwrap();
+        assert!(message.contains("Finale") && message.contains("rack 256"), "{message}");
     }
 
     #[test]

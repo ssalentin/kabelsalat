@@ -2417,8 +2417,11 @@ struct SpawnedWorker {
 }
 
 fn spawn_worker_process(shm_fd: RawFd, child_fd: RawFd, display_fd: Option<RawFd>, label: &str) -> Result<Child> {
-    let exe = std::env::current_exe().context("current_exe")?;
-    let mut cmd = Command::new(&exe);
+    // As in the scanner, execute the running image. A rebuild or package
+    // upgrade can unlink its path during a show. Workers must still start
+    // with the exact control protocol and shared-memory layout of this host.
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg0(std::env::current_exe().context("current_exe")?);
     // The worker searches the custom plugin folders its host searches (#414).
     cmd.env(crate::plugin_dirs::ENV, crate::plugin_dirs::env_value());
     if let Some(extra_vst3) = crate::vst3::scan::extra_bundles_env() {
@@ -4331,6 +4334,35 @@ fn worker_test_entry() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_starts_after_a_host_upgrade() {
+        const CHILD: &str = "KABELSALAT_TEST_REPLACED_HOST";
+        if std::env::var_os(CHILD).is_some() {
+            // The parent closes the pipe only after removing its test link.
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+            assert!(!std::env::current_exe().unwrap().exists());
+            let (_voice, mut main) = spawn_sandboxed_clap(48000.0, SANDBOX_TEST_PLUGIN_ID, None).unwrap();
+            assert!(!main.save_state().unwrap().is_empty());
+            return;
+        }
+
+        // Run this one test from a disposable hard link. No copying a large
+        // debug binary, and no changing the actual executable or installation.
+        let exe = std::env::current_exe().unwrap();
+        let link = exe.with_file_name(format!(".ksalat-host-upgrade-{}", std::process::id()));
+        std::fs::hard_link(&exe, &link).unwrap();
+        let child = Command::new(&link)
+            .args(["--exact", "host::sandbox::tests::worker_starts_after_a_host_upgrade"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn();
+        std::fs::remove_file(link).unwrap();
+        let output = child.unwrap().wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+    }
 
     #[test]
     fn segv_silences_one_strip_leaves_other_rig_playing_and_restarts_with_state() {

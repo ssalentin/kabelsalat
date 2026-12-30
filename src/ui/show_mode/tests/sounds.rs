@@ -3,7 +3,7 @@ use crate::setlist::{Part, PartRig, SoundGroup};
 use crate::ui::rig_switch_tests::list_midi_ports;
 use serde_json::json;
 
-fn duo(layout: StageLayout) -> DemoApp {
+pub(super) fn duo(layout: StageLayout) -> DemoApp {
     keyboards(layout, &["Dream Keys", "Pocket Rhodes", "Poly Brass"])
 }
 
@@ -50,7 +50,7 @@ fn press(app: &mut DemoApp, ctx: &egui::Context, size: Vec2, label: &str) {
 
 #[test]
 fn sound_buttons_keep_the_chart_other_input_and_player_stable_in_every_layout() {
-    for layout in [StageLayout::Musician, StageLayout::Split, StageLayout::Performance, StageLayout::Controls] {
+    for layout in [StageLayout::Musician, StageLayout::Split, StageLayout::Rack, StageLayout::Controls] {
         let mut app = duo(layout);
         let ctx = egui::Context::default();
         for size in [WIDE, TALL, Vec2::new(812.0, 540.0), Vec2::new(1600.0, 1000.0)] {
@@ -481,6 +481,9 @@ fn auto_balance_stage_window() {
             cc.egui_ctx.set_visuals(theme::visuals());
             theme::install_spacing(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
+            if std::env::var_os("KS_RACK_SHOT").is_some() {
+                return Ok(Box::new(super::rack::shot_fixture()));
+            }
             if std::env::var_os("KS_PRACTICE_SHOT").is_some() {
                 let mut app = super::timed::timed(StageLayout::Musician);
                 app.setlist.songs[0].backing = Some("Soundcheck.flac".into());

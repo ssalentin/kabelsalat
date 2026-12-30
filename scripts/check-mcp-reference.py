@@ -173,7 +173,8 @@ major version.
 For new calls, use `patch(action="rename_node")` instead of the accepted
 `rename_strip` alias. Use `name` for the parameter in `patch` and `keyboard`
 for computer input in `route_midi`. Older calls using `knob` and `keys`
-respectively still deserialize.
+respectively still deserialize. Use `stage_layout="rack"` in `manage_setlist`
+instead of the accepted `performance` alias.
 
 To update the reference after editing the Rust definitions, run
 `python3 scripts/check-mcp-reference.py --write`. Omit `--write` to check

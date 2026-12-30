@@ -11,7 +11,7 @@ enum Input {
     Audio(String),
 }
 
-pub(super) struct Instrument {
+pub(in crate::ui) struct Instrument {
     pub name: String,
     pub port: String,
     pub device: Option<u32>,
@@ -27,7 +27,7 @@ pub(super) struct Instrument {
 }
 
 #[derive(Default)]
-pub(super) struct Workspace {
+pub(in crate::ui) struct Workspace {
     pub instruments: Vec<Instrument>,
     pub shared: Vec<usize>,
 }
@@ -184,7 +184,7 @@ impl DemoApp {
         }
     }
 
-    pub(super) fn workspace(&self) -> Workspace {
+    pub(in crate::ui) fn workspace(&self) -> Workspace {
         let mut inputs = Vec::new();
         let mut instruments = Vec::new();
         let mut shared = Vec::new();

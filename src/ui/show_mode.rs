@@ -5,8 +5,8 @@
 //! dropped file reaches the patch, the mix or the setlist. Its own keyboard
 //! controls are `←` / `→` and `PageUp` / `PageDown` for parts (`Shift` for
 //! songs), `↑` / `↓` to scroll song notes, `Space` for the song backing
-//! or master when unaccompanied, `J` to preview a song, `P` / `N` / `C` to switch layouts,
-//! `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
+//! or master when unaccompanied, `J` to preview a song, `R` / `N` / `C` to switch layouts,
+//! `P` for practice, `Shift+T` for tap tempo, `Ctrl+T` for the tuner (short `Esc` closes
 //! it), the Panic button, and `Esc` held until its line fills and then let go
 //! to leave. Hardware MIDI, the engine and agents keep running: a foot switch
 //! still steps the part, and the screen follows.
@@ -20,6 +20,7 @@ mod practice;
 use backing::Pick;
 mod chart;
 mod jump;
+mod rack;
 mod score;
 mod sounds;
 pub(super) mod timeline;
@@ -340,6 +341,7 @@ impl DemoApp {
             if let Some((_, file)) = self.show_mode.as_ref().filter(|s| s.jumps_enabled).and_then(|s| s.file_song) {
                 let _ = self.player_action(file, crate::control::PlayerAction::SetJumps { enabled: false });
             }
+            self.unit_rects.fill(Rect::NOTHING);
             self.show_mode = None;
         }
     }
@@ -380,7 +382,7 @@ impl DemoApp {
         self.sync_main_knobs();
         self.sync_midi_knobs();
         if self.show_mode.as_ref().is_some_and(|s| s.jump.is_none() && s.practice.is_none())
-            && ctx.input_mut(|i| i.modifiers == Modifiers::NONE && i.consume_key(Modifiers::NONE, Key::R))
+            && ctx.input_mut(|i| i.modifiers == Modifiers::NONE && i.consume_key(Modifiers::NONE, Key::P))
         {
             self.open_practice();
         }
@@ -486,6 +488,10 @@ impl DemoApp {
         let idx = song.map(|(_, _, pos)| pos.song);
         self.show_mode.as_ref().filter(|s| s.notes_song == idx).and_then(|s| s.layout_override)
             .unwrap_or_else(|| song.map(|(s, _, _)| s.stage_layout).unwrap_or_default())
+    }
+
+    pub(super) fn show_mode_rack_active(&self) -> bool {
+        self.show_mode.as_ref().is_some_and(|s| s.jump.is_none()) && self.stage_layout() == StageLayout::Rack
     }
 
     /// The decode request and the engine snapshot must agree. In particular,
@@ -609,10 +615,9 @@ impl DemoApp {
         let mut screen = ui.ctx().content_rect();
         self.switch_status(ui, &mut screen);
         let p = ui.painter().clone();
-        let mut board = self.board();
+        let board = self.board();
         let layout = self.stage_layout();
         let chart_available = board.has_notes;
-        board.has_notes &= layout != StageLayout::Performance;
         theme::paper_bg(&p, screen);
 
         let cols = (((screen.width() - 48.0) / 440.0).floor().clamp(1.0, 3.0) as usize).min(board.rigs.len() + 1);
@@ -670,7 +675,8 @@ impl DemoApp {
         // hero band with a scrollable chart card without crowding the title.
         let jumping = self.show_mode.as_ref().is_some_and(|s| s.jump.is_some());
         let controls = !jumping && layout == StageLayout::Controls;
-        let large = controls || (!jumping && board.has_notes && layout == StageLayout::Musician);
+        let rack = !jumping && layout == StageLayout::Rack;
+        let large = controls || rack || (!jumping && board.has_notes && layout == StageLayout::Musician);
         self.sync_show_backing();
         let player = self.song_player();
         let mut position = None;
@@ -689,7 +695,7 @@ impl DemoApp {
             }) {
                 show.timeline.update_shifted(song, player.map_or(0.0, |p| p.duration), player.map_or(0, |p| p.practice.semitones));
                 playhead = player.and_then(|p| show.timeline.playhead(p));
-                if board.has_notes && !jumping && !controls && !song.chart_timing.is_empty() {
+                if board.has_notes && !jumping && !controls && !rack && !song.chart_timing.is_empty() {
                     match show.timeline.position(player, song, self.bpm) {
                         Ok(p) => position = Some(p),
                         Err(warning) => timing_warning = Some(warning),
@@ -702,7 +708,12 @@ impl DemoApp {
         }
         self.backing_bar(ui, &mut reg.hero, position.is_some());
         let (mut hero, notes_rect) = if large || ((jumping || board.has_notes) && reg.hero.width() < 760.0 && reg.hero.height() < 280.0) {
-            let header = Rect::from_min_size(reg.hero.min, Vec2::new(reg.hero.width(), (reg.hero.height() * 0.32).min(118.0)));
+            let header_h = if rack {
+                (reg.hero.height() * 0.24).min(80.0)
+            } else {
+                (reg.hero.height() * 0.32).min(118.0)
+            };
+            let header = Rect::from_min_size(reg.hero.min, Vec2::new(reg.hero.width(), header_h));
             (header, Some(Rect::from_min_max(Pos2::new(reg.hero.left(), header.bottom() + 10.0), reg.hero.max)))
         } else if board.has_notes || jumping {
             if reg.hero.width() >= 760.0 {
@@ -743,7 +754,7 @@ impl DemoApp {
 
         let mut seek = None;
         if let Some(show) = &mut self.show_mode {
-            if let Some(rect) = notes_rect.filter(|_| !controls) {
+            if let Some(rect) = notes_rect.filter(|_| !controls && !rack) {
                 if let Some(jump) = &mut show.jump {
                     jump.paint(&p, rect, &self.setlist);
                 } else if let Some((song, _, pos)) = self.setlist.current() {
@@ -761,6 +772,9 @@ impl DemoApp {
 
         if let Some(rect) = notes_rect.filter(|_| controls) {
             self.paint_live_controls(&p, rect);
+        }
+        if let Some(rect) = notes_rect.filter(|_| rack) {
+            self.paint_show_rack(ui, rect);
         }
 
         // Next part / next song.
@@ -873,15 +887,23 @@ impl DemoApp {
             } else if jumping {
                 "↑ ↓ or number    Enter to play    Esc to cancel"
             } else if self.setlist.songs.is_empty() {
-                if controls { "C   Performance" } else { "C   Live controls" }
+                match layout {
+                    StageLayout::Rack => "R   Stage       C   Controls",
+                    StageLayout::Controls => "R   Rack       C   Stage",
+                    _ => "R   Rack       C   Controls",
+                }
             } else if !chart_available {
-                if controls { "J   Jump to song       C   Performance" } else { "J   Jump to song       C   Live controls" }
+                match layout {
+                    StageLayout::Rack => "J   Jump       R   Stage       C   Controls",
+                    StageLayout::Controls => "J   Jump       R   Rack       C   Stage",
+                    _ => "J   Jump       R   Rack       C   Controls",
+                }
             } else {
                 match layout {
-                    StageLayout::Split => "J   Jump       P   Performance       N   Musician       C   Controls",
-                    StageLayout::Musician => "J   Jump       P   Performance       N   Split       C   Controls",
-                    StageLayout::Controls => "J   Jump       P   Performance       N   Musician       C   Split",
-                    StageLayout::Performance => "J   Jump       P   Split       N   Musician       C   Controls",
+                    StageLayout::Split => "J   Jump       R   Rack       N   Musician       C   Controls",
+                    StageLayout::Musician => "J   Jump       R   Rack       N   Split       C   Controls",
+                    StageLayout::Controls => "J   Jump       R   Rack       N   Musician       C   Split",
+                    StageLayout::Rack => "J   Jump       R   Split       N   Musician       C   Controls",
                 }
             };
             let space = hint_pos.x - panic_rect.right() - 32.0;
@@ -926,6 +948,7 @@ impl DemoApp {
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod rack;
     mod timed;
     mod sounds;
     use super::*;
@@ -1400,9 +1423,11 @@ pub(super) mod tests {
         let before = protected(&mut app);
         let texts = frame(&mut app, &ctx, WIDE, vec![]);
         assert!(texts.iter().any(|(t, _)| t.contains("AmG\nPlay now")), "{texts:?}");
-        tap(&mut app, &ctx, Key::P, Modifiers::NONE);
-        assert_eq!(app.stage_layout(), StageLayout::Performance);
-        assert!(!frame(&mut app, &ctx, WIDE, vec![]).iter().any(|(t, _)| t.contains("Play now")));
+        tap(&mut app, &ctx, Key::R, Modifiers::NONE);
+        assert_eq!(app.stage_layout(), StageLayout::Rack);
+        let rack_texts = frame(&mut app, &ctx, WIDE, vec![]);
+        assert!(!rack_texts.iter().any(|(t, _)| t.contains("Play now")));
+        assert!(rack_texts.iter().any(|(t, _)| t == "SURGE XT"), "{rack_texts:?}");
         tap(&mut app, &ctx, Key::C, Modifiers::NONE);
         assert_eq!(app.stage_layout(), StageLayout::Controls);
         click(&mut app, &ctx, WIDE, Pos2::new(340.0, 360.0), egui::PointerButton::Primary);

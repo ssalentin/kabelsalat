@@ -164,7 +164,7 @@ impl DemoApp {
                             | Key::T
                             | Key::J
                             | Key::N
-                            | Key::P
+                            | Key::R
                             | Key::C
                             | Key::Enter
                     )
@@ -180,7 +180,7 @@ impl DemoApp {
                 }
                 let Some(j) = &mut show.jump else {
                     let requested = match key {
-                        Key::P => StageLayout::Performance,
+                        Key::R => StageLayout::Rack,
                         Key::N
                             if self.show_mode_cfg.show_notes
                                 && sl.current().is_some_and(|(s, _, _)| !s.notes.trim().is_empty()) =>

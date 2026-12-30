@@ -1,5 +1,5 @@
 {
-  "compatibilityVersion": "1.0.0",
+  "compatibilityVersion": "1.1.0",
   "resultExamples": {
     "error": {
       "content": [
@@ -1537,7 +1537,7 @@
             "description": "Initial on-stage view. Live overrides never edit the saved song.",
             "enum": [
               "split",
-              "performance",
+              "rack",
               "musician",
               "controls"
             ],
@@ -1876,7 +1876,7 @@
                 "type": "null"
               }
             ],
-            "description": "Initial Show mode layout for this song (split, performance, musician or controls)."
+            "description": "Initial Show mode layout for this song (split, rack, musician or controls)."
           },
           "step": {
             "description": "`select_part` step navigation: `\"next_part\"` | `\"prev_part\"` | `\"next_song\"` | `\"prev_song\"` | `\"clear\"`.",

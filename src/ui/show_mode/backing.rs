@@ -322,7 +322,7 @@ impl DemoApp {
             "Practice".to_string()
         };
         let open_practice = button(ui, take(width * 1.12), "practice", &rehearsal, State::toggle(edited),
-            "Practice at a different speed or key (R). The original recording stays unchanged.");
+            "Practice at a different speed or key (P). The original recording stays unchanged.");
         let mut right = lower.right();
         let mut from_right = |width: f32| {
             let rect = lower.with_min_x(right - width).with_max_x(right);

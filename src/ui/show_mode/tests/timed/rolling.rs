@@ -228,7 +228,7 @@ fn the_strip_stays_on_screen_with_just_song_markers_and_never_switches_a_part() 
     app.player.pos = 24.0;
     let active = app.setlist.active;
     let ctx = egui::Context::default();
-    for layout in [StageLayout::Split, StageLayout::Musician, StageLayout::Performance, StageLayout::Controls] {
+    for layout in [StageLayout::Split, StageLayout::Musician, StageLayout::Rack, StageLayout::Controls] {
         app.setlist.songs[0].stage_layout = layout;
         settle(&mut app, &ctx, WIDE);
         let labels = frame(&mut app, &ctx, WIDE, vec![]);

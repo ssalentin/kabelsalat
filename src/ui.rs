@@ -185,6 +185,7 @@ const BLACK_AFTER: [usize; 5] = [0, 1, 3, 4, 5]; // white-key index each black k
 use crate::theme::{alpha, mix};
 
 mod accessibility;
+mod rack_meshes;
 mod show_controls;
 mod sound_switches;
 mod show_feedback;
@@ -3721,6 +3722,7 @@ struct DemoApp {
     rope_acc: f32,
     unit_h: f32,
     unit_rects: Vec<Rect>, // rack-local, indexed by unit
+    rack_meshes: std::cell::RefCell<rack_meshes::RackMeshes>,
     /// Rack structure derived from the loaded graph (stable while patching).
     keys_unit: Option<usize>,
     master_unit: Option<usize>,
@@ -4493,6 +4495,7 @@ impl DemoApp {
             rope_acc: 0.0,
             unit_h: 120.0,
             unit_rects: Vec::new(),
+            rack_meshes: Default::default(),
             keys_unit: None,
             master_unit: None,
             stack_cols: Vec::new(),
@@ -26457,6 +26460,7 @@ impl DemoApp {
         if zoomed { rp.set_clip_rect(view_t.inverse() * rp.clip_rect()); }
         let first_shape = rp.add(Shape::Noop);
         rp.set_opacity(self.load_fade);
+        self.rack_meshes.get_mut().begin(&rp, self.xf, !self.flipping && ui.is_enabled());
         rp.rect_filled(rack, self.rack_chrome.radius, theme::RACK_BAY);
         rp.rect_stroke(rack, self.rack_chrome.radius, Stroke::new(1.0, theme::RAIL_EDGE), egui::StrokeKind::Inside);
 
@@ -30412,19 +30416,17 @@ impl DemoApp {
                 painter.rect_stroke(sr, 5.0, Stroke::new(2.2, alpha(learn_col, 0.70 + 0.30 * pulse)), egui::StrokeKind::Outside);
             }
         } else {
-        paint_knob_dial(
-            painter,
-            |l| xf.p(l),
-            c,
-            Vec2::new(rx, ry),
-            k.display_value,
-            hovered,
-            dragging,
-            border_col,
-            if hovered || dragging { theme::ACCENT } else if k.macro_id.is_some() { theme::CABLE_CYAN } else { unit_category_color(u) },
-            4.5,
-            2.2,
+        let accent = if hovered || dragging { theme::ACCENT } else if k.macro_id.is_some() { theme::CABLE_CYAN } else { unit_category_color(u) };
+        let paint = || paint_knob_dial(
+            painter, |l| xf.p(l), c, Vec2::new(rx, ry), k.display_value,
+            hovered, dragging, border_col, accent, 4.5, 2.2,
         );
+        if hovered || dragging || is_learning {
+            paint();
+        } else {
+            let dial = rack_meshes::Detail::Dial { center: c, value: k.display_value, accent };
+            self.rack_meshes.borrow_mut().paint(painter, dial, paint);
+        }
 
         // A ranged CC binding: the stretch of track its controller can still
         // reach is tinted, between two end ticks.
@@ -31770,7 +31772,11 @@ impl DemoApp {
                 } else {
                     Stroke::new(1.2, theme::RAIL_EDGE)
                 };
-                painter.rect(xf.rect(socket), 2.0, theme::KNOB_WELL, sock_stroke, egui::StrokeKind::Inside);
+                let rect = xf.rect(socket);
+                let plate = rack_meshes::Detail::Socket { rect, stroke: sock_stroke };
+                self.rack_meshes.borrow_mut().paint(painter, plate, || {
+                    painter.rect(rect, 2.0, theme::KNOB_WELL, sock_stroke, egui::StrokeKind::Inside);
+                });
                 if compat {
                     // Compatible drop-target ring: the accent, ±1.5px pulse.
                     let pulse = 1.5 * (self.ui_time * 7.0).sin();
@@ -31847,10 +31853,16 @@ impl DemoApp {
                 let pr = match c.kind { PortKind::Audio => 8.0, PortKind::Midi => 1.0 };
                 let edge_at = self.agent_activity.edge_alpha(c.id, self.ui_time);
                 let stroke_col = if edge_at > 0.01 { mix(BORDER, theme::AGENT_COLOR, edge_at) } else { BORDER };
-                painter.rect(xf.rect(body), pr, alpha(PLUG, plug_a),
-                    Stroke::new(if edge_at > 0.01 { 1.5 } else { 1.0 }, alpha(stroke_col, plug_a)), egui::StrokeKind::Inside);
-                let band = Rect::from_min_size(body.min + Vec2::new(2.0, 3.0), Vec2::new(16.0, 3.5));
-                painter.rect_filled(xf.rect(band), 1.5, alpha(self.cable_color(c), plug_a));
+                let stroke = Stroke::new(if edge_at > 0.01 { 1.5 } else { 1.0 }, alpha(stroke_col, plug_a));
+                let band = xf.rect(Rect::from_min_size(body.min + Vec2::new(2.0, 3.0), Vec2::new(16.0, 3.5)));
+                let body = xf.rect(body);
+                let fill = alpha(PLUG, plug_a);
+                let color = alpha(self.cable_color(c), plug_a);
+                let plug = rack_meshes::Detail::Plug { body, radius: pr, fill, stroke, band, color };
+                self.rack_meshes.borrow_mut().paint(painter, plug, || {
+                    painter.rect(body, pr, fill, stroke, egui::StrokeKind::Inside);
+                    painter.rect_filled(band, 1.5, color);
+                });
             }
         }
     }

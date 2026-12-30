@@ -33,6 +33,14 @@ Use **Check setlist** in the app to compare the live set with the plugins it fou
   crash recovery and replacement of the host executable during playback.
   Instruments without the extension kept the existing signal display.
   See [#554](https://github.com/ssalentin/kabelsalat/pull/554).
+- On Linux aarch64, all 14 Standard instruments from
+  [kabelsalat-instruments 0dff067](https://github.com/ssalentin/kabelsalat-instruments/commit/0dff06738933a7ca716ca1b7a01fea414b46c6c9)
+  showed live movement in the [rack display](GUIDE.md#watch-the-instrument-model).
+  The isolated Wayland test loaded and saved all 172 presets. The worker
+  test exercised the current and earlier display layouts, state reload,
+  crash recovery and replacement of the host executable during playback.
+  Instruments without the extension kept the existing signal display.
+  See [#554](https://github.com/ssalentin/kabelsalat/pull/554).
 
 ## Stage hardware checks
 
@@ -67,6 +75,25 @@ The earlier [three-minute M1 check](https://github.com/ssalentin/kabelsalat/issu
 on `537f2ea` ran all 20 songs on the M2 with Surge XT Effects 1.3.4.
 It had no late blocks, render overruns, xruns, crashes or stuck notes.
 That single set establishes the memory baseline.
+
+**Physical output on the M1.** The [four-hour M2 report](bench/stage-soak-eeda36b.json)
+passed on [`eeda36b`](https://github.com/ssalentin/kabelsalat/commit/eeda36bbf93fac7ca533e0cb6bb3979bc7cc9697).
+All 239 route samples identified the M2. The recorder observed 1,349,935
+render blocks, 480 song plays, 456 pedal changes, 480 timed transitions
+and 9,600 chart changes. The longest render took 1.202 ms within the
+10.667 ms buffer. There were zero xruns, late blocks, render overruns,
+worker crashes, lost observations or stuck notes. Combined resident
+memory started at 118,432 KiB after warmup, peaked at 118,736 KiB
+and ended at 81,296 KiB.
+
+A separate desktop instance and its socket were replaced outside the
+recorder during the run. The test binary stayed unchanged. Audio defaults,
+MIDI subscriptions, the M2 configuration and the application settings
+matched their original values at completion.
+
+This is a historical result. The subsequent [Songs update](https://github.com/ssalentin/kabelsalat/pull/553)
+and [rack display](https://github.com/ssalentin/kabelsalat/pull/554)
+changed the host. A release must have a passing report for its own source.
 
 **Virtual machine diagnostic.** On `eeda36b`, a private aarch64 KVM
 guest with a PipeWire null sink completed 480 song plays, 456 pedal

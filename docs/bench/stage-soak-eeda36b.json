@@ -1,0 +1,83 @@
+{
+  "effect": "org.surge-synth-team.surge-xt-fx",
+  "error": null,
+  "format": 1,
+  "machine": {
+    "application_version": "0.4.0",
+    "arch": "aarch64",
+    "backend": "pipewire",
+    "cpu": "model name\t: Apple M1",
+    "device": "alsa_output.sha256:268199e1e3d683e1030e7049c0474ea4aea0a65d3dbdaace42c42410b03b1613",
+    "host_policy": 2,
+    "host_realtime": true,
+    "os": "linux",
+    "quantum": 512,
+    "requested_backend": "pipewire",
+    "requested_device": "alsa_output.sha256:268199e1e3d683e1030e7049c0474ea4aea0a65d3dbdaace42c42410b03b1613",
+    "requested_seconds": 14400,
+    "source_commit": "eeda36bbf93fac7ca533e0cb6bb3979bc7cc9697",
+    "worker_pids": [
+      3887851,
+      3887935
+    ],
+    "model": "MacBook Pro M1"
+  },
+  "measurements": {
+    "blocks": 1349935,
+    "budget_overruns": 0,
+    "chart_changes": 9600,
+    "elapsed_seconds": 14400.003736987,
+    "final_held_notes": 0,
+    "frames": 691166720,
+    "last_quantum": 512,
+    "layered_attacks": 480,
+    "memory_end_kib": 81296,
+    "memory_peak_kib": 118736,
+    "memory_start_kib": 118432,
+    "observations_lost": 0,
+    "peak_held_notes": 2,
+    "pedal_changes": 456,
+    "pipewire_clock_samples": 1349936,
+    "plugin_late_blocks": 0,
+    "render_histogram": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      425,
+      364088,
+      985199,
+      105,
+      101,
+      17,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "render_max_us": 1202,
+    "songs_checked": 480,
+    "stuck_notes": 0,
+    "timed_changes": 480,
+    "worker_crashes": 0,
+    "xruns": 0
+  },
+  "render_histogram_units": "microseconds, floor(log2), final bin includes overflow",
+  "rss_growth_kib": -37136,
+  "sample_rate": 48000.0,
+  "songs": 20,
+  "state": "passed",
+  "bench": {
+    "commit": "eeda36bbf93fac7ca533e0cb6bb3979bc7cc9697",
+    "binary_sha256": "dc3e26075354d12b503415a1327bba790d35793408b3b65bf92aeeaf18ac7174",
+    "sink": {
+      "label": "MOTU M2",
+      "card": "2",
+      "name": "alsa_output.sha256:268199e1e3d683e1030e7049c0474ea4aea0a65d3dbdaace42c42410b03b1613"
+    },
+    "active_route_samples": 239,
+    "started": "2026-12-30T12:48:34.343046+00:00"
+  }
+}

@@ -96,7 +96,7 @@ impl DemoApp {
                     .flatten()
                     .map(|k| (i, k))
             }) {
-                self.set_unit_knob(unit, knob, norm);
+                self.apply_unit_knob(unit, knob, norm, undo);
                 self.node_params.insert((c.node, c.param), norm);
             } else {
                 self.send_node_engine_param(c.node, c.param, norm);

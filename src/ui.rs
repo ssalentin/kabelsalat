@@ -772,6 +772,15 @@ impl Knob {
         self.glide_t = 1.0;
     }
 
+    fn restore_value(&mut self, kind: &UnitKind, v: f32) {
+        self.set_immediate(v);
+        // Delay's ping-pong setting was a continuous session parameter.
+        // Snap the display but keep the exact saved value, including on undo.
+        if matches!(kind, UnitKind::Dsp(DspKind::Delay)) && self.is_switch() {
+            self.value = v.clamp(0.0, 1.0);
+        }
+    }
+
     fn glide_to(&mut self, v: f32, reduce_motion: bool) {
         let v = self.quantize(v);
         self.value = v;
@@ -4925,13 +4934,7 @@ impl DemoApp {
             self.node_params.insert((p.node, p.param), p.value as f32);
             if let Some(u) = self.units.iter_mut().find(|u| u.node_id == p.node) {
                 if let Some(k) = u.knobs.iter_mut().find(|k| k.param == Some(p.param)) {
-                    k.set_immediate(p.value as f32);
-                    // Legacy DSP switches such as Delay's ping-pong were
-                    // continuous session parameters. Show the snapped state
-                    // but preserve their exact value through unrelated edits.
-                    if matches!(u.node_kind, UnitKind::Dsp(_)) && k.is_switch() {
-                        k.value = (p.value as f32).clamp(0.0, 1.0);
-                    }
+                    k.restore_value(&u.node_kind, p.value as f32);
                     k.default = p.value as f32;
                 }
             }
@@ -26845,10 +26848,18 @@ impl DemoApp {
     }
 
     fn set_unit_knob(&mut self, unit: usize, knob: usize, v: f32) {
+        self.apply_unit_knob(unit, knob, v, false);
+    }
+
+    fn apply_unit_knob(&mut self, unit: usize, knob: usize, v: f32, restoring: bool) {
         let (node_id, param, val, clap_pin) = {
             let Some(u) = self.units.get_mut(unit) else { return };
             let Some(k) = u.knobs.get_mut(knob) else { return };
-            k.set_immediate(v);
+            if restoring {
+                k.restore_value(&u.node_kind, v);
+            } else {
+                k.set_immediate(v);
+            }
             (u.node_id, k.param, k.value, k.clap)
         };
         self.mirror_master_edit(unit, knob);
@@ -50383,8 +50394,12 @@ mod switch_button_tests {
             let saved = app.capture_session("Before").unwrap();
             assert_eq!(saved.param(node, PINGPONG), Some(original as f64));
             app.toggle_unit_switch(du, ki);
-            let saved = app.capture_session("After").unwrap();
-            assert_eq!(saved.param(node, PINGPONG), Some(if on { 0.0 } else { 1.0 }));
+            let changed = app.capture_session("After").unwrap();
+            assert_eq!(changed.param(node, PINGPONG), Some(if on { 0.0 } else { 1.0 }));
+            app.undo_agent(true).unwrap();
+            assert!(saved.same_content(&app.capture_session("Undone").unwrap()));
+            app.undo_agent(false).unwrap();
+            assert!(changed.same_content(&app.capture_session("Redone").unwrap()));
         }
     }
 

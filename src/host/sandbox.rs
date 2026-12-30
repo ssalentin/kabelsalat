@@ -3,6 +3,7 @@
 //! Linux shared-memory block (`memfd_create` + `mmap(MAP_SHARED)`) with
 //! cross-process futex wakeups for RT audio, plus a `UnixStream` socketpair
 //! for non-RT control RPC (params, state save/restore, X11 plugin editor).
+//! Optional rack model frames have a separate, lossy datagram channel.
 //!
 //! If a plugin crashes (`SIGSEGV`, `SIGABRT`, hang past deadline):
 //! - The audio thread sees a deadline miss / dead flag and outputs clean
@@ -884,6 +885,8 @@ enum CtrlReq {
         plugin_id: String,
         sample_rate: f64,
         state: Option<Vec<u8>>,
+        #[serde(default)]
+        display_fd: Option<RawFd>,
     },
     InitNotes { plugin_id: String, sample_rate: f64 },
     InitLv2 {
@@ -938,6 +941,8 @@ enum CtrlResp {
         latency: u32,
         main_controls: MainControls,
         has_editor: bool,
+        #[serde(default)]
+        has_model: bool,
         param_ranges: Vec<(u32, f64, f64)>,
         switches: Vec<(u32, f64, f64)>,
     },
@@ -1201,8 +1206,8 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
 
     // Read the first control message BEFORE mapping `shm_fd` because CLAP/VST3
     // and LV2 use distinct shared-memory layouts (`ShmBlock` vs `Lv2ShmBlock`).
-    let (plugin_id, sample_rate, init_state) = match recv_msg::<CtrlReq>(&mut ctrl)? {
-        CtrlReq::Init { plugin_id, sample_rate, state } => (plugin_id, sample_rate, state),
+    let (plugin_id, sample_rate, init_state, display_fd) = match recv_msg::<CtrlReq>(&mut ctrl)? {
+        CtrlReq::Init { plugin_id, sample_rate, state, display_fd } => (plugin_id, sample_rate, state, display_fd),
         CtrlReq::InitNotes { plugin_id, sample_rate } => {
             return notes::run(shm_fd, ctrl, plugin_id, sample_rate);
         }
@@ -1215,11 +1220,13 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
         }
     };
 
+    // SAFETY: the parent transfers its child endpoint only to this worker.
+    let display = display_fd.and_then(|fd| unsafe { model::Worker::inherit(fd) });
     let shm = ShmRegion::<ShmBlock>::from_inherited_fd(shm_fd)?;
     shm.block().worker_pid.store(std::process::id(), Ordering::Release);
     shm.block().worker_alive.store(1, Ordering::Release);
 
-    let (worker_audio, mut worker_main, init_resp) = if plugin_id == SANDBOX_TEST_PLUGIN_ID {
+    let (worker_audio, mut worker_main, mut init_resp) = if plugin_id == SANDBOX_TEST_PLUGIN_ID {
         let mut st = TestSynthState::new(sample_rate);
         if let Some(blob) = &init_state {
             st.load_state(blob);
@@ -1235,6 +1242,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                 latency: 0,
                 main_controls: mc,
                 has_editor: false,
+                has_model: false,
                 param_ranges: ranges,
                 switches: Vec::new(),
             },
@@ -1277,6 +1285,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                         latency,
                         main_controls,
                         has_editor,
+                        has_model: false,
                         param_ranges,
                         switches,
                     },
@@ -1289,6 +1298,15 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
             }
         }
     };
+
+    // Drop the optional descriptor now for effects and unsupported workers.
+    let mut model = display.and_then(|socket| {
+        let WorkerMain::Clap(main) = &mut worker_main else { return None };
+        let CtrlResp::InitOk { is_effect: false, has_model, .. } = &mut init_resp else { return None };
+        let view = model::Worker::new(main, socket)?;
+        *has_model = true;
+        Some(view)
+    });
 
     // Spawn the worker's dedicated audio thread BEFORE replying InitOk so the
     // very first render block from the host never races thread startup.
@@ -1321,12 +1339,16 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
     let mut last_pump = Instant::now();
     let mut pending_edits: Vec<(u32, f64)> = Vec::new();
     let pump_due = |worker_main: &mut WorkerMain,
+                    model: &mut Option<model::Worker>,
                     pending_edits: &mut Vec<(u32, f64)>,
                     shm: &ShmRegion,
                     last_pump: &mut Instant| {
         if last_pump.elapsed() >= Duration::from_millis(16) {
             if let WorkerMain::Clap(m) = worker_main {
                 m.pump();
+                if let Some(view) = model {
+                    view.pump(m);
+                }
                 let lat = m.poll_latency();
                 shm.block().latency_frames.store(lat, Ordering::Release);
             }
@@ -1334,32 +1356,35 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
             *last_pump = Instant::now();
         }
     };
-    loop {
+    let shutdown = loop {
         match recv_msg::<CtrlReq>(&mut ctrl) {
-            Ok(CtrlReq::Shutdown) => {
-                let _ = send_msg(&mut ctrl, &CtrlResp::Ok);
-                break;
-            }
+            Ok(CtrlReq::Shutdown) => break true,
             Ok(req) => {
                 let resp = handle_worker_req(&mut worker_main, req, &mut pending_edits, &shm);
                 if send_msg(&mut ctrl, &resp).is_err() {
-                    break;
+                    break false;
                 }
-                pump_due(&mut worker_main, &mut pending_edits, &shm, &mut last_pump);
+                pump_due(&mut worker_main, &mut model, &mut pending_edits, &shm, &mut last_pump);
             }
             Err(e) => {
                 if let Some(ioe) = e.downcast_ref::<std::io::Error>() {
                     if matches!(ioe.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
-                        pump_due(&mut worker_main, &mut pending_edits, &shm, &mut last_pump);
+                        pump_due(&mut worker_main, &mut model, &mut pending_edits, &shm, &mut last_pump);
                         continue;
                     }
                 }
                 // Parent closed socket or died: exit cleanly so we never orphan.
-                break;
+                break false;
             }
         }
-    }
+    };
 
+    if let (Some(view), WorkerMain::Clap(main)) = (&mut model, &mut worker_main) {
+        view.stop(main);
+    }
+    if shutdown {
+        let _ = send_msg(&mut ctrl, &CtrlResp::Ok);
+    }
     stop_audio.store(true, Ordering::Release);
     shm.block().worker_alive.store(0, Ordering::Release);
     futex_wake(&shm.block().host_seq);
@@ -1610,6 +1635,7 @@ fn handle_worker_req(
     }
 }
 
+pub(crate) mod model;
 mod notes;
 
 fn run_lv2_worker(
@@ -2353,6 +2379,7 @@ impl SandboxVoice {
 
 /// UI / main-thread supervisor for an out-of-process plugin worker.
 pub struct SandboxMain {
+    pub(crate) model: Option<model::Client>,
     switches: super::SwitchValues,
     plugin_id: String,
     sample_rate: f64,
@@ -2376,6 +2403,7 @@ pub struct SandboxMain {
 }
 
 struct SpawnedWorker {
+    model: Option<model::Client>,
     switches: Vec<(u32, f64, f64)>,
     child: Child,
     ctrl: UnixStream,
@@ -2388,7 +2416,7 @@ struct SpawnedWorker {
     pid: u32,
 }
 
-fn spawn_worker_process(shm_fd: RawFd, child_fd: RawFd, label: &str) -> Result<Child> {
+fn spawn_worker_process(shm_fd: RawFd, child_fd: RawFd, display_fd: Option<RawFd>, label: &str) -> Result<Child> {
     let exe = std::env::current_exe().context("current_exe")?;
     let mut cmd = Command::new(&exe);
     // The worker searches the custom plugin folders its host searches (#414).
@@ -2428,6 +2456,9 @@ fn spawn_worker_process(shm_fd: RawFd, child_fd: RawFd, label: &str) -> Result<C
             if libc::fcntl(child_fd, libc::F_SETFD, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            if display_fd.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) != 0) {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -2438,7 +2469,11 @@ fn spawn_worker_process(shm_fd: RawFd, child_fd: RawFd, label: &str) -> Result<C
 fn spawn_worker(plugin_id: &str, sample_rate: f64, state: Option<Vec<u8>>) -> Result<SpawnedWorker> {
     let shm = ShmRegion::<ShmBlock>::create(sample_rate)?;
     let (mut parent_sock, child_sock) = UnixStream::pair().context("UnixStream::pair")?;
-    let mut child = spawn_worker_process(shm.raw_fd(), child_sock.as_raw_fd(), plugin_id)?;
+    // A missing optional channel must not prevent an instrument from loading.
+    let (parent_display, child_display) = model::channel().ok().unzip();
+    let display_fd = child_display.as_ref().map(AsRawFd::as_raw_fd);
+    let mut child = spawn_worker_process(shm.raw_fd(), child_sock.as_raw_fd(), display_fd, plugin_id)?;
+    drop(child_display);
     let pid = child.id();
     drop(child_sock);
 
@@ -2451,11 +2486,13 @@ fn spawn_worker(plugin_id: &str, sample_rate: f64, state: Option<Vec<u8>>) -> Re
             plugin_id: plugin_id.to_string(),
             sample_rate,
             state,
+            display_fd,
         },
     )?;
 
     match recv_msg::<CtrlResp>(&mut parent_sock) {
         Ok(CtrlResp::InitOk {
+            has_model,
             is_effect,
             latency,
             main_controls,
@@ -2465,6 +2502,7 @@ fn spawn_worker(plugin_id: &str, sample_rate: f64, state: Option<Vec<u8>>) -> Re
         }) => {
             parent_sock.set_read_timeout(Some(Duration::from_secs(3)))?;
             Ok(SpawnedWorker {
+                model: parent_display.filter(|_| has_model).map(model::Client::new),
                 switches,
                 child,
                 ctrl: parent_sock,
@@ -2529,6 +2567,7 @@ pub fn spawn_sandboxed_clap(
     let mut voice = ClapVoice::from_sandbox(plugin_id.to_string(), w.is_effect, sample_rate, latency_atom, sv);
     voice.switches = super::SwitchValues::new(w.switches);
     let main = SandboxMain {
+        model: w.model,
         switches: voice.switches.clone(),
         plugin_id: plugin_id.to_string(),
         sample_rate,
@@ -2605,6 +2644,7 @@ impl SandboxMain {
     }
 
     fn mark_dead(&mut self, reason: &str) {
+        self.model = None;
         self.ctrl = None;
         self.editor_open = false;
         self.crashed.store(true, Ordering::Release);
@@ -2632,8 +2672,10 @@ impl SandboxMain {
         self.crash_count += 1;
         self.last_crash_reason = Some(reason.clone());
 
+        self.model = None;
         match spawn_worker(&self.plugin_id, self.sample_rate, self.last_state.clone()) {
             Ok(w) => {
+                self.model = w.model;
                 self.child = Some(w.child);
                 self.ctrl = Some(w.ctrl);
                 self.worker_pid = w.pid;
@@ -2733,6 +2775,11 @@ impl SandboxMain {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<()> {
+        // A preset can change the entire model without replacing its worker.
+        // Keep the selected view but discard any in-flight old geometry.
+        if let Some(client) = &mut self.model {
+            client.hide();
+        }
         self.last_state = Some(data.to_vec());
         match self.rpc(CtrlReq::LoadState { data: data.to_vec() }) {
             Some(CtrlResp::Ok) => {
@@ -2818,9 +2865,22 @@ impl SandboxMain {
         }
     }
 
+    pub(crate) fn finish_model_frame(&mut self, now: Instant) {
+        if self.model.as_mut().is_some_and(|client| !client.finish_frame(now)) {
+            self.model = None;
+        }
+    }
+
     pub fn shutdown(&mut self) {
+        let had_model = self.model.take().is_some();
         if let Some(mut ctrl) = self.ctrl.take() {
-            let _ = send_msg(&mut ctrl, &CtrlReq::Shutdown);
+            if send_msg(&mut ctrl, &CtrlReq::Shutdown).is_ok() && had_model {
+                // Only on supervisor teardown: allow the worker to unobserve
+                // before killing it, with a hard bound even for a wedged CLAP.
+                let mut ack = libc::pollfd { fd: ctrl.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: one live pollfd for the lifetime of poll.
+                unsafe { libc::poll(&mut ack, 1, 40) };
+            }
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -2940,7 +3000,7 @@ fn spawn_lv2_worker(
 ) -> Result<SpawnedLv2Worker> {
     let shm = Lv2ShmRegion::create(sample_rate, false)?;
     let (mut parent_sock, child_sock) = UnixStream::pair().context("UnixStream::pair")?;
-    let mut child = spawn_worker_process(shm.raw_fd(), child_sock.as_raw_fd(), uri)?;
+    let mut child = spawn_worker_process(shm.raw_fd(), child_sock.as_raw_fd(), None, uri)?;
     let pid = child.id();
     drop(child_sock);
 

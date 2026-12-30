@@ -80,6 +80,18 @@ pub const LIVE_TEAL: Color32 = Color32::from_rgb(0x2E, 0x9E, 0x9B); // active / 
 pub const LIVE_TEAL_DEEP: Color32 = Color32::from_rgb(0x1F, 0x7A, 0x70); // active text on paper
 /// Semantic agent highlight (consistent across rack, cables, matrix, and assistant).
 pub const AGENT_COLOR: Color32 = LIVE_TEAL;
+
+/// Instrument geometry in the order of the CLAP model-display ink indices:
+/// mesh, rim, air, motion, strike, return and focus.
+pub const MODEL_INK: [Color32; 7] = [
+    Color32::from_rgb(0x5F, 0x8F, 0xA2),
+    Color32::from_rgb(0xB0, 0xD5, 0xE0),
+    Color32::from_rgb(0x48, 0xE6, 0xC7),
+    Color32::from_rgb(0x69, 0xB3, 0xFF),
+    Color32::from_rgb(0xFF, 0xB8, 0x60),
+    Color32::from_rgb(0xE9, 0x8B, 0xC3),
+    Color32::from_rgb(0xE3, 0xF8, 0xFF),
+];
 pub const AGENT_TEXT: Color32 = Color32::from_rgb(0x72, 0xBA, 0xB5); // legible agent teal text on dark
 pub const AGENT_COLOR_TEXT: Color32 = DARK_PANEL;
 pub const CLIP_RED: Color32 = Color32::from_rgb(0xD9, 0x25, 0x1C); // clip graphics

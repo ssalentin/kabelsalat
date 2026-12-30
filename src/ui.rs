@@ -23460,8 +23460,7 @@ impl DemoApp {
     /// Voice index (0/1) for a Clap unit, for inline editing (task-26). None if
     /// the unit is not one of the hosted synth voices.
     fn rig_of_unit(&self, unit: usize) -> Option<usize> {
-        let node_id = self.units.get(unit)?.node_id;
-        self.clap_rigs().into_iter().find(|(_, nid)| *nid == node_id).map(|(rig, _)| rig)
+        self.voice_slot_of_node(self.units.get(unit)?.node_id)
     }
 
     /// The voice slot of a CLAP node: its index into the per-voice slot
@@ -23469,7 +23468,7 @@ impl DemoApp {
     /// node that is not a CLAP unit (the old "0 if unknown" sent their
     /// edits to slot 0).
     fn voice_slot_of_node(&self, node: u32) -> Option<usize> {
-        self.clap_rigs().iter().find(|(_, n)| *n == node).map(|(r, _)| *r)
+        self.units.iter().filter(|u| matches!(u.node_kind, UnitKind::Clap)).position(|u| u.node_id == node)
     }
 
     /// Refit the per-voice slot tables to the CLAP units after the units
@@ -26226,6 +26225,12 @@ impl DemoApp {
             }
 
             if moved < 6.0 && !was_plug {
+                // A local display choice is available even on a locked rack.
+                if let (Some(Hit::Unit(unit)), Hit::Unit(over)) = (press_hit, hit) {
+                    if self.side == Side::Front && unit == over && self.select_model_tab(unit, l.to_pos2()) {
+                        return;
+                    }
+                }
                 if self.rack_locked {
                     match press_hit {
                         Some(Hit::Play) => self.toggle_play(),
@@ -26372,6 +26377,8 @@ impl DemoApp {
             match self.hover {
                 Some(Hit::Play) => CursorIcon::PointingHand,
                 Some(Hit::Cable(..)) if self.side == Side::Back => CursorIcon::PointingHand,
+                Some(Hit::Unit(unit)) if self.side == Side::Front
+                    && self.model_tabs(unit).is_some_and(|(tabs, _)| tabs.iter().any(|r| r.contains(l.to_pos2()))) => CursorIcon::PointingHand,
                 _ => CursorIcon::Default,
             }
         } else {
@@ -33894,6 +33901,12 @@ impl DemoApp {
     /// Repaint pacing and the input method, last in every frame.
     fn frame_end(&mut self, ctx: &egui::Context) {
         accessibility::paint_focus(ctx);
+        let now = std::time::Instant::now();
+        for main in &mut self._surge_main {
+            if let HostedClapMain::Sandbox(worker) = main {
+                worker.finish_model_frame(now);
+            }
+        }
         // After every view and dialog of the frame, so their setlist edits
         // reach the engine before the next foot-switch press can.
         self.publish_show();

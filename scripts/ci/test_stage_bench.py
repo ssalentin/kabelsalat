@@ -37,9 +37,17 @@ client 30: 'Virtual Raw MIDI 1-0' [type=kernel,card=4]
 client 128: 'PipeWire' [type=user,pid=123]
     0 'extra'
 """
-MOTU = dict(name="alsa_output.usb-MOTU_M2_1234.analog-stereo", properties={"alsa.card": "3"})
+MOTU = dict(name="alsa_output.usb-MOTU_M2_test.HiFi__Line__sink", properties={"alsa.card": "3"})
+MIC = dict(MOTU, name="alsa_input.usb-MOTU_M2_test.HiFi__Mic1__source")
+NATIVE = """audio-in-test: capture pid 987
+input batches: 520
+output callbacks: 522
+sample rate: 48000 Hz, quantum: 512 frames
+input frames: 288000, output frames: 288000, seconds: 6.000
+ring: 0 dropped (full), 0 starved (empty), 6 drift corrections, fill 1554
+audio-in-test: OK"""
 LIVE = dict(seconds=60, plugin_late_blocks=0, xruns=0, passed=True, frames=2_880_000, events=22, quantum=256,
-            pipewire_clock_samples=11250,
+            pipewire_clock_samples=11250, device=MOTU["name"],
             backend="pipewire", worker_failed=False, disconnected=False, sample_rate=48_000)
 CAPTURE = [{"ms": 0, "bytes": [0xb7, 2, 91]}, {"ms": 2, "bytes": [0x97, 64, 80]},
            {"ms": 24, "bytes": [0xd7, 8]}, {"ms": 55, "bytes": [0x97, 64, 0]}]
@@ -47,7 +55,29 @@ CAPTURE = [{"ms": 0, "bytes": [0xb7, 2, 91]}, {"ms": 2, "bytes": [0x97, 64, 80]}
 
 def machine():
     return dict(bench=["audio", "midi", "display"], arch="x86_64", wayland=True, x11=True,
-                source=MOTU, sink=MOTU, pipewire=True, inputs=bench.ports(MIDI), outputs=bench.ports(MIDI), rtkit=True)
+                source=bench.sound_device([MIC], MIC["name"]), sink=bench.sound_device([MOTU], MOTU["name"]),
+                pipewire=True, pw_dump=True, pw_record=True, inputs=bench.ports(MIDI), outputs=bench.ports(MIDI), rtkit=True)
+
+
+def graph():
+    """Direct PID on playback. Capture uses the PID of the owning native client."""
+    def obj(kind, number, **props):
+        return dict(id=number, type="PipeWire:Interface:" + kind, info={"props": props})
+
+    def link(number, sender, receiver):
+        return dict(id=number, type="PipeWire:Interface:Link",
+                    info={"state": "active", "output-node-id": sender, "input-node-id": receiver})
+
+    return [
+        obj("Node", 10, **{"node.name": "kabelsalat", "application.process.id": 123}),
+        obj("Node", 11, **{"node.name": MOTU["name"], "api.alsa.pcm.card": 3, "object.serial": 111}),
+        obj("Node", 12, **{"node.name": MIC["name"], "device.id": "23", "object.serial": 112}),
+        obj("Node", 13, **{"node.name": "kabelsalat-audio-in", "client.id": 32}),
+        obj("Client", 32, **{"application.process.id": "987"}),
+        obj("Device", 23, **{"api.alsa.card": 3}),
+        link(44, 10, 11),
+        link(45, 12, 13),
+    ]
 
 
 class BenchTests(unittest.TestCase):
@@ -60,7 +90,7 @@ class BenchTests(unittest.TestCase):
         with patch.object(Path, "home", return_value=self.root), patch.dict(GLOBALS, probe=lambda *args: ""):
             self.assertEqual(bench.inventory()["bench"], [])
         out = self.root / "no-machine"
-        with patch.dict(GLOBALS, inventory=lambda: {"bench": []}, execute=lambda *_: self.fail("build")):
+        with patch.dict(GLOBALS, inventory=lambda **kw: {"bench": []}, execute=lambda *_: self.fail("build")):
             with patch.object(sys, "argv", ["stage-bench.py", "--run", "--out", str(out), "--issues", "525"]):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(bench.main(), 2)
@@ -78,6 +108,98 @@ class BenchTests(unittest.TestCase):
         for wrong in ("Monitor.monitor", "Dummy Output", "Loopback", "snd_aloop"):
             self.assertIsNone(bench.sound_device([dict(MOTU, name=wrong)], wrong))
         self.assertIsNone(bench.sound_device([dict(MOTU, properties={})], MOTU["name"]))
+        self.assertIsNone(bench.sound_device([MOTU, MOTU], MOTU["name"]))
+        for extra in ({"node.virtual": "true"}, {"device.class": "monitor"}):
+            self.assertIsNone(bench.sound_device([dict(MOTU, properties={"alsa.card": 3, **extra})], MOTU["name"]))
+
+    def test_selected_devices_are_resolved_again_without_reading_or_changing_defaults(self):
+        sink = dict(MOTU, properties={"alsa.card": 3, "object.serial": 111})
+        devices = {"sinks": [sink, dict(MOTU, name="alsa_output.speakers")], "sources": [MIC]}
+        calls = []
+
+        def probe(*args):
+            calls.append(args)
+            if args[0] == "busctl":
+                return "available"
+            if args == ("pactl", "info"):
+                return "PipeWire"
+            if args == ("pactl", "get-default-sink"):
+                return "alsa_output.speakers"
+            self.assertEqual(args[:4], ("pactl", "-f", "json", "list"))
+            return json.dumps(devices[args[4]])
+
+        with patch.dict(GLOBALS, capabilities=lambda path: ["audio"], probe=probe):
+            hw = bench.inventory(sink=MOTU["name"], source=MIC["name"])
+            self.assertEqual(hw["sink"]["name"], MOTU["name"])
+            self.assertEqual(hw["source"]["name"], MIC["name"])
+            self.assertFalse(bench.hardware_changed("audio-in-test", hw))
+            self.assertIsNone(bench.inventory(sink="unknown", source=MIC["name"])["sink"])
+            sink["properties"]["object.serial"] = 112
+            self.assertTrue(bench.hardware_changed("audio-in-test", hw))
+            self.assertFalse(any("get-default-sink" in c for c in calls))
+            self.assertEqual(bench.inventory(source=MIC["name"])["sink"]["name"], "alsa_output.speakers")
+
+    def test_routes_reject_stale_wrong_direction_wrong_pid_and_parallel_fallback(self):
+        hw, dump = machine(), graph()
+        sink = dict(hw["sink"], serial="111")
+        self.assertTrue(bench.active_route(dump, 123, sink))
+        self.assertTrue(bench.active_route(dump, 987, hw["source"], capture=True))
+        self.assertFalse(bench.active_route(dump, 123, dict(sink, serial="110")))
+        self.assertFalse(bench.active_route(dump, 987, hw["source"]))
+        self.assertFalse(bench.active_route(dump, 654, hw["source"], capture=True))
+        dump[3]["info"]["props"]["application.process.id"] = 999
+        self.assertFalse(bench.active_route(dump, 987, hw["source"], capture=True))
+        dump.append(dict(type="PipeWire:Interface:Link", info={"state": "active", "output-node-id": 10, "input-node-id": 75}))
+        self.assertIs(bench.active_route(dump, 123, sink), False)
+        dump = graph()
+        dump[1]["info"]["props"]["node.virtual"] = True
+        self.assertIs(bench.active_route(dump, 123, sink), False)
+
+    def test_duplex_samples_both_directions_together_and_requires_real_input_batches(self):
+        hw, dump = machine(), graph()
+        with patch.dict(GLOBALS, probe=lambda *args: json.dumps(dump)):
+            with patch.object(bench.sp, "Popen") as start:
+                app = start.return_value.__enter__.return_value
+                app.pid, app.returncode = 123, 0
+                app.communicate.side_effect = [
+                    bench.sp.TimeoutExpired("ks", 1, output=b"audio-in-test: capture pid 987\n"),
+                    bench.sp.TimeoutExpired("ks", 1, output=b"audio-in-test: capture pid 987\n"), (NATIVE.encode(), None)]
+                record = bench.run_check("audio-in-test", "ks", None, self.root, self.root, hw)
+            self.assertEqual(record["state"], "passed", record)
+            self.assertEqual(record["routes"]["samples"], {"1": 2})
+            self.assertEqual(record["routes"]["capture_pid"], 987)
+            self.assertEqual(record["measurements"]["input"], dict(batches=520, frames=288000))
+            self.assertEqual(record["measurements"]["quantum"], 512)
+            dump[-1]["info"]["state"] = "paused"
+            bench.sample_routes(record["routes"], 123, NATIVE.encode())
+            self.assertEqual(record["routes"]["samples"], {"1": 2})
+            dump[-1]["info"].update({"state": "active", "output-node-id": 77})
+            with self.assertRaisesRegex(ValueError, "stale input"):
+                bench.sample_routes(record["routes"], 123, NATIVE.encode())
+        for key in ["520", "522", "48000", "512"]:
+            with self.assertRaises(ValueError):
+                bench.evaluate("audio-in-test", NATIVE.replace(key, "0"), 0)
+
+    def test_listener_tracks_each_live_pass_and_rejects_mismatched_playback(self):
+        hw = machine()
+        routes = dict(sink=hw["sink"], samples={"1": 0, "2": 0})
+        with patch.dict(GLOBALS, probe=lambda *args: json.dumps(graph())):
+            bench.sample_routes(routes, 123, b"")
+            bench.sample_routes(routes, 123, b"live-input-test: pass 1\n")
+            bench.sample_routes(routes, 123, b"live-input-test: pass 1\nlive-input-test: pass 2\n")
+            self.assertEqual(routes["samples"], {"1": 1, "2": 1})
+        voice = dict(plugin_id="com.digital-suburban.dexed", node=4, peak=0.1, worker_pid=143)
+
+        def run(cmd, env, timeout, policies, evidence):
+            self.assertEqual(cmd[-2:], ["--device", MOTU["name"]])
+            policies[143] = {"class": "RR"}
+            evidence["samples"]["1"] = count
+            return 0, json.dumps(dict(LIVE, voices=[voice], device=device))
+
+        with patch.dict(GLOBALS, execute=run):
+            for count, device, expected in [(1, MOTU["name"], "failed"), (3, "default", "failed"), (3, MOTU["name"], "passed")]:
+                result = bench.run_check("dexed", "ks", None, self.root, self.root, hw)
+                self.assertEqual(result["state"], expected, result)
 
     def test_eligibility_checks_ancestry_default_interface_and_both_halves(self):
         with patch.object(bench.sp, "run", return_value=SimpleNamespace(returncode=0)) as run:
@@ -92,6 +214,29 @@ class BenchTests(unittest.TestCase):
             run.return_value.returncode = 1
             self.assertTrue(bench.prerequisites(498, machine(), None))
 
+    def test_partial_runs_collect_available_evidence_without_certifying_a_missing_pair(self):
+        args = SimpleNamespace(issues=[525], sink=MOTU["name"])
+        with patch.object(bench.sp, "run", return_value=SimpleNamespace(returncode=0)):
+            tickets, todo = bench.schedule(args, dict(machine(), source=None))
+            self.assertEqual(todo, ["monitor-latency-test", "short-writes", "clock-test"])
+            self.assertIn("audio-in-test", tickets[525]["blocked"])
+            tickets, todo = bench.schedule(args, dict(machine(), outputs=[]))
+            self.assertIn("audio-in-test", todo)
+            self.assertNotIn("clock-test", todo)
+            args.issues = [525, 297]
+            hw = machine()
+            hw["source"]["name"] = "alsa_input.other"
+            tickets, todo = bench.schedule(args, hw)
+            self.assertNotIn("audio-test", todo)
+            self.assertEqual(todo.count("audio-in-test"), 1)
+            report = dict(tickets=tickets, checks={name: dict(state="passed") for name in todo})
+            bench.publish(self.root, report)
+            self.assertEqual(tickets[297]["state"], "passed")
+            self.assertEqual(tickets[525]["state"], "skipped")
+            self.assertEqual(report["state"], "skipped")
+            args.sink = None
+            self.assertIn("audio-test", bench.schedule(args, machine())[1])
+
     def test_ewi_port_matches_saved_identity_across_renumbering(self):
         session = self.root / "wind.ksalat"
         session.mkdir()
@@ -104,7 +249,7 @@ class BenchTests(unittest.TestCase):
         self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port, "EWI:USB 21:0"]), args))
         args.ewi_port = "Other:USB 22:0"
         self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port]), args))
-        self.assertIn("--compare-breath", bench.command("breath", "ks", args))
+        self.assertIn("--compare-breath", bench.command("breath", "ks", args, hw))
         (session / "session.json").write_text("{")
         self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port]), args))
 
@@ -160,8 +305,14 @@ class BenchTests(unittest.TestCase):
         result = SimpleNamespace(returncode=0, stdout=json.dumps(CAPTURE).encode())
         out = self.root / "private"
         out.mkdir(mode=0o700)
+
+        def replay(cmd, env, timeout, policies, routes):
+            self.assertEqual(cmd[-2:], ["--device", MOTU["name"]])
+            routes["samples"] = {"1": 3, "2": 3}
+            return 0, "raw device output\n" + json.dumps(report)
+
         with patch.object(bench.sp, "run", return_value=result) as capture, patch.dict(
-                GLOBALS, inventory=lambda: hw, execute=lambda *a: (0, "raw device output\n" + json.dumps(report))):
+                GLOBALS, inventory=lambda: hw, execute=replay):
             check = bench.run_check("breath", "ks", args, self.root, out, hw)
         self.assertEqual(check["state"], "passed", check)
         self.assertEqual(capture.call_args.args[0], ["ks", "capture-midi", "--port", args.ewi_port, "--seconds", "2"])
@@ -281,7 +432,7 @@ class BenchTests(unittest.TestCase):
         commands = []
         hw = machine()
 
-        def run(cmd, *_):
+        def run(cmd, env, timeout, policies=None, routes=None):
             commands.append(cmd[1])
             if cmd[1] == "build":
                 binary.write_text("compiled")
@@ -290,9 +441,12 @@ class BenchTests(unittest.TestCase):
                 return 0, "test alsaseq::tests::short_writes_resume_at_the_first_unsent_event ... ok\ntest result: ok."
             if cmd[1] == "clock-test" and replace:
                 binary.write_text("different binary")
-            if cmd[1] == "monitor-latency-test" and unplug:
-                hw["source"] = None
-            return 0, {"clock-test": CLOCK, "audio-in-test": AUDIO, "monitor-latency-test": MONITOR}[cmd[1]]
+            if cmd[1] == "audio-in-test":
+                self.assertEqual(cmd[2:], ["--source", MIC["name"], "--sink", MOTU["name"]])
+                routes["samples"]["1"] = 3
+                if unplug:
+                    hw["source"] = None
+            return 0, {"clock-test": CLOCK, "audio-in-test": NATIVE, "monitor-latency-test": MONITOR}[cmd[1]]
 
         def probe(*args):
             return json.dumps({"target_directory": str(self.root)}) if args[0] == "cargo" else "known SHA"
@@ -302,7 +456,7 @@ class BenchTests(unittest.TestCase):
             out = self.root / str(result)
             argv = ["stage-bench.py", "--issues", "525", "486", "488", "--run", "--out", str(out)]
             commands.clear()
-            with patch.object(sys, "argv", argv), patch.dict(GLOBALS, inventory=lambda: hw.copy(), execute=run, probe=probe):
+            with patch.object(sys, "argv", argv), patch.dict(GLOBALS, inventory=lambda **kw: hw.copy(), execute=run, probe=probe):
                 with patch.object(bench.sp, "run", return_value=SimpleNamespace(returncode=0)), \
                         patch.object(bench.sp, "check_output", return_value=b""), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(bench.main(), result)
@@ -325,7 +479,7 @@ class BenchTests(unittest.TestCase):
                 action.assert_not_called()
 
     def test_shared_results_and_partial_reports_never_certify_the_whole_ticket(self):
-        report = dict(tickets={i: {} for i in [525, 486, 488, 511]}, checks={})
+        report = dict(tickets={i: dict(checks=bench.CHECKS[i]) for i in [525, 486, 488, 511]}, checks={})
         for check in bench.CHECKS[486]:
             report["checks"][check] = {"state": "passed"}
         bench.publish(self.root, report)

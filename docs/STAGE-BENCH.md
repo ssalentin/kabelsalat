@@ -11,7 +11,8 @@ for the selected tickets. A machine without a declaration runs no tests.
 python3 scripts/stage-bench.py
 
 # Run just the monitoring and clock checks. Shared checks execute once.
-python3 scripts/stage-bench.py --run --issues 486 488 525 --out target/monitor-clock
+python3 scripts/stage-bench.py --run --issues 486 488 525 --out target/monitor-clock \
+  --source "$M2_INPUT" --sink "$M2_OUTPUT"
 
 # Exercise an x86_64 stage desktop with the installed plugins.
 python3 scripts/stage-bench.py --run --issues 297 498 --out target/desktop-stage
@@ -23,14 +24,19 @@ supported set, including regression checks for closed tickets. Set
 `CLAP_PATH`, `LV2_PATH` or `VST3_PATH` for installations outside the standard
 plugin folders. The app runs with a temporary home, sandboxed plugins and
 Show output disabled. Its control socket is private. Run on an idle test
-machine. The audio checks exercise the default devices, the sandbox test
-loads all CPUs and the editor checks open windows.
+machine. The sandbox test loads all CPUs and the editor checks open windows.
+
+Use the exact PipeWire names from `available_sources` and `available_sinks`.
+Each omitted option uses the current default for that direction. The runner
+never changes system defaults or substitutes another device for a named one.
+It rechecks the equipment before and after each probe. Independent checks
+still run when a device is missing. Each ticket lists its blocked checks.
 
 ## What counts as evidence
 
 | Ticket | Required setup and checks |
 | --- | --- |
-| [#486](https://github.com/ssalentin/kabelsalat/issues/486) | MOTU M2 as the PipeWire default source and sink. Both streams must execute callbacks. The isolated monitor loop must return at least 16 passes with a median under 40 ms. The report records quantum, rate, attempt and ring counters. |
+| [#486](https://github.com/ssalentin/kabelsalat/issues/486) | Both directions of the same MOTU M2. Verify input batches from `pw-record` and playback callbacks. The isolated monitor loop must return at least 16 passes with a median under 40 ms. The report records quantum, rate, attempt and ring counters. |
 | [#488](https://github.com/ssalentin/kabelsalat/issues/488) | At least two hardware ALSA MIDI outputs. Run the seven-event short-write regression and observe Start, Stop and Continue with zero dropped events on the clock probe. |
 | [#525](https://github.com/ssalentin/kabelsalat/issues/525) | Both preceding checks on the same setup. |
 | [#498](https://github.com/ssalentin/kabelsalat/issues/498) | Physical PipeWire output, RealtimeKit and Dexed. Require realtime host and worker, zero late blocks out of 1,500 in the sandbox load test and 60 seconds of active Dexed with zero late blocks and xruns. The runner matches `ps` to the live probe's worker PID and parent PID and checks its audio thread for RR or FF. |
@@ -39,11 +45,17 @@ loads all CPUs and the editor checks open windows.
 | [#264](https://github.com/ssalentin/kabelsalat/issues/264) | Saved Starbreath session, original MIDI capture, connected EWI input and physical PipeWire output. Compare the same input with and without its breath mapping before opening an editor. |
 | [#297](https://github.com/ssalentin/kabelsalat/issues/297) | x86_64, physical audio input and output, enumerated hardware MIDI input, Wayland and XWayland. Exercises audio, monitor latency, MIDI, every installed plugin editor, backing playback, transport and setlist switching with Surge XT. |
 
+For physical checks, `pw-dump` must show active links from the app PID to
+the selected output at least twice per pass. The duplex probe also checks
+the selected input feeds the correct recorder PID in those same snapshots.
+Both passes of the EWI comparison require separate route evidence.
+
 The audio monitoring probe recirculates through a private PipeWire null
 sink. The MIDI and clock probes check software loopbacks alongside the
 hardware inventory. These checks do not measure analog cable latency or
-prove delivery to a keyboard's physical DIN jack. The output timing probe
-sets `KSALAT_FREQ=0` for silence. The 45-second playback test runs a recorded
+prove delivery to a keyboard's physical DIN jack. Without `--sink`, #297
+also checks default CPAL timing with `KSALAT_FREQ=0` for silence.
+The 45-second playback test runs a recorded
 20-song set on PipeWire with sandboxed Surge XT Effects. Its report is in
 `playback/report.json`. The four-hour release test remains separate.
 
@@ -54,11 +66,11 @@ cannot certify the setup.
 
 For [#298](https://github.com/ssalentin/kabelsalat/issues/298), use a clean
 detached worktree of the release candidate on a declared Linux audio bench
-with Surge XT Effects, `pactl`, `pw-dump` and a physical default ALSA output
+with Surge XT Effects, `pactl`, `pw-dump` and a physical ALSA output
 on PipeWire. The app meters playback, then silences the device buffers.
 
 ```sh
-python3 scripts/ci/stage_gate.py record target/release-soak
+python3 scripts/ci/stage_gate.py record target/release-soak --sink "$M2_OUTPUT"
 ```
 
 The recorder builds the tested commit, checks the active audio route every

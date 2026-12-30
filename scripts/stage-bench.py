@@ -50,13 +50,14 @@ FILTERS = {
                                            "the_gallery_lists_saved_racks_newest_first_with_their_units"]),
 }
 DEVICES = {
-    "audio-test": ("sink",), "audio-in-test": ("sink", "source"),
-    "monitor-latency-test": ("pipewire", "sink", "source"),
+    "audio-test": ("sink",), "audio-in-test": ("pipewire", "sink", "source"),
+    "monitor-latency-test": ("pipewire",),
     "clock-test": ("outputs",), "midi-test": ("inputs",),
-    "dexed": ("sink", "rtkit"), "sandbox-test": ("sink", "rtkit"),
-    "breath": ("inputs", "sink"), "gallery": ("wayland",),
+    "dexed": ("pipewire", "sink", "rtkit"), "sandbox-test": ("rtkit",),
+    "breath": ("inputs", "pipewire", "sink"), "gallery": ("wayland",),
     "editor-test": ("wayland", "x11"), "stage-soak": ("pipewire", "sink"),
 }
+ROUTED = {"audio-in-test", "dexed", "breath", "stage-soak"}
 MOTU = re.compile(r"\bMOTU[\s_-]+M2\b", re.I)
 
 
@@ -89,36 +90,48 @@ def ports(listing):
     return list(result.values())
 
 
+def alsa_card(props):
+    return str(props.get("alsa.card", props.get("api.alsa.pcm.card", props.get("api.alsa.card", ""))))
+
+
 def sound_device(devices, name):
-    """A default with an ALSA card, not a null sink, monitor, or loopback."""
-    for d in devices:
-        if not name or d.get("name") != name or name.endswith(".monitor"):
-            continue
-        props = d.get("properties", {})
-        label = f"{name} {d.get('description', '')} {props.get('alsa.card_name', '')}"
-        if re.search("virtual|loopback|snd_aloop|dummy|null_sink", label, re.I):
-            continue
-        card = str(props.get("alsa.card", props.get("api.alsa.pcm.card", "")))
-        if not card.isdigit():
-            continue
-        active = d.get("active_port")
-        if any(p.get("name") == active and p.get("availability") in ("not available", "unavailable", "no")
-               for p in d.get("ports", [])):
-            continue
-        return dict(name=name, description=d.get("description"), port=active, card=card)
-    return None
+    """Resolve one exact Pulse node. Never substitute another device."""
+    matches = [d for d in devices if d.get("name") == name]
+    if not name or name.endswith(".monitor") or len(matches) != 1:
+        return None
+    d = matches[0]
+    props = d.get("properties", {})
+    label = f"{name} {d.get('description', '')} {props.get('alsa.card_name', '')}"
+    if (re.search("virtual|loopback|snd_aloop|dummy|null_sink", label, re.I)
+            or props.get("device.class") in ("monitor", "filter", "abstract")
+            or str(props.get("node.virtual")).lower() in ("true", "1") or not alsa_card(props).isdigit()):
+        return None
+    active = d.get("active_port")
+    if any(p.get("name") == active and p.get("availability") in ("not available", "unavailable", "no")
+           for p in d.get("ports", [])):
+        return None
+    device = dict(name=name, description=d.get("description"), port=active, card=alsa_card(props))
+    if props.get("object.serial") is not None:
+        device["serial"] = str(props["object.serial"])
+    return device
 
 
-def inventory():
+def inventory(sink=None, source=None):
     needs = capabilities(Path.home() / ".config/kabelsalat/agents.local.md")
-    found = dict(bench=needs, arch=platform.machine(), host=platform.node(), kernel=platform.release())
+    selected = {k: v for k, v in (("sink", sink), ("source", source)) if v is not None}
+    found = dict(bench=needs, arch=platform.machine(), host=platform.node(), kernel=platform.release(), selected=selected)
     if "audio" in needs:
         found["pipewire"] = "pipewire" in probe("pactl", "info").lower()
         found["rtkit"] = bool(probe("busctl", "--no-pager", "status", "org.freedesktop.RealtimeKit1"))
+        found["pw_dump"] = bool(shutil.which("pw-dump"))
+        found["pw_record"] = bool(shutil.which("pw-record"))
         for kind in ("sink", "source"):
             raw = probe("pactl", "-f", "json", "list", kind + "s")
             try:
-                found[kind] = sound_device(json.loads(raw or "[]"), probe("pactl", "get-default-" + kind))
+                devices = json.loads(raw or "[]")
+                name = selected[kind] if kind in selected else probe("pactl", "get-default-" + kind)
+                found[kind] = sound_device(devices, name)
+                found["available_" + kind + "s"] = [d["name"] for d in devices if sound_device(devices, d.get("name"))]
             except (ValueError, TypeError, AttributeError):
                 # Old pactl builds may lack JSON output. Other checks remain eligible.
                 found[kind] = None
@@ -134,9 +147,38 @@ def inventory():
 
 def hardware_changed(name, planned):
     if fields := DEVICES.get(name):
-        now = inventory()
+        now = inventory(**planned.get("selected", {}))
         return any(planned.get(k) != now.get(k) for k in fields)
     return False
+
+
+def active_route(dump, pid, device, capture=False):
+    """True for an active, exclusive link to the selected card. None while the stream is absent."""
+    clients, cards, streams, endpoints = {}, {}, set(), set()
+    for obj in dump:
+        props = (obj.get("info") or {}).get("props", {})
+        if obj["type"].endswith(":Client"):
+            clients[str(obj["id"])] = props.get("application.process.id")
+        if obj["type"].endswith(":Device"):
+            cards[str(obj["id"])] = alsa_card(props)
+    stream_name = "kabelsalat-audio-in" if capture else "kabelsalat"
+    for obj in dump:
+        if not obj["type"].endswith(":Node"):
+            continue
+        props = (obj.get("info") or {}).get("props", {})
+        owner = clients.get(str(props.get("client.id")))
+        owners = {str(p) for p in (owner, props.get("application.process.id")) if p is not None}
+        if props.get("node.name") == stream_name and owners == {str(pid)}:
+            streams.add(str(obj["id"]))
+        card = alsa_card(props) or cards.get(str(props.get("device.id")))
+        if (props.get("node.name") == device["name"] and card == device["card"]
+                and ("serial" not in device or str(props.get("object.serial")) == device["serial"])
+                and str(props.get("node.virtual")).lower() not in ("true", "1")):
+            endpoints.add(str(obj["id"]))
+    local, peer = ("input-node-id", "output-node-id") if capture else ("output-node-id", "input-node-id")
+    peers = {str(o["info"][peer]) for o in dump if o["type"].endswith(":Link")
+             and o["info"]["state"] == "active" and str(o["info"][local]) in streams}
+    return len(endpoints) == 1 and peers == endpoints if peers else None
 
 
 def port_key(port):
@@ -160,7 +202,7 @@ def breath_channels(manifest, device):
     return channels
 
 
-def prerequisites(issue, hw, args):
+def prerequisites(issue, hw, args, check=None):
     if not hw["bench"]:
         return ["no bench declaration"]
     if issue in ANCESTOR:
@@ -168,25 +210,31 @@ def prerequisites(issue, hw, args):
                   cwd=ROOT, capture_output=True).returncode:
             return [f"cannot verify ancestor {ANCESTOR[issue]}"]
     needed = []
-    if issue in (486, 525, 297, 498, 264):
-        if not hw.get("pipewire") or not hw.get("sink"):
-            needed.append("PipeWire with a physical default ALSA output")
-        if issue in (486, 525, 297) and not hw.get("source"):
-            needed.append("physical default ALSA input")
-    if issue in (486, 525):
+    checks = {check} if check else set(CHECKS[issue])
+    devices = {d for name in checks for d in DEVICES.get(name, ())}
+    if "pipewire" in devices and not hw.get("pipewire"):
+        needed.append("PipeWire audio bench")
+    if checks & ROUTED and not hw.get("pw_dump"):
+        needed.append("pw-dump")
+    if "audio-in-test" in checks and not hw.get("pw_record"):
+        needed.append("pw-record")
+    for kind in ("sink", "source"):
+        if kind in devices and not hw.get(kind):
+            needed.append(f"physical ALSA {kind} matching {hw.get('selected', {}).get(kind, 'system default')}")
+    if issue in (486, 525) and "audio-in-test" in checks:
         for kind in ("source", "sink"):
             device = hw.get(kind) or {}
             if not MOTU.search(" ".join(str(s).replace("_", " ") for s in device.values())):
-                needed.append("MOTU M2 default " + kind)
+                needed.append("MOTU M2 " + kind)
         if hw.get("source") and hw.get("sink") and hw["source"].get("card") != hw["sink"].get("card"):
             needed.append("input and output on the same M2")
-    if issue in (488, 525) and len(hw.get("outputs", [])) < 2:
+    if "clock-test" in checks and len(hw.get("outputs", [])) < 2:
         needed.append("multiple hardware ALSA MIDI outputs")
-    if issue == 498 and not hw.get("rtkit"):
+    if "rtkit" in devices and not hw.get("rtkit"):
         needed.append("running RealtimeKit")
-    if issue in (297, 511) and not hw.get("wayland"):
+    if "wayland" in devices and not hw.get("wayland"):
         needed.append("Wayland desktop")
-    if issue == 511:
+    if "gallery" in checks:
         if not any(os.environ.get(k) for k in ("SWAYSOCK", "NIRI_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE")):
             needed.append("compositor with a supported focus guard")
         for tool in ("wtype", "grim"):
@@ -195,9 +243,9 @@ def prerequisites(issue, hw, args):
     if issue == 297:
         if hw["arch"] != "x86_64":
             needed.append("x86_64 machine")
-        if not hw.get("inputs"):
+        if "midi-test" in checks and not hw.get("inputs"):
             needed.append("hardware MIDI input")
-        if not hw.get("x11"):
+        if "x11" in devices and not hw.get("x11"):
             needed.append("XWayland for plugin editors")
     if issue == 264:
         capture = args.capture_seconds is not None
@@ -378,10 +426,24 @@ def evaluate(name, text, rc, policies=None):
                     attempt=int(m[5]), dropped=int(ring[1]), starved=int(ring[2]))
     elif name == "audio-in-test":
         streams = {}
-        for side in ("input", "output"):
-            m = re.search(rf"{side} stream latency .*: +([\d.]+) ms \(([1-9]\d*) callbacks\)", text)
-            require(m, f"no {side} callback timings")
-            streams[side] = dict(latency_ms=float(m[1]), callbacks=int(m[2]))
+        if "input batches:" in text:
+            rate = re.search(r"sample rate: (48000) Hz, quantum: ([1-9]\d*) frames", text)
+            require(rate, "missing rate or quantum")
+            streams.update(rate_hz=int(rate[1]), quantum=int(rate[2]))
+            for side, unit in (("input", "batches"), ("output", "callbacks")):
+                count = re.search(rf"^{side} {unit}: ([1-9]\d*)$", text, re.M)
+                require(count, f"missing {side} {unit}")
+                streams[side] = {unit: int(count[1])}
+            frames = re.search(r"input frames: (\d+), output frames: (\d+), seconds: ([\d.]+)", text)
+            if frames:
+                streams["input"]["frames"] = int(frames[1])
+                streams["output"]["frames"] = int(frames[2])
+                streams["seconds"] = float(frames[3])
+        else:
+            for side in ("input", "output"):
+                m = re.search(rf"{side} stream latency .*: +([\d.]+) ms \(([1-9]\d*) callbacks\)", text)
+                require(m, f"no {side} callback timings")
+                streams[side] = dict(latency_ms=float(m[1]), callbacks=int(m[2]))
         ring = re.search(r"ring: (\d+) dropped \(full\), (\d+) starved \(empty\), (\d+) drift corrections, fill (\d+)", text)
         require("audio-in-test: OK" in text and ring, "missing stream evidence")
         streams["ring"] = dict(dropped=int(ring[1]), starved=int(ring[2]), drift=int(ring[3]), fill=int(ring[4]))
@@ -453,7 +515,33 @@ def worker_policy(pid, app_pid):
             return {"class": fields[2], "rtprio": fields[3], "thread": fields[4]}
 
 
-def execute(cmd, env, timeout, policies=None):
+def sample_routes(routes, pid, output):
+    """Observe both directions in the same graph snapshot and count each comparison pass separately."""
+    routes["app_pid"] = pid
+    phase = "1"
+    if "2" in routes["samples"]:
+        passes = re.findall(rb"live-input-test: pass ([12])\b", output)
+        if not passes:
+            return
+        phase = passes[-1].decode()
+    if "source" in routes:
+        match = re.search(rb"audio-in-test: capture pid ([1-9]\d*)", output)
+        if not match:
+            return
+        routes["capture_pid"] = int(match[1])
+    dump = json.loads(probe("pw-dump"))
+    playback = active_route(dump, pid, routes["sink"])
+    require(playback is not False, "unexpected link from app to a different or stale output")
+    if "source" in routes:
+        capture = active_route(dump, routes["capture_pid"], routes["source"], capture=True)
+        require(capture is not False, "unexpected link from a different or stale input to pw-record")
+        if not capture:
+            return
+    if playback:
+        routes["samples"][phase] += 1
+
+
+def execute(cmd, env, timeout, policies=None, routes=None):
     """Keep ps tied to the children of this probe, never the running stage app."""
     with sp.Popen(cmd, cwd=ROOT, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT,
                   start_new_session=True, env=env) as p:
@@ -464,9 +552,12 @@ def execute(cmd, env, timeout, policies=None):
                 if left <= 0:
                     raise ValueError(f"timeout after {timeout} seconds")
                 try:
-                    output = p.communicate(timeout=left if policies is None else min(left, 1))[0]
+                    interval = (1 if "source" in routes else 5) if routes else left
+                    output = p.communicate(timeout=min(left, interval))[0]
                     return p.returncode, output.decode(errors="replace")
                 except sp.TimeoutExpired as e:
+                    if routes is not None:
+                        sample_routes(routes, p.pid, e.output or b"")
                     if policies is not None:
                         for worker in re.findall(rb"live-input-test: worker (\d+)", e.output or b""):
                             pid = int(worker)
@@ -550,7 +641,7 @@ def gallery(binary, home, out, record):
             stop_group(app)
 
 
-def command(name, binary, args):
+def command(name, binary, args, hw):
     if name in FILTERS:
         first, *extra = FILTERS[name][0]
         return ["cargo", "test", "--locked", "--bin", "kabelsalat", first, "--", *extra, "--test-threads=1"]
@@ -558,7 +649,9 @@ def command(name, binary, args):
         mode = ["--dexed"] if name == "dexed" else [
             "--compare-breath", "--session", str(args.session.resolve()),
             "--midi", str(args.midi.resolve()), "--device-id", str(args.device_id)]
-        return [binary, "live-input-test", *mode, "--seconds", "60", "--backend", "pipewire"]
+        return [binary, "live-input-test", *mode, "--seconds", "60", "--backend", "pipewire", "--device", hw["sink"]["name"]]
+    if name == "audio-in-test":
+        return [binary, name, "--source", hw["source"]["name"], "--sink", hw["sink"]["name"]]
     return [binary, "app" if name == "gallery" else name]
 
 
@@ -572,9 +665,9 @@ def run_check(name, binary, args, home, out, hw):
             if args.capture_seconds is not None:
                 args.midi = capture_midi(binary, args, home, out, hw, record)
             record["capture_sha256"] = file_digest(args.midi)
-        cmd = command(name, binary, args)
+        cmd = command(name, binary, args, hw)
         if name == "stage-soak":
-            cmd.extend([str(out / "playback"), "--seconds", "45", "--backend", "pipewire"])
+            cmd.extend([str(out / "playback"), "--seconds", "45", "--backend", "pipewire", "--device", hw["sink"]["name"]])
         record["command"] = cmd
         if name == "gallery":
             gallery(binary, home, out, record)
@@ -587,7 +680,14 @@ def run_check(name, binary, args, home, out, hw):
                 env["KSALAT_FREQ"] = "0"
                 record["env"] = {"KSALAT_FREQ": "0"}
             timeout = 1800 if name in FILTERS or name == "editor-test" else 360
-            rc, output = execute(cmd, env, timeout, policies)
+            routes = None
+            if name in ROUTED:
+                routes = record["routes"] = dict(sink=hw["sink"], samples={"1": 0})
+                if name == "audio-in-test":
+                    routes["source"] = hw["source"]
+                if name == "breath":
+                    routes["samples"]["2"] = 0
+            rc, output = execute(cmd, env, timeout, policies, routes)
             if policies is not None:
                 record["worker_ps"] = policies
             record["exit"] = rc
@@ -614,6 +714,14 @@ def run_check(name, binary, args, home, out, hw):
                         "EWI replay did not match the captured input and session")
             if name == "stage-soak":
                 record["measurements"] = playback(json.loads((out / "playback/report.json").read_text()))
+            if routes is not None:
+                require(all(count >= 2 for count in routes["samples"].values()),
+                        "fewer than two active PipeWire route observations in a pass")
+                if name != "audio-in-test":
+                    result = record["measurements"]
+                    passes = [result, result["unmapped"]] if name == "breath" else [result]
+                    require(all(run["device"] == routes["sink"]["name"] for run in passes),
+                            "reported playback device does not match the selected output")
             record["state"] = "passed"
     except Missing as e:
         record.update(state="skipped", reason=str(e))
@@ -633,7 +741,10 @@ def outcome(states):
 def publish(out, report):
     for i, ticket in report["tickets"].items():
         if "reason" not in ticket:
-            ticket["state"] = outcome([report["checks"].get(n, {}).get("state", "pending") for n in CHECKS[i]])
+            ticket["state"] = outcome([
+                "skipped" if name in ticket.get("blocked", {}) else report["checks"].get(name, {}).get("state", "pending")
+                for name in ticket["checks"]
+            ])
     report["state"] = outcome([t["state"] for t in report["tickets"].values()])
     temp = out / "report.tmp"
     temp.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
@@ -645,11 +756,31 @@ def file_digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def schedule(args, hw):
+    """Run each eligible probe once. A shared result cannot clear another ticket's prerequisites."""
+    tickets, todo = {}, {}
+    for i in dict.fromkeys(args.issues):
+        # The old CPAL timing test can only address the system default.
+        # Explicit output checks use the named duplex probe and stage playback.
+        checks = [n for n in CHECKS[i] if n != "audio-test" or args.sink is None]
+        ticket = tickets[i] = dict(state="pending", checks=checks, blocked={})
+        for name in checks:
+            if reasons := prerequisites(i, hw, args, name):
+                ticket["blocked"][name] = ", ".join(reasons)
+            else:
+                todo[name] = None
+        if ticket["blocked"]:
+            ticket["state"] = "skipped"
+    return tickets, list(todo)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--issues", type=int, nargs="+", choices=list(CHECKS), default=list(CHECKS))
     parser.add_argument("--run", action="store_true", help="build once and run eligible checks")
     parser.add_argument("--out", type=Path, help="new directory for the evidence (required with --run)")
+    parser.add_argument("--sink", help="exact physical PipeWire output name (otherwise the current default)")
+    parser.add_argument("--source", help="exact physical PipeWire input name (otherwise the current default)")
     parser.add_argument("--session", type=Path, help="original .ksalat EWI session (#264)")
     midi = parser.add_mutually_exclusive_group()
     midi.add_argument("--midi", type=Path, help="captured raw MIDI JSON (#264)")
@@ -670,17 +801,11 @@ def main():
         if path := getattr(args, key):
             setattr(args, key, path.resolve())
     os.chdir(ROOT)
-    hw = inventory()
+    hw = inventory(sink=args.sink, source=args.source)
     commit = probe("git", "rev-parse", "HEAD")
+    tickets, todo = schedule(args, hw)
     report = dict(format=1, commit=commit, machine=hw, started=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                  tickets={}, checks={})
-    todo = {}
-    for i in dict.fromkeys(args.issues):
-        if reasons := prerequisites(i, hw, args):
-            report["tickets"][i] = dict(state="skipped", reason=", ".join(reasons))
-        else:
-            report["tickets"][i] = dict(state="pending", checks=CHECKS[i])
-            todo.update(dict.fromkeys(CHECKS[i]))
+                  tickets=tickets, checks={})
     if not args.run:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
@@ -698,7 +823,7 @@ def main():
         report["build"] = dict(command=build, exit=rc, elapsed_seconds=round(time.monotonic() - start, 3))
         if rc:
             for t in report["tickets"].values():
-                if t["state"] == "pending":
+                if any(n not in t["blocked"] for n in t["checks"]):
                     t.update(state="failed", reason="build failed, see build.log")
         publish(out, report)
         require(not rc, f"build failed, see {out / 'build.log'}")

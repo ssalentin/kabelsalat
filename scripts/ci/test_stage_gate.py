@@ -92,11 +92,11 @@ class Evidence(unittest.TestCase):
             dict(id=3, type="PipeWire:Interface:Node", info=dict(props={"api.alsa.pcm.card": 3, "node.name": SINK["name"]})),
             dict(id=4, type="PipeWire:Interface:Link", info={"state": "active", "input-node-id": 3, "output-node-id": 2}),
         ]
-        self.assertTrue(gate.active_route(dump, 123, SINK))
-        self.assertFalse(gate.active_route(dump, 124, SINK))
-        self.assertFalse(gate.active_route(dump, 123, dict(SINK, card="4")))
+        self.assertTrue(gate.bench.active_route(dump, 123, SINK))
+        self.assertFalse(gate.bench.active_route(dump, 124, SINK))
+        self.assertFalse(gate.bench.active_route(dump, 123, dict(SINK, card="4")))
         dump[-1]["info"]["state"] = "paused"
-        self.assertFalse(gate.active_route(dump, 123, SINK))
+        self.assertFalse(gate.bench.active_route(dump, 123, SINK))
 
     def test_no_audio_bench_never_builds_or_records(self):
         with patch.object(gate.bench, "inventory", return_value={"bench": []}), patch.object(sp, "run") as build:
@@ -109,7 +109,7 @@ class Evidence(unittest.TestCase):
         setup = dict(pipewire=True, sink=SINK)
         git = lambda cmd, *_: SHA if cmd == "rev-parse" else ""
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(GLOBALS, git=git),
-              patch.object(bench, "inventory", return_value=setup), patch.object(bench, "probe", return_value="[]"),
+              patch.object(bench, "inventory", return_value=setup) as inventory, patch.object(bench, "probe", return_value="[]"),
               patch.object(bench, "hardware_changed", return_value=False),
               patch.object(bench, "file_digest", return_value="b" * 64), patch.object(bench, "stop_group") as stop,
               patch.object(sp, "run") as build, patch.object(sp, "Popen") as start):
@@ -118,7 +118,8 @@ class Evidence(unittest.TestCase):
             app.poll.return_value = None
             out = Path(tmp) / "attempt"
             with self.assertRaisesRegex(ValueError, "no active route"):
-                gate.record(out)
+                gate.record(out, SINK["name"])
+            inventory.assert_called_once_with(sink=SINK["name"])
             self.assertEqual(build.call_args.kwargs["env"]["KABELSALAT_COMMIT"], SHA)
             self.assertEqual(start.call_args.args[0][-2:], ["--device", SINK["name"]])
             self.assertNotEqual(start.call_args.kwargs["env"]["HOME"], os.environ.get("HOME"))

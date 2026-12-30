@@ -96,29 +96,9 @@ def check_source(machine):
         require(before == after, f"{path} changed beyond the release version, repeat the soak")
 
 
-def active_route(dump, pid, sink):
-    """PipeWire can reconnect to a different sink. Check the actual links of this process."""
-    clients, outputs, inputs = set(), set(), set()
-    for obj in dump:
-        props = (obj.get("info") or {}).get("props", {})
-        if obj["type"].endswith(":Client") and str(props.get("application.process.id")) == str(pid):
-            clients.add(str(obj["id"]))
-    for obj in dump:
-        if not obj["type"].endswith(":Node"):
-            continue
-        props = obj["info"]["props"]
-        if props.get("node.name") == "kabelsalat" and str(props.get("client.id")) in clients:
-            outputs.add(obj["id"])
-        card = props.get("api.alsa.pcm.card", props.get("alsa.card"))
-        if props.get("node.name") == sink["name"] and str(card) == sink["card"]:
-            inputs.add(obj["id"])
-    return any(o["type"].endswith(":Link") and o["info"]["state"] == "active"
-               and o["info"]["output-node-id"] in outputs and o["info"]["input-node-id"] in inputs for o in dump)
-
-
-def record(out):
-    hw = bench.inventory()
-    require(hw.get("pipewire") and hw.get("sink"), "need an audio bench with a physical PipeWire default output")
+def record(out, sink_name=None):
+    hw = bench.inventory(sink=sink_name)
+    require(hw.get("pipewire") and hw.get("sink"), "need an audio bench with the selected physical PipeWire output")
     require(not git("branch", "--show-current") and not git("status", "--porcelain"),
             "use a clean detached bench worktree")
     rev, sink = git("rev-parse", "HEAD"), hw["sink"]
@@ -154,7 +134,7 @@ def record(out):
                         if now >= finish:
                             # The stream may have closed while its report is being written.
                             continue
-                        require(active_route(json.loads(bench.probe("pw-dump")), p.pid, sink),
+                        require(bench.active_route(json.loads(bench.probe("pw-dump")), p.pid, sink),
                                 "no active route from stage-soak to the selected ALSA output")
                         evidence["active_route_samples"] += 1
             finally:
@@ -223,14 +203,16 @@ def check(notes=None, pr=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("record").add_argument("out", type=Path)
+    recorder = commands.add_parser("record")
+    recorder.add_argument("out", type=Path)
+    recorder.add_argument("--sink", help="exact physical PipeWire output name (otherwise the current default)")
     options = commands.add_parser("check").add_mutually_exclusive_group()
     options.add_argument("--pr", action="store_true", help="verify the release PR links")
     options.add_argument("--notes", type=Path, help="write the PR section")
     args = parser.parse_args()
     os.chdir(ROOT)
     if args.command == "record":
-        record(args.out.resolve())
+        record(args.out.resolve(), args.sink)
     else:
         check(args.notes, args.pr)
 

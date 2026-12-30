@@ -5,6 +5,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
+// midir exposes a readable source when it connects. The hardware input,
+// clock and sequencer scanners all exclude clients named "kabelsalat".
+const CLIENT: &str = "kabelsalat-show";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Target {
     song: usize,
@@ -92,7 +96,7 @@ pub(super) fn connect(name: String, echoes: Arc<Echoes>) -> SyncSender<Frame> {
             }
             if Instant::now() >= probe_at {
                 probe_at = Instant::now() + Duration::from_secs(1);
-                let Ok(out) = midir::MidiOutput::new("Kabelsalat Show") else {
+                let Ok(out) = midir::MidiOutput::new(CLIENT) else {
                     connection = None;
                     continue;
                 };
@@ -104,7 +108,7 @@ pub(super) fn connect(name: String, echoes: Arc<Echoes>) -> SyncSender<Frame> {
                 };
                 let stale = connection.as_ref().is_none_or(|(connected, _)| {
                     connected != &names[i] || std::fs::read_to_string("/proc/asound/seq/clients").ok()
-                        .and_then(|seq| alsa_subscription(&seq, connected, "Kabelsalat Show", "Connected From:")) == Some(false)
+                        .and_then(|seq| alsa_subscription(&seq, connected, CLIENT, "Connected From:")) == Some(false)
                 });
                 if stale {
                     connection = None;
@@ -195,14 +199,71 @@ mod tests {
     }
 
     #[test]
+    fn feedback_source_is_never_an_extra_hardware_keyboard() {
+        assert!(!is_hw_midi_port(&format!("{CLIENT}:Show feedback 130:0")));
+        assert!(is_hw_midi_port("Desk:Knobs 22:0"));
+    }
+
+    /// The kernel drops a subscription when a port disappears. Its next
+    /// occupant can have exactly the same client and port numbers. Exercise
+    /// the actual sender, probing logic and subscriptions on a private pair.
+    #[test]
+    #[ignore = "requires an accessible ALSA sequencer on a MIDI bench"]
+    fn private_show_port_reconnects_without_duplicate_feedback() {
+        use midir::os::unix::VirtualInput;
+        use std::sync::mpsc::{channel, RecvTimeoutError::Timeout};
+
+        let client = format!("kabelsalat-feedback-test-{}", std::process::id());
+        let target = format!("{client}:Receiver");
+        let (record, events) = channel();
+        let receiver = || {
+            midir::MidiInput::new(&client)
+                .unwrap()
+                .create_virtual("Receiver", |_, data, tx| {
+                    let _ = tx.send(data.to_vec());
+                }, record.clone())
+                .map_err(|e| e.to_string()).unwrap()
+        };
+        let frame = |value| {
+            let item = Target { song: 0, id: 17, device: Some(0), bytes: [0xb7, 21, value] };
+            [Some(item), None, None, None]
+        };
+        let expect = |value| {
+            let msg = events.recv_timeout(Duration::from_secs(4)).expect("feedback did not arrive");
+            assert_eq!(msg, [0xb7, 21, value]);
+        };
+        let quiet = || assert_eq!(events.recv_timeout(Duration::from_millis(1200)), Err(Timeout));
+
+        let input = receiver();
+        let tx = connect(target, Arc::new(Echoes::default()));
+        tx.send(frame(40)).unwrap();
+        expect(40);
+        tx.send(frame(40)).unwrap();
+        quiet(); // even the next subscription check sends no repeat
+        drop(input);
+        let input = receiver();
+        expect(40); // same value, no new frame from the app
+        drop(input);
+        std::thread::sleep(Duration::from_millis(1200)); // one full probe interval without a receiver
+        tx.send(frame(53)).unwrap();
+        tx.send(frame(62)).unwrap();
+        quiet();
+        let _input = receiver();
+        expect(62);
+        tx.send(frame(78)).unwrap();
+        expect(78);
+        quiet();
+    }
+
+    #[test]
     fn only_a_unique_named_port_is_eligible_even_after_renumbering() {
         let name = "Desk:Knobs 22:0";
         assert_eq!(select_port(&[], name), None);
         assert_eq!(select_port(&["Desk:Keys 12:0".into()], name), None);
         assert_eq!(select_port(&["Desk:Knobs 39:0".into()], name), Some(0));
         assert_eq!(select_port(&[name.into(), "Desk:Knobs 39:0".into()], name), None);
-        let seq = "Client 10 : \"Kabelsalat Show\"\nClient 22 : \"Desk\"\n Port 0 : 'Knobs'\n  Connected From: 10:0\n";
-        assert_eq!(alsa_subscription(seq, name, "Kabelsalat Show", "Connected From:"), Some(true));
-        assert_eq!(alsa_subscription(&seq.replace("10:0", "11:0"), name, "Kabelsalat Show", "Connected From:"), Some(false));
+        let seq = "Client 10 : \"kabelsalat-show\"\nClient 22 : \"Desk\"\n Port 0 : 'Knobs'\n  Connected From: 10:0\n";
+        assert_eq!(alsa_subscription(seq, name, CLIENT, "Connected From:"), Some(true));
+        assert_eq!(alsa_subscription(&seq.replace("10:0", "11:0"), name, CLIENT, "Connected From:"), Some(false));
     }
 }

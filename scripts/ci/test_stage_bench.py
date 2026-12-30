@@ -86,6 +86,22 @@ class BenchTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_replug_uses_only_the_opt_in_virtual_port_test(self):
+        args = SimpleNamespace(issues=[218], sink=None)
+        hw = dict(bench=["audio"])
+        tickets, checks = bench.schedule(args, hw)
+        self.assertEqual(checks, ["show-feedback"])
+        self.assertIn("port-feedback", tickets[218]["blocked"])
+        hw.update(bench=["midi"], sequencer=True)
+        _, checks = bench.schedule(args, hw)
+        self.assertEqual(checks, ["show-feedback", "port-feedback"])
+        case = "private_show_port_reconnects_without_duplicate_feedback"
+        self.assertEqual(bench.command("port-feedback", "ks", args, hw)[-4:],
+                         [case, "--", "--ignored", "--test-threads=1"])
+        with self.assertRaises(ValueError):
+            bench.evaluate("port-feedback", f"test {case} ... ignored\ntest result: ok.", 0)
+        bench.evaluate("port-feedback", f"test {case} ... ok\ntest result: ok.", 0)
+
     def test_no_declaration_no_devices_no_build(self):
         with patch.object(Path, "home", return_value=self.root), patch.dict(GLOBALS, probe=lambda *args: ""):
             self.assertEqual(bench.inventory()["bench"], [])

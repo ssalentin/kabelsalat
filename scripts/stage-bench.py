@@ -34,7 +34,7 @@ CHECKS = {
     488: ("short-writes", "clock-test"),
     498: ("sandbox-test", "dexed"),
     511: ("rack-layout", "gallery"),
-    218: ("show-feedback",),
+    218: ("show-feedback", "port-feedback"),
     264: ("breath",),
     297: ("audio-test", "audio-in-test", "monitor-latency-test", "midi-test", "editor-test",
           "stage-soak", "transport-test", "setlist-test", "setlist-switch-test"),
@@ -46,6 +46,8 @@ FILTERS = {
                       ["replug_resends_latest_values_and_drops_only_one_exact_echo",
                        "only_a_unique_named_port_is_eligible_even_after_renumbering",
                        "show_pad_cycles_only_one_keyboard_and_absolute_cc_picks_up_the_active_macro"]),
+    "port-feedback": (["private_show_port_reconnects_without_duplicate_feedback", "--ignored"],
+                      ["private_show_port_reconnects_without_duplicate_feedback"]),
     "rack-layout": (["rack_file_tests::"], ["the_rack_view_saves_the_rack_in_view_and_loads_a_saved_rack_over_it",
                                            "the_gallery_lists_saved_racks_newest_first_with_their_units"]),
 }
@@ -54,6 +56,7 @@ DEVICES = {
     "monitor-latency-test": ("pipewire",),
     "clock-test": ("outputs",), "midi-test": ("inputs",),
     "dexed": ("pipewire", "sink", "rtkit"), "sandbox-test": ("rtkit",),
+    "port-feedback": ("sequencer",),
     "breath": ("inputs", "pipewire", "sink"), "gallery": ("wayland",),
     "editor-test": ("wayland", "x11"), "stage-soak": ("pipewire", "sink"),
 }
@@ -136,6 +139,7 @@ def inventory(sink=None, source=None):
                 # Old pactl builds may lack JSON output. Other checks remain eligible.
                 found[kind] = None
     if "midi" in needs:
+        found["sequencer"] = os.access("/dev/snd/seq", os.R_OK | os.W_OK)
         found["inputs"] = ports(probe("aconnect", "-i"))
         found["outputs"] = ports(probe("aconnect", "-o"))
     if "display" in needs:
@@ -230,6 +234,8 @@ def prerequisites(issue, hw, args, check=None):
             needed.append("input and output on the same M2")
     if "clock-test" in checks and len(hw.get("outputs", [])) < 2:
         needed.append("multiple hardware ALSA MIDI outputs")
+    if "sequencer" in devices and not hw.get("sequencer"):
+        needed.append("ALSA sequencer on a MIDI bench")
     if "rtkit" in devices and not hw.get("rtkit"):
         needed.append("running RealtimeKit")
     if "wayland" in devices and not hw.get("wayland"):

@@ -676,12 +676,26 @@ by default. Older setlists keep their auto-start behavior.
 
 #### Organize songs in groups
 
-Open **Songs** (**Ctrl+F12**). The selector above **Search songs** starts
-on **All songs**. Pick a group to search just its titles. Switch back to
-**All songs** to use the same search across the library. **Refresh**
-keeps your search and the selected group if it still exists.
+Open **Songs** (**Ctrl+F12**). **All songs** shows each group with its
+song count and the titles underneath. Click a heading to fold or expand
+it. An orange dot on a folded group marks the selected song. Folding
+keeps your preview open. With no groups, you get a single alphabetical list.
 
-<p align="center"><img src="shots/song-groups.png" width="95%" alt="Songs filtered to three titles with a file preview, Open and + Setlist"/></p>
+<p align="center"><img src="shots/song-groups.png" width="95%" alt="All songs with three titles in Acoustic, three in Piano and two in Studio, beside a song preview and rack overview"/></p>
+
+**Search songs** reveals matches even in folded groups. Clear the search
+to restore your folds. Pick a group above the search field to see just its
+titles. Switch back to **All songs** to search the whole library with the
+same query. **Refresh** keeps your search and the selected group if it
+still exists.
+
+Each title appears once in **All songs**, under its first group
+alphabetically. **Also in** lists its other groups. Each group counts
+all its members, including songs listed higher up. Choose **View group**
+to see those titles together. Songs outside every group appear under
+**Unassigned** at the bottom.
+
+<p align="center"><img src="shots/song-group-memberships.png" width="95%" alt="Paper Map appears once under Acoustic and also belongs to Piano. Studio is folded and Winter Garden is unassigned."/></p>
 
 1. Choose **New group**, enter a name, check the songs and choose
    **Create group**. From a named group, **New group…** is in the selector.
@@ -693,10 +707,11 @@ keeps your search and the selected group if it still exists.
    Every song stays available once in **All songs**, with its original
    chart, recording and racks.
 
-In the browser, **Ctrl+G** cycles through the groups and **All songs**,
-**Ctrl+F** focuses search and **Ctrl+E** opens the group editor. In the
-editor use **Tab** to move between controls, **Space** to toggle a checkbox
-and **Esc** to cancel.
+Press **Ctrl+F** to focus search, then **Down** to enter the list.
+Use **Up** and **Down** to move and **Enter** to toggle a heading or
+preview a title. **Ctrl+G** cycles through groups and **All songs**.
+**Ctrl+E** opens the group editor. In the editor use **Tab** to move
+between controls, **Space** to toggle a checkbox and **Esc** to cancel.
 
 Groups organize library titles independently of instrument groups and
 the setlist. Browsing and reading a **Chart** leave playback, rack choices

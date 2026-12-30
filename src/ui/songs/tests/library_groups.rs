@@ -3,9 +3,13 @@ use crate::ui::settings_and_dropdown_tests::{click_at, key, run_frame};
 use serde_json::{json, Value};
 
 fn files() -> Folder {
+    files_named(&["Dawn", "Midnight", "Noon"])
+}
+
+fn files_named(titles: &[&str]) -> Folder {
     let dir = Folder::new();
     let mut source = browser(&dir);
-    for title in ["Dawn", "Midnight", "Noon"] {
+    for &title in titles {
         let mut s = concert();
         let recording = dir.track("Backing.wav", 0.4);
         s.setlist.songs[1].name = title.into();
@@ -17,6 +21,11 @@ fn files() -> Folder {
     dir
 }
 
+fn group(dir: &Folder, name: &str, members: &[&str]) {
+    let songs = members.iter().map(|s| (*s).to_owned()).collect();
+    groups::Edit::Create { name: name.into(), songs }.save(&dir.0).unwrap();
+}
+
 fn browser(dir: &Folder) -> DemoApp {
     let mut app = DemoApp::new_with_sink(None);
     app.songs.change_dir(dir.0.clone());
@@ -25,6 +34,22 @@ fn browser(dir: &Folder) -> DemoApp {
 }
 
 const SIZE: Vec2 = Vec2::new(1280.0, 800.0);
+const TITLES: [&str; 8] =
+    ["Copper Sky", "Paper Map", "River Signals", "Daylight", "Northbound", "Winter Garden", "Afterglow", "Still Water"];
+
+fn sections() -> [(&'static str, &'static [&'static str]); 3] {
+    [("Acoustic", &TITLES[..3]), ("Piano", &TITLES[3..6]), ("Studio", &TITLES[6..])]
+}
+
+fn command(k: Key) -> Vec<egui::Event> {
+    let mut events = key(k);
+    for event in &mut events {
+        if let egui::Event::Key { modifiers, .. } = event {
+            *modifiers = Modifiers::COMMAND;
+        }
+    }
+    events
+}
 
 fn draw(app: &mut DemoApp, ctx: &egui::Context) -> Vec<(String, Rect)> {
     // Let the first-frame scale override and popup sizing pass settle.
@@ -53,19 +78,166 @@ fn visible(app: &DemoApp) -> Vec<&str> {
         .collect()
 }
 
+/// Match only the library column, excluding the duplicate title in the preview.
+fn library_labels(app: &mut DemoApp, ctx: &egui::Context) -> Vec<(String, Rect)> {
+    let mut labels = draw(app, ctx);
+    let divider = labels.iter().find(|(t, _)| t == "New group" || t == "Edit group").unwrap().1.right();
+    labels.retain(|(_, r)| r.left() <= divider);
+    labels
+}
+
+#[test]
+fn all_songs_shows_counted_sections_after_grouping_an_alphabetical_library() {
+    let dir = files_named(&TITLES);
+    let ctx = egui::Context::default();
+    let mut app = browser(&dir);
+    let flat = library_labels(&mut app, &ctx);
+    assert!(!flat.iter().any(|(t, _)| t == "Unassigned"));
+    assert_eq!(app.songs.selected, Some(dir.0.join("Afterglow.ksalat-song")));
+
+    for (name, members) in sections() {
+        group(&dir, name, members);
+    }
+    click(&mut app, &ctx, "Refresh");
+    let labels = library_labels(&mut app, &ctx);
+    let find = |name| labels.iter().find(|(t, _)| t == name).unwrap_or_else(|| panic!("Missing {name}")).1;
+    let mut bottom = find("Search songs").bottom();
+    for (name, members) in sections() {
+        let header = find(name);
+        assert!(header.top() > bottom);
+        assert!(labels.iter().any(|(t, r)| t == &members.len().to_string()
+            && r.left() > header.right()
+            && (r.center().y - header.center().y).abs() < 2.0));
+        bottom = header.bottom();
+        for &title in members {
+            assert_eq!(labels.iter().filter(|(t, _)| t == title).count(), 1);
+            let song = find(title);
+            assert!(song.left() > header.left() && song.top() > bottom);
+            bottom = song.bottom();
+        }
+    }
+    assert!(find("Open").top() > bottom && find("+ Setlist").top() > bottom);
+    assert_eq!(app.songs.selected, Some(dir.0.join("Copper Sky.ksalat-song")));
+    assert!(app.setlist.is_empty());
+}
+
+#[test]
+fn nested_long_titles_have_room_on_wide_stages_and_never_cover_the_count_or_actions() {
+    let title = "The road along the river on a winter afternoon — alternate rehearsal version";
+    let heading = "Friday afternoon rehearsals with the full rhythm section";
+    let dir = files_named(&[title]);
+    group(&dir, heading, &[title]);
+    let mut app = browser(&dir);
+    let ctx = egui::Context::default();
+    for (w, h) in [(1280., 800.), (1896., 1030.), (800., 520.), (760., 520.)] {
+        let size = Vec2::new(w, h);
+        for _ in 0..3 {
+            run_frame(&mut app, &ctx, size, vec![]);
+        }
+        let labels = run_frame(&mut app, &ctx, size, vec![]).0;
+        let find =
+            |name| labels.iter().find(|(t, _)| t == name).unwrap_or_else(|| panic!("Missing {name} at {size:?}")).1;
+        let header = find(heading);
+        let row = find(title);
+        let count = labels.iter().find(|(t, r)| t == "1" && (r.center().y - header.center().y).abs() < 2.).unwrap().1;
+        assert!(header.right() < count.left() && count.right() < w);
+        assert!(row.left() > header.left() && row.top() > header.bottom() && row.right() <= count.right());
+        assert!(row.bottom() < find("Open").top() && find("+ Setlist").bottom() <= h);
+        if w >= 1280. {
+            assert!(row.width() >= 242., "lost title space to the indent at {size:?} · {row:?}");
+        }
+    }
+}
+
+#[test]
+fn shared_and_unassigned_rows_stay_unique_and_search_temporarily_opens_folds() {
+    let dir = files();
+    group(&dir, "Acoustic", &["Midnight"]);
+    group(&dir, "Piano", &["Noon", "Midnight"]);
+    group(&dir, "Studio", &["Midnight"]);
+    let before = std::fs::read(dir.0.join(".kabelsalat-song-groups.json")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = browser(&dir);
+    let labels = library_labels(&mut app, &ctx);
+    let names = labels.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>();
+    for name in ["Dawn", "Noon", "Midnight", "Also in Piano · Studio", "Unassigned"] {
+        assert_eq!(names.iter().filter(|&&t| t == name).count(), 1, "{names:?}");
+    }
+    assert_eq!(names.iter().filter(|&&t| t == "1 listed above · View group").count(), 2);
+    assert_eq!(app.songs.selected, Some(dir.0.join("Midnight.ksalat-song")));
+    click(&mut app, &ctx, "Acoustic");
+    click(&mut app, &ctx, "Unassigned");
+    let folded = library_labels(&mut app, &ctx);
+    assert!(!folded.iter().any(|(t, _)| t == "Midnight" || t == "Dawn"));
+    assert!(app.songs.previewing() && app.songs.selected == Some(dir.0.join("Midnight.ksalat-song")));
+    app.songs.query = " mid ".into();
+    let matches = library_labels(&mut app, &ctx);
+    assert_eq!(matches.iter().filter(|(t, _)| t == "Midnight").count(), 1);
+    assert!(!matches.iter().any(|(t, _)| t == "Unassigned" || t == "Piano"));
+    app.songs.query = "DAW".into();
+    let matches = library_labels(&mut app, &ctx);
+    assert!(matches.iter().any(|(t, _)| t == "Dawn"));
+    assert_eq!(app.songs.selected, Some(dir.0.join("Dawn.ksalat-song")));
+    app.songs.query.clear();
+    click(&mut app, &ctx, "Refresh");
+    let labels = library_labels(&mut app, &ctx);
+    assert!(!labels.iter().any(|(t, _)| t == "Midnight" || t == "Dawn"));
+    assert_eq!(app.songs.selected, Some(dir.0.join("Noon.ksalat-song")));
+    click(&mut app, &ctx, "1 listed above · View group");
+    let named = library_labels(&mut app, &ctx);
+    assert_eq!(app.songs.group.as_deref(), Some("Studio"));
+    assert!(named.iter().any(|(t, _)| t == "Midnight"));
+    assert!(named.iter().any(|(t, _)| t == "Also in Acoustic · Piano"));
+    assert!(!named.iter().any(|(t, _)| t == "Unassigned" || t == "Acoustic"));
+    assert_eq!(std::fs::read(dir.0.join(".kabelsalat-song-groups.json")).unwrap(), before);
+    let other = Folder::new();
+    app.songs.change_dir(other.0.clone());
+    assert!(app.songs.folded.is_empty());
+}
+
+#[test]
+fn keyboard_folds_and_reaches_the_last_row_on_a_compact_screen() {
+    let dir = files_named(&TITLES);
+    for (name, members) in sections() {
+        group(&dir, name, members);
+    }
+    let mut app = browser(&dir);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(760.0, 520.0);
+    let frame = |app: &mut DemoApp, events| {
+        run_frame(app, &ctx, size, events);
+        run_frame(app, &ctx, size, vec![]);
+        run_frame(app, &ctx, size, vec![]).0
+    };
+    let initial = frame(&mut app, vec![]);
+    assert!(!initial.iter().any(|(t, _)| t == "Still Water"));
+    frame(&mut app, command(Key::F));
+    assert!(ctx.text_edit_focused());
+    frame(&mut app, key(Key::ArrowDown));
+    frame(&mut app, key(Key::Enter));
+    assert!(app.songs.folded.contains("Acoustic"));
+    // Two more headings and five songs, including rows below the fold.
+    for _ in 0..7 {
+        frame(&mut app, key(Key::ArrowDown));
+    }
+    assert_eq!(app.songs.selected, Some(dir.0.join("Copper Sky.ksalat-song")));
+    let scrolled = frame(&mut app, vec![]);
+    assert!(scrolled.iter().any(|(t, _)| t == "Still Water"));
+    frame(&mut app, key(Key::Enter));
+    assert_eq!(app.songs.selected, Some(dir.0.join("Still Water.ksalat-song")));
+    frame(&mut app, key(Key::ArrowUp));
+    frame(&mut app, key(Key::Enter));
+    assert_eq!(app.songs.selected, Some(dir.0.join("Afterglow.ksalat-song")));
+    assert!(app.stage_view == StageView::Songs && !app.playing && app.setlist.is_empty());
+}
+
 #[test]
 fn keyboard_edit_and_search_stay_in_songs_and_leave_transport_alone() {
     let dir = files();
     let mut app = browser(&dir);
     let ctx = egui::Context::default();
     let shortcut = |app: &mut DemoApp, k| {
-        let mut events = key(k);
-        for event in &mut events {
-            if let egui::Event::Key { modifiers, .. } = event {
-                *modifiers = Modifiers::COMMAND;
-            }
-        }
-        run_frame(app, &ctx, SIZE, events);
+        run_frame(app, &ctx, SIZE, command(k));
         draw(app, &ctx);
     };
     draw(&mut app, &ctx);
@@ -210,6 +382,16 @@ fn filtering_and_review_keep_the_rendering_player_running_and_preserve_every_rac
     let reply: Value = serde_json::from_str(&app.exec_tool("manage_setlist", &edit)).unwrap();
     assert_eq!(reply["songs"], json!(["Dawn", "Noon"]));
     assert!(app.songs.group.is_none());
+    click(&mut app, &ctx, "Duo");
+    assert!(!app.songs.previewing() && app.songs.folded.contains("Duo"));
+    app.songs.query = "daw".into();
+    click(&mut app, &ctx, "Dawn");
+    click(&mut app, &ctx, "Chart");
+    app.songs.query.clear();
+    let folded = library_labels(&mut app, &ctx);
+    assert!(!folded.iter().any(|(t, _)| t == "Dawn"));
+    assert!(app.songs.previewing());
+    click(&mut app, &ctx, "Back to current set");
     click(&mut app, &ctx, "All songs  ·  3");
     click(&mut app, &ctx, "Duo  ·  2");
     assert!(!app.songs.previewing(), "a live set must wait for an explicit review");
@@ -258,10 +440,18 @@ fn grouped_open_and_append_use_the_original_chart_recording_and_rack_choices() {
     click(&mut app, &ctx, "All songs  ·  3");
     click(&mut app, &ctx, "Winds  ·  1");
     assert_eq!(app.songs.selected.as_ref(), Some(&original));
+    click(&mut app, &ctx, "Winds  ·  1");
+    click(&mut app, &ctx, "All songs  ·  3");
+    click(&mut app, &ctx, "Winds");
+    assert!(app.songs.folded.contains("Winds"));
+    assert_eq!(app.songs.selected.as_ref(), Some(&original));
     click(&mut app, &ctx, "Open");
     assert_eq!(app.rig_count(), 3);
     assert_eq!(app.rig_name(1), "Organ");
     assert!(app.rig_zones[1].live && !app.rig_zones[0].live);
+    click(&mut app, &ctx, "Winds");
+    assert!(!app.songs.folded.contains("Winds"));
+    assert_eq!(app.songs.selected.as_ref(), Some(&original));
     click(&mut app, &ctx, "+ Setlist");
     assert_eq!(app.setlist.songs.len(), 2);
     assert_eq!(app.rig_count(), 3);

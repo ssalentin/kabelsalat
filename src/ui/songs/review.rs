@@ -75,7 +75,7 @@ fn row_button(ui: &mut Ui, text: &str, width: f32, selected: bool) -> egui::Resp
     )
 }
 
-fn truncate_to_width(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> Option<std::sync::Arc<egui::Galley>> {
+pub(super) fn truncate_to_width(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> Option<std::sync::Arc<egui::Galley>> {
     if max_w < 8.0 || text.is_empty() {
         return None;
     }
@@ -116,12 +116,22 @@ impl DemoApp {
                 let width = inner.width();
                 if width < 735.0 {
                     egui::ScrollArea::vertical().id_salt("songs_one_column").show(ui, |ui| {
-                        self.song_library_ui(ui, 128.0);
+                        let list_height = if self.stage_view == StageView::Songs {
+                            (inner.height() * 0.38).clamp(128.0, 248.0)
+                        } else {
+                            128.0
+                        };
+                        self.song_library_ui(ui, list_height);
                         Self::stage_hairline(ui);
                         self.song_workspace(ui);
                     });
                 } else {
-                    let left = (width * 0.235).clamp(210.0, 270.0);
+                    let mut left = (width * 0.235).clamp(210.0, 270.0);
+                    // Recover the indent and title padding on wide displays.
+                    // Leave the two-column rack preview room on smaller stages.
+                    if self.stage_view == StageView::Songs {
+                        left += ((width - 960.0) * 0.2).clamp(0.0, 34.0);
+                    }
                     let height = inner.height();
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 16.0;
@@ -131,7 +141,13 @@ impl DemoApp {
                             |ui| {
                                 egui::ScrollArea::vertical().id_salt("song_browser").show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    let reserve = if self.stage_view == StageView::Songs { 263.0 } else { 228.0 };
+                                    let reserve = if self.stage_view == StageView::Songs && self.setlist.is_empty() {
+                                        172.0
+                                    } else if self.stage_view == StageView::Songs {
+                                        263.0
+                                    } else {
+                                        228.0
+                                    };
                                     self.song_library_ui(ui, (height - reserve).max(85.0));
                                 });
                             },
@@ -210,49 +226,22 @@ impl DemoApp {
             }
         });
         self.songs.group_controls(ui);
+        self.songs.navigate_browser(ui);
         let search = Self::recessed_input_with(
             ui, &mut self.songs.query, (width - RECESSED_INPUT_CHROME).max(64.0),
             "Search songs", Some("song_search"), None,
-        ).accessible_name("Search songs").on_hover_text("Search songs in this group · Ctrl+F");
+        ).accessible_name("Search songs").on_hover_text("Search titles · Ctrl+F\nDown to browse · Enter to review or fold");
         if self.songs.group_shortcuts_enabled(ui) && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             search.request_focus();
         }
-        self.songs.reconcile_preview(self.setlist.is_empty());
-        let mut choose = None;
-        let mut open = false;
-        let mut add = false;
-        let mut visible = 0;
-        egui::ScrollArea::vertical().id_salt("song_names").max_height(list_height).auto_shrink([false, true]).show(
-            ui,
-            |ui| {
-                for name in self.songs.visible() {
-                    let Ok(path) = Session::song_path(&self.songs.dir, name) else { continue };
-                    visible += 1;
-                    let on = self.songs.selected.as_ref() == Some(&path);
-                    let r = row_button(ui, name, (ui.available_width() - 9.0).max(60.0), on).on_hover_text(format!(
-                        "{name}\nClick to review. Double-click to open with its racks and audio."
-                    ));
-                    if r.clicked() {
-                        choose = Some(path);
-                    }
-                    if r.double_clicked() {
-                        open = true;
-                    }
-                }
-                if visible == 0 {
-                    label(ui, if !self.songs.query.trim().is_empty() {
-                        "No matching songs"
-                    } else if self.songs.group.is_some() {
-                        "No songs here. Choose Edit group to add songs."
-                    } else {
-                        "No songs in this folder."
-                    });
-                }
-            },
-        );
-        if let Some(path) = choose {
-            self.songs.review_file(path);
+        if search.has_focus() {
+            self.songs.browser_focus = Some(search.id);
+            if search.gained_focus() {
+                search.scroll_to_me(None);
+            }
         }
+        let mut open = self.songs.browser_rows(ui, list_height, self.setlist.is_empty(), search.changed());
+        let mut add = false;
         if let Some(path) = self.songs.selected.clone() {
             if path.parent() != Some(&self.songs.dir) {
                 label(ui, path.file_name().unwrap_or_default().to_string_lossy());
@@ -644,31 +633,6 @@ pub(super) struct Preview {
 }
 
 impl Library {
-    fn visible(&self) -> impl Iterator<Item = &String> {
-        self.catalog.iter().flat_map(|c| c.visible(self.group.as_deref(), &self.query))
-    }
-
-    /// Keep a review only while its package is visible. An empty set can
-    /// preview the first match, but a performance always waits for a click.
-    fn reconcile_preview(&mut self, empty_set: bool) {
-        if self.selected.as_ref().is_some_and(|p| {
-            if p.parent() == Some(&self.dir) {
-                !self.visible().any(|name| p.file_stem() == Some(name.as_ref()))
-            } else {
-                self.group.is_some() || !self.query.trim().is_empty()
-            }
-        }) {
-            self.leave_preview();
-            self.selected = None;
-        }
-        if empty_set && self.preview.is_none() {
-            let first = self.visible().next().and_then(|name| Session::song_path(&self.dir, name).ok());
-            if let Some(path) = first {
-                self.review_file(path);
-            }
-        }
-    }
-
     pub(in crate::ui) fn previewing(&self) -> bool {
         self.preview.is_some()
     }

@@ -52,6 +52,7 @@ pub fn sandbox_enabled() -> bool {
 const SHM_MAGIC: u32 = 0x4B53_4C54; // "KSLT"
 const SHM_VERSION: u32 = 2;
 pub const MAX_SHM_FRAMES: usize = 512;
+const _: () = assert!(super::BLOCK * 2 <= MAX_SHM_FRAMES);
 const SHM_EVENT_RING_CAP: usize = 512;
 const _: () = assert!(SHM_EVENT_RING_CAP.is_power_of_two());
 const SHM_RELEASE_RESERVE: usize = 64;
@@ -2201,6 +2202,13 @@ impl SandboxVoice {
             || blk.event_head.load(Ordering::Relaxed) != blk.event_tail.load(Ordering::Acquire)
     }
 
+    pub(super) fn can_pair_blocks(&self) -> bool {
+        !self.first_block
+            && self.progress.stalled.is_none()
+            && self.shm.block().worker_seq.load(Ordering::Acquire) == self.in_flight_seq
+            && !self.has_pending_events()
+    }
+
     fn push_events_to_shm(&mut self, cmds: &[VoiceCmd]) {
         let blk = self.shm.block();
         flush_to_shm_ring(
@@ -2256,7 +2264,10 @@ impl SandboxVoice {
         // drops or races commands (#517).
         self.push_events_to_shm(cmds);
 
-        let total_wait_ns = take_wait_budget(&mut self.first_block, self.deadline_ns);
+        // A paired insert gets the same total wait as its two original
+        // requests. Never extend the initial or single-block allowance.
+        let allowance = if n == 2 * super::BLOCK { self.deadline_ns * 2 } else { self.deadline_ns };
+        let total_wait_ns = take_wait_budget(&mut self.first_block, allowance);
         let idle = wait_until_idle(
             &self.shm.block().worker_seq,
             &self.shm.block().worker_alive,
@@ -4389,6 +4400,46 @@ mod tests {
         main.load_state(&blob).unwrap();
         assert!((main.param_value(0).unwrap() - 0.3).abs() < 1e-4);
 
+        main.shutdown();
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    #[test]
+    fn sandbox_effect_pairs_idle_transfers_but_keeps_scheduled_gain_at_the_block_edge() {
+        let (bundle, _, gain) = crate::vst3::build_fixture_bundle("paired-insert").unwrap();
+        let key = crate::vst3::voice_key(&gain);
+        let (mut fx, mut main) = spawn_sandboxed_clap(48000.0, &key, None).unwrap();
+        assert!(fx.is_effect());
+        let seq = |voice: &ClapVoice| voice.sandbox.as_ref().unwrap().in_flight_seq;
+        // Test scheduling and data integrity independently of CPU load in CI.
+        fx.sandbox.as_mut().unwrap().deadline_ns = 40_000_000;
+        let piano = crate::player::load_file(std::path::Path::new("assets/factory/piano/a4.flac")).unwrap();
+        let input = &piano.samples[8000..9024];
+        let mut out = [0f32; 1024];
+        let render = |voice: &mut ClapVoice, output: &mut [f32]| {
+            voice.process(input, output, Transport::default());
+        };
+        let check = |samples: &[f32], gain_a: f32, gain_b: f32| {
+            for (i, (&x, &y)) in input.iter().zip(samples).enumerate() {
+                let gain = if i < 512 { gain_a } else { gain_b };
+                assert!((x * gain - y).abs() < 1e-6, "sample {i}, input {x}, gain {gain}, got {y}");
+            }
+        };
+        fx.push_rt(VoiceCmd::Param(ClapId::new(0), 0.5));
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 2);
+        check(&out, 0.5, 0.5);
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 3, "one worker wakeup for the whole callback");
+        check(&out, 0.5, 0.5);
+
+        fx.set_schedule(vec![(1024 + 256, VoiceCmd::Param(ClapId::new(0), 0.25))]);
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 5, "a scheduled edit still has two boundaries");
+        check(&out, 0.5, 0.25);
+        render(&mut fx, &mut out);
+        assert_eq!(seq(&fx), 6);
+        check(&out, 0.25, 0.25);
         main.shutdown();
         let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
     }

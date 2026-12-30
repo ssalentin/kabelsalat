@@ -1206,7 +1206,22 @@ impl ClapVoice {
         let frames = (out.len() / 2).min(inp.len() / 2);
         let mut done = 0usize;
         while done < frames {
-            let n = (frames - done).min(BLOCK);
+            // The worker still processes 256 frames at a time. For a full
+            // 512-frame insert with no outstanding commands, transfer both
+            // halves in one round trip. Keep separate boundaries for any
+            // automation, pending MIDI and partially completed requests.
+            let left = frames - done;
+            let n = if left >= 2 * BLOCK
+                && self.is_effect
+                && self.sched_idx == self.schedule.len()
+                && self.rt_cmds.is_empty()
+                && self.cmds_rx.is_empty()
+                && self.sandbox.as_ref().is_some_and(|s| s.can_pair_blocks())
+            {
+                2 * BLOCK
+            } else {
+                left.min(BLOCK)
+            };
             let range = done * 2..(done + n) * 2;
             self.render_block(n, Some(&inp[range.clone()]), &mut out[range], &transport);
             transport.advance(n, self.sample_rate);

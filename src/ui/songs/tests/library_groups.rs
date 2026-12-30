@@ -6,7 +6,7 @@ fn files() -> Folder {
     files_named(&["Dawn", "Midnight", "Noon"])
 }
 
-fn files_named(titles: &[&str]) -> Folder {
+pub(super) fn files_named(titles: &[&str]) -> Folder {
     let dir = Folder::new();
     let mut source = browser(&dir);
     for &title in titles {
@@ -21,19 +21,20 @@ fn files_named(titles: &[&str]) -> Folder {
     dir
 }
 
-fn group(dir: &Folder, name: &str, members: &[&str]) {
+pub(super) fn group(dir: &Folder, name: &str, members: &[&str]) {
     let songs = members.iter().map(|s| (*s).to_owned()).collect();
     groups::Edit::Create { name: name.into(), songs }.save(&dir.0).unwrap();
 }
 
-fn browser(dir: &Folder) -> DemoApp {
+pub(super) fn browser(dir: &Folder) -> DemoApp {
     let mut app = DemoApp::new_with_sink(None);
     app.songs.change_dir(dir.0.clone());
+    app.sessions_dir_override = Some(dir.0.clone());
     app.stage_view = StageView::Songs;
     app
 }
 
-const SIZE: Vec2 = Vec2::new(1280.0, 800.0);
+pub(super) const SIZE: Vec2 = Vec2::new(1280.0, 800.0);
 const TITLES: [&str; 8] =
     ["Copper Sky", "Paper Map", "River Signals", "Daylight", "Northbound", "Winter Garden", "Afterglow", "Still Water"];
 
@@ -41,7 +42,7 @@ fn sections() -> [(&'static str, &'static [&'static str]); 3] {
     [("Acoustic", &TITLES[..3]), ("Piano", &TITLES[3..6]), ("Studio", &TITLES[6..])]
 }
 
-fn command(k: Key) -> Vec<egui::Event> {
+pub(super) fn command(k: Key) -> Vec<egui::Event> {
     let mut events = key(k);
     for event in &mut events {
         if let egui::Event::Key { modifiers, .. } = event {
@@ -51,14 +52,14 @@ fn command(k: Key) -> Vec<egui::Event> {
     events
 }
 
-fn draw(app: &mut DemoApp, ctx: &egui::Context) -> Vec<(String, Rect)> {
+pub(super) fn draw(app: &mut DemoApp, ctx: &egui::Context) -> Vec<(String, Rect)> {
     // Let the first-frame scale override and popup sizing pass settle.
     run_frame(app, ctx, SIZE, vec![]);
     run_frame(app, ctx, SIZE, vec![]);
     run_frame(app, ctx, SIZE, vec![]).0
 }
 
-fn click(app: &mut DemoApp, ctx: &egui::Context, text: &str) {
+pub(super) fn click(app: &mut DemoApp, ctx: &egui::Context, text: &str) {
     let labels = draw(app, ctx);
     let at = labels
         .iter()
@@ -374,6 +375,15 @@ fn filtering_and_review_keep_the_rendering_player_running_and_preserve_every_rac
     let start = app.song_player().unwrap();
     assert!(start.playing);
     let ctx = egui::Context::default();
+    concert().save(&dir.0.join("Evening.ksalat")).unwrap();
+    click(&mut app, &ctx, "Open setlist…");
+    click(&mut app, &ctx, "Evening  ·  2 songs");
+    click(&mut app, &ctx, "Cancel");
+    click(&mut app, &ctx, "Setlist · 2");
+    click(&mut app, &ctx, "01    Other");
+    assert_eq!(app.setlist_edit_song, Some(0));
+    assert_eq!(app.setlist, before);
+    click(&mut app, &ctx, "Library");
     let edit = json!({"action":"edit_song_group","group":{"op":"create","name":"Duo","songs":["Dawn","Noon"]}});
     assert!(tool_action_changes_only_system("manage_setlist", &edit));
     assert!(!tool_action_is_read_only("manage_setlist", &edit));

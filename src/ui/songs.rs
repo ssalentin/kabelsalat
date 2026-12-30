@@ -21,6 +21,7 @@ mod browser;
 mod check;
 mod group_editor;
 mod review;
+mod sets;
 pub(super) mod structure;
 
 /// Opening a file creates an untitled working copy. Carry the original
@@ -68,6 +69,7 @@ pub(super) struct Library {
     // (library group names cannot be empty).
     folded: std::collections::BTreeSet<String>,
     browser_focus: Option<egui::Id>,
+    sets: sets::SetBrowser,
     pub(super) editor: Option<group_editor::Editor>,
     refresh_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     query: String,
@@ -89,6 +91,7 @@ impl Default for Library {
             group: None,
             folded: Default::default(),
             browser_focus: None,
+            sets: Default::default(),
             editor: None,
             refresh_pending: Default::default(),
             query: String::new(),
@@ -104,6 +107,15 @@ impl Default for Library {
 }
 
 impl Library {
+    pub(super) fn dialog_open(&self) -> bool {
+        self.editor.is_some() || self.sets.dialog.is_some()
+    }
+
+    pub(super) fn show_library(&mut self) {
+        self.sets = Default::default();
+        self.refresh();
+    }
+
     fn leave_preview(&mut self) {
         if self.preview.take().is_some() {
             self.selected = None;
@@ -114,6 +126,7 @@ impl Library {
     pub(super) fn refresh(&mut self) {
         self.catalog = None;
         self.editor = None;
+        self.sets.dialog = None;
         self.selected = None;
         self.preview = None;
         self.current = None;
@@ -153,6 +166,7 @@ impl Library {
 
     pub(super) fn review_drop(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
         let path = groups::dropped_package(&self.dir, path)?;
+        self.sets = Default::default();
         self.group = None;
         self.catalog = None;
         if path.parent() != Some(&self.dir) {
@@ -234,6 +248,7 @@ impl DemoApp {
         self.session_name.clear();
         self.autosave_rebase();
         self.songs.setup = false;
+        self.songs.sets = Default::default();
         self.songs.checks = None;
         self.prepare_song(0)?;
         self.songs.selected = Some(path.to_owned());

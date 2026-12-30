@@ -68,7 +68,7 @@ impl Library {
     pub(super) fn navigate_browser(&mut self, ui: &Ui) {
         let Some(id) = self.browser_focus.take() else { return };
         if !ui.is_enabled()
-            || self.editor.is_some()
+            || self.dialog_open()
             || !ui.memory(|m| m.has_focus(id))
             || egui::Popup::is_any_open(ui.ctx())
         {

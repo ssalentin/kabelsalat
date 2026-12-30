@@ -15,6 +15,8 @@ windows() {
   if [ -n "${NIRI_SOCKET:-}" ]; then
     # Niri's IPC id is its ext-foreign-toplevel-list identifier.
     niri msg -j windows
+  elif [ -n "${SWAYSOCK:-}" ]; then
+    swaymsg -t get_tree -r | python3 "$(dirname "$0")/sway-windows.py"
   else
     if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
       HYPRLAND_INSTANCE_SIGNATURE=$(ls "$XDG_RUNTIME_DIR/hypr/" | head -1)

@@ -2,6 +2,7 @@
 """Record a four-hour live run or validate the evidence for releases from 1.0."""
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -31,23 +32,29 @@ def integer(v, minimum=0):
     return type(v) is int and v >= minimum
 
 
-def validate(report):
+def validate(report, *, public=False):
     """Check the measurements themselves. A passed short or offline run is insufficient."""
     m, s, b = report["machine"], report["measurements"], report["bench"]
     require(report["format"] == 1 and report["state"] == "passed" and report["error"] is None,
             "need a completed stage-soak report")
     require(re.fullmatch("[0-9a-f]{40}", b["commit"]) and m["source_commit"] == b["commit"]
             and re.fullmatch("[0-9a-f]{64}", b["binary_sha256"]), "missing or mismatched build identity")
+    model = "model" if public else "hostname"
     require(m["os"] == "linux" and m["arch"] in ("x86_64", "aarch64")
-            and all(isinstance(m[k], str) and m[k].strip() for k in ("hostname", "cpu", "application_version")),
+            and all(isinstance(m.get(k), str) and m[k].strip() for k in (model, "cpu", "application_version")),
             "missing machine details")
     sink = b["sink"]
+    if public:
+        require("hostname" not in m and set(sink) == {"label", "card", "name"}
+                and isinstance(sink["label"], str) and sink["label"].strip()
+                and re.fullmatch(r"alsa_output\.sha256:[0-9a-f]{64}", sink["name"]),
+                "submit the public hardware report, without host, USB or port identifiers")
     require(m["requested_backend"] == m["backend"] == "pipewire"
             and m["requested_device"] == m["device"] == sink["name"]
             and sink["name"].startswith("alsa_output.") and sink["card"].isdigit()
             and not re.search("virtual|loopback|snd_aloop|dummy|null_sink", str(sink), re.I)
-            and integer(b["active_route_samples"], 2),
-            "no measured PipeWire route to a named physical interface")
+            and integer(b["active_route_samples"], (SECONDS // 60) * 95 // 100),
+            "no sustained PipeWire route to a named physical interface")
     bench.require_clock(s)
     require(report["sample_rate"] == 48000 and integer(m["quantum"], 1) and integer(s["last_quantum"], 1),
             "missing audio configuration")
@@ -75,6 +82,33 @@ def validate(report):
             "missing RSS measurements or more than 16 MiB growth after warmup")
 
 
+def public_report(report, model, interface):
+    """Validate the original route before removing hostnames and USB identifiers."""
+    validate(report)
+    machine, evidence = report["machine"].copy(), report["bench"].copy()
+    del machine["hostname"]
+    machine["model"] = model
+    sink = evidence["sink"]
+    # Preserve the endpoint identity for comparison with the local evidence.
+    name = "alsa_output.sha256:" + hashlib.sha256(sink["name"].encode()).hexdigest()
+    evidence["sink"] = dict(label=interface, card=sink["card"], name=name)
+    machine["device"] = machine["requested_device"] = name
+    result = dict(report, machine=machine, bench=evidence)
+    validate(result, public=True)
+    return result
+
+
+def hardware_label(*paths, default):
+    for path in paths:
+        try:
+            label = Path(path).read_text().strip("\x00 \r\n\t")
+            if label:
+                return label
+        except (OSError, UnicodeError):
+            pass
+    return default
+
+
 def check_source(machine):
     """Allow the release writer's version bump, but no library, asset or source changes."""
     rev = machine["source_commit"]
@@ -96,7 +130,7 @@ def check_source(machine):
         require(before == after, f"{path} changed beyond the release version, repeat the soak")
 
 
-def record(out, sink_name=None):
+def record(out, sink_name=None, model=None, interface=None):
     hw = bench.inventory(sink=sink_name)
     require(hw.get("pipewire") and hw.get("sink"), "need an audio bench with the selected physical PipeWire output")
     require(not git("branch", "--show-current") and not git("status", "--porcelain"),
@@ -146,7 +180,12 @@ def record(out, sink_name=None):
             and not git("status", "--porcelain"), "binary or worktree changed during run")
     report = json.loads((out / "soak/report.json").read_text())
     report["bench"] = evidence
-    validate(report)
+    # Retain exact identifiers only in the two private input files.
+    model = model or hardware_label("/proc/device-tree/model", "/sys/class/dmi/id/product_name",
+                                    default=report["machine"]["cpu"])
+    interface = interface or hardware_label(f"/proc/asound/card{sink['card']}/id",
+                                             default=f"ALSA card {sink['card']}")
+    report = public_report(report, model, interface)
     path = out / "stage-soak.json"
     path.write_text(json.dumps(report, indent=2) + "\n")
     print(f"Validated {path} for review as {REPORT}")
@@ -181,7 +220,7 @@ def check(notes=None, pr=False):
         return
     require(Path(REPORT).is_file(), f"missing {REPORT}, see docs/STAGE-BENCH.md")
     report = json.loads(Path(REPORT).read_text())
-    validate(report)
+    validate(report, public=True)
     check_source(report["machine"])
     sp.run([sys.executable, "scripts/compat/save-0x.py", "--check"], check=True)
     for path in Path("tests/sessions").glob("*.ksalat/session.json"):
@@ -206,13 +245,15 @@ def main():
     recorder = commands.add_parser("record")
     recorder.add_argument("out", type=Path)
     recorder.add_argument("--sink", help="exact physical PipeWire output name (otherwise the current default)")
+    recorder.add_argument("--model", help="computer model for the public report (otherwise read Linux hardware info)")
+    recorder.add_argument("--interface", help="interface model for the report (otherwise read the ALSA card ID)")
     options = commands.add_parser("check").add_mutually_exclusive_group()
     options.add_argument("--pr", action="store_true", help="verify the release PR links")
     options.add_argument("--notes", type=Path, help="write the PR section")
     args = parser.parse_args()
     os.chdir(ROOT)
     if args.command == "record":
-        record(args.out.resolve(), args.sink)
+        record(args.out.resolve(), args.sink, args.model, args.interface)
     else:
         check(args.notes, args.pr)
 

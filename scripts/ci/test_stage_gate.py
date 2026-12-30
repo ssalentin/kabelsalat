@@ -43,7 +43,7 @@ class Evidence(unittest.TestCase):
             ("machine", "hostname", ""), ("machine", "cpu", None), ("machine", "source_commit", "f" * 40),
             ("machine", "worker_pids", [332, 332]), ("machine", "requested_seconds", 45),
             ("machine", "backend", "offline"), ("machine", "device", "PipeWire default"),
-            ("bench", "active_route_samples", 0), ("bench", "binary_sha256", "abc"),
+            ("bench", "active_route_samples", 0), ("bench", "active_route_samples", 2), ("bench", "binary_sha256", "abc"),
             ("measurements", "elapsed_seconds", 14399), ("measurements", "elapsed_seconds", float("nan")),
             ("measurements", "frames", 2222), ("measurements", "pipewire_clock_samples", 1),
             ("measurements", "pipewire_clock_samples", 1336499), ("measurements", "last_quantum", None),
@@ -69,6 +69,30 @@ class Evidence(unittest.TestCase):
                     data = sample()
                     data["measurements"][key] = value
                     gate.validate(data)
+
+    def test_public_report_validates_original_route_and_keeps_raw_identifiers_private(self):
+        raw = sample()
+        hardware = raw["bench"]["sink"]
+        hardware.update(serial="secret-serial", port="secret-port", description="private-alias")
+        device = "alsa_output.usb-MOTU_M2_private-usb-id.HiFi__Line__sink"
+        hardware["name"] = raw["machine"]["device"] = raw["machine"]["requested_device"] = device
+        public = gate.public_report(raw, "MacBook Pro M1", "MOTU M2")
+        gate.validate(public, public=True)
+        self.assertEqual(public["measurements"], raw["measurements"])
+        self.assertEqual(public["bench"]["sink"]["label"], "MOTU M2")
+        self.assertEqual(public["machine"]["model"], "MacBook Pro M1")
+        self.assertEqual(raw["machine"]["device"], device)
+        for private in ("test host", "private-usb-id", "secret-serial", "secret-port", "private-alias"):
+            self.assertNotIn(private, json.dumps(public))
+        with self.assertRaises(ValueError):
+            gate.validate(raw, public=True)
+        public["machine"]["hostname"] = "test host"
+        with self.assertRaises(ValueError):
+            gate.validate(public, public=True)
+        for wrong in ("alsa_output.dummy", "alsa_output.another-device"):
+            hardware["name"] = wrong
+            with self.assertRaises(ValueError):
+                gate.public_report(raw, "Stage machine", "ALSA")
 
     def test_growth_is_measured_after_the_first_complete_set(self):
         data = sample()
@@ -186,7 +210,7 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing docs/stage-soak"):
             gate.check()
         Path("docs").mkdir()
-        Path(gate.REPORT).write_text(json.dumps(sample()))
+        Path(gate.REPORT).write_text(json.dumps(gate.public_report(sample(), "Example machine", "Example interface")))
         fixture = Path("tests/sessions/v0.4.0.ksalat/session.json")
         fixture.parent.mkdir(parents=True)
         fixture.write_text('{"graph":{"nodes":[1],"edges":[1]}}')

@@ -70,7 +70,8 @@ with Surge XT Effects, `pactl`, `pw-dump` and a physical ALSA output
 on PipeWire. The app meters playback, then silences the device buffers.
 
 ```sh
-python3 scripts/ci/stage_gate.py record target/release-soak --sink "$M2_OUTPUT"
+python3 scripts/ci/stage_gate.py record target/release-soak --sink "$M2_OUTPUT" \
+  --model "MacBook Pro M1" --interface "MOTU M2"
 ```
 
 The recorder builds the tested commit, checks the active audio route every
@@ -82,8 +83,12 @@ zero. The host and workers together may grow by at most 16 MiB after the
 first full set to allow for allocator churn.
 
 Only a pass produces `target/release-soak/stage-soak.json`. Submit that
-file as `docs/stage-soak.json` in an evidence PR. It includes the hostname,
-CPU, interface, source commit and binary digest. Keep raw logs local.
+file as `docs/stage-soak.json` in an evidence PR. The recorder verifies
+the exact node first. The public file contains the computer and interface
+models, CPU, source commit, binary digest and a digest of the output name.
+The optional model labels default to Linux hardware information. Keep
+`bench.json`, `soak/report.json` and logs private as they include the
+hostname and device identifiers.
 Release preparation and `bench-check` verify ancestry and reject changed
 build inputs except for the version bump. From 1.0, `skip_bench` cannot
 bypass open `bug`, `bench`, `bench-failed` or `nightly-failed` issues.

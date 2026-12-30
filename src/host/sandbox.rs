@@ -782,21 +782,28 @@ struct WorkerProgress {
 }
 
 impl WorkerProgress {
-    fn missed(&mut self, seq: u32, now: Instant) -> bool {
+    fn missed(&mut self, requested: u32, completed: u32, now: Instant) -> bool {
+        // A worker can publish between the timed wait and this check. Count
+        // the late block, but never start a stall timer on a completed request.
+        // After a pause that timer would be charged to the next request.
+        if completed == requested {
+            self.stalled = None;
+            return false;
+        }
         if let Some((previous, since)) = self.stalled {
-            if previous == seq {
+            if previous == requested {
                 return now.saturating_duration_since(since) >= WORKER_STALL;
             }
         }
-        self.stalled = Some((seq, now));
+        self.stalled = Some((requested, now));
         false
     }
 
     #[inline]
-    fn record_deadline_miss(&mut self, worker_seq: &AtomicU32, worker_alive: &AtomicU32) -> bool {
+    fn record_deadline_miss(&mut self, requested: u32, worker_seq: &AtomicU32, worker_alive: &AtomicU32) -> bool {
         crate::bridge::PLUGIN_LATE.fetch_add(1, Ordering::Relaxed);
         worker_alive.load(Ordering::Acquire) == 0
-            || self.missed(worker_seq.load(Ordering::Acquire), Instant::now())
+            || self.missed(requested, worker_seq.load(Ordering::Acquire), Instant::now())
     }
 }
 
@@ -990,7 +997,7 @@ fn recv_msg<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T> 
 }
 
 // ---------------------------------------------------------------------------
-// Built-in synthetic worker plugin for tests, CI, and sandbox-test
+// Recorded sample worker fixture for tests, CI, and sandbox-test
 // ---------------------------------------------------------------------------
 
 struct TestSynthState {
@@ -999,8 +1006,9 @@ struct TestSynthState {
     freq_hz: f64,
     gain: f32,
     held_note: Option<u16>,
-    /// Busy time per block (µs), to stand in for a heavy plugin in tests.
-    work_us: u64,
+    /// Simulated deadline miss in the unit-test worker only.
+    #[cfg(test)]
+    delay_us: u64,
     /// Incremented on every rendered block.
     blocks: u64,
     pending_edits: Vec<(u32, f64)>,
@@ -1014,7 +1022,8 @@ impl TestSynthState {
             freq_hz: 440.0,
             gain: 0.4,
             held_note: None,
-            work_us: 0,
+            #[cfg(test)]
+            delay_us: 0,
             blocks: 0,
             pending_edits: Vec::new(),
         }
@@ -1039,8 +1048,10 @@ impl TestSynthState {
                     self.gain = (v as f32).clamp(0.0, 1.0);
                 } else if id.get() == 1 {
                     self.freq_hz = v.clamp(20.0, 4000.0);
-                } else if id.get() == 2 {
-                    self.work_us = v.clamp(0.0, 200_000.0) as u64;
+                }
+                #[cfg(test)]
+                if id.get() == 2 {
+                    self.delay_us = v.clamp(0.0, 200_000.0) as u64;
                 }
             }
             VoiceCmd::Midi([status, d1, d2]) => {
@@ -1056,11 +1067,11 @@ impl TestSynthState {
 
     fn render(&mut self, out: &mut [f32]) {
         self.blocks += 1;
-        if self.work_us > 0 {
-            let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_micros(self.work_us) {
-                std::hint::spin_loop();
-            }
+        // Exercise the real transport and deadlines without spinning an RR
+        // thread for consecutive 60 ms blocks past its RLIMIT_RTTIME.
+        #[cfg(test)]
+        if self.delay_us > 0 {
+            std::thread::sleep(Duration::from_micros(self.delay_us));
         }
         let frames = out.len() / 2;
         if self.held_note.is_none() && self.gain <= 0.0 {
@@ -2333,7 +2344,7 @@ impl SandboxVoice {
             self.progress = WorkerProgress::default();
         } else {
             out[..n2].fill(0.0);
-            if self.progress.record_deadline_miss(&blk.worker_seq, &blk.worker_alive) {
+            if self.progress.record_deadline_miss(self.in_flight_seq, &blk.worker_seq, &blk.worker_alive) {
                 self.crashed.store(true, Ordering::Release);
             }
         }
@@ -3377,7 +3388,7 @@ impl SandboxLv2Audio {
                     }
                 }
                 self.pending_worker_resp = false;
-                if self.progress.record_deadline_miss(&blk.worker_seq, &blk.worker_alive) {
+                if self.progress.record_deadline_miss(self.in_flight_seq, &blk.worker_seq, &blk.worker_alive) {
                     self.mark_crashed_now();
                 }
                 break;
@@ -4293,13 +4304,25 @@ mod tests {
         let start = Instant::now();
         let mut progress = WorkerProgress::default();
         for ms in [0, 4, 8, 12, 16, 20, 99] {
-            assert!(!progress.missed(7, start + Duration::from_millis(ms)));
+            assert!(!progress.missed(7, 6, start + Duration::from_millis(ms)));
         }
-        assert!(!progress.missed(8, start + WORKER_STALL), "a completion resets the timer");
-        assert!(progress.missed(8, start + WORKER_STALL * 2));
+        assert!(!progress.missed(8, 7, start + WORKER_STALL), "a completion resets the timer");
+        assert!(progress.missed(8, 7, start + WORKER_STALL * 2));
         let mut wrap = WorkerProgress::default();
-        assert!(!wrap.missed(u32::MAX, start));
-        assert!(!wrap.missed(0, start + WORKER_STALL));
+        assert!(!wrap.missed(u32::MAX, u32::MAX - 1, start));
+        assert!(!wrap.missed(0, u32::MAX, start + WORKER_STALL));
+    }
+
+    #[test]
+    fn a_completion_at_the_deadline_cannot_age_the_next_request_during_a_pause() {
+        let start = Instant::now();
+        let mut progress = WorkerProgress::default();
+        assert!(!progress.missed(7, 6, start));
+        assert!(!progress.missed(7, 7, start + WORKER_STALL));
+        assert!(progress.stalled.is_none());
+        let resume = start + Duration::from_secs(3);
+        assert!(!progress.missed(8, 7, resume));
+        assert!(progress.missed(8, 7, resume + WORKER_STALL));
     }
 
     /// A plugin slower than the deadline still finishes every block, late:
@@ -4319,10 +4342,18 @@ mod tests {
         // three misses (#493).
         voice.sandbox.as_mut().expect("a sandboxed voice").deadline_ns = 40_000_000;
         voice.push_rt(VoiceCmd::Param(ClapId::new(2), 60_000.0));
+        let worker = main.worker_pid();
+        let first = voice.sandbox.as_ref().unwrap().in_flight_seq;
+        let mut late = 0;
         for _ in 0..24 {
             voice.render(&mut buf, t);
-            assert!(main.poll_recovery().is_none(), "a slow worker was restarted as hung");
+            if let Some(reason) = main.poll_recovery() {
+                panic!("unexpected slow-worker recovery: {reason}");
+            }
+            late += usize::from(voice.sandbox.as_ref().unwrap().progress.stalled.is_some());
         }
+        assert!(late > 0, "the slow-worker test must actually miss a deadline");
+        assert!(voice.sandbox.as_ref().unwrap().in_flight_seq > first + 1, "the worker made no progress");
         // Once it is fast again it plays on, in the same process.
         // Sent once after the slow loop: commands sent with a skipped block
         // must survive in the SPSC SHM event ring (#517).
@@ -4334,6 +4365,7 @@ mod tests {
             sounding |= buf.iter().any(|x| x.abs() > 0.1);
         }
         assert_eq!(main.crash_count(), 0);
+        assert_eq!(main.worker_pid(), worker);
         assert!(sounding, "the worker never caught up");
         main.shutdown();
     }

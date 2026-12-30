@@ -1498,19 +1498,32 @@ pub enum Command {
     Panic,
 }
 
+/// The audio thread owns toggle edges. A face follows the applied value even
+/// when a complete tap arrived between two frames or a plugin edited itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SwitchChange {
+    pub node: NodeId,
+    pub param: ParamId,
+    pub target: crate::matrix::CcTarget,
+    pub on: bool,
+}
+
 /// Lock-free UI/frontend → engine command bus (rtrb SPSC ring).
 pub struct CommandBus {
+    pub(crate) switches: rtrb::Consumer<SwitchChange>,
     tx: rtrb::Producer<Command>,
 }
 
 /// Engine side: drained at block boundaries, never mid-block.
 pub struct CommandDrain {
+    pub(crate) switches: rtrb::Producer<SwitchChange>,
     rx: rtrb::Consumer<Command>,
 }
 
 pub fn command_bus() -> (CommandBus, CommandDrain) {
     let (tx, rx) = rtrb::RingBuffer::new(1024);
-    (CommandBus { tx }, CommandDrain { rx })
+    let (to_ui, to_face) = rtrb::RingBuffer::new(1024);
+    (CommandBus { tx, switches: to_face }, CommandDrain { rx, switches: to_ui })
 }
 
 impl Command {

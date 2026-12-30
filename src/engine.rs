@@ -203,7 +203,10 @@ pub fn knob_specs(kind: &NodeKind) -> &'static [KnobSpec] {
         NodeKind::Clap { .. } | NodeKind::Vst3 { .. } => knobs!(ks("LEVEL", 0.85, Some(P_LEVEL), &[])),
         NodeKind::MasterOut => knobs!(ks("VOLUME", 0.75, Some(P_VOL), &["VOL"]), ks("WARM", 0.15, Some(P_WARM), &["WARMTH"])),
         NodeKind::Dsp(dk) => match dk {
-            DspKind::Delay => knobs!(ks("TIME", 0.4, Some(P_TIME), &[]), ks("MIX", 0.5, Some(P_MIX), &[])),
+            DspKind::Delay => knobs!(
+                ks("TIME", 0.4, Some(P_TIME), &[]), ks("MIX", 0.5, Some(P_MIX), &[]),
+                ks_steps("PING", 0.0, Some(3), 2, &["PINGPONG", "PING-PONG"]),
+            ),
             DspKind::Reverb => knobs!(ks("MIX", 0.35, Some(0), &[]), ks("SIZE", 0.5, Some(1), &[])),
             DspKind::Gain => knobs!(ks("GAIN", 0.9, Some(0), &[])),
             DspKind::Filter => knobs!(ks("CUTOFF", 0.45, Some(0), &[]), ks("RESO", 0.2, Some(1), &["RESONANCE"])),
@@ -2342,6 +2345,7 @@ pub struct GraphEngine {
     // zones are NOT matrix rules — a split Keys node's LOW/HIGH ports gate
     // notes by graph wiring (keys_gate).
     matrix: Matrix,
+    switch_edges: crate::matrix::SwitchEdges,
     route_out: Vec<(NodeId, MidiMsg)>,
     // Hosted MIDI-FX units (AUM MIDI strips): the event path source →
     // MIDI-FX → rig input. `apply` queues into the slots at block
@@ -2621,6 +2625,7 @@ impl GraphEngine {
             edge_levels: Arc::new(EdgeLevels::new()),
             node_timer: crate::engine_info::NodeTimer::new(),
             matrix,
+            switch_edges: Default::default(),
             route_out: Vec::with_capacity(route_cap),
             midi_fx,
             fx_in: Vec::with_capacity(FX_QUEUE_CAP),
@@ -6078,6 +6083,25 @@ impl GraphEngine {
         }
     }
 
+    /// Read the processor's actual switch. No UI, plugin calls or allocation
+    /// on the audio thread. An unready plugin cannot safely be toggled.
+    fn rack_switch(&self, node: NodeId, param: ParamId, target: CcTarget) -> Option<bool> {
+        if let Some(s) = self.voices.iter().find(|s| s.node == node) {
+            return (target == CcTarget::PluginParam).then(|| s.voice.switch_value(param)).flatten();
+        }
+        if let Some(s) = self.dsp.iter().find(|s| s.node == node) {
+            return s.proc.switch_value(dsp_native_param(&s.kind, param)?);
+        }
+        if let Some(s) = self.audio_in.iter().find(|s| s.node == node) {
+            return (param == P_AUDIO_IN_MONITOR).then_some(s.monitor);
+        }
+        let lv2 = self.lv2.iter().find(|s| s.node == node).or_else(|| {
+            let fx = self.midi_fx.iter().find(|s| s.node == node)?;
+            match fx.proc.as_ref()? { MidiFxProc::Lv2(s) => Some(s) }
+        })?;
+        lv2.plugin.control_normalized(param as usize).map(|v| v >= 0.5)
+    }
+
     /// Apply an engine-level knob/parameter change (shared by `Command::SetParam`
     /// and `CcTarget::Knob` CC bindings). Allocation-free.
     fn apply_engine_param(&mut self, node: NodeId, param: ParamId, value: f64) -> bool {
@@ -6739,6 +6763,7 @@ impl GraphEngine {
                 }
             }
             Command::LoadGraph { graph } => {
+                self.switch_edges.clear();
                 self.arp_taken = [crate::control::EdgeId::MAX; 8];
                 // Rare structural op (template load): rebuild graph, DSP, voice
                 // mapping, and MIDI matrix. Allocates — acceptable off the hot
@@ -7245,6 +7270,33 @@ impl GraphEngine {
                     let norm = mapping.map_or(m.data[1] as f64 / 127.0, |b| b.scale.norm(m.data[1]));
                     let live = zone_of(&self.rig_zones, &self.graph, dest).live;
                     let rest = at_rest(&m);
+                    if let Some(binding) = mapping.filter(|b| b.scale.toggle) {
+                        if !self.switch_edges.press(source, dest, m.data[0], m.data[1])
+                            || !matches!(binding.target, CcTarget::Knob | CcTarget::PluginParam)
+                            || (!live && !self.graph.is_bus(dest))
+                        {
+                            continue;
+                        }
+                        let param = binding.param;
+                        let target = binding.target;
+                        let Some(current) = self.rack_switch(dest, param, target) else { continue };
+                        let on = !current;
+                        let value = f64::from(u8::from(on));
+                        if is_clap_node {
+                            let Some(s) = self.voices.iter_mut().find(|s| s.node == dest) else { continue };
+                            if !source_accepted(s, source) || s.voice.remaining_rt_capacity() == 0
+                                || s.voice.set_param_normalized_rt(param, value).is_none() {
+                                continue;
+                            }
+                            self.wake_node(dest);
+                        } else if !self.apply_engine_param(dest, param, value) {
+                            continue;
+                        }
+                        let _ = self.drain.switches.push(crate::control::SwitchChange { node: dest, param, target, on });
+                        #[cfg(test)]
+                        self.cc_log.push((dest, param, value));
+                        continue;
+                    }
                     if let Some(CcMapping { target: CcTarget::ChannelPressure, scale, .. }) = mapping {
                         if !live && rest && self.node_is_sleeping(dest) {
                             continue;
@@ -7442,6 +7494,7 @@ impl GraphEngine {
                 }
             }
             Command::MatrixCcMap { source, dest, cc, param, target, scale } => {
+                self.switch_edges.press(source, dest, cc, 0);
                 let changed = match param {
                     Some(p) => match self
                         .matrix

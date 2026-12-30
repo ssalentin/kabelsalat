@@ -397,6 +397,7 @@ impl MixControl {
 fn cc_max_default() -> u8 { 127 }
 fn is_zero_u8(v: &u8) -> bool { *v == 0 }
 fn is_127_u8(v: &u8) -> bool { *v == 127 }
+fn is_false(v: &bool) -> bool { !v }
 
 /// How a controller value becomes the parameter value. Instruments send
 /// switches and stepped controls (an LED drawbar, a slow/fast button) as
@@ -408,6 +409,9 @@ fn is_127_u8(v: &u8) -> bool { *v == 127 }
 /// scaled linearly onto `lo..=hi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CcScale {
+    /// A momentary pedal flips a binary parameter on the rising edge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub toggle: bool,
     pub steps: u8,
     pub lo: u8,
     pub hi: u8,
@@ -424,11 +428,15 @@ impl Default for CcScale {
 }
 
 impl CcScale {
-    pub const IDENTITY: CcScale = CcScale { steps: 0, lo: 0, hi: 127, in_lo: 0, in_hi: 127 };
+    pub const IDENTITY: CcScale = CcScale { toggle: false, steps: 0, lo: 0, hi: 127, in_lo: 0, in_hi: 127 };
 
     /// `steps` sections of the controller range onto `lo..=hi`.
     pub const fn stepped(steps: u8, lo: u8, hi: u8) -> Self {
-        CcScale { steps, lo, hi, in_lo: 0, in_hi: 127 }
+        CcScale { steps, lo, hi, ..Self::IDENTITY }
+    }
+
+    pub const fn switch(toggle: bool) -> Self {
+        Self { toggle, ..Self::stepped(2, 0, 127) }
     }
 
     pub fn is_identity(&self) -> bool {
@@ -447,7 +455,7 @@ impl CcScale {
     pub fn with_output_range(self, lo: f32, hi: f32) -> Self {
         let q = |v: f32| (v.clamp(0.0, 1.0) * 127.0).round() as u8;
         let (lo, hi) = (q(lo), q(hi));
-        CcScale { steps: 0, lo: lo.min(hi), hi: lo.max(hi), ..self }
+        CcScale { toggle: false, steps: 0, lo: lo.min(hi), hi: lo.max(hi), ..self }
     }
 
     /// A continuous binding that maps controller values `in_lo..=in_hi`
@@ -460,7 +468,7 @@ impl CcScale {
     /// keeping any parameter output range (`lo..=hi`).
     pub fn with_input_range(self, in_lo: u8, in_hi: u8) -> Self {
         let (a, b) = (in_lo.min(127), in_hi.min(127));
-        CcScale { steps: 0, in_lo: a.min(b), in_hi: a.max(b), ..self }
+        CcScale { toggle: false, steps: 0, in_lo: a.min(b), in_hi: a.max(b), ..self }
     }
 
     /// Switch and step bindings (instrument profiles) keep their sections;
@@ -529,6 +537,37 @@ impl CcScale {
             v / 127.0
         };
         (lo + (hi - lo) * t) / 127.0
+    }
+}
+
+/// Only depressed buttons need a slot. Storage is allocated once, outside
+/// the render loop. The switch value always comes from the actual control.
+pub(crate) struct SwitchEdges(Vec<(SourceId, NodeId, u8)>);
+
+impl Default for SwitchEdges {
+    fn default() -> Self {
+        Self(Vec::with_capacity(256))
+    }
+}
+
+impl SwitchEdges {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn press(&mut self, src: SourceId, dest: NodeId, cc: u8, value: u8) -> bool {
+        let key = (src, dest, cc);
+        if let Some(i) = self.0.iter().position(|k| *k == key) {
+            if value < 64 {
+                self.0.swap_remove(i);
+            }
+            return false;
+        }
+        if value < 64 || self.0.len() == self.0.capacity() {
+            return false;
+        }
+        self.0.push(key);
+        true
     }
 }
 

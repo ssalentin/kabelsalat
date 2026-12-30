@@ -609,6 +609,9 @@ struct RouteMidiArgs {
     /// `set_cc_map`: input CC range high (0..=127, default 127).
     #[serde(default)]
     in_max: Option<u8>,
+    /// `set_cc_map`: a momentary button flips a binary rack switch on each press.
+    #[serde(default)]
+    toggle: Option<bool>,
     /// `learn_cc`: true cancels armed MIDI-learn.
     #[serde(default)]
     cancel: Option<bool>,
@@ -3504,6 +3507,7 @@ impl McpServer {
         max: Option<f32>,
         in_min: Option<u8>,
         in_max: Option<u8>,
+        toggle: bool,
     ) -> Result<CallToolResult, McpError> {
         if cc > 127 {
             return tool_err("cc must be 0..=127");
@@ -3528,6 +3532,7 @@ impl McpServer {
                     "max": max,
                     "in_min": in_min,
                     "in_max": in_max,
+                    "toggle": toggle,
                 }),
             );
         }
@@ -3589,6 +3594,19 @@ impl McpServer {
                 return tool_err("target='cc' param must be 0..=127");
             }
         }
+        let scale = if toggle {
+            let binary = param.is_some_and(|id| match &node_kind {
+                NodeKind::Lv2 { uri } => crate::lv2::main_controls_blocking(uri.as_str())
+                    .controls.iter().any(|c| c.id == id && c.is_switch()),
+                _ => crate::engine::knob_specs(&node_kind).iter().any(|k| k.param == Some(id) && k.steps == 2),
+            });
+            if !binary || !matches!(target, crate::matrix::CcTarget::Knob | crate::matrix::CcTarget::PluginParam)
+                || !scale.is_identity()
+            {
+                return tool_err("Toggle needs a binary rack switch with the full CC range. Use --attach for live plugin controls.");
+            }
+            crate::matrix::CcScale::switch(true)
+        } else { scale };
         if let Err(e) = send_cmd(&mut st, Command::MatrixCcMap { source, dest: node, cc, param, target, scale }) {
             return tool_err(e);
         }
@@ -3606,7 +3624,7 @@ impl McpServer {
             None => entry.retain(|m| m.cc != cc),
         }
         let map: Vec<Value> = st.cc_maps.get(&(source, node))
-            .map(|v| v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect())
+            .map(|v| v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "toggle": m.scale.toggle, "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect())
             .unwrap_or_default();
         if map.is_empty() {
             st.cc_maps.remove(&(source, node));
@@ -3734,7 +3752,7 @@ impl McpServer {
                     other => format!("{other:?}"),
                 },
                 "node": node,
-                "bindings": v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect::<Vec<_>>(),
+                "bindings": v.iter().map(|m| json!({"cc": m.cc, "param": m.param, "target": m.target.as_str(), "toggle": m.scale.toggle, "range": m.scale.range_json(), "input_range": m.scale.input_range_json()})).collect::<Vec<_>>(),
             }))
             .collect();
         ok_json(json!({"cc_maps": entries}))
@@ -6415,6 +6433,7 @@ impl McpServer {
                     args.max,
                     args.in_min,
                     args.in_max,
+                    args.toggle.unwrap_or(false),
                 )
             }
             "clear_cc_map" => {
@@ -8219,6 +8238,27 @@ mod tests {
 
     /// #75: a mixer control binds headless too: the rig bus on the rig's
     /// Master out node, a source strip's pan/mute/solo on the source node.
+    #[test]
+    fn momentary_cc_map_is_binary_and_roundtrips_headlessly() {
+        let (server, mut engine) = local_server();
+        let node = server.state.lock().unwrap().graph.nodes.iter()
+            .find(|n| matches!(n.kind, NodeKind::Dsp(crate::control::DspKind::Delay))).unwrap().id;
+        let set = |knob: &str| server.route_midi(Parameters(RouteMidiArgs {
+            action: "set_cc_map".into(), node: Some(node), source: Some("hw:0".into()),
+            cc: Some(81), knob: Some(knob.into()), toggle: Some(true), ..Default::default()
+        }));
+        let answer = tool_json(&set("PING"));
+        assert_eq!(answer["cc_map"][0]["toggle"], true, "{answer}");
+        assert_eq!(set("MIX").unwrap().is_error, Some(true));
+        for value in [127, 127, 0, 127, 0] {
+            send_cmd(&mut server.state.lock().unwrap(), Command::Cc {
+                source: SourceId::Hardware(0), channel: 0, cc: 81, value,
+            }).unwrap();
+        }
+        engine.render(&mut [0.0; 128], 2);
+        assert_eq!(engine.cc_log, vec![(node, 3, 1.0), (node, 3, 0.0)]);
+    }
+
     #[test]
     fn a_mixer_control_binds_through_set_cc_map_headless() {
         let (server, mut engine) = local_server();

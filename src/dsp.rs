@@ -20,6 +20,7 @@ pub trait Processor: Send {
     /// Process `frames` stereo-interleaved frames in place.
     fn process(&mut self, io: &mut [f32], frames: usize);
     fn set_param(&mut self, id: u32, value: f32);
+    fn switch_value(&self, _id: u32) -> Option<bool> { None }
     fn param_count(&self) -> u32;
     fn param_name(&self, id: u32) -> &'static str;
     /// Process with the second stereo buffer of a routing unit (#308): a
@@ -1043,6 +1044,8 @@ impl Delay {
 }
 
 impl Processor for Delay {
+    fn switch_value(&self, id: u32) -> Option<bool> { (id == 3).then_some(self.pingpong) }
+
     fn process(&mut self, io: &mut [f32], frames: usize) {
         let n = frame_count(io, frames);
         let max_d = (self.frames - 2) as f32;

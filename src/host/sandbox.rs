@@ -918,6 +918,7 @@ enum CtrlResp {
         main_controls: MainControls,
         has_editor: bool,
         param_ranges: Vec<(u32, f64, f64)>,
+        switches: Vec<(u32, f64, f64)>,
     },
     InitLv2Ok {
         uri: String,
@@ -1203,6 +1204,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                 main_controls: mc,
                 has_editor: false,
                 param_ranges: ranges,
+                switches: Vec::new(),
             },
         )
     } else {
@@ -1229,11 +1231,11 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                 let latency = voice.latency();
                 let main_controls = main.main_controls().clone();
                 let has_editor = main.has_editor();
-                let param_ranges = main
-                    .param_list()
-                    .into_iter()
-                    .map(|p| (p.id, p.min, p.max))
-                    .collect();
+                let params = main.param_list();
+                let switches = params.iter()
+                    .filter(|p| !p.readonly && crate::main_controls::is_switch_range(p.stepped, p.min, p.max))
+                    .map(|p| (p.id, p.min, p.value)).collect();
+                let param_ranges = params.iter().map(|p| (p.id, p.min, p.max)).collect();
                 shm.block().latency_frames.store(latency, Ordering::Release);
                 (
                     WorkerAudio::Clap(voice),
@@ -1244,6 +1246,7 @@ pub fn run_plugin_worker(shm_fd: RawFd, ctrl_fd: RawFd) -> Result<()> {
                         main_controls,
                         has_editor,
                         param_ranges,
+                        switches,
                     },
                 )
             }
@@ -2314,6 +2317,7 @@ impl SandboxVoice {
 
 /// UI / main-thread supervisor for an out-of-process plugin worker.
 pub struct SandboxMain {
+    switches: super::SwitchValues,
     plugin_id: String,
     sample_rate: f64,
     child: Option<Child>,
@@ -2336,6 +2340,7 @@ pub struct SandboxMain {
 }
 
 struct SpawnedWorker {
+    switches: Vec<(u32, f64, f64)>,
     child: Child,
     ctrl: UnixStream,
     shm: ShmRegion,
@@ -2420,9 +2425,11 @@ fn spawn_worker(plugin_id: &str, sample_rate: f64, state: Option<Vec<u8>>) -> Re
             main_controls,
             has_editor,
             param_ranges,
+            switches,
         }) => {
             parent_sock.set_read_timeout(Some(Duration::from_secs(3)))?;
             Ok(SpawnedWorker {
+                switches,
                 child,
                 ctrl: parent_sock,
                 shm,
@@ -2484,8 +2491,10 @@ pub fn spawn_sandboxed_clap(
         tail_length: None,
     };
 
-    let voice = ClapVoice::from_sandbox(plugin_id.to_string(), w.is_effect, sample_rate, latency_atom, sv);
+    let mut voice = ClapVoice::from_sandbox(plugin_id.to_string(), w.is_effect, sample_rate, latency_atom, sv);
+    voice.switches = super::SwitchValues::new(w.switches);
     let main = SandboxMain {
+        switches: voice.switches.clone(),
         plugin_id: plugin_id.to_string(),
         sample_rate,
         child: Some(w.child),
@@ -2593,6 +2602,9 @@ impl SandboxMain {
                 self.child = Some(w.child);
                 self.ctrl = Some(w.ctrl);
                 self.worker_pid = w.pid;
+                for (id, _, value) in w.switches {
+                    self.switches.set(id, value);
+                }
                 self.main_controls = w.main_controls;
                 self.has_editor = w.has_editor;
                 self.latency = w.latency;
@@ -2626,7 +2638,10 @@ impl SandboxMain {
     pub fn drain_param_edits(&mut self) -> Vec<(u32, f64)> {
         self.param_edits_pending.store(false, Ordering::Release);
         match self.rpc(CtrlReq::DrainParamEdits) {
-            Some(CtrlResp::ParamEdits(edits)) => edits,
+            Some(CtrlResp::ParamEdits(edits)) => {
+                for &(id, v) in &edits { self.switches.set(id, v); }
+                edits
+            }
             _ => Vec::new(),
         }
     }
@@ -2685,7 +2700,12 @@ impl SandboxMain {
     pub fn load_state(&mut self, data: &[u8]) -> Result<()> {
         self.last_state = Some(data.to_vec());
         match self.rpc(CtrlReq::LoadState { data: data.to_vec() }) {
-            Some(CtrlResp::Ok) => Ok(()),
+            Some(CtrlResp::Ok) => {
+                if !self.switches.0.is_empty() {
+                    for p in self.param_list() { self.switches.set(p.id, p.value); }
+                }
+                Ok(())
+            }
             Some(CtrlResp::Err(e)) => bail!("{e}"),
             _ => bail!("plugin worker unavailable"),
         }

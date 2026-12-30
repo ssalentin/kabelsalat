@@ -10497,7 +10497,22 @@ impl DemoApp {
                     (Ok(_), Ok(_)) => return "set_cc_map needs in_min <= in_max".into(),
                     (Err(e), _) | (_, Err(e)) => return e,
                 };
-                let scale = crate::matrix::CcScale::range(lo as f32, hi as f32).with_input_range(in_lo, in_hi);
+                let toggle = match args.get("toggle") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    _ => return "set_cc_map 'toggle' must be a boolean".into(),
+                };
+                let scale = if toggle {
+                    if !matches!(target, CcTarget::Knob | CcTarget::PluginParam)
+                        || !param.is_some_and(|p| self.cc_dest_is_switch_of(node, p, target))
+                        || (lo, hi, in_lo, in_hi) != (0.0, 1.0, 0, 127)
+                    {
+                        return "Toggle needs a binary rack switch with the full CC range.".into();
+                    }
+                    crate::matrix::CcScale::switch(true)
+                } else {
+                    crate::matrix::CcScale::range(lo as f32, hi as f32).with_input_range(in_lo, in_hi)
+                };
                 self.set_cc_scaled(src, node, cc, param, target, scale);
                 if self.graph_pub.is_some() { self.pending_agent_origin = Some((origin, now + 1.0)); }
                 self.agent_activity.touch_cell(src, node, now);
@@ -10505,7 +10520,7 @@ impl DemoApp {
                 let map: Vec<_> = self.rule_edits.get(&(src, node))
                     .map(|e| e.cc_map.iter().map(|m| serde_json::json!({
                         "cc": m.cc, "param": m.param, "target": m.target.as_str(),
-                        "range": m.scale.range_json(), "input_range": m.scale.input_range_json(),
+                        "toggle": m.scale.toggle, "range": m.scale.range_json(), "input_range": m.scale.input_range_json(),
                     })).collect())
                     .unwrap_or_default();
                 serde_json::json!({"node": node, "source": source, "cc": cc, "param": param, "target": target.as_str(), "cc_map": map}).to_string()
@@ -10599,7 +10614,7 @@ impl DemoApp {
                             };
                             let mut b = serde_json::json!({
                                 "cc": m.cc, "param": m.param, "target": m.target.as_str(), "name": name,
-                                "range": m.scale.range_json(), "input_range": m.scale.input_range_json(),
+                                "toggle": m.scale.toggle, "range": m.scale.range_json(), "input_range": m.scale.input_range_json(),
                             });
                             // A macro binding lists every parameter the macro drives (#289).
                             if m.target == crate::matrix::CcTarget::Macro {
@@ -14840,7 +14855,8 @@ impl DemoApp {
                 if rule_ch != ch { continue; }
             }
             for m in &edit.cc_map {
-                if m.cc != cc || !works(*dest, m.target) { continue; }
+                // Toggle values come back from the engine after edge detection.
+                if m.cc != cc || m.scale.toggle || !works(*dest, m.target) { continue; }
                 if m.target == CcTarget::ChannelPressure {
                     continue;
                 }
@@ -30641,6 +30657,24 @@ impl DemoApp {
                         } else if theme::chip_button(ui, "MIDI learn again", false).clicked() {
                             relearn = true;
                         }
+                        if let Some((_, m)) = mapping.filter(|_| switch && !learning
+                            && matches!(target, CcTarget::Knob | CcTarget::PluginParam))
+                        {
+                            ui.add_space(8.0);
+                            theme::tracked_label(ui, "SWITCH MODE", 9.0, 0.12, theme::INK_2);
+                            ui.horizontal(|ui| {
+                                for (toggle, label, tip) in [
+                                    (false, "Latching", "Follow the controller. CC 64–127 turns on, 0–63 turns off."),
+                                    (true, "Toggle", "Each press flips the switch. Release the pedal to rearm it."),
+                                ] {
+                                    if theme::chip_button(ui, label, m.scale.toggle == toggle)
+                                        .on_hover_text(tip).clicked() && m.scale.toggle != toggle
+                                    {
+                                        new_scale = Some(crate::matrix::CcScale::switch(toggle));
+                                    }
+                                }
+                            });
+                        }
                         if let Some((_, m)) = ranged {
                             ui.add_space(8.0);
                             theme::tracked_label(ui, "CONTROLLER RANGE", 9.0, 0.12, theme::INK_2);
@@ -30706,7 +30740,7 @@ impl DemoApp {
         self.knob_menu_rect = area.response.rect;
         self.knob_menu_text = val_text;
         self.knob_menu_error = val_err;
-        if let (Some(scale), Some((src, m))) = (new_scale, ranged) {
+        if let (Some(scale), Some((src, m))) = (new_scale, mapping) {
             self.set_cc_scaled(src, node_id, m.cc, Some(param), target, scale);
         }
         if cancel_edit {
@@ -33515,6 +33549,7 @@ impl DemoApp {
             let learned = self.feed_cc_learn(src, cc, val);
             self.apply_cc_to_knobs(src, ch, cc, val, learned);
         }
+        self.follow_switch_changes();
         let programs: Vec<(SourceId, u8, u8)> = self.hw_program_queue.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
         for (src, ch, program) in programs {
             if let SourceId::Hardware(d) = src {
@@ -33522,6 +33557,27 @@ impl DemoApp {
             }
             self.last_midi = Some(self.midi_event_text(src, &format!("Program {program}")));
             self.show_control_msg(src, ch, crate::show::ShowMsg::Program(program & 0x7F), true);
+        }
+    }
+
+    fn follow_switch_changes(&mut self) {
+        let Some(bus) = &self.bus else { return };
+        let Ok(mut bus) = bus.try_lock() else { return };
+        while let Ok(change) = bus.switches.pop() {
+            let value = f32::from(u8::from(change.on));
+            for unit in self.units.iter_mut().filter(|u| u.node_id == change.node) {
+                for knob in &mut unit.knobs {
+                    if knob.cc_target() != Some((change.param, change.target)) || !knob.is_switch() {
+                        continue;
+                    }
+                    knob.set_immediate(value);
+                    knob.sent = Some(value);
+                    if let Some(pin) = &mut knob.clap {
+                        pin.sent = value;
+                        pin.hold_until = self.ui_time + READBACK_HOLD_SECS;
+                    }
+                }
+            }
         }
     }
 
@@ -49845,22 +49901,14 @@ mod precision_knob_tests {
 }
 
 /// Face buttons: on/off controls drawn and played as toggle buttons beside
-/// the knobs (a plugin's switch parameters, any two-step knob). The stock
-/// faces have none, so these tests give the Delay a PING button on its
-/// ping-pong switch (engine param 3).
+/// the knobs (a plugin's switch parameters, any two-step knob). Use
+/// Delay's PING button as a built-in binary control.
 #[cfg(test)]
 mod switch_button_tests {
     use super::*;
 
     /// The Delay's ping-pong switch (`dsp_native_param`: engine 3 → native 3).
     const PINGPONG: u32 = 3;
-
-    /// Put a PING button on every Delay (left of nothing: the last slot).
-    fn add_ping_buttons(app: &mut DemoApp) {
-        for u in app.units.iter_mut().filter(|u| matches!(u.node_kind, UnitKind::Dsp(DspKind::Delay))) {
-            u.knobs.push(stepped_knob("PING", 0.0, Some(PINGPONG), 2));
-        }
-    }
 
     fn run_at(app: &mut DemoApp, ctx: &egui::Context, t: &mut f64, events: Vec<egui::Event>) {
         *t += 0.1;
@@ -49876,7 +49924,6 @@ mod switch_button_tests {
 
     fn app_with_bus() -> (DemoApp, egui::Context, crate::control::CommandDrain, f64) {
         let mut app = DemoApp::new_with_sink(None);
-        add_ping_buttons(&mut app);
         let (bus_tx, drain) = crate::control::command_bus();
         app.bus = Some(Arc::new(Mutex::new(bus_tx)));
         let ctx = egui::Context::default();
@@ -49980,6 +50027,46 @@ mod switch_button_tests {
     }
 
     #[test]
+    fn momentary_pedal_toggles_the_real_switch_once_and_the_face_follows() {
+        let (mut app, _, mut drain, _) = app_with_bus();
+        let (du, ki, node) = ping(&app);
+        drain.drain(|_| {});
+        let mut engine = crate::engine::GraphEngine::new(app.base_graph.clone(), drain, 48000.0, vec![]);
+        *app.hw_direct.bus.lock().unwrap() = app.bus.clone();
+        let queues = app.hw_queues();
+        let args = serde_json::json!({"action":"set_cc_map","node":node,"source":"hw:0","cc":80,
+            "knob":"PING","toggle":true});
+        let answer = app.exec_tool("route_midi", &args);
+        let result: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
+        assert_eq!(result["cc_map"][0]["toggle"], true);
+        let mut invalid = args.clone();
+        invalid["knob"] = "MIX".into();
+        assert!(app.exec_tool("route_midi", &invalid).contains("binary rack switch"));
+        let mut buf = [0.0; 128];
+        engine.render(&mut buf, 2);
+        let mut taps = |app: &mut DemoApp, engine: &mut crate::engine::GraphEngine, val, expected: f32, changes| {
+            engine.cc_log.clear();
+            hw_midi_in(0, &[0xb2, 80, val], &queues, &app.hw_direct);
+            engine.render(&mut buf, 2);
+            app.apply_cc_to_knobs(SourceId::Hardware(0), 2, 80, val, false);
+            app.follow_switch_changes();
+            assert_eq!(app.units[du].knobs[ki].value, expected, "face after {val}");
+            assert_eq!(app.units[du].knobs[ki].display_value, expected);
+            assert_eq!(engine.cc_log.len(), changes);
+            if changes == 1 { assert_eq!(engine.cc_log[0], (node, PINGPONG, expected as f64)); }
+        };
+        for (v, on, changes) in [(127, 1., 1), (127, 1., 0), (0, 1., 0), (127, 0., 1), (0, 0., 0)] {
+            taps(&mut app, &mut engine, v, on, changes);
+        }
+        app.set_unit_knob(du, ki, 1.0);
+        taps(&mut app, &mut engine, 64, 0., 1);
+        taps(&mut app, &mut engine, 63, 0., 0);
+        let saved = app.capture_session("Toggle").unwrap();
+        let copy: Vec<SavedRule> = serde_json::from_value(saved.matrix().unwrap().clone()).unwrap();
+        assert!(copy.iter().any(|r| r.edit.cc_map.iter().any(|m| m.cc == 80 && m.scale.toggle)));
+    }
+
+    #[test]
     fn a_plugin_switch_parameter_becomes_a_button_and_a_continuous_one_a_knob() {
         let control = |stepped: bool, max: f64| crate::main_controls::MainControl {
             id: 7, name: "Unison".into(), page: "Main".into(), min: 0.0, max, default: 0.0, stepped,
@@ -50020,8 +50107,7 @@ mod switch_button_tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (name, on, bound) in [("ping-off", false, false), ("ping-on", true, false), ("ping-on-cc", true, true)] {
             let mut app = DemoApp::new_with_sink(None); // rule 148: a fresh app per image
-            add_ping_buttons(&mut app);
-            let (du, ki, node) = ping(&app);
+                let (du, ki, node) = ping(&app);
             app.units[du].knobs[ki].set_immediate(if on { 1.0 } else { 0.0 });
             if bound {
                 app.set_cc_scaled(SourceId::Hardware(0), node, 80, Some(PINGPONG), CcTarget::Knob, SWITCH_CC_SCALE);

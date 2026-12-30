@@ -95,6 +95,25 @@ python3 scripts/stage-bench.py --run --issues 264 --out target/ewi-probe \
   --ewi-port "$CONNECTED_INPUT"
 ```
 
+To sample an already active EWI for 2–55 seconds, replace `--midi` with
+`--capture-seconds`. Recording is opt-in and limited to `--run --issues 264`.
+The saved input must have a matching port name and an enabled breath mapping.
+
+```sh
+python3 scripts/stage-bench.py --run --issues 264 --out target/ewi-live \
+  --session "$SESSION" --capture-seconds 20 --device-id "$SAVED_INPUT_INDEX" \
+  --ewi-port "$CONNECTED_INPUT"
+```
+
+Only the selected physical ALSA port is opened. Capture accepts up to
+100,000 channel messages and excludes system messages and SysEx. A quiet
+or disconnected source, ambiguous identity, incomplete notes, unmapped
+channels or missing CC 2 prevent replay. The runner compares both passes
+against the same validated `ewi-midi.json` in the private output directory.
+Keep this owner-only file under `target/` or outside the checkout. Never
+commit or attach it. The report records the digest and counts. Raw MIDI
+stays out of reports and logs.
+
 ## Recording results
 
 `report.json` is updated atomically after each check. It includes the commit,

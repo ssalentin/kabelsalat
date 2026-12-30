@@ -30,6 +30,9 @@ libc = "0.2"
 vst3 = "0.3.0"
 x11rb = { version = "0.14.0", features = ["randr"] }
 midir = "0.11.1"
+# Use midir's existing ALSA dependency directly for per-event source checks,
+# kernel timestamps and explicit input-overrun reporting during a bench capture.
+alsa = "0.11.0"
 # Encode PNG screenshots (offline_shots).
 png = "0.18.1"
 rmcp = { version = "3.10", features = ["server", "transport-io", "macros"] }

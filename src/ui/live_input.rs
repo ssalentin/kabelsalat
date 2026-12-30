@@ -1,6 +1,8 @@
 //! Unattended live-backend checks. Feed the exact app hardware entry point,
 //! use the saved graph, patch bytes and port mappings, never open an editor,
 //! and meter the worker outputs before silencing the device buffer.
+pub(crate) mod capture;
+
 use super::{hw_midi_in, DemoApp, Graph, GraphEngine, HostedClapMain, NodeKind, VOICE_RING};
 use crate::audio_backend::{self, AudioBackendChoice, StreamFault};
 use crate::control::{command_bus, instrument_rig_graph, ClapId, NodeId};
@@ -18,7 +20,7 @@ const DEXED: &str = "com.digital-suburban.dexed";
 const SR: f64 = 48_000.;
 const FRAMES: u32 = 256;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Event {
     ms: u64,

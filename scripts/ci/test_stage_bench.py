@@ -41,6 +41,8 @@ MOTU = dict(name="alsa_output.usb-MOTU_M2_1234.analog-stereo", properties={"alsa
 LIVE = dict(seconds=60, plugin_late_blocks=0, xruns=0, passed=True, frames=2_880_000, events=22, quantum=256,
             pipewire_clock_samples=11250,
             backend="pipewire", worker_failed=False, disconnected=False, sample_rate=48_000)
+CAPTURE = [{"ms": 0, "bytes": [0xb7, 2, 91]}, {"ms": 2, "bytes": [0x97, 64, 80]},
+           {"ms": 24, "bytes": [0xd7, 8]}, {"ms": 55, "bytes": [0x97, 64, 0]}]
 
 
 def machine():
@@ -96,7 +98,7 @@ class BenchTests(unittest.TestCase):
         (session / "session.json").write_text(json.dumps({"hw_ports": {"3": "EWI:USB 12:0"}}))
         midi = self.root / "raw.json"
         midi.write_text("[]")
-        args = SimpleNamespace(session=session, midi=midi, device_id=3, ewi_port="EWI:USB 20:0")
+        args = SimpleNamespace(session=session, midi=midi, device_id=3, ewi_port="EWI:USB 20:0", capture_seconds=None)
         hw = dict(machine(), inputs=[args.ewi_port])
         self.assertFalse(bench.prerequisites(264, hw, args))
         self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port, "EWI:USB 21:0"]), args))
@@ -105,6 +107,86 @@ class BenchTests(unittest.TestCase):
         self.assertIn("--compare-breath", bench.command("breath", "ks", args))
         (session / "session.json").write_text("{")
         self.assertTrue(bench.prerequisites(264, dict(hw, inputs=[args.ewi_port]), args))
+
+    def test_recording_is_explicit_bounded_and_only_for_264(self):
+        opts = ["--session", "ewi.ksalat", "--device-id", "3", "--ewi-port", "EWI:USB 20:0"]
+        valid = ["--run", "--out", str(self.root / "private"), "--issues", "264", *opts]
+        for flags in [valid + ["--capture-seconds", "1"], valid + ["--capture-seconds", "56"],
+                      valid + ["--capture-seconds", "2", "--midi", "some.json"],
+                      valid[1:] + ["--capture-seconds", "2"], valid[:5] + ["--capture-seconds", "2"],
+                      valid + ["--issues", "264", "297", "--capture-seconds", "2"],
+                      valid[:3] + opts + ["--capture-seconds", "2"]]:
+            with patch.object(sys, "argv", ["stage-bench.py", *flags]), contextlib.redirect_stderr(io.StringIO()):
+                with patch.dict(GLOBALS, inventory=lambda: self.fail("unexpected hardware probe")), self.assertRaises(SystemExit):
+                    bench.main()
+
+    def test_raw_capture_requires_matching_notes_breath_channels_and_complete_events(self):
+        self.assertEqual(bench.validate_capture(CAPTURE, 2, {7}), 1 << 7)
+        press, release = CAPTURE[1], CAPTURE[-1]
+        for events in [[], CAPTURE[:-1], CAPTURE[1:], [*CAPTURE, release], [*CAPTURE[:2], press, release],
+                       [dict(CAPTURE[0], bytes=[0xb6, 2, 91]), *CAPTURE[1:]], [*CAPTURE, dict(release, ms=2000)],
+                       [*CAPTURE, dict(press, ms=3)], [*CAPTURE, dict(release, bytes=[0xb6, 1, 0])],
+                       *([*CAPTURE, dict(release, bytes=data)] for data in
+                         ([], [0xf8], [0xf0, 0, 0xf7], [0xb7, 2], [0x97, 65, 128], [0xd7, -1], [0xd7, True]))]:
+            with self.assertRaises(ValueError):
+                bench.validate_capture(events, 2, range(16))
+        with self.assertRaisesRegex(ValueError, "saved breath"):
+            bench.validate_capture(CAPTURE, 2, {0})
+
+    def ewi_setup(self):
+        args = SimpleNamespace(session=self.root, device_id=3, ewi_port="EWI:USB 20:0", midi=None, capture_seconds=2)
+        rule = dict(source={"Hardware": 3}, enabled=True, channel=7, cc_map=[{"cc": 2}])
+        manifest = dict(hw_ports={"3": "EWI:USB 12:0"}, matrix=[rule])
+        (self.root / "session.json").write_text(json.dumps(manifest))
+        return args, dict(machine(), inputs=[args.ewi_port]), manifest
+
+    def test_capture_requires_exact_unique_input_and_matching_enabled_binding(self):
+        args, hw, manifest = self.ewi_setup()
+        self.assertFalse(bench.prerequisites(264, hw, args))
+        for ports in ([], ["EWI:USB 12:0"], [args.ewi_port, "EWI:USB 21:0"]):
+            self.assertTrue(bench.prerequisites(264, dict(hw, inputs=ports), args))
+        rule = manifest["matrix"][0]
+        for data in [dict(manifest, hw_ports={}), dict(manifest, hw_ports={"3": "Other:USB 12:0"}),
+                     *(dict(manifest, matrix=[dict(rule, **change)]) for change in
+                       [dict(enabled=False), dict(source={"Hardware": 0}), dict(cc_map=[{"cc": 2, "target": "Knob"}])])]:
+            (self.root / "session.json").write_text(json.dumps(data))
+            self.assertTrue(bench.prerequisites(264, hw, args))
+
+    def test_private_capture_is_the_only_file_containing_messages(self):
+        args, hw, _ = self.ewi_setup()
+        voice = dict(plugin_id="starbreath", node=1, peak=0.3)
+        run = dict(LIVE, voices=[voice], events=len(CAPTURE), source_device_id=3)
+        report = dict(run, unmapped=run, breath_targets=[1], channel_mask=1 << 7)
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(CAPTURE).encode())
+        out = self.root / "private"
+        out.mkdir(mode=0o700)
+        with patch.object(bench.sp, "run", return_value=result) as capture, patch.dict(
+                GLOBALS, inventory=lambda: hw, execute=lambda *a: (0, "raw device output\n" + json.dumps(report))):
+            check = bench.run_check("breath", "ks", args, self.root, out, hw)
+        self.assertEqual(check["state"], "passed", check)
+        self.assertEqual(capture.call_args.args[0], ["ks", "capture-midi", "--port", args.ewi_port, "--seconds", "2"])
+        self.assertEqual(capture.call_args.kwargs["stderr"], bench.sp.DEVNULL)
+        self.assertEqual(capture.call_args.kwargs["timeout"], 12)
+        path = out / "ewi-midi.json"
+        self.assertEqual(list(out.iterdir()), [path])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(path.read_text()), CAPTURE)
+        self.assertEqual(check["capture_sha256"], bench.file_digest(path))
+        self.assertIn(str(path), check["command"])
+        self.assertNotIn("bytes", json.dumps(check))
+
+    def test_capture_loss_or_bad_output_never_saves_replays_or_logs_messages(self):
+        args, hw, _ = self.ewi_setup()
+        for rc, data, unplug in [(1, CAPTURE, False), (0, CAPTURE[:-1], False), (0, CAPTURE, True), (0, [], False)]:
+            updates = iter([hw, dict(hw, inputs=[]) if unplug else hw])
+            result = SimpleNamespace(returncode=rc, stdout=json.dumps(data).encode())
+            with patch.object(bench.sp, "run", return_value=result), patch.dict(
+                    GLOBALS, inventory=lambda: next(updates), execute=lambda *a: self.fail("unexpected replay")):
+                check = bench.run_check("breath", "ks", args, self.root, self.root, hw)
+            self.assertEqual(check["state"], "failed")
+            self.assertNotIn("bytes", json.dumps(check))
+            self.assertFalse((self.root / "ewi-midi.json").exists())
+            self.assertFalse((self.root / "breath.log").exists())
 
     def test_capture_requires_both_streams_and_real_monitor_returns(self):
         bench.evaluate("audio-in-test", AUDIO, 0)

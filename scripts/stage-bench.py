@@ -144,6 +144,22 @@ def port_key(port):
     return re.sub(r" \d+:\d+$", "", port)
 
 
+def breath_channels(manifest, device):
+    """Only active breath-to-parameter mappings on this saved hardware input."""
+    channels = set()
+    for rule in manifest.get("matrix", []):
+        if rule.get("source") != {"Hardware": device} or rule.get("enabled") is not True:
+            continue
+        if any(m.get("cc") in (2, 34) and m.get("target", "PluginParam") in ("PluginParam", "plugin", "plugin_param")
+               for m in rule.get("cc_map", [])):
+            channel = rule.get("channel")
+            if channel is None:
+                return set(range(16))
+            if type(channel) is int and 0 <= channel < 16:
+                channels.add(channel)
+    return channels
+
+
 def prerequisites(issue, hw, args):
     if not hw["bench"]:
         return ["no bench declaration"]
@@ -184,9 +200,12 @@ def prerequisites(issue, hw, args):
         if not hw.get("x11"):
             needed.append("XWayland for plugin editors")
     if issue == 264:
-        if not args.session or not (args.session / "session.json").is_file() or not args.midi or not args.midi.is_file():
-            needed.append("saved Starbreath session and captured breath MIDI")
-        if args.device_id is None or args.device_id < 0:
+        capture = args.capture_seconds is not None
+        if not args.session or not (args.session / "session.json").is_file():
+            needed.append("saved Starbreath session")
+        if not capture and (not args.midi or not args.midi.is_file()):
+            needed.append("captured breath MIDI or explicit --capture-seconds")
+        if args.device_id is None or not 0 <= args.device_id < 16:
             needed.append("index of the saved EWI input")
         if not args.ewi_port or args.ewi_port not in hw.get("inputs", []):
             needed.append("exact connected EWI input from inventory")
@@ -194,8 +213,10 @@ def prerequisites(issue, hw, args):
             try:
                 manifest = json.loads((args.session / "session.json").read_text())
                 saved = manifest.get("hw_ports", {}).get(str(args.device_id))
-                if saved and port_key(saved) != port_key(args.ewi_port):
+                if (capture and not saved) or (saved and port_key(saved) != port_key(args.ewi_port)):
                     needed.append("EWI port matching the saved input")
+                if capture and not breath_channels(manifest, args.device_id):
+                    needed.append("enabled breath mapping on the saved input")
             except (OSError, ValueError, TypeError, AttributeError):
                 needed.append("readable session manifest and port mapping")
             if sum(port_key(s) == port_key(args.ewi_port) for s in hw["inputs"]) > 1:
@@ -235,6 +256,62 @@ class Missing(Exception):
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def validate_capture(events, seconds, channels):
+    """Reject partial notes, other channels and system messages before writing any bytes."""
+    require(isinstance(events, list) and 0 < len(events) <= 100_000, "empty or oversized MIDI capture")
+    held, played, breath, seen = set(), set(), set(), set()
+    last = 0
+    for event in events:
+        require(isinstance(event, dict) and event.keys() == {"ms", "bytes"}, "malformed MIDI event")
+        ms, data = event["ms"], event["bytes"]
+        require(type(ms) is int and last <= ms < seconds * 1000, "MIDI timestamp outside capture window or unordered")
+        last = ms
+        require(isinstance(data, list) and data and all(type(b) is int for b in data)
+                and 0x80 <= data[0] <= 0xef and all(0 <= b < 128 for b in data[1:]), "invalid MIDI channel message")
+        kind, ch = data[0] & 0xf0, data[0] & 15
+        require(len(data) == (2 if kind in (0xc0, 0xd0) else 3), "incomplete MIDI channel message")
+        require(ch in channels, "no saved breath mapping on a captured channel")
+        seen.add(ch)
+        key = ch, data[1]
+        if kind == 0x90 and data[2]:
+            require(key not in held, "overlapping note-on without release")
+            held.add(key)
+            played.add(ch)
+        elif kind in (0x80, 0x90):
+            require(key in held, "note-off without matching note-on")
+            held.remove(key)
+        elif kind == 0xb0 and data[1] == 2 and data[2]:
+            breath.add(ch)
+    require(played and not held, "need a complete press and release")
+    require(seen == played == breath, "need positive CC2 breath and notes on every captured channel")
+    return sum(1 << ch for ch in played)
+
+
+def capture_midi(binary, args, home, out, hw, record):
+    seconds = args.capture_seconds
+    manifest = args.session / "session.json"
+    require(not prerequisites(264, hw, args) and not hardware_changed("breath", hw), "EWI setup changed before capture")
+    channels = breath_channels(json.loads(manifest.read_text()), args.device_id)
+    cmd = [binary, "capture-midi", "--port", args.ewi_port, "--seconds", str(seconds)]
+    record["capture_command"] = cmd
+    # Never merge capture stdout into the ordinary command log, including on failure.
+    result = sp.run(cmd, cwd=ROOT, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                    env=isolated_env(home), timeout=seconds + 10)
+    require(result.returncode == 0, f"MIDI capture failed (exit {result.returncode})")
+    require(not hardware_changed("breath", hw) and file_digest(manifest) == record["session_json_sha256"],
+            "EWI input, audio output or session changed during capture")
+    try:
+        events = json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("invalid capture response") from None
+    record["capture_channel_mask"] = validate_capture(events, seconds, channels)
+    path = out / "ewi-midi.json"
+    with open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+        json.dump(events, f, separators=(",", ":"))
+    record["capture_events"] = len(events)
+    return path
 
 
 def live_report(output):
@@ -486,16 +563,19 @@ def command(name, binary, args):
 
 
 def run_check(name, binary, args, home, out, hw):
-    cmd = command(name, binary, args)
-    if name == "stage-soak":
-        cmd.extend([str(out / "playback"), "--seconds", "45", "--backend", "pipewire"])
     start = time.monotonic()
-    record = dict(command=cmd, state="failed")
+    record = dict(state="failed")
     try:
         if name == "breath":
             record["input"] = args.ewi_port
-            record["capture_sha256"] = file_digest(args.midi)
             record["session_json_sha256"] = file_digest(args.session / "session.json")
+            if args.capture_seconds is not None:
+                args.midi = capture_midi(binary, args, home, out, hw, record)
+            record["capture_sha256"] = file_digest(args.midi)
+        cmd = command(name, binary, args)
+        if name == "stage-soak":
+            cmd.extend([str(out / "playback"), "--seconds", "45", "--backend", "pipewire"])
+        record["command"] = cmd
         if name == "gallery":
             gallery(binary, home, out, record)
         else:
@@ -512,8 +592,9 @@ def run_check(name, binary, args, home, out, hw):
                 record["worker_ps"] = policies
             record["exit"] = rc
             # Keep full plugin and failure evidence locally, separate from the issue summary.
-            (out / f"{name}.log").write_text(output)
-            record["log"] = f"{name}.log"
+            if "capture_command" not in record:
+                (out / f"{name}.log").write_text(output)
+                record["log"] = f"{name}.log"
             if name in ("dexed", "breath") and rc:
                 record["measurements"] = live_report(output)
             if name == "editor-test":
@@ -524,6 +605,13 @@ def run_check(name, binary, args, home, out, hw):
                 if not record["inputs"]:
                     raise Missing("midir did not enumerate any of the physical ALSA inputs")
             record["measurements"] = evaluate(name, output, rc, policies)
+            if "capture_command" in record:
+                result = record["measurements"]
+                require(result["channel_mask"] == record["capture_channel_mask"]
+                        and result["events"] == record["capture_events"] and result["source_device_id"] == args.device_id
+                        and file_digest(args.midi) == record["capture_sha256"]
+                        and file_digest(args.session / "session.json") == record["session_json_sha256"],
+                        "EWI replay did not match the captured input and session")
             if name == "stage-soak":
                 record["measurements"] = playback(json.loads((out / "playback/report.json").read_text()))
             record["state"] = "passed"
@@ -563,12 +651,21 @@ def main():
     parser.add_argument("--run", action="store_true", help="build once and run eligible checks")
     parser.add_argument("--out", type=Path, help="new directory for the evidence (required with --run)")
     parser.add_argument("--session", type=Path, help="original .ksalat EWI session (#264)")
-    parser.add_argument("--midi", type=Path, help="captured raw MIDI JSON (#264)")
+    midi = parser.add_mutually_exclusive_group()
+    midi.add_argument("--midi", type=Path, help="captured raw MIDI JSON (#264)")
+    midi.add_argument("--capture-seconds", type=int, help="capture the selected EWI for 2–55 seconds (#264 only)")
     parser.add_argument("--device-id", type=int, help="saved input index (#264)")
     parser.add_argument("--ewi-port", help="full connected ALSA input from the inventory (#264)")
     args = parser.parse_args()
     if args.run and not args.out:
         parser.error("--run requires --out")
+    if args.capture_seconds is not None:
+        if not 2 <= args.capture_seconds <= 55 or not args.run or args.issues != [264]:
+            parser.error("--capture-seconds requires 2–55 seconds, --run and --issues 264 only")
+        if not args.session or args.device_id is None or not args.ewi_port:
+            parser.error("--capture-seconds requires --session, --device-id and --ewi-port")
+        if args.out.resolve().is_relative_to(ROOT) and not args.out.resolve().is_relative_to(ROOT / "target"):
+            parser.error("keep private captures under target/ or outside the checkout")
     for key in ("out", "session", "midi"):
         if path := getattr(args, key):
             setattr(args, key, path.resolve())

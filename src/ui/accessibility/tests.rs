@@ -534,6 +534,13 @@ fn rack_model_switch_uses_keyboard_and_accesskit_even_when_locked() {
     k.app.rack_locked = true;
     k.frame(vec![]);
     let radio = |i: usize| rack_id(node).with(("display", i));
+    assert!(k.app.model_tabs(u).unwrap().1, "new instruments show Model without a click");
+    let full = k.app.model_face_height(u, 1176.0, 850.0).unwrap();
+    assert!(full >= 530.0, "a wide face fits the full model above its knobs");
+    assert!(k.app.model_face_height(u, 1176.0, 450.0).unwrap() < full);
+    k.app.side = Side::Back;
+    assert!(k.app.model_face_height(u, 1176.0, 850.0).is_none());
+    k.app.side = Side::Front;
     let tabs = k.app.model_tabs(u).unwrap().0;
     for tab in tabs {
         let s = k.app.xf.screen(tab.center().to_vec2());
@@ -555,6 +562,7 @@ fn rack_model_switch_uses_keyboard_and_accesskit_even_when_locked() {
         data: None,
     })]);
     assert!(!k.app.model_tabs(u).unwrap().1);
+    assert!(k.app.model_face_height(u, 1176.0, 850.0).is_none());
     assert!(k.app.rack_locked && !k.app.editor_open);
     k.app.clap_plugin_ids[0] = "org.kabelsalat.stale".into();
     assert!(k.app.model_tabs(u).is_none());

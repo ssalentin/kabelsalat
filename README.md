@@ -87,7 +87,7 @@ Each line links to its section in the [user guide](docs/GUIDE.md).
 - **MIDI matrix, MIDI FX & routing units:** route any source to any destination with channel filters, key splits, velocity ranges, transpose, persistent per-port MIDI input names (shared with MCP), MIDI FX strips, and zero-latency Crossfader and Splitter units. → [Route MIDI anywhere](docs/GUIDE.md#route-midi-anywhere), [Move a rack to another MIDI input](docs/GUIDE.md#move-a-rack-to-another-midi-input), [Switch, blend and split audio](docs/GUIDE.md#switch-blend-and-split-audio)
 
 **Plugins**
-- [Watch the instrument model move](docs/GUIDE.md#watch-the-instrument-model) inside a compatible CLAP instrument’s rack display, or switch back to the signal history.
+- [Watch the instrument model move](docs/GUIDE.md#watch-the-instrument-model) across the face of a compatible CLAP instrument. Double-click a plugin module to [open its own window](docs/GUIDE.md#vst3-plugins-and-native-plugin-guis).
 - **CLAP, VST3 & LV2 with native GUI windows:** browse by musical role, add custom plugin folders under **Settings → Plugins**, quick-add with **Enter** using **Favorites** and **Recent**, save/insert **FX chains**, and open native XWayland plugin editor windows with live bidirectional parameter sync. → [Browse plugins by type](docs/GUIDE.md#browse-plugins-by-type), [VST3 plugins and native plugin GUIs](docs/GUIDE.md#vst3-plugins-and-native-plugin-guis)
 - **Out-of-process crash isolation:** every hosted plugin runs in its own shared-memory `plugin-worker` process; a crash or hang silences only that strip and restarts it automatically with saved state while other racks stay live. → [Plugin crash isolation](docs/GUIDE.md#plugin-crash-isolation)
 

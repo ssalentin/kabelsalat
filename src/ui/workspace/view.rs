@@ -530,6 +530,9 @@ impl DemoApp {
             for &(i, r) in &layout.instruments {
                 self.instrument_header(ui, &rack.instruments[i], self.xf.screen_rect(r), &mut action);
             }
+            for &(unit, r) in &layout.overviews {
+                self.paint_model_overview(ui.painter(), unit, r);
+            }
             for stack in &layout.stacks {
                 self.stack_header(ui, stack, &rack.instruments[stack.instrument], &mut action);
             }

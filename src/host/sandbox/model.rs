@@ -226,7 +226,9 @@ impl Client {
         Self {
             socket,
             generation: 1,
-            selected: false,
+            // Only model-capable workers have a client. Even with Model
+            // selected, a subscription starts only when a visible face paints.
+            selected: true,
             drawn: Cell::new(false),
             requested: None,
             picture: Picture::default(),

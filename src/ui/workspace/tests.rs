@@ -704,3 +704,74 @@ fn offline_song_authoring_reuses_each_group_once_and_switches_only_the_requested
     crate::session::remove_package(&Session::song_path(dir, "Two keyboards").unwrap(), crate::session::SESSION_FILE)
         .unwrap();
 }
+
+#[test]
+fn rack_double_click_targets_the_plugin_even_when_events_share_a_frame() {
+    // No real plugin workers in this fixture. A successful dispatch asks for
+    // the host parameter editor of the clicked voice, never the first voice.
+    for batches in [vec![1, 1, 1, 1], vec![2, 2], vec![1, 2, 1], vec![4]] {
+        let mut app = app_with(&prepared());
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1600.0, 1000.0);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, size, vec![]);
+        }
+        let unit = app.units.iter().enumerate()
+            .filter(|(_, u)| matches!(u.node_kind, UnitKind::Clap))
+            .nth(1).unwrap().0;
+        let pos = app.xf.screen_rect(app.panel_rect(unit).unwrap()).center();
+        assert!(matches!(app.hit_test(pos), Hit::Unit(u) if u == unit));
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut events = [button(true), button(false), button(true), button(false)].into_iter();
+        for &count in &batches {
+            assert!(app.editor_request.is_none(), "a single click must not open the editor");
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.extend(events.by_ref().take(count));
+            let mut out = ctx.run_ui(raw, |ui| app.handle_input(ui.ctx(), Rect::from_min_size(Pos2::ZERO, size)));
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.editor_request, Some(1), "pointer event batches {batches:?}");
+        assert_eq!(app.selected_unit, Some(app.units[unit].node_id));
+    }
+}
+
+#[test]
+fn narrow_stacks_share_one_wide_live_model_per_keyboard() {
+    use crate::host::sandbox::{model, spawn_sandboxed_clap, SANDBOX_TEST_PLUGIN_ID};
+    let mut app = app_with(&prepared());
+    let voices: Vec<_> = app.units.iter().enumerate()
+        .filter_map(|(i, u)| matches!(u.node_kind, UnitKind::Clap).then_some(i)).collect();
+    assert_eq!(voices.len(), 4);
+    // All four synthetic units use the same test plug-in. Only its display
+    // capability is used here, so one worker suffices to lay out all four.
+    let (_voice, mut worker) = spawn_sandboxed_clap(48000.0, SANDBOX_TEST_PLUGIN_ID, None).unwrap();
+    let (client, _peer) = model::fixture();
+    worker.model = Some(client);
+    app._surge_main = vec![HostedClapMain::Sandbox(worker)];
+    app.clap_slot_map = vec![Some(0); 4];
+    app.clap_plugin_ids = vec![SURGE_ID.to_owned()];
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0));
+    app.layout(screen);
+    let views = &app.workspace_ui.layout.overviews;
+    assert_eq!(views.len(), 2);
+    assert_eq!((views[0].0, views[1].0), (voices[0], voices[2]));
+    for &(unit, r) in views {
+        assert!(r.width() > app.unit_rects[unit].width() * 1.95);
+        assert!(r.bottom() < app.unit_rects[unit].top());
+        let target = app.xf.screen_rect(r).center();
+        assert!(!app.workspace_control_at(target));
+        assert!(matches!(app.hit_test(target), Hit::Unit(u) if u == unit));
+    }
+    app.selected_unit = Some(app.units[voices[1]].node_id);
+    app.layout(screen);
+    assert_eq!(app.workspace_ui.layout.overviews[0].0, voices[1]);
+    app.choose_workspace_sound("Nord Electro", 3).unwrap();
+    app.layout(screen);
+    assert_eq!(app.workspace_ui.layout.overviews[1].0, voices[3]);
+    app.side = Side::Back;
+    app.layout(screen);
+    assert!(app.workspace_ui.layout.overviews.is_empty());
+}

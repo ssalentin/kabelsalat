@@ -64,7 +64,7 @@ impl DemoApp {
             self.stereo.hold[i] = peak.max(self.stereo.hold[i] - dt * 0.25);
         }
         self.stereo.reduction = -20.0 * gain.clamp(1e-5, 1.0).log10();
-        if self.show_mode.is_some() || !self.stage_view.is_rack() {
+        if !self.show_mode_rack_active() && (self.show_mode.is_some() || !self.stage_view.is_rack()) {
             return;
         }
         for u in &mut self.units {

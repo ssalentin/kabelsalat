@@ -166,7 +166,7 @@ fn click_player(app: &mut DemoApp, ctx: &egui::Context, size: Vec2, label: &str)
 
 #[test]
 fn backing_row_is_available_with_or_without_timing_in_every_stage_layout() {
-    for layout in [StageLayout::Musician, StageLayout::Split, StageLayout::Performance, StageLayout::Controls] {
+    for layout in [StageLayout::Musician, StageLayout::Split, StageLayout::Rack, StageLayout::Controls] {
         let mut app = timed(layout);
         let ctx = egui::Context::default();
         for size in [WIDE, TALL, Vec2::new(810.0, 600.0), Vec2::new(600.0, 800.0)] {
@@ -661,7 +661,7 @@ fn rehearsal_keys_do_not_change_part_and_chart_follows_the_original_occurrence()
     let ctx = egui::Context::default();
     let saved = app.setlist.clone();
     settle(&mut app, &ctx, WIDE);
-    tap(&mut app, &ctx, Key::R, Modifiers::NONE);
+    tap(&mut app, &ctx, Key::P, Modifiers::NONE);
     // A held arrow can deliver several repeats in a single frame.
     let mut presses = Vec::new();
     for k in [Key::ArrowLeft, Key::ArrowLeft, Key::ArrowLeft, Key::ArrowLeft, Key::ArrowUp, Key::ArrowUp] {

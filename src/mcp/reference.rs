@@ -5,7 +5,7 @@
 
 use super::{json, McpServer, Value};
 
-pub(super) const VERSION: &str = "1.0.0";
+pub(super) const VERSION: &str = "1.1.0";
 pub(super) const URI: &str = "kabelsalat://api";
 
 #[derive(Clone, Copy, PartialEq)]

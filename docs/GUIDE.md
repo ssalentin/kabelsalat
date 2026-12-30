@@ -1013,7 +1013,7 @@ top row for a muted master or a missing audio output.
 | **← / →** or **PageUp / PageDown** | Step one part per press, crossing song boundaries |
 | **Shift** + a step key | Jump to the previous or next song |
 | **J** | Preview a song without changing what plays |
-| **P** | [Performance](shots/show-performance.png) gives the song and part the full width |
+| **R** | [Rack](shots/show-rack.png) shows large front panels (knobs, signal history, and live physical-modeling displays) for the selected instruments |
 | **N** | Musician enlarges the chart when notes are available |
 | **C** | Controls shows live macro and morph positions, sources and output levels as space permits |
 | **↑ / ↓** | Scroll notes, or browse songs while the preview is open |
@@ -1031,7 +1031,7 @@ sound choices remain available in every layout.
 <p align="center"><img src="shots/show-controls-layout.png" width="85%" alt="Controls layout with hardware macro positions, source meters and left and right master output levels"/></p>
 
 With MCP, pass `stage_layout` to `manage_setlist` with `action: "set_song"`.
-The options are `split`, `performance`, `musician` and `controls`.
+The options are `split`, `rack`, `musician` and `controls` (legacy `performance` still maps to `rack`).
 
 <p align="center"><img src="shots/show-mode.png" width="85%" alt="Show mode with Verse highlighted in the song form, matching chord chart, upcoming chorus, next song and rack meters"/></p>
 
@@ -1346,7 +1346,7 @@ sync, loop length in beats, beat offset and next-bar starts.
 ### Change speed and key in Show
 
 Load a song with a backing and turn off tempo sync. Open **Show** with **F2**
-and press **R** or choose **Practice**. To work through a difficult section,
+and press **P** or choose **Practice**. To work through a difficult section,
 set an A/B loop on the chart, then try **80%** and **+2 semitones**.
 
 ![Practice in Show with the backing at 80 percent and the key raised two semitones](shots/practice.png)

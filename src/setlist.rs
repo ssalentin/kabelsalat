@@ -193,7 +193,8 @@ impl Part {
 pub enum StageLayout {
     #[default]
     Split,
-    Performance,
+    #[serde(alias = "performance")]
+    Rack,
     Musician,
     Controls,
 }
@@ -1391,6 +1392,15 @@ mod tests {
         assert!(json.contains("\"notes\""));
         let back: Song = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+
+        // `rack` is canonical; legacy `performance` still deserializes to Rack.
+        let mut r = Song::new("Modelled", vec![Part::new("Main", vec![PartRig::new(0)])]);
+        r.stage_layout = StageLayout::Rack;
+        let r_json = serde_json::to_string(&r).unwrap();
+        assert!(r_json.contains("\"stage_layout\":\"rack\""), "{r_json}");
+        assert_eq!(serde_json::from_str::<Song>(&r_json).unwrap().stage_layout, StageLayout::Rack);
+        let legacy_perf = r#"{"name":"Legacy Perf","stage_layout":"performance","parts":[{"name":"Main","rigs":[]}]}"#;
+        assert_eq!(serde_json::from_str::<Song>(legacy_perf).unwrap().stage_layout, StageLayout::Rack);
     }
 
     #[test]

@@ -19279,7 +19279,7 @@ impl DemoApp {
                     ui.horizontal_wrapped(|ui| {
                         use crate::setlist::StageLayout::*;
                         theme::section_label(ui, "Show layout");
-                        for (layout, name) in [(Split, "Split"), (Performance, "Performance"), (Musician, "Musician"), (Controls, "Controls")] {
+                        for (layout, name) in [(Split, "Split"), (Rack, "Rack"), (Musician, "Musician"), (Controls, "Controls")] {
                             if theme::wrapped_chip_button(ui, name, song.stage_layout == layout).clicked() {
                                 song.stage_layout = layout;
                             }
@@ -28578,141 +28578,146 @@ impl DemoApp {
     }
 
     fn draw_front(&self, painter: &egui::Painter) {
-        let xf = &self.xf;
-        for (ui, u) in self.units.iter().enumerate() {
+        for ui in 0..self.units.len() {
             if !self.visible(ui) { continue; }
-            let r = self.unit_rects[ui];
-            let dragging = matches!(self.drag, Drag::Unit { unit: i, .. } if i == ui);
-            let unit_selected = self.selected_unit == Some(u.node_id);
-            let bypassed = self.strip_row(u.node_id).bypass;
-            let sr = xf.rect(r);
-            let agent_t = self.agent_activity.node_alpha(u.node_id, self.ui_time);
-            let pulse = self.agent_activity.node_pulse(u.node_id, self.ui_time, self.reduce_motion);
-            // Single near-black family (§2.4): plates are the chassis color
-            // (recessed to PAPER_SINK while bypassed); zones are drawn with
-            // 1px hairline rules that brighten on hover (~120ms ease).
-            // Drag/selected = 2px accent inset keyline; Agent = teal keyline.
-            let ht = self.unit_hover.get(ui).copied().unwrap_or(0.0);
-            let face_col = if bypassed { theme::PAPER_SINK } else { mix(theme::UNIT_FACE, theme::UNIT_FACE_HOVER, ht) };
-            self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, face_col, Stroke::NONE);
-            if !bypassed {
-                let top_a = self.xf.p(r.left_top().to_vec2() + Vec2::new(2.0, 1.0));
-                let top_b = self.xf.p(r.right_top().to_vec2() + Vec2::new(-2.0, 1.0));
-                painter.line_segment([top_a, top_b], Stroke::new(1.0, alpha(theme::UNIT_TOP_EDGE, 0.75)));
-            }
-
-            // Label strip: 2.5px rule coded by unit category, accent while
-            // dragged/selected (§4.3), dimmed when bypassed, teal when touched by an agent.
-            let base_col = unit_category_color(u);
-            let strip = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(2.5, r.height() - 24.0));
-            let strip_col = if dragging || unit_selected {
-                theme::ACCENT
-            } else if bypassed {
-                alpha(BORDER, 0.35)
-            } else if agent_t > 0.01 {
-                mix(base_col, theme::AGENT_COLOR, agent_t)
-            } else {
-                base_col
-            };
-            let joint = self.stage_view != StageView::Instruments && self.joint_units.contains(&ui);
-            self.draw_label_rule(painter, strip, strip_col, joint && !(dragging || unit_selected || bypassed || agent_t > 0.01));
-
-            // Labels are fitted to the unit (ensure_galleys) AND clipped to
-            // it: no label pixel may leave its box into a neighbor (C4).
-            let label_painter = painter.with_clip_rect(sr.intersect(painter.clip_rect()));
-            self.text(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 17.0), &u.name_g, if bypassed { SUBTEXT } else { TEXT });
-            self.text_tracked(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 42.0), &u.sub_g, SUBTEXT);
-            if joint {
-                // Rack stacks: says what the dashed rule means, under the subtitle.
-                self.text_tracked(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 60.0), &self.caption_joint_g, theme::CABLE_SAND);
-            }
-
-            // Activity LED in a recessed bezel ring (+ optional flat halo), accent
-            // while dragged, dimmed dark dot when bypassed.
-            let led = (r.right_top() + Vec2::new(-20.0, 20.0)).to_vec2();
-            if bypassed {
-                self.ell(painter, led, 5.2, theme::PAPER_SINK, Stroke::new(1.0, alpha(theme::RAIL_EDGE, 0.55)));
-                self.ell(painter, led, 3.2, alpha(BORDER, 0.35), Stroke::NONE);
-            } else {
-                self.ell(painter, led, 5.2, theme::KNOB_WELL, Stroke::new(1.0, theme::KNOB_RIM));
-                let led_col = if dragging { theme::ACCENT } else { GREEN };
-                if u.led > 0.03 { self.ell(painter, led, 7.5, alpha(led_col, 0.15 * u.led), Stroke::NONE); }
-                self.ell(painter, led, 3.2, alpha(led_col, 0.25 + 0.75 * u.led), Stroke::NONE);
-            }
-
-            let panel = self.instrument_panel(&label_painter, ui);
-            match &u.node_kind {
-                UnitKind::Keys => {
-                    if !panel { self.draw_notes_display(painter, ui); }
-                    self.draw_split_face(painter, ui);
-                    self.draw_scale_face(painter, ui);
-                    self.draw_zone_octaves(painter, ui);
-                }
-                UnitKind::Clap | UnitKind::Master | UnitKind::Dsp(_) | UnitKind::MidiFx if panel => {}
-                UnitKind::Clap => self.draw_dsp_display(painter, ui),
-                UnitKind::Dsp(DspKind::Delay) => self.draw_delay_display(painter, ui),
-                UnitKind::Dsp(_) if u.transport => self.draw_transport_face(painter, ui),
-                UnitKind::Dsp(_) => self.draw_dsp_display(painter, ui),
-                UnitKind::Master => self.draw_meter(painter, ui),
-                UnitKind::AudioIn => self.draw_audio_in_face(painter, ui),
-                UnitKind::MidiFx => self.draw_dsp_display(painter, ui),
-                UnitKind::Arp => self.draw_arp_display(painter, ui),
-            }
-
-            for ki in 0..u.knobs.len() {
-                if u.knobs[ki].hidden { continue; }
-                self.draw_knob(painter, ui, ki);
-            }
-
-            // Dim bypassed unit faces uniformly while keeping borders,
-            // selection keylines, and the BYPASSED chip crisp on top (#305).
-            if bypassed {
-                painter.rect_filled(sr, 2.0, alpha(theme::PAPER_SINK, 0.46));
-            }
-
-            if dragging || unit_selected {
-                theme::inset_keyline(painter, sr, 2.0, theme::ACCENT, 2.0, 2.5);
-            } else if agent_t > 0.01 {
-                let sw = 1.8 + 1.4 * pulse;
-                let sa = (agent_t * (0.82 + 0.18 * pulse)).min(1.0);
-                painter.rect_stroke(sr, 2.0, Stroke::new(sw, alpha(theme::AGENT_COLOR, sa)), egui::StrokeKind::Inside);
-            } else {
-                // Faint default rule; hover eases to the accent (clear
-                // interactive state without shadows — DeepSeek review fix).
-                let rule = mix(BORDER, theme::ACCENT, ht);
-                let base_a = if bypassed { 0.22 } else { 0.3 };
-                let stroke = Stroke::new(1.0, alpha(rule, base_a + (1.0 - base_a) * ht));
-                self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, Color32::TRANSPARENT, stroke);
-            }
-
-            if let Some(badge) = self.bypass_badge_rect(ui) {
-                self.draw_bypass_badge(painter, badge);
-            } else {
-                if let Some((badge, notice)) = self.notice_badge_rect(ui) {
-                    if self.text_alpha > 0.01 {
-                        let is_crashed = notice.starts_with("CRASHED");
-                        let col = if is_crashed { theme::CLIP_RED } else { theme::CABLE_AMBER };
-                        let sr = self.xf.rect(badge);
-                        painter.rect_filled(sr, 2.0, alpha(theme::DARK_PANEL_HI, self.text_alpha));
-                        painter.rect_stroke(sr, 2.0, Stroke::new(1.0, alpha(col, self.text_alpha)), egui::StrokeKind::Inside);
-                        self.face_text(painter, badge.center(), &format!("{notice}  ×"), theme::medium_font(9.0), col);
-                    }
-                }
-            }
-
-            if Self::agent_badge_alpha(agent_t) > 0.05 {
-                let badge = if self.split_rects(ui).is_some() || self.bypass_badge_rect(ui).is_some() {
-                    Rect::from_min_size(Pos2::new(r.right() - 60.0, r.top() + 40.0), Vec2::new(46.0, 16.0))
-                } else {
-                    Rect::from_min_size(Pos2::new(r.right() - 84.0, r.top() + 12.0), Vec2::new(46.0, 16.0))
-                };
-                self.draw_agent_badge(painter, badge, agent_t);
-            }
-
-            self.draw_cpu_badge(&label_painter, ui, Side::Front);
+            self.draw_unit_front(painter, ui);
         }
         self.draw_fading_units(painter);
         self.draw_knob_readout(painter);
+    }
+
+    fn draw_unit_front(&self, painter: &egui::Painter, ui: usize) {
+        let xf = &self.xf;
+        let u = &self.units[ui];
+        let r = self.unit_rects[ui];
+        let dragging = matches!(self.drag, Drag::Unit { unit: i, .. } if i == ui);
+        let unit_selected = self.selected_unit == Some(u.node_id);
+        let bypassed = self.strip_row(u.node_id).bypass;
+        let sr = xf.rect(r);
+        let agent_t = self.agent_activity.node_alpha(u.node_id, self.ui_time);
+        let pulse = self.agent_activity.node_pulse(u.node_id, self.ui_time, self.reduce_motion);
+        // Single near-black family (§2.4): plates are the chassis color
+        // (recessed to PAPER_SINK while bypassed); zones are drawn with
+        // 1px hairline rules that brighten on hover (~120ms ease).
+        // Drag/selected = 2px accent inset keyline; Agent = teal keyline.
+        let ht = self.unit_hover.get(ui).copied().unwrap_or(0.0);
+        let face_col = if bypassed { theme::PAPER_SINK } else { mix(theme::UNIT_FACE, theme::UNIT_FACE_HOVER, ht) };
+        self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, face_col, Stroke::NONE);
+        if !bypassed {
+            let top_a = self.xf.p(r.left_top().to_vec2() + Vec2::new(2.0, 1.0));
+            let top_b = self.xf.p(r.right_top().to_vec2() + Vec2::new(-2.0, 1.0));
+            painter.line_segment([top_a, top_b], Stroke::new(1.0, alpha(theme::UNIT_TOP_EDGE, 0.75)));
+        }
+
+        // Label strip: 2.5px rule coded by unit category, accent while
+        // dragged/selected (§4.3), dimmed when bypassed, teal when touched by an agent.
+        let base_col = unit_category_color(u);
+        let strip = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(2.5, r.height() - 24.0));
+        let strip_col = if dragging || unit_selected {
+            theme::ACCENT
+        } else if bypassed {
+            alpha(BORDER, 0.35)
+        } else if agent_t > 0.01 {
+            mix(base_col, theme::AGENT_COLOR, agent_t)
+        } else {
+            base_col
+        };
+        let joint = self.stage_view != StageView::Instruments && self.joint_units.contains(&ui);
+        self.draw_label_rule(painter, strip, strip_col, joint && !(dragging || unit_selected || bypassed || agent_t > 0.01));
+
+        // Labels are fitted to the unit (ensure_galleys) AND clipped to
+        // it: no label pixel may leave its box into a neighbor (C4).
+        let label_painter = painter.with_clip_rect(sr.intersect(painter.clip_rect()));
+        self.text(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 17.0), &u.name_g, if bypassed { SUBTEXT } else { TEXT });
+        self.text_tracked(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 42.0), &u.sub_g, SUBTEXT);
+        if joint {
+            // Rack stacks: says what the dashed rule means, under the subtitle.
+            self.text_tracked(&label_painter, r.min.to_vec2() + Vec2::new(34.0, 60.0), &self.caption_joint_g, theme::CABLE_SAND);
+        }
+
+        // Activity LED in a recessed bezel ring (+ optional flat halo), accent
+        // while dragged, dimmed dark dot when bypassed.
+        let led = (r.right_top() + Vec2::new(-20.0, 20.0)).to_vec2();
+        if bypassed {
+            self.ell(painter, led, 5.2, theme::PAPER_SINK, Stroke::new(1.0, alpha(theme::RAIL_EDGE, 0.55)));
+            self.ell(painter, led, 3.2, alpha(BORDER, 0.35), Stroke::NONE);
+        } else {
+            self.ell(painter, led, 5.2, theme::KNOB_WELL, Stroke::new(1.0, theme::KNOB_RIM));
+            let led_col = if dragging { theme::ACCENT } else { GREEN };
+            if u.led > 0.03 { self.ell(painter, led, 7.5, alpha(led_col, 0.15 * u.led), Stroke::NONE); }
+            self.ell(painter, led, 3.2, alpha(led_col, 0.25 + 0.75 * u.led), Stroke::NONE);
+        }
+
+        let panel = self.instrument_panel(&label_painter, ui);
+        match &u.node_kind {
+            UnitKind::Keys => {
+                if !panel { self.draw_notes_display(painter, ui); }
+                self.draw_split_face(painter, ui);
+                self.draw_scale_face(painter, ui);
+                self.draw_zone_octaves(painter, ui);
+            }
+            UnitKind::Clap | UnitKind::Master | UnitKind::Dsp(_) | UnitKind::MidiFx if panel => {}
+            UnitKind::Clap => self.draw_dsp_display(painter, ui),
+            UnitKind::Dsp(DspKind::Delay) => self.draw_delay_display(painter, ui),
+            UnitKind::Dsp(_) if u.transport => self.draw_transport_face(painter, ui),
+            UnitKind::Dsp(_) => self.draw_dsp_display(painter, ui),
+            UnitKind::Master => self.draw_meter(painter, ui),
+            UnitKind::AudioIn => self.draw_audio_in_face(painter, ui),
+            UnitKind::MidiFx => self.draw_dsp_display(painter, ui),
+            UnitKind::Arp => self.draw_arp_display(painter, ui),
+        }
+
+        for ki in 0..u.knobs.len() {
+            if u.knobs[ki].hidden { continue; }
+            self.draw_knob(painter, ui, ki);
+        }
+
+        // Dim bypassed unit faces uniformly while keeping borders,
+        // selection keylines, and the BYPASSED chip crisp on top (#305).
+        if bypassed {
+            painter.rect_filled(sr, 2.0, alpha(theme::PAPER_SINK, 0.46));
+        }
+
+        if dragging || unit_selected {
+            theme::inset_keyline(painter, sr, 2.0, theme::ACCENT, 2.0, 2.5);
+        } else if agent_t > 0.01 {
+            let sw = 1.8 + 1.4 * pulse;
+            let sa = (agent_t * (0.82 + 0.18 * pulse)).min(1.0);
+            painter.rect_stroke(sr, 2.0, Stroke::new(sw, alpha(theme::AGENT_COLOR, sa)), egui::StrokeKind::Inside);
+        } else {
+            // Faint default rule; hover eases to the accent (clear
+            // interactive state without shadows — DeepSeek review fix).
+            let rule = mix(BORDER, theme::ACCENT, ht);
+            let base_a = if bypassed { 0.22 } else { 0.3 };
+            let stroke = Stroke::new(1.0, alpha(rule, base_a + (1.0 - base_a) * ht));
+            self.rack_meshes.borrow_mut().panel(painter, sr, 2.0, Color32::TRANSPARENT, stroke);
+        }
+
+        if let Some(badge) = self.bypass_badge_rect(ui) {
+            self.draw_bypass_badge(painter, badge);
+        } else {
+            if let Some((badge, notice)) = self.notice_badge_rect(ui) {
+                if self.text_alpha > 0.01 {
+                    let is_crashed = notice.starts_with("CRASHED");
+                    let col = if is_crashed { theme::CLIP_RED } else { theme::CABLE_AMBER };
+                    let sr = self.xf.rect(badge);
+                    painter.rect_filled(sr, 2.0, alpha(theme::DARK_PANEL_HI, self.text_alpha));
+                    painter.rect_stroke(sr, 2.0, Stroke::new(1.0, alpha(col, self.text_alpha)), egui::StrokeKind::Inside);
+                    self.face_text(painter, badge.center(), &format!("{notice}  ×"), theme::medium_font(9.0), col);
+                }
+            }
+        }
+
+        if Self::agent_badge_alpha(agent_t) > 0.05 {
+            let badge = if self.split_rects(ui).is_some() || self.bypass_badge_rect(ui).is_some() {
+                Rect::from_min_size(Pos2::new(r.right() - 60.0, r.top() + 40.0), Vec2::new(46.0, 16.0))
+            } else {
+                Rect::from_min_size(Pos2::new(r.right() - 84.0, r.top() + 12.0), Vec2::new(46.0, 16.0))
+            };
+            self.draw_agent_badge(painter, badge, agent_t);
+        }
+
+        self.draw_cpu_badge(&label_painter, ui, Side::Front);
     }
 
     /// Is the pointer over rack-local `rect` of `unit` (front face hover)?

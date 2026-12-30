@@ -718,7 +718,7 @@ struct ManageSetlistArgs {
     /// `seek_chord` / `set_jumps`: player.file_id from inspect(what="status").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_id: Option<u64>,
-    /// Initial Show mode layout for this song (split, performance, musician or controls).
+    /// Initial Show mode layout for this song (split, rack, musician or controls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_layout: Option<crate::setlist::StageLayout>,
     /// `set_song`: ordered list of song parts.
@@ -8788,6 +8788,20 @@ mod tests {
         })));
         assert_eq!(added["songs"].as_array().unwrap().len(), 1);
         assert_eq!(added["songs"][0]["stage_layout"], "musician");
+        let rack_song = tool_json(&server.manage_setlist(Parameters(ManageSetlistArgs {
+            action: "set_song".into(),
+            song: Some(0),
+            stage_layout: Some(serde_json::from_str("\"rack\"").unwrap()),
+            ..Default::default()
+        })));
+        assert_eq!(rack_song["songs"][0]["stage_layout"], "rack");
+        let legacy_perf = tool_json(&server.manage_setlist(Parameters(ManageSetlistArgs {
+            action: "set_song".into(),
+            song: Some(0),
+            stage_layout: Some(serde_json::from_str("\"performance\"").unwrap()),
+            ..Default::default()
+        })));
+        assert_eq!(legacy_perf["songs"][0]["stage_layout"], "rack");
         assert_eq!(added["songs"][0]["notes"], "[C]In");
         assert_eq!(added["songs"][0]["backing"], json!("/gig/opener.wav"), "a song names its backing track (#278)");
         let sel = tool_json(&server.manage_setlist(Parameters(ManageSetlistArgs {
